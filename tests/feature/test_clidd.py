@@ -579,17 +579,14 @@ class TestCLIDDMatch(BaseTester):
         self.assert_close(scores_kept, torch.ones(1, 1, device=device, dtype=dtype))
 
     def test_match_backward(self, device, dtype):
-        torch.manual_seed(0)
-        d0_base = F.normalize(torch.randn(12, 8, device=device, dtype=dtype), dim=-1)
-        d1_base = F.normalize(
-            torch.cat(
-                [
-                    d0_base[:8] + 0.05 * torch.randn(8, 8, device=device, dtype=dtype),
-                    torch.randn(6, 8, device=device, dtype=dtype),
-                ]
-            ),
+        gen = torch.Generator().manual_seed(0)
+        d0_cpu = F.normalize(torch.randn(12, 8, generator=gen), dim=-1)
+        d1_cpu = F.normalize(
+            torch.cat([d0_cpu[:8] + 0.05 * torch.randn(8, 8, generator=gen), torch.randn(6, 8, generator=gen)]),
             dim=-1,
         )
+        d0_base = d0_cpu.to(device=device, dtype=dtype)
+        d1_base = d1_cpu.to(device=device, dtype=dtype)
         d0 = d0_base.detach().clone().requires_grad_(True)
         d1 = d1_base.detach().clone().requires_grad_(True)
         scores, idxs = CLIDD.match(d0, d1, min_score=0.01)
