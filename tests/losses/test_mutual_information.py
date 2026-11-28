@@ -577,12 +577,16 @@ class TestXuKernel(BaseTester):
         actual = xu_kernel(signal)
         assert actual.dtype == dtype
         assert actual.device == device
+        expected = signal.new_tensor([0.0, 0.1375, 1.0, 0.8625, 0.0])
+        self.assert_close(actual, expected)
 
     def test_complex_dtype_preservation(self, device):
         signal = torch.tensor([-0.25 + 0.1j, 0.25 - 0.2j], device=device, dtype=torch.complex64)
         actual = xu_kernel(signal)
         assert actual.dtype == torch.complex64
         assert actual.device == device
+        expected = xu_kernel(signal.abs()).to(torch.complex64)
+        self.assert_close(actual, expected)
 
 
 class TestRectangularKernel(BaseTester):
