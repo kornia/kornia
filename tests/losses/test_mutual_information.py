@@ -40,6 +40,7 @@ from kornia.losses.mutual_information import (
     normalized_mutual_information_loss_2d,
     normalized_mutual_information_loss_3d,
     rectangular_kernel,
+    xu_kernel,
 )
 
 from testing.base import BaseTester, dynamo_is_available
@@ -568,6 +569,20 @@ class TestMutualInformationValidation(BaseTester):
         self.assert_close(no_mask, module(target, **kwargs)(signal))
         assert no_mask.dtype == dtype
         assert no_mask.device == device
+
+
+class TestXuKernel(BaseTester):
+    def test_dtype_and_values(self, device, dtype):
+        signal = torch.tensor([-1.5, -0.75, 0.0, 0.25, 1.5], device=device, dtype=dtype)
+        actual = xu_kernel(signal)
+        assert actual.dtype == dtype
+        assert actual.device == device
+
+    def test_complex_dtype_preservation(self, device):
+        signal = torch.tensor([-0.25 + 0.1j, 0.25 - 0.2j], device=device, dtype=torch.complex64)
+        actual = xu_kernel(signal)
+        assert actual.dtype == torch.complex64
+        assert actual.device == device
 
 
 class TestRectangularKernel(BaseTester):

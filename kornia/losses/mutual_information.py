@@ -52,7 +52,8 @@ def xu_kernel(x: torch.Tensor, window_radius: float = 1.0) -> torch.Tensor:
     poly1 = x_abs * (-1.8 * x_abs - 0.1) + 1.0
     poly2 = x_abs * (1.8 * x_abs - 3.7) + 1.9
 
-    return torch.where(x_abs < 0.5, poly1, torch.where(x_abs <= 1.0, poly2, 0.0))
+    out = torch.where(x_abs < 0.5, poly1, torch.where(x_abs <= 1.0, poly2, 0.0))
+    return out.to(x.dtype) if x.is_complex() else out
 
 
 def rectangular_kernel(x: torch.Tensor, window_radius: float = 1.0) -> torch.Tensor:
