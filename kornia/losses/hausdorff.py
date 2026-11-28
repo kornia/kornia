@@ -284,14 +284,7 @@ class _HausdorffERLossBase(nn.Module):
 
         out = torch.stack(
             [
-                self.perform_erosion(
-                    pred[:, i : i + 1],
-                    torch.where(
-                        target == i,
-                        torch.tensor(1, device=target.device, dtype=target.dtype),
-                        torch.tensor(0, device=target.device, dtype=target.dtype),
-                    ),
-                )
+                self.perform_erosion(pred[:, i : i + 1], (target == i).to(dtype=target.dtype))
                 for i in range(pred.size(1))
             ]
         )
