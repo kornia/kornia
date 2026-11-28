@@ -591,7 +591,8 @@ class TestSOLD2HalfPrecision(BaseTester):
 
     @pytest.mark.parametrize("model_cls", [SOLD2, SOLD2_detector])
     @pytest.mark.parametrize("convert", ["half", "to"])
-    def test_half_preserves_fc_running_statistics_and_matches_float32(self, device, model_cls, convert):
+    @pytest.mark.parametrize("half_dtype", [torch.float16], ids=["float16"])
+    def test_half_preserves_fc_running_statistics_and_matches_float32(self, device, model_cls, convert, half_dtype):
         torch.manual_seed(0)
         model = model_cls(pretrained=False).to(device).eval()
         fc_norms = self._seed_overflow_variances(model)
@@ -599,26 +600,26 @@ class TestSOLD2HalfPrecision(BaseTester):
         reference_model = copy.deepcopy(model)
         state_keys = set(model.state_dict())
 
-        half_model = model.half() if convert == "half" else model.to(dtype=torch.float16)
+        half_model = model.half() if convert == "half" else model.to(dtype=half_dtype)
 
         assert set(half_model.state_dict()) == state_keys
         for norm, ref_norm in zip(fc_norms, ref_norms):
             assert norm.running_var.dtype == torch.float32
             assert norm.running_mean.dtype == torch.float32
-            assert norm.weight.dtype == torch.float16
-            assert norm.bias.dtype == torch.float16
+            assert norm.weight.dtype == half_dtype
+            assert norm.bias.dtype == half_dtype
             self.assert_close(norm.running_var, ref_norm.running_var, rtol=0.0, atol=0.0)
             self.assert_close(norm.running_mean, ref_norm.running_mean, rtol=0.0, atol=0.0)
 
-        image = torch.rand(1, 1, 64, 64, device=device, dtype=torch.float16)
+        image = torch.rand(1, 1, 64, 64, device=device, dtype=half_dtype)
         with torch.no_grad():
             actual = half_model.model(image)
             expected = reference_model.model(image.float())
 
         for key in expected:
-            assert actual[key].dtype == torch.float16
+            assert actual[key].dtype == half_dtype
             assert torch.isfinite(actual[key]).all()
-            self.assert_close(actual[key], expected[key].half(), low_tolerance=True)
+            self.assert_close(actual[key], expected[key].to(half_dtype), low_tolerance=True)
 
         half_model.float()
         for norm, ref_norm in zip(fc_norms, ref_norms):
@@ -626,10 +627,11 @@ class TestSOLD2HalfPrecision(BaseTester):
             self.assert_close(norm.running_mean, ref_norm.running_mean, rtol=0.0, atol=0.0)
 
     @pytest.mark.parametrize("model_cls", [SOLD2, SOLD2_detector])
-    def test_default_half_dtype_keeps_fc_statistics_float32(self, device, model_cls):
+    @pytest.mark.parametrize("half_dtype", [torch.float16], ids=["float16"])
+    def test_default_half_dtype_keeps_fc_statistics_float32(self, device, model_cls, half_dtype):
         default_dtype = torch.get_default_dtype()
         try:
-            torch.set_default_dtype(torch.float16)
+            torch.set_default_dtype(half_dtype)
             with torch.device(device):
                 model = model_cls(pretrained=False).eval()
         finally:
@@ -639,29 +641,30 @@ class TestSOLD2HalfPrecision(BaseTester):
         for norm in fc_norms:
             assert norm.running_var.dtype == torch.float32
             assert norm.running_mean.dtype == torch.float32
-            assert norm.weight.dtype == torch.float16
+            assert norm.weight.dtype == half_dtype
 
         with torch.no_grad():
-            outputs = model.model(torch.rand(1, 1, 64, 64, device=device, dtype=torch.float16))
+            outputs = model.model(torch.rand(1, 1, 64, 64, device=device, dtype=half_dtype))
         for tensor in outputs.values():
-            assert tensor.dtype == torch.float16
+            assert tensor.dtype == half_dtype
             assert torch.isfinite(tensor).all()
 
     @pytest.mark.parametrize("model_cls", [SOLD2, SOLD2_detector])
-    def test_bfloat16_and_autocast_convert_normally(self, device, model_cls):
+    @pytest.mark.parametrize("half_dtype", [torch.bfloat16], ids=["bfloat16"])
+    def test_bfloat16_and_autocast_convert_normally(self, device, model_cls, half_dtype):
         torch.manual_seed(1)
         model = model_cls(pretrained=False).to(device).eval()
         self._seed_overflow_variances(model)
-        bf16_model = copy.deepcopy(model).bfloat16()
+        bf16_model = copy.deepcopy(model).to(dtype=half_dtype)
         for block in bf16_model.model.backbone_net.net.fc:
-            assert block[1].running_var.dtype == torch.bfloat16
+            assert block[1].running_var.dtype == half_dtype
             assert torch.isfinite(block[1].running_var).all()
 
-        image = torch.rand(1, 1, 64, 64, device=device, dtype=torch.bfloat16)
+        image = torch.rand(1, 1, 64, 64, device=device, dtype=half_dtype)
         with torch.no_grad():
             out_bf16 = bf16_model.model(image)
         for tensor in out_bf16.values():
-            assert tensor.dtype == torch.bfloat16
+            assert tensor.dtype == half_dtype
             assert torch.isfinite(tensor).all()
 
         if device.type in ("cpu", "cuda"):
@@ -671,7 +674,8 @@ class TestSOLD2HalfPrecision(BaseTester):
             for tensor in out_auto.values():
                 assert torch.isfinite(tensor).all()
 
-    def test_fx_symbolic_trace_and_module_fusion_work(self, device):
+    @pytest.mark.parametrize("half_dtype", [torch.float16], ids=["float16"])
+    def test_fx_symbolic_trace_and_module_fusion_work(self, device, half_dtype):
         model = SOLD2_detector(pretrained=False).to(device).eval()
         self._seed_overflow_variances(model)
 
@@ -680,13 +684,13 @@ class TestSOLD2HalfPrecision(BaseTester):
         with torch.no_grad():
             self.assert_close(traced_f32(x_f32)["heatmap"], model.model(x_f32)["heatmap"])
 
-        half_model = copy.deepcopy(model).half()
+        half_model = copy.deepcopy(model).to(dtype=half_dtype)
         traced_f16 = torch.fx.symbolic_trace(half_model.model)
-        x_f16 = x_f32.half()
+        x_f16 = x_f32.to(dtype=half_dtype)
         with torch.no_grad():
             traced_out = traced_f16(x_f16)
             eager_out = half_model.model(x_f16)
-        assert traced_out["heatmap"].dtype == torch.float16
+        assert traced_out["heatmap"].dtype == half_dtype
         assert torch.isfinite(traced_out["heatmap"]).all()
         self.assert_close(traced_out["heatmap"], eager_out["heatmap"])
 
@@ -701,35 +705,47 @@ class TestSOLD2HalfPrecision(BaseTester):
             self.assert_close(fused_model(x_f32)["heatmap"], model.model(x_f32)["heatmap"])
 
     @pytest.mark.parametrize("model_cls", [SOLD2, SOLD2_detector])
-    def test_half_load_state_dict_forward_and_training_backward(self, device, model_cls):
+    @pytest.mark.parametrize("half_dtype", [torch.float16], ids=["float16"])
+    def test_half_load_state_dict_forward_and_training_backward(self, device, model_cls, half_dtype):
         torch.manual_seed(2)
         source = model_cls(pretrained=False, config=DetectorCfg(detection_thresh=2.0)).to(device).eval()
         self._seed_overflow_variances(source)
 
-        target = model_cls(pretrained=False, config=DetectorCfg(detection_thresh=2.0)).to(device).eval().half()
+        target = model_cls(pretrained=False, config=DetectorCfg(detection_thresh=2.0)).to(device).eval().to(half_dtype)
         target.load_state_dict(source.state_dict(), strict=True)
-        source.half()
+        source.to(dtype=half_dtype)
 
-        image = torch.rand(1, 1, 64, 64, device=device, dtype=torch.float16)
+        image = torch.rand(1, 1, 64, 64, device=device, dtype=half_dtype)
         with torch.no_grad():
             target_out = target(image)
             source_out = source(image)
         for key in ("junction_heatmap", "line_heatmap"):
-            assert target_out[key].dtype == torch.float16
+            assert target_out[key].dtype == half_dtype
             self.assert_close(target_out[key], source_out[key], rtol=0.0, atol=0.0)
         assert len(target_out["line_segments"]) == 1
 
-        train_model = model_cls(pretrained=False).to(device).train().half()
+        assign_target = model_cls(pretrained=False, config=DetectorCfg(detection_thresh=2.0)).to(device).eval()
+        assign_target.load_state_dict(source.state_dict(), strict=True, assign=True)
+        traced_assign = torch.fx.symbolic_trace(assign_target.model)
+        with torch.no_grad():
+            assign_out = assign_target(image)
+            traced_assign_out = traced_assign(image)
+        for key in ("junction_heatmap", "line_heatmap"):
+            assert assign_out[key].dtype == half_dtype
+            self.assert_close(assign_out[key], source_out[key], rtol=0.0, atol=0.0)
+        self.assert_close(traced_assign_out["heatmap"], source.model(image)["heatmap"], rtol=0.0, atol=0.0)
+
+        train_model = model_cls(pretrained=False).to(device).train().to(dtype=half_dtype)
         fc_norms = self._seed_overflow_variances(train_model)
-        x_train = torch.rand(2, 1, 64, 64, device=device, dtype=torch.float16, requires_grad=True)
+        x_train = torch.rand(2, 1, 64, 64, device=device, dtype=half_dtype, requires_grad=True)
         out_train = train_model.model(x_train)
         sum(tensor.float().mean() for tensor in out_train.values()).backward()
         for norm in fc_norms:
             assert norm.running_var.dtype == torch.float32
             assert norm.num_batches_tracked.item() == 1
             assert norm.weight.grad is not None
-            assert norm.weight.grad.dtype == torch.float16
+            assert norm.weight.grad.dtype == half_dtype
             assert torch.isfinite(norm.weight.grad).all()
             assert norm.bias.grad is not None
-            assert norm.bias.grad.dtype == torch.float16
+            assert norm.bias.grad.dtype == half_dtype
             assert torch.isfinite(norm.bias.grad).all()

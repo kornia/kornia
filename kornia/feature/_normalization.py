@@ -34,6 +34,11 @@ def _mark_float32_statistics(module: nn.Module) -> None:
             setattr(module, name, tensor.float())
 
 
+def _refresh_float16_param_cast(module: nn.Module, _incompatible_keys: object) -> None:
+    """Keep cached ``_float16_param_cast`` aligned after ``load_state_dict(..., assign=True)``."""
+    module._float16_param_cast = any(p.dtype == torch.float16 for p in module.parameters())
+
+
 class _Float32StatisticsSequential(nn.Sequential):
     """Sequential container keeping marked ``BatchNorm2d`` running statistics in float32 for half inputs.
 
@@ -48,6 +53,9 @@ class _Float32StatisticsSequential(nn.Sequential):
             if getattr(module, "_descriptor_float32_statistics", False):
                 _mark_float32_statistics(module)
                 module._float16_param_cast = any(p.dtype == torch.float16 for p in module.parameters())
+                if not getattr(module, "_float32_statistics_load_hook", False):
+                    module.register_load_state_dict_post_hook(_refresh_float16_param_cast)
+                    module._float32_statistics_load_hook = True
 
     def _apply(
         self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True
@@ -81,8 +89,11 @@ class _Float32StatisticsSequential(nn.Sequential):
         for module in self:
             if getattr(module, "_descriptor_float32_statistics", False) and isinstance(module, nn.BatchNorm2d):
                 if isinstance(input, torch.Tensor):
+                    has_float16_param = (module.weight is not None and module.weight.dtype == torch.float16) or (
+                        module.bias is not None and module.bias.dtype == torch.float16
+                    )
                     use_float32 = input.dtype == torch.float16 and (
-                        getattr(module, "_float16_param_cast", False) or (module.weight is None and module.bias is None)
+                        has_float16_param or (module.weight is None and module.bias is None)
                     )
                     out_dtype = input.dtype
                 else:
