@@ -71,6 +71,13 @@ class SOLD2(nn.Module):
     See Also:
         - :class:`SOLD2_detector`: the same line detection, without the descriptor map or matching.
 
+    Note:
+        With float16 weights, the hourglass head BatchNorm layers (``backbone_net.net.fc.0.1`` and
+        ``backbone_net.net.fc.1.1``) keep their running statistics and normalization computation in float32 while
+        keeping parameters in float16. On MPS, calling ``torch.nn.SyncBatchNorm.convert_sync_batchnorm`` or
+        ``fuse_modules_qat`` on the float16 model followed by a forward pass aborts, and a ``torch.fx.symbolic_trace``
+        graph traced from the float16 model cannot be recast to float32.
+
     Example:
         >>> images = torch.rand(2, 1, 64, 64)
         >>> sold2 = SOLD2()

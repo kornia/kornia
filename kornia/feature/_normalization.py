@@ -19,50 +19,124 @@ from collections import OrderedDict
 from collections.abc import Callable
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from kornia.feature._layout import _mark_patch_convolutions, _patch_conv_layout
 
 
-class _DescriptorSequential(nn.Sequential):
-    """Keep a descriptor's final BatchNorm statistics and computation in float32 for half inputs.
+def _mark_float32_statistics(module: nn.Module) -> None:
+    """Mark a ``BatchNorm2d`` layer so its running statistics stay in float32 under ``float16``."""
+    module._descriptor_float32_statistics = True
+    for name in ("running_mean", "running_var"):
+        tensor = getattr(module, name, None)
+        if tensor is not None and tensor.dtype == torch.float16:
+            setattr(module, name, tensor.float())
 
-    Each convolution also receives its input in the layout ``_patch_conv_layout`` picks for the device.
+
+class _Float32StatisticsSequential(nn.Sequential):
+    """Sequential container keeping marked ``BatchNorm2d`` running statistics in float32 for half inputs.
+
+    Marked layers keep their parameters (``weight`` and ``bias``, when present) in the model's dtype so
+    parameters stay single-dtype, while ``running_mean`` and ``running_var`` stay in float32 under ``float16``
+    conversion and recover from the original float32 buffer during ``.half()`` / ``.to(torch.float16)``.
     """
 
     def __init__(self, *args: nn.Module | OrderedDict[str, nn.Module]) -> None:
         super().__init__(*args)
-        # Sequential slices share modules. Only the original descriptor's final norm is protected;
-        # a slice ending at an earlier BatchNorm must not change that shared layer's dtype.
-        if (
-            len(self)
-            and isinstance(self[-1], nn.BatchNorm2d)
-            and not (len(args) == 1 and isinstance(args[0], OrderedDict))
-        ):
-            self[-1]._descriptor_float32_statistics = True
         for module in self:
             if getattr(module, "_descriptor_float32_statistics", False):
-                for name in ("running_mean", "running_var"):
-                    tensor = getattr(module, name)
-                    if tensor is not None and tensor.dtype == torch.float16:
-                        setattr(module, name, tensor.float())
+                _mark_float32_statistics(module)
+                module._float16_param_cast = any(p.dtype == torch.float16 for p in module.parameters())
 
-    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> "_DescriptorSequential":
+    def _apply(
+        self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True
+    ) -> "_Float32StatisticsSequential":
         statistics = tuple(
             tensor
             for module in self
             if getattr(module, "_descriptor_float32_statistics", False)
             for tensor in (module.running_mean, module.running_var)
         )
+        converted_param_dtypes: list[torch.dtype] = []
 
         def convert(tensor: torch.Tensor) -> torch.Tensor:
             converted = fn(tensor)
+            if isinstance(tensor, nn.Parameter) and converted.is_floating_point():
+                converted_param_dtypes.append(converted.dtype)
             if converted.dtype == torch.float16 and any(tensor is statistic for statistic in statistics):
                 # Recover from the original buffer: promoting an already-overflowed value cannot restore it.
                 return tensor.to(device=converted.device, dtype=torch.float32)
             return converted
 
-        return super()._apply(convert, recurse=recurse)
+        result = super()._apply(convert, recurse=recurse)
+        if converted_param_dtypes:
+            is_half = any(dtype == torch.float16 for dtype in converted_param_dtypes)
+            for module in result:
+                if getattr(module, "_descriptor_float32_statistics", False):
+                    module._float16_param_cast = is_half
+        return result
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        for module in self:
+            if getattr(module, "_descriptor_float32_statistics", False) and isinstance(module, nn.BatchNorm2d):
+                if isinstance(input, torch.Tensor):
+                    use_float32 = input.dtype == torch.float16 and (
+                        getattr(module, "_float16_param_cast", False) or (module.weight is None and module.bias is None)
+                    )
+                    out_dtype = input.dtype
+                else:
+                    # Symbolic tracing passes a Proxy whose dtype cannot drive control flow; rely on the flag.
+                    use_float32 = bool(getattr(module, "_float16_param_cast", False))
+                    out_dtype = torch.float16
+                if use_float32:
+                    if module.weight is None and module.bias is None:
+                        input = module(input.float()).to(out_dtype)
+                    else:
+                        exponential_average_factor = 0.0 if module.momentum is None else module.momentum
+                        if module.training and module.track_running_stats and module.num_batches_tracked is not None:
+                            module.num_batches_tracked.add_(1)
+                            if module.momentum is None:
+                                exponential_average_factor = 1.0 / float(module.num_batches_tracked)
+                        bn_training = (
+                            True
+                            if module.training
+                            else ((module.running_mean is None) and (module.running_var is None))
+                        )
+                        running_mean = (
+                            module.running_mean if not module.training or module.track_running_stats else None
+                        )
+                        running_var = module.running_var if not module.training or module.track_running_stats else None
+                        weight = module.weight.float() if module.weight is not None else None
+                        bias = module.bias.float() if module.bias is not None else None
+                        # MPS also requires the input and running statistics to have the same dtype.
+                        input = F.batch_norm(
+                            input.float(),
+                            running_mean,
+                            running_var,
+                            weight,
+                            bias,
+                            bn_training,
+                            exponential_average_factor,
+                            module.eps,
+                        ).to(out_dtype)
+                    continue
+            input = module(input)
+        return input
+
+
+class _DescriptorSequential(_Float32StatisticsSequential):
+    """Keep a descriptor's final BatchNorm statistics and computation in float32 for half inputs.
+
+    Each convolution also receives its input in the layout ``_patch_conv_layout`` picks for the device.
+    """
+
+    def __init__(self, *args: nn.Module | OrderedDict[str, nn.Module]) -> None:
+        # Sequential slices share modules. Only the original descriptor's final norm is protected;
+        # a slice ending at an earlier BatchNorm must not change that shared layer's dtype.
+        if args and isinstance(args[-1], nn.BatchNorm2d) and not (len(args) == 1 and isinstance(args[0], OrderedDict)):
+            _mark_float32_statistics(args[-1])
+        super().__init__(*args)
 
     def __prepare_scriptable__(self) -> "_DescriptorSequential":
         _mark_patch_convolutions(self)

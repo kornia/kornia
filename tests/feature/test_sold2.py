@@ -15,10 +15,12 @@
 # limitations under the License.
 #
 
+import copy
 import warnings
 
 import pytest
 import torch
+import torch.fx
 import torch.nn.functional as F
 
 from kornia.core.check import ShapeError
@@ -570,3 +572,164 @@ class TestConventionsSOLD2(BaseTester):
         # two non-empty sets give int64 as well (float32 maps: torch 2.5.1 has no CPU half grid_sample)
         matches = model.match(segments, segments, maps[0].float(), maps[1].float())
         assert matches.dtype == torch.int64
+
+
+class TestSOLD2HalfPrecision(BaseTester):
+    """Cover #6799: hourglass head BatchNorm statistics stay float32 under float16."""
+
+    @staticmethod
+    def _seed_overflow_variances(model: torch.nn.Module) -> list[torch.nn.BatchNorm2d]:
+        fc_norms = [block[1] for block in model.model.backbone_net.net.fc]
+        assert len(fc_norms) == 2
+        with torch.no_grad():
+            # Pretrained checkpoint fc.0.1 and fc.1.1 have variances up to 3.5e5 and 2.6e6 (> 65504).
+            fc_norms[0].running_var.copy_(torch.linspace(1e5, 3.5e5, fc_norms[0].num_features))
+            fc_norms[1].running_var.copy_(torch.linspace(1e5, 2.6e6, fc_norms[1].num_features))
+            fc_norms[0].running_mean.fill_(12.5)
+            fc_norms[1].running_mean.fill_(-8.25)
+        return fc_norms
+
+    @pytest.mark.parametrize("model_cls", [SOLD2, SOLD2_detector])
+    @pytest.mark.parametrize("convert", ["half", "to"])
+    def test_half_preserves_fc_running_statistics_and_matches_float32(self, device, model_cls, convert):
+        torch.manual_seed(0)
+        model = model_cls(pretrained=False).to(device).eval()
+        fc_norms = self._seed_overflow_variances(model)
+        ref_norms = [copy.deepcopy(norm) for norm in fc_norms]
+        reference_model = copy.deepcopy(model)
+        state_keys = set(model.state_dict())
+
+        half_model = model.half() if convert == "half" else model.to(dtype=torch.float16)
+
+        assert set(half_model.state_dict()) == state_keys
+        for norm, ref_norm in zip(fc_norms, ref_norms):
+            assert norm.running_var.dtype == torch.float32
+            assert norm.running_mean.dtype == torch.float32
+            assert norm.weight.dtype == torch.float16
+            assert norm.bias.dtype == torch.float16
+            self.assert_close(norm.running_var, ref_norm.running_var, rtol=0.0, atol=0.0)
+            self.assert_close(norm.running_mean, ref_norm.running_mean, rtol=0.0, atol=0.0)
+
+        image = torch.rand(1, 1, 64, 64, device=device, dtype=torch.float16)
+        with torch.no_grad():
+            actual = half_model.model(image)
+            expected = reference_model.model(image.float())
+
+        for key in expected:
+            assert actual[key].dtype == torch.float16
+            assert torch.isfinite(actual[key]).all()
+            self.assert_close(actual[key], expected[key].half(), low_tolerance=True)
+
+        half_model.float()
+        for norm, ref_norm in zip(fc_norms, ref_norms):
+            self.assert_close(norm.running_var, ref_norm.running_var, rtol=0.0, atol=0.0)
+            self.assert_close(norm.running_mean, ref_norm.running_mean, rtol=0.0, atol=0.0)
+
+    @pytest.mark.parametrize("model_cls", [SOLD2, SOLD2_detector])
+    def test_default_half_dtype_keeps_fc_statistics_float32(self, device, model_cls):
+        default_dtype = torch.get_default_dtype()
+        try:
+            torch.set_default_dtype(torch.float16)
+            with torch.device(device):
+                model = model_cls(pretrained=False).eval()
+        finally:
+            torch.set_default_dtype(default_dtype)
+
+        fc_norms = self._seed_overflow_variances(model)
+        for norm in fc_norms:
+            assert norm.running_var.dtype == torch.float32
+            assert norm.running_mean.dtype == torch.float32
+            assert norm.weight.dtype == torch.float16
+
+        with torch.no_grad():
+            outputs = model.model(torch.rand(1, 1, 64, 64, device=device, dtype=torch.float16))
+        for tensor in outputs.values():
+            assert tensor.dtype == torch.float16
+            assert torch.isfinite(tensor).all()
+
+    @pytest.mark.parametrize("model_cls", [SOLD2, SOLD2_detector])
+    def test_bfloat16_and_autocast_convert_normally(self, device, model_cls):
+        torch.manual_seed(1)
+        model = model_cls(pretrained=False).to(device).eval()
+        self._seed_overflow_variances(model)
+        bf16_model = copy.deepcopy(model).bfloat16()
+        for block in bf16_model.model.backbone_net.net.fc:
+            assert block[1].running_var.dtype == torch.bfloat16
+            assert torch.isfinite(block[1].running_var).all()
+
+        image = torch.rand(1, 1, 64, 64, device=device, dtype=torch.bfloat16)
+        with torch.no_grad():
+            out_bf16 = bf16_model.model(image)
+        for tensor in out_bf16.values():
+            assert tensor.dtype == torch.bfloat16
+            assert torch.isfinite(tensor).all()
+
+        if device.type in ("cpu", "cuda"):
+            image_f32 = torch.rand(1, 1, 64, 64, device=device, dtype=torch.float32)
+            with torch.no_grad(), torch.autocast(device.type, dtype=torch.float16):
+                out_auto = model.model(image_f32)
+            for tensor in out_auto.values():
+                assert torch.isfinite(tensor).all()
+
+    def test_fx_symbolic_trace_and_module_fusion_work(self, device):
+        model = SOLD2_detector(pretrained=False).to(device).eval()
+        self._seed_overflow_variances(model)
+
+        traced_f32 = torch.fx.symbolic_trace(model.model)
+        x_f32 = torch.rand(1, 1, 64, 64, device=device)
+        with torch.no_grad():
+            self.assert_close(traced_f32(x_f32)["heatmap"], model.model(x_f32)["heatmap"])
+
+        half_model = copy.deepcopy(model).half()
+        traced_f16 = torch.fx.symbolic_trace(half_model.model)
+        x_f16 = x_f32.half()
+        with torch.no_grad():
+            traced_out = traced_f16(x_f16)
+            eager_out = half_model.model(x_f16)
+        assert traced_out["heatmap"].dtype == torch.float16
+        assert torch.isfinite(traced_out["heatmap"]).all()
+        self.assert_close(traced_out["heatmap"], eager_out["heatmap"])
+
+        fc_seq = copy.deepcopy(model.model.backbone_net.net.fc[0])
+        fused_fc = torch.ao.quantization.fuse_modules(fc_seq, ["0", "1", "2"])
+        assert isinstance(fused_fc[0], torch.nn.intrinsic.ConvReLU2d)
+
+        from torch.ao.quantization.quantize_fx import fuse_fx
+
+        fused_model = fuse_fx(copy.deepcopy(model.model))
+        with torch.no_grad():
+            self.assert_close(fused_model(x_f32)["heatmap"], model.model(x_f32)["heatmap"])
+
+    @pytest.mark.parametrize("model_cls", [SOLD2, SOLD2_detector])
+    def test_half_load_state_dict_forward_and_training_backward(self, device, model_cls):
+        torch.manual_seed(2)
+        source = model_cls(pretrained=False, config=DetectorCfg(detection_thresh=2.0)).to(device).eval()
+        self._seed_overflow_variances(source)
+
+        target = model_cls(pretrained=False, config=DetectorCfg(detection_thresh=2.0)).to(device).eval().half()
+        target.load_state_dict(source.state_dict(), strict=True)
+        source.half()
+
+        image = torch.rand(1, 1, 64, 64, device=device, dtype=torch.float16)
+        with torch.no_grad():
+            target_out = target(image)
+            source_out = source(image)
+        for key in ("junction_heatmap", "line_heatmap"):
+            assert target_out[key].dtype == torch.float16
+            self.assert_close(target_out[key], source_out[key], rtol=0.0, atol=0.0)
+        assert len(target_out["line_segments"]) == 1
+
+        train_model = model_cls(pretrained=False).to(device).train().half()
+        fc_norms = self._seed_overflow_variances(train_model)
+        x_train = torch.rand(2, 1, 64, 64, device=device, dtype=torch.float16, requires_grad=True)
+        out_train = train_model.model(x_train)
+        sum(tensor.float().mean() for tensor in out_train.values()).backward()
+        for norm in fc_norms:
+            assert norm.running_var.dtype == torch.float32
+            assert norm.num_batches_tracked.item() == 1
+            assert norm.weight.grad is not None
+            assert norm.weight.grad.dtype == torch.float16
+            assert torch.isfinite(norm.weight.grad).all()
+            assert norm.bias.grad is not None
+            assert norm.bias.grad.dtype == torch.float16
+            assert torch.isfinite(norm.bias.grad).all()

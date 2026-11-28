@@ -1,0 +1,1 @@
+Fixed `SOLD2` and `SOLD2_detector` collapsing to zero detections after `.half()` by keeping the two hourglass `fc` BatchNorm layers' running statistics and normalization computation in `float32` while leaving their parameters in `float16`.

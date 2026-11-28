@@ -26,6 +26,8 @@ import torch.nn.functional as F
 from torch import nn
 from torch.nn.functional import pixel_shuffle, softmax
 
+from kornia.feature._normalization import _Float32StatisticsSequential
+
 
 class HourglassConfig(NamedTuple):
     """Define the configuration for the Hourglass backbone.
@@ -280,8 +282,10 @@ class HourglassNet(nn.Module):
 
     def _make_fc(self, inplanes: int, outplanes: int) -> nn.Module:
         bn = nn.BatchNorm2d(inplanes)
+        # Pretrained SOLD2 checkpoints store running_var values above float16 max in the fc blocks.
+        bn._descriptor_float32_statistics = True
         conv = nn.Conv2d(inplanes, outplanes, kernel_size=1)
-        return nn.Sequential(conv, bn, self.relu)
+        return _Float32StatisticsSequential(conv, bn, self.relu)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Run this SOLD2 backbone component forward.
