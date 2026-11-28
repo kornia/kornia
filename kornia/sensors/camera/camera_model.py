@@ -266,7 +266,7 @@ class CameraModelBase:
 
         Args:
             points: ``Vector2`` of pixels.
-            depth: camera-frame ``z`` of each point, ``(*,)``.
+            depth: camera-frame ``z`` of each point, ``(*,)`` or ``(*, 1)``.
 
         Returns:
             ``Vector3`` of the camera-frame points.

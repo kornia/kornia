@@ -82,7 +82,9 @@ class Z1Projection:
 
         Args:
             points: Vector2 representing the points to unproject.
-            depth: a :class:`torch.Tensor` of shape ``(B,)``, or a python scalar for a single point.
+            depth: a :class:`torch.Tensor` of shape ``(*,)`` or ``(*, 1)`` matching the points' leading
+                dimensions, as :func:`~kornia.geometry.camera.unproject_points_z1` accepts, or a python scalar for a
+                single point.
 
         Returns:
             Vector3 representing the unprojected points.
@@ -97,6 +99,9 @@ class Z1Projection:
         """
         if isinstance(depth, (float, int)):
             depth = torch.as_tensor([depth], device=points.data.device, dtype=points.data.dtype)
+        elif points.data.ndim >= 2 and depth.ndim == points.data.ndim and depth.shape[-1] == 1:
+            # A (..., N, 1) depth would broadcast against the (..., N) coordinates to (..., N, N).
+            depth = depth.squeeze(-1)
         return Vector3.from_coords(points.x * depth, points.y * depth, depth)
 
 

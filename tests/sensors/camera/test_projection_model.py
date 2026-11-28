@@ -52,6 +52,23 @@ class TestProjection(BaseTester):
             expected,
         )
 
+    def test_unproject_trailing_unit_depth(self, device, dtype):
+        # A (N, 1) depth, as unproject_points_z1 and OrthographicProjection accept, gives the (N,) result.
+        projection = Z1Projection()
+        points = torch.tensor([[0.0, 2.0], [1.0, -1.0], [3.0, 2.0], [3.0, -1.0]], device=device, dtype=dtype)
+        depth = torch.tensor([1.0, 1.0, 2.0, 3.0], device=device, dtype=dtype)
+        expected = torch.tensor(
+            [[0.0, 2.0, 1.0], [1.0, -1.0, 1.0], [6.0, 4.0, 2.0], [9.0, -3.0, 3.0]],
+            device=device,
+            dtype=dtype,
+        )
+        self.assert_close(projection.unproject(Vector2(points), depth[:, None]).data, expected)
+        # N = 1 used to broadcast silently to (1, 1, 3).
+        self.assert_close(projection.unproject(Vector2(points[:1]), depth[:1, None]).data, expected[:1])
+        # Batched (B, N, 2) points with a (B, N, 1) depth.
+        batched = projection.unproject(Vector2(points[None].repeat(2, 1, 1)), depth[None, :, None].repeat(2, 1, 1))
+        self.assert_close(batched.data, expected[None].repeat(2, 1, 1))
+
     def test_wart_project_divides_by_z_with_no_guard_4267(self, device, dtype):
         # Wart pin for #4267: Z1Projection.project divides xy / z with no guard, so a point on the camera plane
         # gives inf (nan on a zero numerator) and a point behind the camera a finite pixel, where the geometry
