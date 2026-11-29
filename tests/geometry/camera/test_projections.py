@@ -236,6 +236,9 @@ class TestProjectionZ1(BaseTester):
         points = torch.tensor([[0.5, -0.25, 2.0], [1.0, 2.0, 3.0]], device=device, dtype=torch.float64)
         self.gradcheck(dx_project_points_z1, (points,))
 
+    @pytest.mark.applies_to(
+        when=lambda p: p.get("optimizer_backend") not in (None, "", "jit"), reason="fullgraph requires torch.compile"
+    )
     def test_dynamo_dx_project_scaled_points(self, device, dtype, torch_optimizer):
         points = torch.tensor([[0.0, 0.0, 0.001], [1000.0, 2000.0, 10000.0]], device=device, dtype=dtype)
         expected = torch.stack([torch.autograd.functional.jacobian(project_points_z1, point) for point in points])
