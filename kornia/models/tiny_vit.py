@@ -526,7 +526,9 @@ class TinyViT(nn.Module):
         drop_rate: Dropout rate.
         drop_path_rate: Stochastic depth rate.
         use_checkpoint: Whether to use activation checkpointing to trade compute for memory. Parameter gradients
-            remain enabled when preceding layers are frozen, and ``torch.autograd.grad`` is supported.
+            remain enabled when preceding layers are frozen, and ``torch.autograd.grad`` is supported. On MPS, torch's
+            checkpoint does not restore the random state, so in training with ``drop_rate`` or ``drop_path_rate``
+            above 0 the recomputed blocks draw other dropout masks and the gradients do not match the forward pass.
         mbconv_expand_ratio: Expansion ratio used in MBConv block.
         local_conv_size: Kernel size of convolution used in TinyViTBlock
         activation: activation function.
