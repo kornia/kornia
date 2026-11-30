@@ -23,14 +23,9 @@ Modified from: https://github.com/idiap/fast-transformers/blob/master/fast_trans
 from typing import List, Optional
 
 import torch
-import torch.nn.functional as F
 from torch import Tensor, nn
 
-if hasattr(F, "scaled_dot_product_attention"):
-    FLASH_AVAILABLE = True
-    from torch.backends.cuda import sdp_kernel
-else:
-    FLASH_AVAILABLE = False
+from kornia.core._compat import scaled_dot_product_attention
 
 
 def crop_feature(query: Tensor, key: Tensor, value: Tensor, x_mask: Tensor, source_mask: Tensor) -> List[Tensor]:
@@ -75,11 +70,11 @@ def pad_feature(m: Tensor, mask_h0: Tensor, mask_w0: Tensor, x_mask: Tensor) -> 
 
 
 class Attention(nn.Module):
-    """Multi-head scaled dot-product attention, through ``F.scaled_dot_product_attention`` when it is available."""
+    """Multi-head scaled dot-product attention, through a fused attention kernel unless ``no_flash``."""
 
     def __init__(self, no_flash: bool = False, nhead: int = 8, dim: int = 256, fp32: bool = False) -> None:
         super().__init__()
-        self.flash = FLASH_AVAILABLE and not no_flash
+        self.flash = not no_flash
         self.nhead = nhead
         self.dim = dim
         self.fp32 = fp32
@@ -98,13 +93,10 @@ class Attention(nn.Module):
             raise AssertionError(q_mask)
         if kv_mask is not None:
             raise AssertionError(kv_mask)
-        if self.flash and not self.fp32:
+        if self.flash:
+            # torch picks the kernel: upstream forced the flash kernel, which CUDA has only for float16 and bfloat16.
             query, key, value = [x.contiguous() for x in [query, key, value]]
-            with sdp_kernel(enable_math=False, enable_flash=True, enable_mem_efficient=False):
-                out = F.scaled_dot_product_attention(query, key, value)
-        elif self.flash:
-            query, key, value = [x.contiguous() for x in [query, key, value]]
-            out = F.scaled_dot_product_attention(query, key, value)
+            out = scaled_dot_product_attention(query, key, value)
         else:
             QK = torch.einsum("nlhd,nshd->nlsh", query, key)
 

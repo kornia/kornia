@@ -22,6 +22,8 @@ from typing import Any, Dict, Optional
 import torch
 from torch import Tensor, nn
 
+from kornia.core.download import load_state_dict_from_url
+
 from .backbone import build_backbone
 from .eloftr_module import FinePreprocess, LocalFeatureTransformer
 from .utils.coarse_matching import CoarseMatching
@@ -118,9 +120,7 @@ class EfficientLoFTR(nn.Module):
         if pretrained is not None:
             if pretrained not in urls:
                 raise ValueError(f"pretrained should be None or one of {urls.keys()}")
-            pretrained_dict = torch.hub.load_state_dict_from_url(
-                urls[pretrained], map_location=torch.device("cpu"), weights_only=True
-            )
+            pretrained_dict = load_state_dict_from_url(urls[pretrained], map_location=torch.device("cpu"))
             self.load_state_dict(pretrained_dict["state_dict"])
             reparameter(self)
         self.eval()
