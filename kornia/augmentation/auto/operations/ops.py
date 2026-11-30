@@ -445,7 +445,10 @@ class _RandomSolarizeAdd(RandomSolarize):
         """Apply the reference solarize-add without solarization's inversion."""
         input = _clamp_unit_range(input)
         additions = params["additions"]
-        if additions.ndim != 0 and (additions.ndim != 1 or additions.shape[0] != input.shape[0]):
+        if additions.numel() == 1:
+            # One addition serves the whole batch whatever its shape, as ``enhance.solarize`` accepts it (#6547).
+            additions = additions.reshape(())
+        elif additions.ndim != 1 or additions.shape[0] != input.shape[0]:
             raise AssertionError(
                 "additions must be a scalar or a 1-d vector matching the input batch. "
                 f"Got {additions.shape} for input {input.shape}."

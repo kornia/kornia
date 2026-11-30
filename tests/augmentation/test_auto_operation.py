@@ -224,7 +224,7 @@ class TestSolarizeAdd(BaseTester):
         with pytest.raises(AssertionError, match="additions must be"):
             op(image, params=params)
 
-    @pytest.mark.parametrize("batch_size, additions_shape", [(1, (1, 1)), (2, (1,)), (2, (2, 1)), (2, (0,))])
+    @pytest.mark.parametrize("batch_size, additions_shape", [(2, (2, 1)), (2, (0,)), (1, (2,))])
     def test_rejects_invalid_additions_shape(self, device, dtype, batch_size, additions_shape):
         image = torch.full((batch_size, 1, 2, 3), 0.1, device=device, dtype=dtype)
         op = ops.SolarizeAdd(initial_probability=1.0)
@@ -233,9 +233,10 @@ class TestSolarizeAdd(BaseTester):
         with pytest.raises(AssertionError, match="additions must be"):
             op(image, params=params)
 
-    @pytest.mark.parametrize("additions_shape", [(), (2,)])
-    def test_accepts_scalar_or_per_image_additions(self, device, dtype, additions_shape):
-        image = torch.full((2, 3, 2, 4), 0.1, device=device, dtype=dtype)
+    @pytest.mark.parametrize("batch_size, additions_shape", [(2, ()), (2, (2,)), (2, (1,)), (1, (1, 1))])
+    def test_accepts_scalar_or_per_image_additions(self, device, dtype, batch_size, additions_shape):
+        # a one-element addition of any shape serves the whole batch, as enhance.solarize accepts it (#6547)
+        image = torch.full((batch_size, 3, 2, 4), 0.1, device=device, dtype=dtype)
         op = ops.SolarizeAdd(initial_probability=1.0)
         params = op.forward_parameters(image.shape)
         params["additions"] = torch.full(additions_shape, 0.2, device=device, dtype=dtype)
