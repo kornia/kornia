@@ -6,8 +6,8 @@ Differentiability
 
 Kornia provides differentiable PyTorch operations for color conversions, filtering, geometric warps,
 augmentations and losses. These operations can sit *inside* a model or a loss function, not only in the data
-loader. Differentiability depends on the selected operation, its inputs and which output you use; returning a
-floating-point tensor does not by itself establish a gradient path.
+loader. Outputs that record discrete decisions, such as Canny's thresholded edge map, boolean masks and
+indices, carry no gradient (see *Discrete outputs and gradient paths* below).
 
 That enables three families of use cases:
 
@@ -44,8 +44,8 @@ images by direct gradient descent (see the :doc:`registration guide </applicatio
    homo = ImageRegistrator("similarity").register(img_src, img_dst)
 
 **Train through vision ops.** Structural losses such as :func:`~kornia.losses.ssim_loss` backpropagate to the
-network that produced the image. Differentiable filters and descriptors can also form part of a training
-objective; use outputs that retain an autograd path to the quantity you want to optimize.
+network that produced the image. Filters such as :func:`~kornia.filters.sobel` and learned descriptors such
+as :class:`~kornia.feature.HardNet` can be part of a training objective.
 
 .. code-block:: python
 
@@ -82,7 +82,4 @@ Canny's suppression and thresholding:
    assert image.grad is not None
    assert torch.isfinite(image.grad).all()
 
-Setting ``requires_grad_()`` on a detached edge map does not reconnect it to the image. Also keep the
-computation out of ``torch.no_grad()`` and ``torch.inference_mode()`` when gradients are needed.
-Gradient checks with ``torch.autograd.gradcheck`` exercise differentiable paths in the test suite; they do
-not imply that every output of a multi-output function is differentiable.
+The test suite checks the gradients of differentiable outputs with ``torch.autograd.gradcheck``.
