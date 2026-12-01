@@ -1016,19 +1016,13 @@ def _unit_square_to_quad(points: torch.Tensor) -> torch.Tensor:
     direct formulation (no linear solve) so it lowers cleanly to ONNX.
 
     Args:
-        points: ``(B, 4, 2)`` tensor of quadrilateral vertices.
+        points: ``(..., 4, 2)`` tensor of quadrilateral vertices.
 
     Returns:
-        ``(B, 3, 3)`` perspective transformation matrix.
+        ``(..., 3, 3)`` perspective transformation matrix.
     """
-    x0 = points[..., 0, 0]
-    y0 = points[..., 0, 1]
-    x1 = points[..., 1, 0]
-    y1 = points[..., 1, 1]
-    x2 = points[..., 2, 0]
-    y2 = points[..., 2, 1]
-    x3 = points[..., 3, 0]
-    y3 = points[..., 3, 1]
+    x0, x1, x2, x3 = points[..., 0].unbind(-1)
+    y0, y1, y2, y3 = points[..., 1].unbind(-1)
 
     dx1 = x1 - x2
     dx2 = x3 - x2
@@ -1042,17 +1036,12 @@ def _unit_square_to_quad(points: torch.Tensor) -> torch.Tensor:
     a32 = (dx1 * sy - dy1 * sx) / denom
     a11 = x1 - x0 + a31 * x1
     a12 = x3 - x0 + a32 * x3
-    a13 = x0
     a21 = y1 - y0 + a31 * y1
     a22 = y3 - y0 + a32 * y3
-    a23 = y0
 
-    one = torch.ones_like(x0)
-
-    row0 = torch.stack([a11, a12, a13], dim=-1)
-    row1 = torch.stack([a21, a22, a23], dim=-1)
-    row2 = torch.stack([a31, a32, one], dim=-1)
-    return torch.stack([row0, row1, row2], dim=-2)
+    # One stack of the nine entries, row-major, rather than three row stacks and a stack of rows.
+    entries = [a11, a12, x0, a21, a22, y0, a31, a32, torch.ones_like(x0)]
+    return torch.stack(entries, dim=-1).unflatten(-1, (3, 3))
 
 
 def _get_perspective_transform_closed_form(points_src: torch.Tensor, points_dst: torch.Tensor) -> torch.Tensor:
@@ -1072,8 +1061,9 @@ def _get_perspective_transform_closed_form(points_src: torch.Tensor, points_dst:
     """
     dtype = points_src.dtype
     work_dtype = _normalize_to_float32_or_float64(dtype)
-    h_s = _unit_square_to_quad(points_src.to(work_dtype))
-    h_d = _unit_square_to_quad(points_dst.to(work_dtype))
+    # Both unit-square maps come from one pass over the stacked point sets: the arithmetic is elementwise, so each
+    # entry is the one a separate call computes, with half the small-tensor operations, which dominate at these sizes.
+    h_s, h_d = _unit_square_to_quad(torch.stack([points_src, points_dst]).to(work_dtype)).unbind(0)
     transform = h_d @ _inverse_3x3_closed_form(h_s)
     # The ``H[2, 2] = 1`` form is kept wherever it is finite in the output dtype, so those results are unchanged. It is
     # not when ``H[2, 2]`` is exactly zero (a homography that sends the source origin to infinity) or when it overflows
