@@ -224,8 +224,8 @@ onnx_seq = ONNXSequential(
     "hf://operators/kornia.geometry.transform.flips.Hflip",
     "hf://models/kornia.models.detection.rtdetr_r18vd_640x640",  # Or you may use "YOUR_OWN_MODEL.onnx"
 )
-# Use RGB input in [0, 1] at the selected model's resolution
-input_data = np.random.rand(1, 3, 640, 640).astype(np.float32)
+# Prepare some input data
+input_data = np.random.randn(1, 3, 384, 512).astype(np.float32)
 # Perform inference
 outputs = onnx_seq(input_data)
 # Print the model outputs
