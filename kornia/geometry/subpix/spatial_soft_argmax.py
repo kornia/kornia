@@ -357,6 +357,21 @@ def _unfold3d(padded: torch.Tensor, kernel_size: tuple[int, int, int], stride: t
     return columns.permute(0, 1, 4, 2, 3).reshape(n, columns.shape[1], kz * ky * kx, num_windows)
 
 
+def _scale_window_logits(input: torch.Tensor, temperature: torch.Tensor | float) -> tuple[torch.Tensor, torch.dtype]:
+    # Scale before unfolding to preserve tensor-temperature broadcasting. In float16, a temperature
+    # below one can overflow the logits before softmax subtracts each window's maximum.
+    if input.dtype == torch.float16:
+        if isinstance(temperature, torch.Tensor):
+            # A scalar, integral tensor or same-dtype tensor keeps the division in float16.
+            if temperature.ndim == 0 or not temperature.is_floating_point() or temperature.dtype == input.dtype:
+                return input.float() / temperature, torch.float16
+        elif temperature < 1.0:
+            return input.float() / temperature, torch.float16
+
+    logits = input / temperature
+    return logits, logits.dtype
+
+
 def conv_soft_argmax2d(
     input: torch.Tensor,
     kernel_size: tuple[int, int] = (3, 3),
@@ -472,8 +487,9 @@ def conv_soft_argmax2d(
     n = b * c
     h_out = (h + 2 * py - ky) // sy + 1
     w_out = (w + 2 * px - kx) // sx + 1
-    logits = F.unfold(F.pad(input / temperature, [px, px, py, py], value=float("-inf")), kernel_size, stride=stride)
-    weights = torch.softmax(logits, dim=1)
+    scaled, weight_dtype = _scale_window_logits(input, temperature)
+    logits = F.unfold(F.pad(scaled, [px, px, py, py], value=float("-inf")), kernel_size, stride=stride)
+    weights = torch.softmax(logits, dim=1).to(weight_dtype)
 
     # We need to output also coordinates
     # Pooled window center coordinates. The grid covers the padded input and carries the coordinates on into the
@@ -626,8 +642,9 @@ def conv_soft_argmax3d(
     h_out = (h + 2 * py - ky) // sy + 1
     w_out = (w + 2 * px - kx) // sx + 1
     pad = [px, px, py, py, pz, pz]
-    logits = _unfold3d(F.pad(input / temperature, pad, value=float("-inf")), kernel_size, (sz, sy, sx))
-    weights = torch.softmax(logits, dim=2)
+    scaled, weight_dtype = _scale_window_logits(input, temperature)
+    logits = _unfold3d(F.pad(scaled, pad, value=float("-inf")), kernel_size, (sz, sy, sx))
+    weights = torch.softmax(logits, dim=2).to(weight_dtype)
 
     # We need to output also coordinates
     # Pooled window center coordinates, over the padded input as in conv_soft_argmax2d

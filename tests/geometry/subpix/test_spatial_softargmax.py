@@ -1609,6 +1609,38 @@ def _window_softmax_reference(data, kernel_size, stride, padding, temperature):
 
 
 class TestConventionsConvSoftArgmax(BaseTester):
+    @pytest.mark.parametrize("dimensions", [2, 3])
+    @pytest.mark.parametrize("tensor_temperature", [False, True])
+    def test_sharp_temperature_keeps_each_float16_window_finite(self, device, dimensions, tensor_temperature):
+        # Each window has one maximum separated from the other scores by at least one. At this temperature
+        # every other softmax weight rounds to zero. The maxima in the two windows have opposite signs.
+        dtype = torch.float16
+        height = width = 3
+        shape = (1, 1, height, 7) if dimensions == 2 else (1, 1, width, height, 7)
+        heatmap = torch.full(shape, -11.0, device=device, dtype=dtype)
+        heatmap[..., 1, 1] = -10.0
+        heatmap[..., 1, 5] = 11.0
+        if dimensions == 3:
+            heatmap[:, :, 0] = -11.0
+            heatmap[:, :, 2] = -11.0
+
+        temperature = heatmap.new_full((), 1e-4) if tensor_temperature else 1e-4
+        if dimensions == 2:
+            indices = [1]
+            expected_coords = [[1, 1], [5, 1]]
+            function = kornia.geometry.subpix.conv_soft_argmax2d
+            module = kornia.geometry.subpix.ConvSoftArgmax2d
+        else:
+            indices = [1, 1]
+            expected_coords = [[1, 1, 1], [1, 5, 1]]
+            function = kornia.geometry.subpix.conv_soft_argmax3d
+            module = kornia.geometry.subpix.ConvSoftArgmax3d
+
+        kwargs = {"temperature": temperature, "normalized_coordinates": False, "output_value": True}
+        for coords, values in (function(heatmap, **kwargs), module(**kwargs)(heatmap)):
+            self.assert_close(coords[0, 0, :, *indices, [1, 5]].T, heatmap.new_tensor(expected_coords), atol=0, rtol=0)
+            self.assert_close(values[0, 0, *indices, [1, 5]], heatmap.new_tensor([-10, 11]), atol=0, rtol=0)
+
     def test_convention_conv_soft_argmax2d_is_xy(self, device, dtype):
         # Every window returns (x, y) = (column, row) of the input grid: pixel coordinates, or normalized
         # corner-aligned ones (the default). One hot pixel at (row 1, col 6) of a 5 x 8 map: the window on it and the
