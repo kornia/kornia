@@ -20,7 +20,7 @@
 The matrix warps take channels-first images ``(B, C, H, W)`` or volumes ``(B, C, D, H, W)`` and return the size
 ``dsize``, ``(h, w)`` or ``(d, h, w)``. Their matrix maps **source** pixel coordinates to **destination** pixel
 coordinates, with pixel centres at integers and ``x`` the column, except that :func:`homography_warp` and
-:func:`homography_warp3d` take a destination→source homography, in normalized :math:`[-1, 1]` coordinates by default.
+:func:`homography_warp3d` take a destinationâ†’source homography, in normalized :math:`[-1, 1]` coordinates by default.
 ``align_corners`` defaults differ between these functions, and ``warp_affine3d``, ``warp_perspective3d`` and
 ``homography_warp3d`` in normalized coordinates are correct only at ``align_corners=True``
 (`#4503 <https://github.com/kornia/kornia/issues/4503>`_).
@@ -29,7 +29,7 @@ Which function to use:
 
 - An image by a pixel homography or affine matrix: :func:`warp_perspective` ``(B, 3, 3)`` or :func:`warp_affine`
   ``(B, 2, 3)``; a volume: :func:`warp_perspective3d` ``(B, 4, 4)`` or :func:`warp_affine3d` ``(B, 3, 4)``.
-- An image or a volume by a destination→source homography in normalized coordinates: :func:`homography_warp`,
+- An image or a volume by a destinationâ†’source homography in normalized coordinates: :func:`homography_warp`,
   :func:`homography_warp3d`.
 - An image at given per-pixel source coordinates: :func:`remap`. The warped sampling grid alone, without sampling:
   :func:`warp_grid`, :func:`warp_grid3d`.
@@ -228,7 +228,7 @@ def _empty_warp_output_2d(
     """Return an empty warp while retaining normal grid-sample validation and autograd links.
 
     ``operand`` names the second tensor in the error messages. ``remap`` has no ``transform``
-    parameter — it delegates here with its stacked maps — so it must not be told about one.
+    parameter â€” it delegates here with its stacked maps â€” so it must not be told about one.
 
     ``transform_batch_broadcast`` names the caller's singleton-batch rule, so the empty
     destination broadcasts and rejects exactly as its non-empty path does:
@@ -239,7 +239,7 @@ def _empty_warp_output_2d(
     if src.device != transform.device:
         raise RuntimeError(f"Expected src and {operand} on the same device, got {src.device} and {transform.device}.")
     # An integral ``src`` fails inside ``grid_sample`` itself on the non-empty path, so it must
-    # fail here too — but name ``src`` rather than blaming the other operand for it below. (MPS is the
+    # fail here too â€” but name ``src`` rather than blaming the other operand for it below. (MPS is the
     # exception: its ``grid_sample`` samples an integral image back into ``int64`` instead of
     # rejecting it. Matching that would mean bilinear-sampling into an integer output, so the
     # cpu/cuda contract is the one enforced here.)
@@ -380,14 +380,14 @@ def warp_perspective(
     align_corners: bool = True,
     fill_value: Optional[torch.Tensor] = None,  # needed for jit
 ) -> torch.Tensor:
-    r"""Warp an image by a source→destination homography in pixel coordinates.
+    r"""Warp an image by a sourceâ†’destination homography in pixel coordinates.
 
     ``out = warp_perspective(src, M, dsize)`` takes images ``(B, C, H, W)`` and one ``(B, 3, 3)`` homography per image
     that maps **source** pixels to **destination** pixels, and returns the ``(B, C, h, w)`` destination images for
     ``dsize = (h, w)``. Pixel centres are integers, so an identity ``M`` with a smaller ``dsize`` returns the top-left
     ``dsize`` window of the image, not a resized image. This is the warp for the homographies that
     :func:`get_perspective_transform`, :func:`~kornia.geometry.homography.find_homography_dlt` and
-    :class:`~kornia.geometry.ransac.RANSAC` return; for a destination→source homography in normalized :math:`[-1, 1]`
+    :class:`~kornia.geometry.ransac.RANSAC` return; for a destinationâ†’source homography in normalized :math:`[-1, 1]`
     coordinates, use :func:`homography_warp`, and for a ``(B, 2, 3)`` affine matrix, :func:`warp_affine`.
 
     Each output pixel ``(x, y)`` samples the source at the inverse of ``M`` applied to it:
@@ -402,8 +402,8 @@ def warp_perspective(
         See :doc:`Conventions & Pitfalls </get-started/conventions>` for transform direction, pixel centres,
         normalized coordinates and ``align_corners`` sampling rules.
 
-        - ``M`` is the source→destination **pixel** homography ``(B, 3, 3)``
-          (contrast :func:`homography_warp`, which by default consumes destination→source normalized)
+        - ``M`` is the sourceâ†’destination **pixel** homography ``(B, 3, 3)``
+          (contrast :func:`homography_warp`, which by default consumes destinationâ†’source normalized)
         - ``M`` has the batch of ``src``: a ``(1, 3, 3)`` ``M`` is not shared by a larger batch, as it is in
           :func:`warp_affine`
         - a nonzero scalar multiple of ``M`` describes the same warp; uniformly small or large
@@ -435,7 +435,7 @@ def warp_perspective(
         the warped input image ``(B, C, h, w)``, spatial sizes given by ``dsize``.
 
     See Also:
-        - :func:`homography_warp`: a destination→source homography, normalized to :math:`[-1, 1]` by default.
+        - :func:`homography_warp`: a destinationâ†’source homography, normalized to :math:`[-1, 1]` by default.
         - :func:`warp_perspective3d`: the same warp for ``(B, C, D, H, W)`` volumes by ``(B, 4, 4)`` homographies.
         - :func:`warp_affine`: a ``(B, 2, 3)`` affine matrix instead, where a single ``(1, 2, 3)`` one serves a batch.
         - :func:`get_perspective_transform`: the homography that maps four source points onto four destination points.
@@ -511,13 +511,13 @@ def _warp_affine_grid(src: torch.Tensor, M: torch.Tensor, dsize: tuple[int, int]
     M_3x3: torch.Tensor = convert_affinematrix_to_homography(M)
     dst_norm_trans_src_norm: torch.Tensor = normalize_homography(M_3x3, (H, W), dsize, align_corners=align_corners)
 
-    # Closed-form 3x3 inverse (see warp_perspective) — cusolver-free, so affine warps run on the
+    # Closed-form 3x3 inverse (see warp_perspective) â€” cusolver-free, so affine warps run on the
     # Jetson wheel where ``torch.linalg.inv`` dlopen-fails.
     src_norm_trans_dst_norm = _inverse_3x3_closed_form(dst_norm_trans_src_norm)
 
     # Generate the grid from the matrix batch. When a single shared transform is passed for a
     # batch of images (``M`` is ``1x2x3`` with ``src`` ``BxCxHxW``), build one grid and expand it
-    # (a stride-0 view, no copy) instead of materializing B identical grids — this is what makes a
+    # (a stride-0 view, no copy) instead of materializing B identical grids â€” this is what makes a
     # batch-shared warp as cheap as torchvision's. When ``B_M == B`` (per-sample) nothing changes.
     if torch.jit.is_tracing():
         # Under tracing/ONNX use F.affine_grid (a single op the exporter lowers cleanly).
@@ -525,7 +525,7 @@ def _warp_affine_grid(src: torch.Tensor, M: torch.Tensor, dsize: tuple[int, int]
             src_norm_trans_dst_norm[:, :2, :], [B_M, C, dsize[0], dsize[1]], align_corners=align_corners
         )
     # Eager fast path: apply the affine matrix to a base grid directly instead of F.affine_grid
-    # — three broadcast multiply-adds per axis, markedly cheaper on launch-bound hardware. The
+    # â€” three broadcast multiply-adds per axis, markedly cheaper on launch-bound hardware. The
     # base grid reproduces F.affine_grid's convention for the requested ``align_corners`` (pixel
     # corners at +/-1 vs pixel centers). A shared (1x2x3) matrix broadcasts across the batch.
     h_out, w_out = dsize
@@ -559,7 +559,7 @@ def warp_affine(
     align_corners: bool = True,
     fill_value: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    r"""Warp an image by a source→destination affine matrix in pixel coordinates.
+    r"""Warp an image by a sourceâ†’destination affine matrix in pixel coordinates.
 
     ``out = warp_affine(src, M, dsize)`` takes images ``(B, C, H, W)`` and ``(B, 2, 3)`` affine matrices that map
     **source** pixels to **destination** pixels, and returns the ``(B, C, h, w)`` destination images for
@@ -583,7 +583,7 @@ def warp_affine(
         See :doc:`Conventions & Pitfalls </get-started/conventions>` for transform direction, pixel centres,
         normalized coordinates and ``align_corners`` sampling rules.
 
-        - ``M`` is the source→destination **pixel** affine matrix ``(B, 2, 3)``
+        - ``M`` is the sourceâ†’destination **pixel** affine matrix ``(B, 2, 3)``
         - a one-pixel source axis is sampled like a longer one, so positions outside it get ``padding_mode``. Under
           ``align_corners=True``, where ``grid_sample`` alone would land them all on that pixel, ``'zeros'`` and
           ``'fill'`` read it as the first of two pixels, the second holding the padding
@@ -614,7 +614,7 @@ def warp_affine(
         - :func:`warp_perspective`: a ``(B, 3, 3)`` homography per image, for perspective warps.
         - :func:`warp_affine3d`: the same warp for ``(B, C, D, H, W)`` volumes by ``(B, 3, 4)`` matrices.
         - :func:`affine`: keeps the input size and also takes an unbatched ``(C, H, W)`` image.
-        - :func:`invert_affine_transform`: the destination→source matrix, to warp back.
+        - :func:`invert_affine_transform`: the destinationâ†’source matrix, to warp back.
         - :func:`get_affine_matrix2d`: a ``(B, 3, 3)`` matrix from translation, rotation, scale and shear; pass its
           ``M[:, :2]``.
         - :func:`crop_by_transform_mat`: calls this warp for a ``(B, 2, 3)`` matrix after casting it to the image dtype,
@@ -798,7 +798,7 @@ def warp_grid(grid: torch.Tensor, src_homo_dst: torch.Tensor) -> torch.Tensor:
 
     Convention:
         - ``grid`` coordinates: ``(x, y)`` (last dim), shape ``(1, H, W, 2)`` or ``(N, H, W, 2)``
-        - ``src_homo_dst`` is the destination→source homography ``(1, 3, 3)``,
+        - ``src_homo_dst`` is the destinationâ†’source homography ``(1, 3, 3)``,
           ``(N, 3, 3)`` or ``(N, 1, 3, 3)``
         - only the ``(1, H, W, 2)`` grid broadcasts over homography batches; a batched grid
           requires a matching batch of ``N`` homographies
@@ -913,7 +913,7 @@ def warp_grid3d(grid: torch.Tensor, src_homo_dst: torch.Tensor) -> torch.Tensor:
     Convention:
         - ``grid`` coordinates: ``(x, y, z)`` (last dim), shape ``(1, D, H, W, 3)`` or
           ``(N, D, H, W, 3)``
-        - ``src_homo_dst`` is the destination→source homography ``(1, 4, 4)``,
+        - ``src_homo_dst`` is the destinationâ†’source homography ``(1, 4, 4)``,
           ``(N, 4, 4)`` or ``(N, 1, 4, 4)``
         - only the ``(1, D, H, W, 3)`` grid broadcasts over homography batches; a batched
           grid requires a matching batch of ``N`` homographies
@@ -1067,7 +1067,7 @@ def _get_perspective_transform_closed_form(points_src: torch.Tensor, points_dst:
     Computes ``H = H_d @ inv(H_s)`` where ``H_s`` maps the unit square to
     ``points_src`` and ``H_d`` maps it to ``points_dst``, so ``H`` maps
     ``points_src`` onto ``points_dst`` directly. Uses only arithmetic and a
-    closed-form 3x3 inverse — no ``torch.linalg.solve`` — so it needs no
+    closed-form 3x3 inverse â€” no ``torch.linalg.solve`` â€” so it needs no
     LAPACK/cusolver backend (runs on the Jetson wheel) and traces cleanly for
     ONNX. The result is normalized to ``H[2, 2] == 1`` to match the DLT
     convention whenever that form is finite in the input dtype; otherwise (an
@@ -1109,7 +1109,7 @@ def get_perspective_transform(points_src: torch.Tensor, points_dst: torch.Tensor
 
     ``M = get_perspective_transform(points_src, points_dst)`` takes two ``(B, 4, 2)`` sets of ``(x, y)`` points,
     matched by index, and returns the ``(B, 3, 3)`` homography, scaled to ``M[2, 2] = 1`` where it can be, that maps
-    each source point onto its destination point: the source→destination pixel homography that
+    each source point onto its destination point: the sourceâ†’destination pixel homography that
     :func:`warp_perspective` takes. It solves the four-point system in closed form, by Heckbert's
     square-to-quadrilateral mappings, rather than with the
     `DLT <https://www.cs.cmu.edu/~16385/s17/Slides/10.2_2D_Alignment__DLT.pdf>`_, whose exact solution it equals, so it
@@ -1204,7 +1204,7 @@ def get_rotation_matrix2d(center: torch.Tensor, angle: torch.Tensor, scale: torc
     r"""Compute the 2D affine matrix that scales and rotates counter-clockwise, in degrees, about a centre.
 
     ``M = get_rotation_matrix2d(center, angle, scale)`` takes centres ``(B, 2)`` as ``(x, y)`` pixels, angles ``(B,)``
-    in degrees and scale factors ``(B, 2)`` for ``x`` and ``y``, and returns the ``(B, 2, 3)`` source→destination pixel
+    in degrees and scale factors ``(B, 2)`` for ``x`` and ``y``, and returns the ``(B, 2, 3)`` sourceâ†’destination pixel
     matrix that scales and then rotates about ``center``, which stays fixed. A positive angle turns counter-clockwise as
     displayed, with ``y`` pointing down. Pass ``M`` to :func:`warp_affine`; to add a translation and a shear in one
     ``(B, 3, 3)`` matrix, use :func:`get_affine_matrix2d`, and to rotate an image directly, :func:`rotate`.
@@ -1344,13 +1344,10 @@ def remap(
 
     Convention:
         - align_corners: ``None`` by default, resolved to ``False`` internally
-        - pixel maps are normalized with the ``align_corners=True`` convention whatever flag
-          reaches ``grid_sample``, so at ``False``/``None`` even an identity map resamples the image;
-          pass ``align_corners=True`` (`Pixel-coordinate maps are normalized according to the ``align_corners``
-argument before being passed to ``grid_sample``.)
+        - pixel maps are normalized with the same ``align_corners`` value that is passed
+          to ``grid_sample``, so an identity pixel map reproduces the input under either setting
         - the output spatial size comes from the maps; a zero map axis returns an
           autograd-connected empty output, including when the matching source axis is empty
-
     Args:
         image: the torch.Tensor to remap with shape ``(B, C, H, W)``.
           Where C is the number of channels.
@@ -1434,7 +1431,7 @@ def invert_affine_transform(matrix: torch.Tensor) -> torch.Tensor:
 
     ``M_inv = invert_affine_transform(M)`` returns, for each ``(B, 2, 3)`` affine matrix, the ``(B, 2, 3)`` inverse of
     its 3x3 extension with the last row ``(0, 0, 1)``, in the dtype of ``M``. It is pure matrix inversion, so the
-    result keeps the input's coordinates, pixel or normalized: the inverse of a source→destination matrix maps
+    result keeps the input's coordinates, pixel or normalized: the inverse of a sourceâ†’destination matrix maps
     destination to source, and warps a :func:`warp_affine` result back. For ``(B, 3, 3)`` homographies, use
     :func:`torch.linalg.inv`.
 
@@ -1448,7 +1445,7 @@ def invert_affine_transform(matrix: torch.Tensor) -> torch.Tensor:
 
     Convention:
         - ``matrix`` is a ``(B, 2, 3)`` affine transform in any coordinate convention
-          (pixel or normalized) — pure matrix inversion; the result stays in the input's convention
+          (pixel or normalized) â€” pure matrix inversion; the result stays in the input's convention
         - in eager mode a singular matrix raises ``torch.linalg.LinAlgError``
 
     Args:
@@ -1490,7 +1487,7 @@ def get_affine_matrix2d(
 
     ``M = get_affine_matrix2d(translations, center, scale, angle, sx, sy)`` takes ``(B, 2)`` translations
     ``(dx, dy)``, centres ``(x, y)`` and scale factors for ``x`` and ``y``, ``(B,)`` angles in degrees and optional
-    ``(B,)`` shear angles ``sx`` and ``sy`` in radians, and returns the ``(B, 3, 3)`` source→destination pixel matrix
+    ``(B,)`` shear angles ``sx`` and ``sy`` in radians, and returns the ``(B, 3, 3)`` sourceâ†’destination pixel matrix
     that shears, scales, rotates and then translates, the first three about ``center``. A positive ``angle`` turns
     **clockwise** as displayed, unlike :func:`get_rotation_matrix2d`, :func:`rotate` and :class:`Affine`
     (`#4408 <https://github.com/kornia/kornia/issues/4408>`_). Pass ``M[:, :2]`` to :func:`warp_affine` or ``M`` to
@@ -1498,7 +1495,7 @@ def get_affine_matrix2d(
 
     Convention:
         - ``center`` is ``(x, y)`` in pixels, origin at top-left
-        - positive ``angle`` rotates **clockwise** as displayed — this function negates ``angle``
+        - positive ``angle`` rotates **clockwise** as displayed â€” this function negates ``angle``
           before delegating to :func:`get_rotation_matrix2d`, whose convention is CCW-positive
         - ``sx`` and ``sy`` are angles in radians, using :func:`get_shear_matrix2d`'s
           negative-tangent, x-then-y shear about ``center``, applied before rotation, scale and translation
@@ -1585,7 +1582,7 @@ def get_shear_matrix2d(
     r"""Compute the 3x3 matrix of a 2D shear given as two angles in radians about a centre.
 
     ``M = get_shear_matrix2d(center, sx, sy)`` takes ``(B, 2)`` centres ``(x, y)`` in pixels and optional ``(B,)``
-    shear angles ``sx`` and ``sy`` in radians (zero when omitted), and returns the ``(B, 3, 3)`` source→destination
+    shear angles ``sx`` and ``sy`` in radians (zero when omitted), and returns the ``(B, 3, 3)`` sourceâ†’destination
     pixel matrix that shears along ``x`` by ``-tan(sx)`` and then along ``y`` by ``-tan(sy)``, both about ``center``.
     :class:`Affine` and :func:`get_affine_matrix2d` read shear angles this way; :func:`shear` and :class:`Shear` take
     raw factors about pixel ``(0, 0)`` instead, which shear the other way for the same values below ``pi / 2`` in
@@ -1664,7 +1661,7 @@ def get_affine_matrix3d(
 
     ``M = get_affine_matrix3d(translations, center, scale, angles)`` takes ``(B, 3)`` translations ``(dx, dy, dz)``,
     centres ``(x, y, z)`` in pixels, per-axis scale factors and axis-angle vectors in degrees, plus up to six optional
-    ``(B,)`` shear angles in radians, and returns the ``(B, 4, 4)`` source→destination pixel matrix that shears, scales,
+    ``(B,)`` shear angles in radians, and returns the ``(B, 4, 4)`` sourceâ†’destination pixel matrix that shears, scales,
     rotates and then translates, the first three about ``center``. The angles are negated before
     :func:`get_projective_transform`, so they turn the other way from that function and :func:`rotate3d`: a positive
     rotation about ``z`` turns counter-clockwise on screen, as :func:`rotate` does and :func:`get_affine_matrix2d`
@@ -1741,7 +1738,7 @@ def get_shear_matrix3d(
     r"""Compute the 4x4 matrix of a 3D shear given as up to six angles in radians about a centre.
 
     ``M = get_shear_matrix3d(center, sxy, sxz, syx, syz, szx, szy)`` takes ``(B, 3)`` centres ``(x, y, z)`` in pixels
-    and optional ``(B,)`` shear angles in radians (zero when omitted), and returns the ``(B, 4, 4)`` source→destination
+    and optional ``(B,)`` shear angles in radians (zero when omitted), and returns the ``(B, 4, 4)`` sourceâ†’destination
     pixel matrix below, whose translation keeps ``center`` fixed. With :math:`S_{ab} = -\tan(s_{ab})`, the angle ``sab``
     on its own adds :math:`S_{ab}` times coordinate ``a`` to coordinate ``b``. ``sxy`` and ``sxz`` form one shear,
     ``syx`` and ``syz`` a second and ``szx`` and ``szy`` a third, and the linear part is the product of the three in
@@ -1859,7 +1856,7 @@ def warp_affine3d(
     padding_mode: str = "zeros",
     align_corners: bool = True,
 ) -> torch.Tensor:
-    """Warp a volume by a source→destination 3x4 affine matrix in voxel coordinates.
+    """Warp a volume by a sourceâ†’destination 3x4 affine matrix in voxel coordinates.
 
     ``out = warp_affine3d(src, M, dsize)`` takes volumes ``(B, C, D, H, W)`` and one ``(B, 3, 4)`` affine matrix per
     volume that maps **source** voxels ``(x, y, z)`` to **destination** voxels, and returns the ``(B, C, d, h, w)``
@@ -2014,7 +2011,7 @@ def get_projective_transform(center: torch.Tensor, angles: torch.Tensor, scales:
 
     ``P = get_projective_transform(center, angles, scales)`` takes ``(B, 3)`` centres ``(x, y, z)`` in pixels,
     axis-angle vectors ``(rx, ry, rz)`` in degrees and per-axis scale factors, and returns the ``(B, 3, 4)``
-    source→destination pixel matrix that scales and then rotates about ``center``, as :func:`warp_affine3d` takes. The
+    sourceâ†’destination pixel matrix that scales and then rotates about ``center``, as :func:`warp_affine3d` takes. The
     rotation is Rodrigues' formula on ``angles`` converted to radians and follows the right-hand rule, so a
     positive rotation about ``z`` turns clockwise on screen, the opposite of :func:`get_rotation_matrix2d`. The matrix
     is affine, not projective; to add a translation and shears, use :func:`get_affine_matrix3d`, whose angles turn
@@ -2028,7 +2025,7 @@ def get_projective_transform(center: torch.Tensor, angles: torch.Tensor, scales:
           slice (``z = 0``)
         - rotation follows the right-hand rule (see
           :func:`kornia.geometry.conversions.axis_angle_to_rotation_matrix`); a positive rotation
-          about +z is **clockwise on screen** (y-down image axes) — opposite of :func:`get_rotation_matrix2d`
+          about +z is **clockwise on screen** (y-down image axes) â€” opposite of :func:`get_rotation_matrix2d`
         - returns the projection matrix ``(B, 3, 4)`` in pixel coordinates
         - a caller's autocast region does not change the result
         - ``float16`` and ``bfloat16`` angles are converted and rotated in ``float32``, and the rotation is rounded
@@ -2104,7 +2101,7 @@ def get_perspective_transform3d(src: torch.Tensor, dst: torch.Tensor) -> torch.T
 
     ``M = get_perspective_transform3d(src, dst)`` takes two ``(B, 8, 3)`` sets of ``(x, y, z)`` box corners in
     :func:`~kornia.geometry.bbox.bbox_generator3d` order and returns the ``(B, 4, 4)`` homography, with
-    ``M[3, 3] = 1``, that maps corners 0, 1, 2, 5 and 7 of ``src`` onto those of ``dst``: the source→destination voxel
+    ``M[3, 3] = 1``, that maps corners 0, 1, 2, 5 and 7 of ``src`` onto those of ``dst``: the sourceâ†’destination voxel
     homography that :func:`warp_perspective3d` takes. The other three corners map onto theirs only when all eight pairs
     are related by one homography. For 2D points, use :func:`get_perspective_transform`.
 
@@ -2168,7 +2165,7 @@ def get_perspective_transform3d(src: torch.Tensor, dst: torch.Tensor) -> torch.T
         - the 15 unknowns are solved exactly from points 0, 1, 2, 5 and 7, the corners ``000``, ``100``, ``110``,
           ``101`` and ``011`` in :func:`~kornia.geometry.bbox.bbox_generator3d` order; points 3, 4 and 6 are not
           used, so they map onto their ``dst`` only when all eight pairs are related by one homography
-        - returns the source→destination **pixel** homography ``(B, 4, 4)``
+        - returns the sourceâ†’destination **pixel** homography ``(B, 4, 4)``
         - integer or boolean points give a matrix in the default floating dtype; floating points keep theirs
 
     Args:
@@ -2339,7 +2336,7 @@ def warp_perspective3d(
     border_mode: str = "zeros",
     align_corners: bool = False,
 ) -> torch.Tensor:
-    r"""Warp a volume by a source→destination 4x4 homography in voxel coordinates.
+    r"""Warp a volume by a sourceâ†’destination 4x4 homography in voxel coordinates.
 
     ``out = warp_perspective3d(src, M, dsize)`` takes volumes ``(B, C, D, H, W)`` and one ``(B, 4, 4)`` homography per
     volume that maps **source** voxels ``(x, y, z)`` to **destination** voxels, and returns the ``(B, C, d, h, w)``
@@ -2357,7 +2354,7 @@ def warp_perspective3d(
     where :math:`\pi` divides by the fourth (homogeneous) coordinate.
 
     Convention:
-        - ``M`` is the source→destination **pixel** homography ``(B, 4, 4)``, with the batch of ``src``; an
+        - ``M`` is the sourceâ†’destination **pixel** homography ``(B, 4, 4)``, with the batch of ``src``; an
           unbatched ``(4, 4)`` ``M`` is accepted for a single volume
         - align_corners: ``False`` by default (differs from the 2D :func:`warp_perspective`,
           whose default is ``True``)
@@ -2386,7 +2383,7 @@ def warp_perspective3d(
     See Also:
         - :func:`warp_perspective`: the 2D warp of images by ``(B, 3, 3)`` homographies.
         - :func:`warp_affine3d`: a ``(B, 3, 4)`` affine matrix, correct at its default ``align_corners=True``.
-        - :func:`homography_warp3d`: a destination→source homography, in normalized coordinates by default.
+        - :func:`homography_warp3d`: a destinationâ†’source homography, in normalized coordinates by default.
         - :func:`get_perspective_transform3d`: the homography that maps box corners onto box corners.
 
     """
@@ -2436,20 +2433,20 @@ def homography_warp(
     normalized_coordinates: bool = True,
     normalized_homography: bool = True,
 ) -> torch.Tensor:
-    """Warp an image by a destination→source homography in normalized ``[-1, 1]`` coordinates.
+    """Warp an image by a destinationâ†’source homography in normalized ``[-1, 1]`` coordinates.
 
     ``out = homography_warp(patch_src, src_homo_dst, dsize)`` takes images ``(N, C, H, W)`` and one ``(N, 3, 3)``
     homography per image that maps **destination** points to **source** points in **normalized** :math:`[-1, 1]`
     coordinates, and returns the ``(N, C, h, w)`` destination images for ``dsize = (h, w)``. In normalized coordinates
     an identity maps the whole source onto the whole output, so a different ``dsize`` resizes the image. For a
-    source→destination homography in **pixel** coordinates, as :func:`get_perspective_transform`,
+    sourceâ†’destination homography in **pixel** coordinates, as :func:`get_perspective_transform`,
     :func:`~kornia.geometry.homography.find_homography_dlt` and :class:`~kornia.geometry.ransac.RANSAC` return it, use
-    :func:`warp_perspective`. Passed here unchanged, such a homography is read as a normalized destination→source one,
+    :func:`warp_perspective`. Passed here unchanged, such a homography is read as a normalized destinationâ†’source one,
     which typically samples outside the source, so the output is mostly or entirely zeros (with the default
     ``padding_mode="zeros"``).
 
-    ``normalized_coordinates=False`` reads the same destination→source homography in pixels, and
-    ``normalized_homography=False`` instead hands a pixel source→destination homography to :func:`warp_perspective`
+    ``normalized_coordinates=False`` reads the same destinationâ†’source homography in pixels, and
+    ``normalized_homography=False`` instead hands a pixel sourceâ†’destination homography to :func:`warp_perspective`
     with this function's ``align_corners=False`` default, which for a pixel homography samples the same positions as
     ``align_corners=True`` (see ``align_corners`` below), up to which pixel ``mode="nearest"`` takes for a sample
     exactly halfway between two pixels.
@@ -2458,12 +2455,12 @@ def homography_warp(
         See :doc:`Conventions & Pitfalls </get-started/conventions>` for homography direction, normalized
         coordinates and ``align_corners`` sampling rules.
 
-        - ``src_homo_dst`` is the destination→source homography ``(N, 3, 3)`` when
+        - ``src_homo_dst`` is the destinationâ†’source homography ``(N, 3, 3)`` when
           ``normalized_homography=True`` (default), in normalized :math:`[-1, 1]` coordinates by default
           (``normalized_coordinates=True``). With ``normalized_coordinates=False`` it is in **pixel**
           coordinates, pixel centres at integers: it maps the pixel ``(x, y)`` of the ``dsize`` output to the
           source pixel it samples, so an identity returns the top-left ``dsize`` window of the input
-        - with ``normalized_homography=False`` it is consumed as the source→destination **pixel** homography,
+        - with ``normalized_homography=False`` it is consumed as the sourceâ†’destination **pixel** homography,
           exactly like :func:`warp_perspective`, and ``normalized_coordinates`` is ignored
         - ``src_homo_dst`` has the batch of ``patch_src``: a ``(1, 3, 3)`` homography is not shared by a larger
           batch
@@ -2482,7 +2479,7 @@ def homography_warp(
 
     Args:
         patch_src: The image or torch.Tensor to warp. Should be from source of shape ``(N, C, H, W)``.
-        src_homo_dst: The homography or torch.stack of homographies of shape ``(N, 3, 3)`` —
+        src_homo_dst: The homography or torch.stack of homographies of shape ``(N, 3, 3)`` â€”
             destination to source when ``normalized_homography=True`` (default), source to
             destination (pixel) when ``normalized_homography=False``.
         dsize: output size ``(h, w)``.
@@ -2491,19 +2488,19 @@ def homography_warp(
         align_corners: interpolation flag.
         normalized_coordinates: whether ``src_homo_dst`` is in normalized :math:`[-1, 1]` coordinates
             (``True``) or in pixel coordinates (``False``). Ignored when ``normalized_homography=False``.
-        normalized_homography: whether ``src_homo_dst`` is a destination→source homography in the coordinates
-            ``normalized_coordinates`` selects (``True``, default) or a pixel source→destination homography
+        normalized_homography: whether ``src_homo_dst`` is a destinationâ†’source homography in the coordinates
+            ``normalized_coordinates`` selects (``True``, default) or a pixel sourceâ†’destination homography
             (``False``).
 
     Return:
         the warped images ``(N, C, h, w)``, sampled at the source locations of the destination pixels.
 
     See Also:
-        - :func:`warp_perspective`: takes the source→destination homography in pixel coordinates.
+        - :func:`warp_perspective`: takes the sourceâ†’destination homography in pixel coordinates.
         - :class:`HomographyWarper`: the module form, which can precompute the sampling grid for repeated warps.
         - :func:`homography_warp3d`: the same warp for ``(N, C, D, H, W)`` volumes by ``(N, 4, 4)`` homographies.
         - :func:`warp_grid`: the warped sampling grid alone, without sampling the image.
-        - :func:`~kornia.geometry.conversions.normalize_homography`: convert a pixel source→destination homography to
+        - :func:`~kornia.geometry.conversions.normalize_homography`: convert a pixel sourceâ†’destination homography to
           normalized coordinates, with this function's ``align_corners`` (it defaults to ``True`` there); invert the
           result for this function.
 
@@ -2592,21 +2589,21 @@ def homography_warp3d(
     align_corners: bool = False,
     normalized_coordinates: bool = True,
 ) -> torch.Tensor:
-    """Warp a volume by a destination→source 3D homography in normalized coordinates.
+    """Warp a volume by a destinationâ†’source 3D homography in normalized coordinates.
 
     ``out = homography_warp3d(patch_src, src_homo_dst, dsize)`` takes volumes ``(N, C, D, H, W)`` and one
     ``(N, 4, 4)`` homography per volume that maps **destination** points ``(x, y, z)`` to **source** points in
     **normalized** :math:`[-1, 1]` coordinates, and returns the ``(N, C, d, h, w)`` destination volumes for
     ``dsize = (d, h, w)``. In normalized coordinates, pass ``align_corners=True``: the normalized grid is always
     corner-aligned, so at the default ``False`` even an identity resamples the volume
-    (`#4503 <https://github.com/kornia/kornia/issues/4503>`_). For a source→destination homography in voxel
+    (`#4503 <https://github.com/kornia/kornia/issues/4503>`_). For a sourceâ†’destination homography in voxel
     coordinates, use :func:`warp_perspective3d` with ``align_corners=True``, which at its default ``False`` resamples
     even an identity for the same reason, or pass the inverse of that homography here with
     ``normalized_coordinates=False``. This function has no ``normalized_homography`` switch.
 
     Convention:
         - input: ``(N, C, D, H, W)``; ``dsize`` is the output size ``(d, h, w)``
-        - ``src_homo_dst`` is the destination→source homography ``(N, 4, 4)``, in normalized
+        - ``src_homo_dst`` is the destinationâ†’source homography ``(N, 4, 4)``, in normalized
           :math:`[-1, 1]` coordinates by default (``normalized_coordinates=True``), and acts on
           ``(x, y, z, 1)`` column vectors: ``x`` indexes ``W``, ``y`` indexes ``H``, ``z`` indexes
           ``D``. That is the order :func:`torch.nn.functional.grid_sample` reads a 5-D grid in, and
@@ -2647,7 +2644,7 @@ def homography_warp3d(
 
     See Also:
         - :func:`homography_warp`: the 2D warp of images, which also has a ``normalized_homography`` switch.
-        - :func:`warp_perspective3d`: takes the source→destination homography in voxel coordinates.
+        - :func:`warp_perspective3d`: takes the sourceâ†’destination homography in voxel coordinates.
         - :func:`warp_grid3d`: the warped sampling grid alone, in ``(x, y, z)`` order.
         - :func:`~kornia.geometry.grid.create_meshgrid3d`: kornia's ``(d, x, y)`` grid, which this function reorders.
 

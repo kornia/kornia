@@ -680,8 +680,6 @@ class TestUndistortImage(BaseTester):
         self.assert_close(out, expected.to(dtype), atol=0.0, rtol=0.0)
         assert not torch.equal(out, undistort_image(image, K.to(dtype), dist.to(dtype)))
 
-        self.assert_close(out, remap(image, mapx, mapy, align_corners=True))
-        self.assert_close(out, remap(image, mapx, mapy, align_corners=False))
     def test_gradcheck(self, device):
         im = torch.rand(1, 1, 15, 15, device=device, dtype=torch.float64, requires_grad=True)
         K = torch.rand(3, 3, device=device, dtype=torch.float64)

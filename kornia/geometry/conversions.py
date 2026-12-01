@@ -1772,58 +1772,31 @@ def normalize_pixel_coordinates(
     eps: float = 1e-8,
     align_corners: bool = True,
 ) -> torch.Tensor:
-    r"""Map 2D ``(x, y)`` pixel coordinates to ``[-1, 1]``, corner-aligned.
+    r"""Map 2D ``(x, y)`` pixel coordinates to normalized ``[-1, 1]`` coordinates.
 
-    ``coords_norm = normalize_pixel_coordinates(coords, height, width)`` takes pixel coordinates ``(*, 2)`` in
-    ``(x, y)`` order and the image size in ``(height, width)`` order, and returns them as normalized
-    :math:`[-1, 1]` coordinates, corner-aligned: the centres of the first and last pixel of each axis map to ``-1``
-    and ``1``. This is the ``align_corners=True`` convention, and there is no other choice here: for the half-pixel
-    convention of ``align_corners=False``, apply
-    ``normal_transform_pixel(height, width, device=..., dtype=..., align_corners=False)``, on the device and in the
-    floating dtype of the coordinates (cast integer ones first), with
-    :func:`~kornia.geometry.linalg.transform_points`, which needs a point axis, ``(*, N, 2)`` (write a single ``(2,)``
-    coordinate as ``coords[None]``). For the reverse, use
-    :func:`denormalize_pixel_coordinates`; for ``(*, 3)`` voxel coordinates, :func:`normalize_pixel_coordinates3d`.
+    ``coords_norm = normalize_pixel_coordinates(coords, height, width, align_corners=...)``
+    takes pixel coordinates ``(*, 2)`` in ``(x, y)`` order and the image size in
+    ``(height, width)`` order, and returns normalized coordinates.
 
     Convention:
-        See :doc:`Conventions & Pitfalls </get-started/conventions>` for the library-wide pixel-centre,
-        normalized-coordinate and ``align_corners`` conventions.
+        See :doc:`Conventions & Pitfalls </get-started/conventions>` for the
+        library-wide pixel-centre and ``align_corners`` conventions.
 
         - ``pixel_coordinates`` is ``(*, 2)`` in ``(x, y)`` order: ``x``
-          indexes columns and is scaled by ``width``, ``y`` indexes rows and is
-          scaled by ``height``. The positional argument order is the other way
-          round — ``(pixel_coordinates, height, width)``
-        - ``align_corners=True`` maps the first and last pixel centres to
+          indexes columns and is scaled by ``width``, while ``y`` indexes rows
+          and is scaled by ``height``.
+        - With ``align_corners=True``, the first and last pixel centres map to
           ``-1`` and ``1``.
-        - ``align_corners=False`` uses the half-pixel convention:
-
-          ``x_norm = (2 * x + 1) / width - 1``
-
+        - With ``align_corners=False``, the half-pixel convention is used:
+          ``x_norm = (2 * x + 1) / width - 1`` and
           ``y_norm = (2 * y + 1) / height - 1``.
-          When using this output with
-          :func:`torch.nn.functional.grid_sample`, pass the same
-          ``align_corners`` value to both functions. Note that kornia's own
-          :func:`~kornia.geometry.transform.remap` resolves
-          ``align_corners=None`` to ``False``
-
-        - the mapping is ``x_norm = 2 * x / (width - 1) - 1``: for
-          ``width = 4`` the columns ``0``, ``1``, ``3`` map to ``-1``,
-          ``-1/3``, ``+1``. :func:`torch.nn.functional.grid_sample` at its
-          default ``align_corners=False`` would instead place the first and
-          last of those values at pixels ``-0.5`` and ``3.5`` — half a pixel
-          outside the image on each side — so ``align_corners=True`` must be
-          passed explicitly when feeding this output to it. kornia's own
-          :func:`~kornia.geometry.transform.remap` normalizes pixel maps with
-          this function but resolves ``align_corners=None`` to ``False``
-          (`#4504 <https://github.com/kornia/kornia/issues/4504>`_)
-
-        - a singleton axis uses scale ``1`` and offset ``0``: its only valid
-          pixel coordinate maps to the normalized centre, and the unit-scale
-          extension keeps this function exactly invertible outside that lone
-          valid coordinate. Zero and negative sizes raise ``ValueError``
-        - the output is **not** clamped: coordinates outside the image
-          extrapolate linearly past ``[-1, 1]``, as the example below shows
-
+        - When passing normalized coordinates to
+          :func:`torch.nn.functional.grid_sample`, use the same
+          ``align_corners`` value for both functions.
+        - A singleton axis uses scale ``1`` and offset ``0``. Zero and
+          negative sizes raise ``ValueError``.
+        - The output is not clamped: coordinates outside the image extrapolate
+          linearly past ``[-1, 1]``.
     .. note::
         Legacy ``torch.jit.trace`` graphs assume positive runtime sizes because
         tracing cannot retain the Python ``ValueError`` validation. Eager,
@@ -1839,7 +1812,7 @@ def normalize_pixel_coordinates(
         height: the image height, the number of rows, which scales ``y``.
         width: the image width, the number of columns, which scales ``x``.
         eps: deprecated compatibility parameter. It is ignored.
-	align_corners: whether to use corner-aligned or half-pixel normalization.
+    align_corners: whether to use corner-aligned or half-pixel normalization.
 
     Return:
         the normalized pixel coordinates with shape ``(*, 2)``.

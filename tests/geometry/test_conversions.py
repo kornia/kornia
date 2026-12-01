@@ -3215,6 +3215,17 @@ class TestNormalizePixelCoordinates(BaseTester):
         expected = torch.tensor([[-1.0, -1.0], [-0.33333333, -0.33333333], [1.0, 1.0]], device=device, dtype=dtype)
         self.assert_close(out, expected)
 
+    def test_convention_half_pixel_formula(self, device, dtype):
+        pts = torch.tensor([[0.0, 0.0], [4.0, 2.0]], device=device, dtype=dtype)
+
+        out = kornia.geometry.conversions.normalize_pixel_coordinates(
+            pts, 3, 5, align_corners=False
+        )
+
+        expected = torch.tensor(
+            [[-0.8, -2.0 / 3.0], [0.8, 2.0 / 3.0]], device=device, dtype=dtype
+        )
+        self.assert_close(out, expected)
     def test_convention_positional_order_is_height_then_width(self, device, dtype):
         # Convention pin: the positional signature is (pixel_coordinates, height, width), which is
         # the reverse of the per-point (x, y) -> (width, height) scaling order: slot 0 is scaled by
