@@ -26,6 +26,8 @@ from kornia.enhance import equalize3d
 class RandomEqualize3D(IntensityAugmentationBase3D):
     r"""Equalize the histogram of 3D volumes, applied per sample with probability ``p`` (default 0.5).
 
+    ``output = RandomEqualize3D(...)(input)`` redistributes intensity values without moving voxels.
+
     Args:
         p: probability of applying the transformation to each sample.
         same_on_batch: apply the same transformation across the batch.
@@ -33,8 +35,8 @@ class RandomEqualize3D(IntensityAugmentationBase3D):
           to the batch form (False).
 
     Shape:
-        - Input: :math:`(C, D, H, W)` or :math:`(B, C, D, H, W)`
-        - Output: :math:`(B, C, D, H, W)`
+        - Input: ``(C, D, H, W)`` or ``(B, C, D, H, W)``
+        - Output: ``(B, C, D, H, W)``
 
     Note:
         Input tensor must be float and normalized into [0, 1].
@@ -45,7 +47,11 @@ class RandomEqualize3D(IntensityAugmentationBase3D):
         - values the 256-bin lookup cannot index (outside roughly ``[0, 1]``) raise a ``RuntimeError`` naming
           the range. Each channel's whole volume supplies one 256-bin histogram
           (:func:`kornia.enhance.equalize3d`), so a volume with at most 255 voxels per channel is returned
-          unchanged up to roundoff.
+          unchanged.
+
+    See Also:
+        - :class:`RandomEqualize`: equalizes 2D images.
+        - :class:`RandomMotionBlur3D`: blurs along a sampled 3D motion direction.
 
     Examples:
         >>> import torch
