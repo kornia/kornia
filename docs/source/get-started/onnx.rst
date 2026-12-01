@@ -126,6 +126,8 @@ Quickstart
          "hf://models/kornia.models.detection.rtdetr_r18vd_640x640",
          providers=['CUDAExecutionProvider']
       )
+      # Match the detector's exported 640x640 image input
+      input_data = np.random.rand(1, 3, 640, 640).astype(np.float32)
       outputs = onnx_seq(input_data)
 
 Running on CUDA
@@ -152,7 +154,7 @@ Then move a sequence between devices with ``as_cuda()`` / ``as_cpu()``:
       "hf://operators/kornia.geometry.transform.flips.Hflip",
       "hf://models/kornia.models.detection.rtdetr_r18vd_640x640",  # Or you may use "YOUR_OWN_MODEL.onnx"
    )
-   inp = kornia.io.get_sample_images()[0].numpy()[None]
+   inp = kornia.io.get_sample_images(resize=(640, 640))[0].numpy()[None]
 
    onnx_seq.as_cuda()
    onnx_seq(inp)  # GPU warm-up

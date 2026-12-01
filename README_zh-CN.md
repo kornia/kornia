@@ -213,6 +213,8 @@ dslv_op.save("Kornia-enhanced.jpg")
 <details>
 <summary>使用 ONNXSequential 探索 Kornia ONNX 模型！</summary>
 
+运行示例前，请先安装 ONNX 可选依赖：`pip install "kornia[onnx]"`。
+
 ```python
 import numpy as np
 from kornia.onnx import ONNXSequential
@@ -222,14 +224,14 @@ onnx_seq = ONNXSequential(
     "hf://operators/kornia.geometry.transform.flips.Hflip",
     "hf://models/kornia.models.detection.rtdetr_r18vd_640x640",  # Or you may use "YOUR_OWN_MODEL.onnx"
 )
-# Prepare some input data
-input_data = np.random.randn(1, 3, 384, 512).astype(np.float32)
+# Use RGB input in [0, 1] at the selected model's resolution
+input_data = np.random.rand(1, 3, 640, 640).astype(np.float32)
 # Perform inference
 outputs = onnx_seq(input_data)
 # Print the model outputs
 print(outputs)
 
-# Export a new ONNX model that chains up all three models together!
+# Export a new ONNX model that chains both models together
 onnx_seq.export("chained_model.onnx")
 ```
 </details>
