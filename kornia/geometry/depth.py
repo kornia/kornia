@@ -887,10 +887,8 @@ def depth_warp(
         patch_dst: the image in the destination frame, with shape ``(B, C, H, W)``.
         height: the height of the images, ``H``.
         width: the width of the images, ``W``.
-        align_corners: forwarded to ``grid_sample`` only; the sampling grid is always normalized for
-            ``align_corners=True``, so ``False`` misaligns the warp
-            (`#6317 <https://github.com/kornia/kornia/issues/6317>`_). The default ``True`` is what
-            :class:`DepthWarper` uses.
+        align_corners: forwarded to ``grid_sample`` and used to normalize the sampling
+            grid. The default is ``True``, matching :class:`DepthWarper`.
 
     Return:
         ``patch_dst`` resampled onto the source pixel grid, with shape ``(B, C, H, W)``.
