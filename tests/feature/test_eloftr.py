@@ -21,7 +21,7 @@ import torch
 from kornia.feature import EfficientLoFTR
 
 from testing.base import BaseTester
-from testing.casts import dict_to
+from testing.reference_data import load_reference_data
 
 
 class TestELoFTR(BaseTester):
@@ -31,12 +31,18 @@ class TestELoFTR(BaseTester):
         assert eloftr is not None
 
     @pytest.mark.slow
-    @pytest.mark.parametrize("data", ["eloftr_outdoor"], indirect=True)
-    def test_pretrained_outdoor(self, device, dtype, data):
+    @pytest.mark.applies_to(dtypes=("float32",), reason="the reference matches were computed in float32")
+    @pytest.mark.parametrize("data", ["loftr_homo"], indirect=True)
+    def test_matches_the_upstream_reference(self, device, dtype, data):
+        # Upstream EfficientLoFTR at ffd4a4644 on this pair cropped to 448x576, written by
+        # tests/feature/generate_eloftr_reference.py. The CPU matches it bitwise.
+        expected = load_reference_data("eloftr_outdoor")
+        images = {name: data[name][..., :448, :576].to(device, dtype) for name in ("image0", "image1")}
         eloftr = EfficientLoFTR().to(device, dtype).eval()
-        data_dev = dict_to(data, device, dtype)
         with torch.no_grad():
-            out = eloftr(data_dev)
+            out = eloftr(images)
 
-        self.assert_close(out["keypoints0"], data_dev["keypoints0"])
-        self.assert_close(out["keypoints1"], data_dev["keypoints1"])
+        self.assert_close(out["keypoints0"], expected["keypoints0"].to(device))
+        self.assert_close(out["keypoints1"], expected["keypoints1"].to(device))
+        # MPS differs from the CPU reference by up to 1.7e-5 in the confidences, above the float32 default atol of 1e-5.
+        self.assert_close(out["confidence"], expected["confidence"].to(device), rtol=0.0, atol=1e-4)

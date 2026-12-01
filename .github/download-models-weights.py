@@ -55,27 +55,31 @@ MODELS: dict[str, "str | list[str]"] = {
     # before the matrix so every job does not download them on a cold cache.
     "loftr_outdoor_and_homography_data.safetensors": (
         "https://raw.githubusercontent.com/kornia/data_test/"
-        "fbd2207fe384be85897e105346ae3b85649adec2/loftr_outdoor_and_homography_data.safetensors"
+        "03fadefd3a50668a694a16bde125592d1062311a/loftr_outdoor_and_homography_data.safetensors"
     ),
     "loftr_indoor_and_fundamental_data.safetensors": (
         "https://raw.githubusercontent.com/kornia/data_test/"
-        "fbd2207fe384be85897e105346ae3b85649adec2/loftr_indoor_and_fundamental_data.safetensors"
+        "03fadefd3a50668a694a16bde125592d1062311a/loftr_indoor_and_fundamental_data.safetensors"
     ),
     "adalam_test.safetensors": (
         "https://raw.githubusercontent.com/kornia/data_test/"
-        "fbd2207fe384be85897e105346ae3b85649adec2/adalam_test.safetensors"
+        "03fadefd3a50668a694a16bde125592d1062311a/adalam_test.safetensors"
     ),
     "adalam_test_6660.safetensors": (
         "https://raw.githubusercontent.com/kornia/data_test/"
-        "fbd2207fe384be85897e105346ae3b85649adec2/adalam_test_6660.safetensors"
+        "03fadefd3a50668a694a16bde125592d1062311a/adalam_test_6660.safetensors"
     ),
     "knchurch_disk.safetensors": (
         "https://raw.githubusercontent.com/kornia/data_test/"
-        "fbd2207fe384be85897e105346ae3b85649adec2/knchurch_disk.safetensors"
+        "03fadefd3a50668a694a16bde125592d1062311a/knchurch_disk.safetensors"
     ),
     "xfeat_reference.safetensors": (
         "https://raw.githubusercontent.com/kornia/data_test/"
-        "fbd2207fe384be85897e105346ae3b85649adec2/xfeat_reference.safetensors"
+        "03fadefd3a50668a694a16bde125592d1062311a/xfeat_reference.safetensors"
+    ),
+    "eloftr_outdoor_reference.safetensors": (
+        "https://raw.githubusercontent.com/kornia/data_test/"
+        "03fadefd3a50668a694a16bde125592d1062311a/eloftr_outdoor_reference.safetensors"
     ),
     # -- detectors, descriptors and orientation estimators -------------------
     # AffNet + OriNet: LAFAffNetShapeEstimator / LAFOrienter, and every composite
