@@ -17,11 +17,13 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, Optional
 
 import torch
 from torch import Tensor, nn
 
+from kornia.core.check import KORNIA_CHECK
 from kornia.core.download import load_state_dict_from_url
 
 from .backbone import build_backbone
@@ -130,8 +132,8 @@ class EfficientLoFTR(nn.Module):
 
         Keyword Args:
             data:
-                'image0': left image with shape ``(N, 1, H1, W1)``.
-                'image1': right image with shape ``(N, 1, H2, W2)``.
+                'image0': left image with shape ``(N, 1, H1, W1)``, ``H1`` and ``W1`` divisible by 32.
+                'image1': right image with shape ``(N, 1, H2, W2)``, ``H2`` and ``W2`` divisible by 32.
                 'mask0'(optional) : left image mask. '0' indicates a padded position ``(N, H1, W1)``.
                 'mask1'(optional) : right image mask. '0' indicates a padded position ``(N, H2, W2)``.
 
@@ -142,6 +144,17 @@ class EfficientLoFTR(nn.Module):
             - ``batch_indexes``, batch index of each match ``(NC,)``.
 
         """
+        # The coarse features are 1/8 of the image, and the attention aggregates 4x4 of them in the default config.
+        coarse = self.config["coarse"]
+        multiple = self.config["resolution"][0] * math.lcm(coarse["agg_size0"], coarse["agg_size1"])
+        sides = (*data["image0"].shape[-2:], *data["image1"].shape[-2:])
+        KORNIA_CHECK(
+            all(side % multiple == 0 for side in sides),
+            lambda: (
+                f"Image sides must be divisible by {multiple}; got {data['image0'].shape} and {data['image1'].shape}"
+            ),
+        )
+
         # 1. Local Feature CNN
         _data: dict[str, Any] = {
             "bs": data["image0"].size(0),

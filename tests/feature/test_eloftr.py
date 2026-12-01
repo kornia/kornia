@@ -18,6 +18,7 @@
 import pytest
 import torch
 
+from kornia.core.exceptions import BaseError
 from kornia.feature import EfficientLoFTR
 
 from testing.base import BaseTester
@@ -25,6 +26,18 @@ from testing.reference_data import load_reference_data
 
 
 class TestELoFTR(BaseTester):
+    @pytest.mark.parametrize("shape1", [(64, 88), (56, 96)])
+    def test_image_sides_must_be_divisible_by_32(self, device, dtype, shape1):
+        # The coarse features are 1/8 of the image, and the attention aggregates 4x4 of them: 88 and 56 are multiples
+        # of 8 but not of 32.
+        eloftr = EfficientLoFTR(pretrained=None).to(device, dtype).eval()
+        image0 = torch.rand(1, 1, 64, 96, device=device, dtype=dtype)
+        image1 = torch.rand(1, 1, *shape1, device=device, dtype=dtype)
+        with torch.no_grad():
+            eloftr({"image0": image0, "image1": image0})
+            with pytest.raises(BaseError, match="divisible by 32"):
+                eloftr({"image0": image0, "image1": image1})
+
     @pytest.mark.slow
     def test_pretrained_outdoor_smoke(self, device, dtype):
         eloftr = EfficientLoFTR().to(device, dtype)
