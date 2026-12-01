@@ -542,11 +542,12 @@ def _warp_affine_grid(src: torch.Tensor, M: torch.Tensor, dsize: tuple[int, int]
     else:
         xs = torch.linspace(-1.0 + 1.0 / w_out, 1.0 - 1.0 / w_out, w_out, device=src.device, dtype=src.dtype)
         ys = torch.linspace(-1.0 + 1.0 / h_out, 1.0 - 1.0 / h_out, h_out, device=src.device, dtype=src.dtype)
-    base_y, base_x = torch.meshgrid(ys, xs, indexing="ij")  # (H, W)
-    m = src_norm_trans_dst_norm  # (B_M, 3, 3); affine, so the bottom row is [0, 0, 1]
-    gx = m[:, 0, 0, None, None] * base_x + m[:, 0, 1, None, None] * base_y + m[:, 0, 2, None, None]
-    gy = m[:, 1, 0, None, None] * base_x + m[:, 1, 1, None, None] * base_y + m[:, 1, 2, None, None]
-    return torch.stack([gx, gy], dim=-1)  # (B_M, H, W, 2)
+    # x varies only along the columns and y only along the rows: take each product on its (W,) or (H,) ramp, for
+    # both rows of m at once, and run only the two sums (m[i, 0] * x + m[i, 1] * y) + m[i, 2] on the whole grid. That
+    # is the rounding order of the per-point expression, so the grid is the same bit for bit.
+    m = src_norm_trans_dst_norm[:, :2]  # (B_M, 2, 3); affine, so the bottom row [0, 0, 1] is not needed
+    grid = (m[:, :, 0, None] * xs)[:, :, None, :] + (m[:, :, 1, None] * ys)[:, :, :, None]  # (B_M, 2, H, W)
+    return (grid + m[:, :, 2, None, None]).permute(0, 2, 3, 1)  # (B_M, H, W, 2)
 
 
 def warp_affine(
