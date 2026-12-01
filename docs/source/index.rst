@@ -226,8 +226,8 @@ models. Six places to start below; the full map is the :doc:`API reference <api>
       :link: filters
       :link-type: doc
 
-      Batched filters include Sobel, Gaussian, bilateral and morphology. Canny's magnitude output
-      retains a gradient path; its thresholded edge map does not.
+      Sobel, Gaussian, bilateral and morphology, batched and differentiable — usable as a layer or
+      inside a loss. Canny's magnitude keeps a gradient; its thresholded edge map does not.
 
       +++
       |count-filters| operators · ``kornia.filters`` :octicon:`arrow-right`
