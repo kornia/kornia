@@ -750,16 +750,14 @@ def shear(
     return affine(tensor, shear_matrix[..., :2, :3], mode, padding_mode, align_corners)
 
 
-def _side_to_image_size(side_size: int, aspect_ratio: float, side: str = "short") -> Tuple[int, int]:
+def _side_to_image_size(side_size: int, height: int, width: int, side: str = "short") -> Tuple[int, int]:
     if side not in ("short", "long", "vert", "horz"):
         raise ValueError(f"side can be one of 'short', 'long', 'vert', and 'horz'. Got '{side}'")
-    if side == "vert":
-        return side_size, int(side_size * aspect_ratio)
-    if side == "horz":
-        return int(side_size / aspect_ratio), side_size
-    if (side == "short") ^ (aspect_ratio < 1.0):
-        return side_size, int(side_size * aspect_ratio)
-    return int(side_size / aspect_ratio), side_size
+    # Keep the ratio exact until truncation so an integral result cannot round down by one.
+    resize_height = side == "vert" or (side in ("short", "long") and ((side == "short") == (height <= width)))
+    if resize_height:
+        return side_size, (side_size * width) // height
+    return (side_size * height) // width, side_size
 
 
 def resize(
@@ -843,8 +841,7 @@ def resize(
             # degenerate input does not have. Reject it with the message the warping ops use,
             # rather than letting the division below fail with a bare ZeroDivisionError.
             raise ValueError(f"Input image size must be positive. Got height={h}, width={w}.")
-        aspect_ratio = w / h
-        size = _side_to_image_size(size, aspect_ratio, side)
+        size = _side_to_image_size(size, h, w, side)
     if len(original_shape) == 2:
         # (H, W) -> (1, 1, H, W)
         input = input.unsqueeze(0).unsqueeze(0)
