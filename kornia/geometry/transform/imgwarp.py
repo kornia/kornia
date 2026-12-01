@@ -359,15 +359,16 @@ def _warp_perspective_grid(
     if torch.jit.is_tracing():
         # Under tracing/ONNX use the reference transform_points path (its op set exports cleanly).
         return transform_points(src_norm_trans_dst_norm[:, None, None], grid.expand(B, h_out, w_out, 2))
-    # Eager fast path: inline the per-point projective map (three broadcasts and a divide),
-    # avoiding transform_points' repeat_interleave of the matrix to B*H copies + homogeneous
-    # round-trip.
-    gx0, gy0 = grid[..., 0], grid[..., 1]  # (1, H, W)
+    # Eager fast path: inline the per-point projective map rather than transform_points, which repeats the matrix
+    # to B*H copies and round-trips through homogeneous points. x varies only along the columns and y only along
+    # the rows, so each row i of m takes its products on the (W,) and (H,) ramps, and only the two sums
+    # (m[i, 0] * x + m[i, 1] * y) + m[i, 2] run on the whole grid, for the three rows at once. That is the
+    # rounding order of the per-point expression, so the grid is the same bit for bit.
     m = src_norm_trans_dst_norm  # (B, 3, 3)
-    denom = m[:, 2, 0, None, None] * gx0 + m[:, 2, 1, None, None] * gy0 + m[:, 2, 2, None, None]
-    gx = (m[:, 0, 0, None, None] * gx0 + m[:, 0, 1, None, None] * gy0 + m[:, 0, 2, None, None]) / denom
-    gy = (m[:, 1, 0, None, None] * gx0 + m[:, 1, 1, None, None] * gy0 + m[:, 1, 2, None, None]) / denom
-    return torch.stack([gx, gy], dim=-1)  # (B, H, W, 2)
+    xs, ys = grid[0, 0, :, 0], grid[0, :, 0, 1]  # (W,), (H,)
+    rows = (m[:, :, 0, None] * xs)[:, :, None, :] + (m[:, :, 1, None] * ys)[:, :, :, None]  # (B, 3, H, W)
+    rows = rows + m[:, :, 2, None, None]
+    return (rows[:, :2] / rows[:, 2:]).permute(0, 2, 3, 1)  # (B, H, W, 2), x and y over the projective scale
 
 
 def warp_perspective(
