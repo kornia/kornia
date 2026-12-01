@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import importlib.metadata
 import json
 import math
 import os
@@ -62,6 +63,10 @@ def warm_up_cpu(seconds: float = 3.0) -> None:
         a @ a
 
 
+#: Fewest timed samples behind a reported median and IQR ("Never time a single call", benchmarks/README.md).
+MIN_TIMED_SAMPLES = 3
+
+
 def time_us_or_error(
     fn: Callable[[], object],
     min_run_time: float = 1.0,
@@ -80,9 +85,14 @@ def time_us_or_error(
     stmt = "fn(); sync()" if sync is not None else "fn()"
     try:
         threads = torch.get_num_threads() if num_threads is None else num_threads
-        m = bench.Timer(stmt=stmt, globals={"fn": fn, "sync": sync}, num_threads=threads).blocked_autorange(
-            min_run_time=min_run_time
-        )
+        timer = bench.Timer(stmt=stmt, globals={"fn": fn, "sync": sync}, num_threads=threads)
+        m = timer.blocked_autorange(min_run_time=min_run_time)
+        # blocked_autorange stops once min_run_time is spent, so a call slower than that is timed once and its IQR is
+        # 0 by construction. Time further blocks until there are MIN_TIMED_SAMPLES behind the median and IQR.
+        missing = MIN_TIMED_SAMPLES - len(m.times)
+        if missing > 0:
+            extra = [timer.timeit(number=m.number_per_run) for _ in range(missing)]
+            (m,) = bench.Measurement.merge([m, *extra])
         return m.median * 1e6, m.iqr * 1e6, None
     except Exception as exc:
         return float("nan"), float("nan"), type(exc).__name__
@@ -121,10 +131,22 @@ def git_commit() -> str:
 
 
 def _optional_version(module: str) -> Optional[str]:
+    """Version of an importable baseline library, or ``None`` when it is not installed.
+
+    Reads ``__version__`` and falls back to the installed distribution's metadata for packages that do
+    not define it (torchmorph, built from source, is one).
+    """
     try:
-        return __import__(module).__version__
+        imported = __import__(module)
     except Exception:
         return None
+    version = getattr(imported, "__version__", None)
+    if version is None:
+        try:
+            version = importlib.metadata.version(module)
+        except Exception:
+            return None
+    return str(version)
 
 
 def _opencv_num_threads() -> Optional[int]:
@@ -159,6 +181,8 @@ def run_metadata(device: torch.device) -> dict[str, Any]:
         "kornia_rs": _optional_version("kornia_rs"),
         "pillow": _optional_version("PIL"),
         "skimage": _optional_version("skimage"),
+        "scipy": _optional_version("scipy"),
+        "torchmorph": _optional_version("torchmorph"),
     }
     if device.type == "cuda":
         meta["cuda_device"] = torch.cuda.get_device_name(device)

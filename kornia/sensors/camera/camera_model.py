@@ -120,8 +120,8 @@ class CameraModelBase:
     Convention:
         - :meth:`project` is ``distortion.distort(params, projection.project(points))`` and :meth:`unproject`
           ``projection.unproject(distortion.undistort(params, pixels), depth)``. ``depth`` is the camera-frame ``z``,
-          shaped ``(*,)`` where :func:`~kornia.geometry.camera.perspective.unproject_points` takes ``(*, 1)``. Pixel
-          centers are integers (see :class:`~kornia.geometry.camera.pinhole.PinholeCamera`).
+          shaped ``(*,)`` or ``(*, 1)``. Pixel centers are integers (see
+          :class:`~kornia.geometry.camera.pinhole.PinholeCamera`).
         - points and pixels are ``Vector3`` and ``Vector2``: wrap a tensor as ``Vector3(points)``. This type system is
           kept separate from :doc:`kornia.geometry.camera </geometry.camera>` by design
           (`#4274 <https://github.com/kornia/kornia/issues/4274>`_).
@@ -266,7 +266,7 @@ class CameraModelBase:
 
         Args:
             points: ``Vector2`` of pixels.
-            depth: camera-frame ``z`` of each point, ``(*,)``.
+            depth: camera-frame ``z`` of each point, ``(*,)`` or ``(*, 1)``.
 
         Returns:
             ``Vector3`` of the camera-frame points.
