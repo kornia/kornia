@@ -1873,9 +1873,7 @@ def normalize_pixel_coordinates(
                     torch.where(height_t == 1, one, 2.0 / (height_t - 1.0)),
                 ]
             )
-            offset = torch.stack(
-                [torch.where(width_t == 1, zero, -one), torch.where(height_t == 1, zero, -one)]
-            )
+            offset = torch.stack([torch.where(width_t == 1, zero, -one), torch.where(height_t == 1, zero, -one)])
         else:
             factor = torch.stack([2.0 / width_t, 2.0 / height_t])
             offset = torch.stack([-one + 1.0 / width_t, -one + 1.0 / height_t])
