@@ -213,6 +213,8 @@ dslv_op.save("Kornia-enhanced.jpg")
 <details>
 <summary>使用 ONNXSequential 探索 Kornia ONNX 模型！</summary>
 
+运行示例前，请先安装 ONNX 可选依赖：`pip install "kornia[onnx]"`。
+
 ```python
 import numpy as np
 from kornia.onnx import ONNXSequential
@@ -229,7 +231,7 @@ outputs = onnx_seq(input_data)
 # Print the model outputs
 print(outputs)
 
-# Export a new ONNX model that chains up all three models together!
+# Export a new ONNX model that chains both models together
 onnx_seq.export("chained_model.onnx")
 ```
 </details>
