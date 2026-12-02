@@ -15,7 +15,6 @@
 # limitations under the License.
 #
 import importlib.util
-import warnings
 
 import pytest
 import torch
@@ -26,7 +25,7 @@ from kornia.core.exceptions import BaseError
 from kornia.feature import CLIDD, CLIDDModel
 from kornia.feature.clidd import clidd as clidd_module
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available
+from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, host_synchronizations
 
 _HAS_TRITON = importlib.util.find_spec("triton") is not None
 
@@ -619,17 +618,7 @@ class TestCLIDDMatch(BaseTester):
         if swap:
             d0, d1 = d1, d0
 
-        CLIDD.match(d0, d1, min_score=min_score)
-        torch.cuda.synchronize()
-        previous = torch.cuda.get_sync_debug_mode()
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            torch.cuda.set_sync_debug_mode("warn")
-            try:
-                scores, idxs = CLIDD.match(d0, d1, min_score=min_score)
-            finally:
-                torch.cuda.set_sync_debug_mode(previous)
-        syncs = sum("called a synchronizing CUDA operation" in str(w.message) for w in caught)
-        assert syncs == 1
+        assert host_synchronizations(CLIDD.match, d0, d1, min_score=min_score) == 1
+        scores, idxs = CLIDD.match(d0, d1, min_score=min_score)
         assert (idxs.shape[0] == 0) == (min_score == 1.0)
         assert scores.shape == (idxs.shape[0], 1)
