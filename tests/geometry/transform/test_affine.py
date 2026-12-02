@@ -100,6 +100,22 @@ class TestResize(BaseTester):
             with pytest.raises(ValueError, match="positive integer"):
                 resize_to_be_divisible(inp, divisible_factor)
 
+    @pytest.mark.parametrize(
+        "shape, size, side, expected",
+        [
+            ((704, 800), 400, "long", (352, 400)),
+            ((480, 704), 300, "short", (300, 440)),
+            ((704, 400), 400, "horz", (704, 400)),
+            ((960, 672), 720, "vert", (720, 504)),
+        ],
+    )
+    def test_integer_side_resize_keeps_exact_ratio(self, shape, size, side, expected, device, dtype):
+        image = torch.rand(1, 1, *shape, device=device, dtype=dtype)
+        resized = kornia.geometry.transform.resize(image, size, side=side, interpolation="nearest")
+        self.assert_close(
+            resized, kornia.geometry.transform.resize(image, expected, interpolation="nearest"), atol=0, rtol=0
+        )
+
     def test_smoke(self, device, dtype):
         inp = torch.rand(1, 3, 3, 4, device=device, dtype=dtype)
         out = kornia.geometry.transform.resize(inp, (3, 4), align_corners=False)
