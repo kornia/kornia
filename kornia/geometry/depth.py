@@ -200,7 +200,9 @@ def depth_to_3d_v2(
         camera_matrix: tensor containing the camera intrinsics with shape ``(B, 3, 3)``.
         normalize_points: whether to normalize the pointcloud. This must be set to ``True`` when the depth is
           represented as the Euclidean ray length from the camera position.
-        xyz_grid: explicit xyz point values.
+        xyz_grid: optional camera-frame rays of shape ``(*, H, W, 3)``, broadcastable with the depth map.
+          Each ray is multiplied by its pixel depth. Use rays with ``z = 1`` for camera-frame z depth
+          or unit-length rays for Euclidean distance. Build and reuse them with :func:`unproject_meshgrid`.
 
     Return:
         tensor with a 3d point per pixel of the same resolution as the input, ``(*, H, W, 3)``, whose
