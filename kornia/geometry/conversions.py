@@ -1772,31 +1772,40 @@ def normalize_pixel_coordinates(
     eps: float = 1e-8,
     align_corners: bool = True,
 ) -> torch.Tensor:
-    r"""Map 2D ``(x, y)`` pixel coordinates to normalized ``[-1, 1]`` coordinates.
+    r"""Map 2D ``(x, y)`` pixel coordinates to ``[-1, 1]``, corner-aligned by default.
 
-    ``coords_norm = normalize_pixel_coordinates(coords, height, width, align_corners=...)``
-    takes pixel coordinates ``(*, 2)`` in ``(x, y)`` order and the image size in
-    ``(height, width)`` order, and returns normalized coordinates.
+    ``coords_norm = normalize_pixel_coordinates(coords, height, width)`` takes pixel coordinates ``(*, 2)`` in
+    ``(x, y)`` order and the image size in ``(height, width)`` order, and returns them as normalized
+    :math:`[-1, 1]` coordinates. With the default ``align_corners=True`` the centres of the first and last pixel of
+    each axis map to ``-1`` and ``1``; with ``align_corners=False``, the half-pixel convention, the outer edges of
+    those pixels do. Pass the ``align_corners`` of the :func:`torch.nn.functional.grid_sample` call that reads the
+    result. :func:`denormalize_pixel_coordinates` reverses the corner-aligned map; for ``(*, 3)`` voxel coordinates,
+    use :func:`normalize_pixel_coordinates3d`.
 
     Convention:
-        See :doc:`Conventions & Pitfalls </get-started/conventions>` for the
-        library-wide pixel-centre and ``align_corners`` conventions.
+        See :doc:`Conventions & Pitfalls </get-started/conventions>` for the library-wide pixel-centre,
+        normalized-coordinate and ``align_corners`` conventions.
 
         - ``pixel_coordinates`` is ``(*, 2)`` in ``(x, y)`` order: ``x``
-          indexes columns and is scaled by ``width``, while ``y`` indexes rows
-          and is scaled by ``height``.
-        - With ``align_corners=True``, the first and last pixel centres map to
-          ``-1`` and ``1``.
-        - With ``align_corners=False``, the half-pixel convention is used:
-          ``x_norm = (2 * x + 1) / width - 1`` and
-          ``y_norm = (2 * y + 1) / height - 1``.
-        - When passing normalized coordinates to
-          :func:`torch.nn.functional.grid_sample`, use the same
-          ``align_corners`` value for both functions.
-        - A singleton axis uses scale ``1`` and offset ``0``. Zero and
-          negative sizes raise ``ValueError``.
-        - The output is not clamped: coordinates outside the image extrapolate
-          linearly past ``[-1, 1]``.
+          indexes columns and is scaled by ``width``, ``y`` indexes rows and is
+          scaled by ``height``. The positional argument order is the other way
+          round — ``(pixel_coordinates, height, width)``
+        - the mapping is ``x_norm = 2 * x / (width - 1) - 1`` for
+          ``align_corners=True`` and ``x_norm = (2 * x + 1) / width - 1`` for
+          ``align_corners=False``: for ``width = 4`` the columns ``0``, ``1``,
+          ``3`` map to ``-1``, ``-1/3``, ``+1`` and to ``-0.75``, ``-0.25``,
+          ``+0.75``. :func:`torch.nn.functional.grid_sample` reads either output
+          back at the same pixels only with the same ``align_corners``; its own
+          default is ``False``
+        - a singleton axis maps its only valid pixel coordinate to the
+          normalized centre. With ``align_corners=True`` it uses scale ``1`` and
+          offset ``0``, and the unit-scale extension keeps this function exactly
+          invertible outside that lone valid coordinate; with
+          ``align_corners=False`` the half-pixel map gives scale ``2`` and offset
+          ``0``. Zero and negative sizes raise ``ValueError``
+        - the output is **not** clamped: coordinates outside the image
+          extrapolate linearly past ``[-1, 1]``, as the example below shows
+
     .. note::
         Legacy ``torch.jit.trace`` graphs assume positive runtime sizes because
         tracing cannot retain the Python ``ValueError`` validation. Eager,
@@ -1812,15 +1821,17 @@ def normalize_pixel_coordinates(
         height: the image height, the number of rows, which scales ``y``.
         width: the image width, the number of columns, which scales ``x``.
         eps: deprecated compatibility parameter. It is ignored.
-    align_corners: whether to use corner-aligned or half-pixel normalization.
+        align_corners: ``True`` (default) maps the first and last pixel centres of each axis to ``-1`` and ``1``;
+            ``False`` maps the outer pixel edges there, the half-pixel convention.
 
     Return:
         the normalized pixel coordinates with shape ``(*, 2)``.
 
     See Also:
-        - :func:`denormalize_pixel_coordinates`: the reverse map, :math:`[-1, 1]` back to pixels.
+        - :func:`denormalize_pixel_coordinates`: the reverse of the corner-aligned map, :math:`[-1, 1]` back to pixels.
         - :func:`normalize_pixel_coordinates3d`: the 3D form, for ``(*, 3)`` coordinates in ``(d, x, y)`` order.
-        - :func:`normal_transform_pixel`: the same map as a ``(1, 3, 3)`` matrix, with an ``align_corners`` choice.
+        - :func:`normal_transform_pixel`: the same map as a ``(1, 3, 3)`` matrix, with the same ``align_corners``
+          choice.
         - :func:`~kornia.geometry.grid.create_meshgrid`: the whole ``(1, H, W, 2)`` pixel grid, normalized the same
           way by default.
 
@@ -1889,11 +1900,11 @@ def denormalize_pixel_coordinates(
     r"""Map 2D ``(x, y)`` coordinates from ``[-1, 1]`` back to pixels, corner-aligned.
 
     ``coords = denormalize_pixel_coordinates(coords_norm, height, width)`` is the inverse of
-    :func:`normalize_pixel_coordinates`: it takes corner-aligned coordinates ``(*, 2)`` in ``(x, y)`` order, with
-    ``-1`` and ``1`` at the centres of the first and last pixel of each axis, and the image size in
-    ``(height, width)`` order, and returns the pixel coordinates ``(*, 2)``, ``x = (width - 1) * (x_norm + 1) / 2``,
-    so that ``1`` maps to ``x = width - 1``. For ``(*, 3)`` voxel coordinates, use
-    :func:`denormalize_pixel_coordinates3d`.
+    :func:`normalize_pixel_coordinates` at its default ``align_corners=True``: it takes corner-aligned coordinates
+    ``(*, 2)`` in ``(x, y)`` order, with ``-1`` and ``1`` at the centres of the first and last pixel of each axis, and
+    the image size in ``(height, width)`` order, and returns the pixel coordinates ``(*, 2)``,
+    ``x = (width - 1) * (x_norm + 1) / 2``, so that ``1`` maps to ``x = width - 1``. For ``(*, 3)`` voxel coordinates,
+    use :func:`denormalize_pixel_coordinates3d`.
 
     Convention:
         See :doc:`Conventions & Pitfalls </get-started/conventions>` for the library-wide pixel-centre,

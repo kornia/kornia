@@ -590,12 +590,12 @@ class DepthWarper(nn.Module):
           ``0.5 / (f * b)``. It measures the image centre only: exact for a rectified pair, where every pixel
           moves the same, and not a bound for the whole image otherwise. Under forward motion the centre barely
           moves, so the step can be far coarser than the corners need.
-        - the ``grid`` attribute is the homogeneous integer-centre pixel grid
-          (pixel ``(0, 0)`` is ``(0, 0, 1)``); :meth:`warp_grid` returns sampling
-          positions normalized using this warper's ``align_corners`` setting.
-        - ``align_corners`` (default ``True``), ``mode`` and ``padding_mode``
-          are forwarded to ``grid_sample``. The sampling grid uses the same
-          ``align_corners`` convention, keeping the warp correctly aligned.
+        - the ``grid`` attribute is the homogeneous integer-centre pixel grid (pixel ``(0, 0)`` is
+          ``(0, 0, 1)``); :meth:`warp_grid` returns sampling positions in ``grid_sample``'s normalized
+          coordinates of the **destination** image, for this warper's ``align_corners``.
+        - ``align_corners`` (default ``True``), ``mode`` and ``padding_mode`` are forwarded to ``grid_sample``,
+          and :meth:`warp_grid` normalizes with the same ``align_corners``, so an identity warp returns its
+          input under either setting.
         - :func:`warp_frame_depth` names the frames the other way round: its ``dst`` (the frame holding the depth)
           is this class's ``src``, and its ``image_src`` is ``patch_dst``.
         - a caller's autocast region does not change :meth:`compute_projection_matrix` for cameras of one dtype. Cameras

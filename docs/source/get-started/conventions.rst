@@ -381,25 +381,16 @@ that should be an identity is one under both settings, and ``warp_affine`` and
 Where the two settings genuinely differ is out-of-bounds sampling, since ``±1``
 covers a slightly different extent of the source image.
 
+:func:`kornia.geometry.transform.remap` with pixel maps and :class:`kornia.geometry.depth.DepthWarper`
+follow the same rule: they normalize with the ``align_corners`` they pass to ``grid_sample``, so an
+identity map or warp reproduces the input under either setting.
+
 The 3-D warps are consistent. ``normal_transform_pixel3d``, ``normalize_homography3d``,
 ``denormalize_homography3d`` and ``create_meshgrid3d`` take the same ``align_corners`` as
 their 2-D counterparts, with the same ``True`` default, and :func:`kornia.geometry.transform.warp_affine3d`,
 :func:`kornia.geometry.transform.warp_perspective3d` and
 :func:`kornia.geometry.transform.homography_warp3d` forward their own flag, so an identity
 warp reproduces the input under either setting.
-
-.. warning::
-
-   The 3-D warps are the other exception. ``normal_transform_pixel3d`` and
-   ``normalize_homography3d`` take no ``align_corners`` at all, so
-   :func:`kornia.geometry.transform.warp_affine3d` and
-   :func:`kornia.geometry.transform.warp_perspective3d` normalize with the corner-aligned
-   convention whatever flag they pass to ``grid_sample``, and have the same mismatch at
-   ``align_corners=False``: an identity ``warp_perspective3d`` changes a 4x4x4 ``arange``
-   volume by up to ``55.1`` there, against roundoff at ``align_corners=True``: exactly
-   ``0`` in ``float32`` on torch 2.14 and about ``2e-6`` on torch 2.5.1. Pass
-   ``align_corners=True`` to the 3-D warps until this is fixed. Tracked in
-   `#4503 <https://github.com/kornia/kornia/issues/4503>`_.
 
 Bounding boxes
 --------------
