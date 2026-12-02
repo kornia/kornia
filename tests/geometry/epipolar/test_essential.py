@@ -831,6 +831,27 @@ class TestDecomposeEssentialMatrixNoSVD(BaseTester):
         assert R2.shape == batch_shape
         assert t.shape == batch_shape[:-1] + (1,)
 
+    def test_convention_noncontiguous_leading_dims(self, device, dtype):
+        # Exact E = [t]_x for identity rotation, with baselines along x, y, z and twice x.
+        generators = torch.tensor(
+            [
+                [[0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]],
+                [[0.0, 0.0, 1.0], [0.0, 0.0, 0.0], [-1.0, 0.0, 0.0]],
+                [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        ex, ey, ez = generators.unbind()
+        E_mat = torch.stack((ex, ey, ez, 2 * ex)).reshape(2, 2, 3, 3).transpose(0, 1)
+
+        R1, R2, t = epi.decompose_essential_matrix_no_svd(E_mat)
+        # Transposing the batch axes orders the unit baselines x, z, y, x. The rotations are I and
+        # a half turn around the baseline, so their sum is twice the projection onto the baseline.
+        expected_axes = generators.new_tensor([[1, 0, 0], [0, 0, 1], [0, 1, 0], [1, 0, 0]])
+        self.assert_close(t.abs(), expected_axes.unsqueeze(-1))
+        self.assert_close(R1 + R2, 2 * torch.diag_embed(expected_axes))
+
     def test_gradcheck(self, device):
         """Check both rotation candidates and the translation against finite differences."""
         E_mat = torch.rand(1, 3, 3, device=device, dtype=torch.float64, requires_grad=True)
