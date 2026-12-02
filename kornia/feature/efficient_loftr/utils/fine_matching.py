@@ -35,6 +35,7 @@ class FineMatching(nn.Module):
         self.local_regress_temperature = config["match_fine"]["local_regress_temperature"]
         self.local_regress_slicedim = config["match_fine"]["local_regress_slicedim"]
         self.fp16 = config["half"]
+        self.mp = config["mp"]
         self.validate = False
 
     def forward(self, feat_0: Tensor, feat_1: Tensor, data: Dict[str, Any]) -> None:
@@ -70,7 +71,10 @@ class FineMatching(nn.Module):
             return
 
         # compute pixel-level confidence matrix
-        with torch.autocast(enabled=not (self.training or self.validate), device_type="cuda"):
+        # Upstream autocasts this stage on CUDA with every config; here only with `half` or `mp`, so that the default
+        # float32 config computes it in float32 on every device.
+        autocast = (self.fp16 or self.mp) and not (self.training or self.validate)
+        with torch.autocast(enabled=autocast, device_type="cuda"):
             feat_f0, feat_f1 = feat_0[..., : -self.local_regress_slicedim], feat_1[..., : -self.local_regress_slicedim]
             feat_ff0, feat_ff1 = (
                 feat_0[..., -self.local_regress_slicedim :],

@@ -15,12 +15,15 @@
 # limitations under the License.
 #
 
+import copy
+
 import pytest
 import torch
 
 from kornia.core.exceptions import BaseError
 from kornia.feature import EfficientLoFTR
 from kornia.feature.efficient_loftr.backbone.repvgg import RepVGGBlock
+from kornia.feature.efficient_loftr.efficient_loftr import default_cfg
 
 from testing.base import BaseTester
 from testing.reference_data import load_reference_data
@@ -38,6 +41,37 @@ class TestELoFTR(BaseTester):
             eloftr({"image0": image0, "image1": image0})
             with pytest.raises(BaseError, match="divisible by 32"):
                 eloftr({"image0": image0, "image1": image1})
+
+    @pytest.mark.parametrize("names", [("mask0",), ("mask1",), ("mask0", "mask1")])
+    def test_masks_are_not_supported(self, device, dtype, names):
+        eloftr = EfficientLoFTR(pretrained=None).to(device, dtype).eval()
+        image = torch.rand(1, 1, 64, 96, device=device, dtype=dtype)
+        data = {"image0": image, "image1": image, **{name: torch.ones(1, 64, 96, device=device) for name in names}}
+        with torch.no_grad(), pytest.raises(ValueError, match="does not support"):
+            eloftr(data)
+
+    @pytest.mark.applies_to(dtypes=("float32",), reason="the autocast choice does not depend on the dtype")
+    @pytest.mark.parametrize("mp", [False, True])
+    def test_fine_matching_autocasts_only_with_mp(self, device, dtype, mp, monkeypatch):
+        # Upstream autocasts the fine-level matching on CUDA with every config; here only with `half` or `mp`. The spy
+        # records what each autocast asks for and runs it disabled, so the test means the same on every device.
+        requested = []
+        autocast = torch.autocast
+
+        def spy(*args, **kwargs):
+            requested.append(kwargs["enabled"])
+            return autocast(*args, **{**kwargs, "enabled": False})
+
+        monkeypatch.setattr(torch, "autocast", spy)
+        config = copy.deepcopy(default_cfg)
+        config["mp"] = mp
+        torch.manual_seed(0)
+        eloftr = EfficientLoFTR(config=config, pretrained=None).to(device, dtype).eval()
+        image = torch.rand(1, 1, 64, 96, device=device, dtype=dtype)
+        with torch.no_grad():
+            out = eloftr({"image0": image, "image1": image})
+        assert len(out["keypoints0"]) > 0  # the fine-level matching ran
+        assert any(requested) == mp
 
     @pytest.mark.parametrize("batch_size", [1, 2])
     def test_coarse_attention_with_a_region_cropped_on_both_axes(self, device, dtype, batch_size):

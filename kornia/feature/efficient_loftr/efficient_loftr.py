@@ -89,6 +89,9 @@ class EfficientLoFTR(nn.Module):
     This is based on the original code from paper "Efficient LoFTR: Semi-Dense
     Local Feature Matching with Sparse-Like Speed". See :cite:`ELoFTR2024` for more details.
 
+    The fine-level matching runs in the model's dtype. Upstream runs it under CUDA autocast, which
+    ``config["mp"] = True`` reproduces.
+
     Args:
         config: Dict with initialization parameters. Do not pass it, unless you know what you are doing.
         pretrained: Download and set pretrained weights to the model. Options: 'outdoor'
@@ -134,8 +137,6 @@ class EfficientLoFTR(nn.Module):
             data:
                 'image0': left image with shape ``(N, 1, H1, W1)``, ``H1`` and ``W1`` divisible by 32.
                 'image1': right image with shape ``(N, 1, H2, W2)``, ``H2`` and ``W2`` divisible by 32.
-                'mask0'(optional) : left image mask. '0' indicates a padded position ``(N, H1, W1)``.
-                'mask1'(optional) : right image mask. '0' indicates a padded position ``(N, H2, W2)``.
 
         Returns:
             - ``keypoints0``, matching keypoints from image0 ``(NC, 2)``.
@@ -144,6 +145,9 @@ class EfficientLoFTR(nn.Module):
             - ``batch_indexes``, batch index of each match ``(NC,)``.
 
         """
+        if "mask0" in data or "mask1" in data:
+            raise ValueError("EfficientLoFTR does not support `mask0` or `mask1` yet.")
+
         # The coarse features are 1/8 of the image, and the attention aggregates 4x4 of them in the default config.
         coarse = self.config["coarse"]
         multiple = self.config["resolution"][0] * math.lcm(coarse["agg_size0"], coarse["agg_size1"])
@@ -197,11 +201,7 @@ class EfficientLoFTR(nn.Module):
         )
 
         # 2. coarse-level loftr module
-        mask_c0 = mask_c1 = None  # mask is useful in training
-        if "mask0" in data:
-            mask_c0, mask_c1 = data["mask0"], data["mask1"]
-
-        feat_c0, feat_c1 = self.loftr_coarse(feat_c0, feat_c1, mask_c0, mask_c1)
+        feat_c0, feat_c1 = self.loftr_coarse(feat_c0, feat_c1)
 
         # feat_c0 = rearrange(feat_c0, 'n c h w -> n (h w) c')
         feat_c0 = feat_c0.permute(0, 2, 3, 1)
@@ -218,13 +218,7 @@ class EfficientLoFTR(nn.Module):
         #     detect_NaN(feat_c0, feat_c1)
 
         # 3. match coarse-level
-        self.coarse_matching(
-            feat_c0,
-            feat_c1,
-            _data,
-            mask_c0=mask_c0.view(mask_c0.size(0), -1) if mask_c0 is not None else mask_c0,
-            mask_c1=mask_c1.view(mask_c1.size(0), -1) if mask_c1 is not None else mask_c1,
-        )
+        self.coarse_matching(feat_c0, feat_c1, _data)
 
         # prevent fp16 overflow during mixed precision training
         # feat_c0, feat_c1 = map(lambda feat: feat / feat.shape[-1] ** 0.5, [feat_c0, feat_c1])
@@ -238,7 +232,7 @@ class EfficientLoFTR(nn.Module):
         #     or torch.any(torch.isnan(feat_f1_unfold))):
         #     detect_NaN(feat_f0_unfold, feat_f1_unfold)
 
-        del feat_c0, feat_c1, mask_c0, mask_c1
+        del feat_c0, feat_c1
 
         # 5. match fine-level
         self.fine_matching(feat_f0_unfold, feat_f1_unfold, _data)
