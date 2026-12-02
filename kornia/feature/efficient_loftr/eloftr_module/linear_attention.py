@@ -45,28 +45,10 @@ def crop_feature(query: Tensor, key: Tensor, value: Tensor, x_mask: Tensor, sour
 def pad_feature(m: Tensor, mask_h0: Tensor, mask_w0: Tensor, x_mask: Tensor) -> Tensor:
     """Padding features."""
     bs, _L, H, D = m.size()
-    m = m.view(bs, int(mask_h0.item()), int(mask_w0.item()), H, D)
-    if mask_h0 != x_mask.size(-2):
-        m = torch.cat(
-            [
-                m,
-                torch.zeros(
-                    m.size(0), x_mask.size(-2) - mask_h0, x_mask.size(-1), H, D, device=m.device, dtype=m.dtype
-                ),
-            ],
-            dim=1,
-        )
-    elif mask_w0 != x_mask.size(-1):
-        m = torch.cat(
-            [
-                m,
-                torch.zeros(
-                    m.size(0), x_mask.size(-2), x_mask.size(-1) - mask_w0, H, D, device=m.device, dtype=m.dtype
-                ),
-            ],
-            dim=2,
-        )
-    return m
+    h0, w0 = int(mask_h0.item()), int(mask_w0.item())
+    m = m.view(bs, h0, w0, H, D)
+    # Zeros below and right of the valid region, both at once: a region cropped on both axes needs both.
+    return torch.nn.functional.pad(m, (0, 0, 0, 0, 0, x_mask.size(-1) - w0, 0, x_mask.size(-2) - h0))
 
 
 class Attention(nn.Module):

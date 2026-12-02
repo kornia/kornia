@@ -185,7 +185,10 @@ class RepVGGBlock(nn.Module):
 
     def _fuse_bn_tensor(self, branch: Optional[nn.Module]) -> Tuple[Tensor, Tensor]:
         if branch is None:
-            return torch.Tensor([0]), torch.Tensor([0])
+            # A 0-dim zero on the block's device: a float32 tensor of shape (1,) would move the sum to the CPU and
+            # promote a float16 kernel to float32.
+            zero = self.rbr_dense.conv.weight.new_zeros(())
+            return zero, zero
         if isinstance(branch, nn.Sequential):
             kernel = branch.conv.weight
             running_mean = branch.bn.running_mean
@@ -201,7 +204,7 @@ class RepVGGBlock(nn.Module):
                 kernel_value = np.zeros((self.in_channels, input_dim, 3, 3), dtype=np.float32)
                 for i in range(self.in_channels):
                     kernel_value[i, i % input_dim, 1, 1] = 1
-                self.id_tensor = torch.from_numpy(kernel_value).to(branch.weight.device)
+                self.id_tensor = torch.from_numpy(kernel_value).to(branch.weight.device, branch.weight.dtype)
             kernel = self.id_tensor
             running_mean = branch.running_mean
             running_var = branch.running_var

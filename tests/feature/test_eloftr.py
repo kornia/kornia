@@ -20,6 +20,7 @@ import torch
 
 from kornia.core.exceptions import BaseError
 from kornia.feature import EfficientLoFTR
+from kornia.feature.efficient_loftr.backbone.repvgg import RepVGGBlock
 
 from testing.base import BaseTester
 from testing.reference_data import load_reference_data
@@ -37,6 +38,43 @@ class TestELoFTR(BaseTester):
             eloftr({"image0": image0, "image1": image0})
             with pytest.raises(BaseError, match="divisible by 32"):
                 eloftr({"image0": image0, "image1": image1})
+
+    @pytest.mark.parametrize("batch_size", [1, 2])
+    def test_coarse_attention_with_a_region_cropped_on_both_axes(self, device, dtype, batch_size):
+        # A valid top-left 4x4 region of an 8x8 coarse grid: padding it back on one axis at a time used to crash.
+        torch.manual_seed(0)
+        eloftr = EfficientLoFTR(pretrained=None).to(device, dtype).eval()
+        feat = torch.rand(batch_size, 256, 8, 8, device=device, dtype=dtype)
+        mask = torch.zeros(batch_size, 8, 8, dtype=torch.bool, device=device)
+        mask[:, :4, :4] = True
+        with torch.no_grad():
+            feat0, feat1 = eloftr.loftr_coarse(feat, feat, mask, mask)
+        assert feat0.shape == feat1.shape == feat.shape
+        if batch_size == 1:  # a single image is cropped to its valid region and padded back with zeros
+            assert not feat0[..., 4:, :].any()
+            assert not feat0[..., :4, 4:].any()
+
+    @pytest.mark.parametrize("identity", [False, True])
+    def test_repvgg_fusion_keeps_the_device_and_dtype(self, device, dtype, identity):
+        # The fused convolution used to get a float32 CPU zero for a missing branch and a float32 identity kernel.
+        torch.manual_seed(0)
+        in_channels, stride = (8, 1) if identity else (4, 2)
+        block = RepVGGBlock(in_channels, 8, kernel_size=3, stride=stride, padding=1).eval()
+        with torch.no_grad():
+            for norm in block.modules():
+                if isinstance(norm, torch.nn.BatchNorm2d):
+                    norm.running_mean.uniform_(-0.5, 0.5)
+                    norm.running_var.uniform_(0.5, 2.0)
+        block = block.to(device, dtype)
+        x = torch.rand(1, in_channels, 16, 16, device=device, dtype=dtype)
+        with torch.no_grad():
+            expected = block(x)
+            block.switch_to_deploy()
+            actual = block(x)
+        assert block.rbr_reparam.weight.dtype == block.rbr_reparam.bias.dtype == dtype
+        # The fused convolution rounds once where the branches round three times: in bfloat16 that moves the outputs
+        # by up to two units in the last place, while both stay as close to a float64 run.
+        self.assert_close(actual, expected, low_tolerance=dtype == torch.bfloat16)
 
     @pytest.mark.slow
     def test_pretrained_outdoor_smoke(self, device, dtype):
