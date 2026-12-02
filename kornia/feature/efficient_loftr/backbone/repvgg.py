@@ -204,8 +204,9 @@ class RepVGGBlock(nn.Module):
                 kernel_value = np.zeros((self.in_channels, input_dim, 3, 3), dtype=np.float32)
                 for i in range(self.in_channels):
                     kernel_value[i, i % input_dim, 1, 1] = 1
-                self.id_tensor = torch.from_numpy(kernel_value).to(branch.weight.device, branch.weight.dtype)
-            kernel = self.id_tensor
+                self.id_tensor = torch.from_numpy(kernel_value)
+            # A plain attribute, which a later .to(), .half() or .double() of the block does not convert.
+            kernel = self.id_tensor.to(branch.weight.device, branch.weight.dtype)
             running_mean = branch.running_mean
             running_var = branch.running_var
             gamma = branch.weight

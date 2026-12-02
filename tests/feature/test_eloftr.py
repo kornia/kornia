@@ -56,7 +56,8 @@ class TestELoFTR(BaseTester):
 
     @pytest.mark.parametrize("identity", [False, True])
     def test_repvgg_fusion_keeps_the_device_and_dtype(self, device, dtype, identity):
-        # The fused convolution used to get a float32 CPU zero for a missing branch and a float32 identity kernel.
+        # The fused convolution used to get a float32 CPU zero for a missing branch, and an identity kernel cached in
+        # the device and dtype of its first use: here a float64 CPU one, from before the block was converted.
         torch.manual_seed(0)
         in_channels, stride = (8, 1) if identity else (4, 2)
         block = RepVGGBlock(in_channels, 8, kernel_size=3, stride=stride, padding=1).eval()
@@ -65,6 +66,7 @@ class TestELoFTR(BaseTester):
                 if isinstance(norm, torch.nn.BatchNorm2d):
                     norm.running_mean.uniform_(-0.5, 0.5)
                     norm.running_var.uniform_(0.5, 2.0)
+            block.double().get_equivalent_kernel_bias()
         block = block.to(device, dtype)
         x = torch.rand(1, in_channels, 16, 16, device=device, dtype=dtype)
         with torch.no_grad():
