@@ -23,9 +23,7 @@ import torch
 
 from kornia.core.check import KORNIA_CHECK_SHAPE
 from kornia.core.utils import (
-    _adjugate_closed_form,
     _autocast_disabled,
-    _det_perm_closed_form,
     _normalize_to_float32_or_float64,
     _torch_svd_in_work_dtype,
     is_mps_tensor_safe,
@@ -99,80 +97,24 @@ def _sub_system_null_vectors(A: torch.Tensor) -> torch.Tensor:
     return h.flatten(-3, -2)
 
 
-def _camera_center(P: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute finite camera centers ``c = -M^{-1} p`` from projection matrices ``P = [M | p]``."""
-    dtype = P.dtype
-    tiny = torch.finfo(dtype).tiny
-    eps = torch.finfo(dtype).eps
-    M = P[..., :3, :3]
-    p = P[..., :3, 3:4]
-
-    # Guard Frobenius norm before sqrt so degenerate zero M keeps zero backward gradients across PyTorch versions.
-    m_norm_sq = M.square().sum(dim=(-2, -1), keepdim=True)
-    m_nonzero = m_norm_sq > tiny
-    safe_m_sq = torch.where(m_nonzero, m_norm_sq, torch.ones_like(m_norm_sq))
-    m_scale = torch.where(m_nonzero, safe_m_sq.sqrt(), torch.ones_like(m_norm_sq))
-
-    adj, det = _adjugate_closed_form(M / m_scale)
-    _, perm = _det_perm_closed_form(M / m_scale)
-    invertible = (det.abs() > 64.0 * eps * perm) & torch.isfinite(det) & torch.isfinite(p).all(dim=(-2, -1))
-    safe_det = torch.where(invertible, det, torch.ones_like(det))
-    c_raw = -(adj @ (p / m_scale)) / safe_det[..., None, None]
-    c = torch.where(invertible[..., None, None], c_raw, torch.zeros_like(c_raw))
-    return c, invertible
-
-
-def _local_triangulation_frame(
-    P1: torch.Tensor, P2: torch.Tensor, in_eps: float
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return local origin midpoint ``c``, baseline ``s``, and zero-baseline minor tolerance."""
-    tiny = torch.finfo(P1.dtype).tiny
-    c_pair, inv_pair = _camera_center(torch.stack((P1, P2), dim=0))
-    c1, c2 = c_pair.unbind(0)
-    inv1, inv2 = inv_pair.unbind(0)
-
-    inv1_col = inv1[..., None, None]
-    inv2_col = inv2[..., None, None]
-    both_inv = inv1_col & inv2_col
-
-    diff_sq = (c2 - c1).square().sum(dim=(-2, -1), keepdim=True)
-    c_mid = 0.5 * (c1 + c2)
-    scale_ref_sq = (
-        c1.square().sum(dim=(-2, -1), keepdim=True) + c2.square().sum(dim=(-2, -1), keepdim=True)
-    ).clamp_min(tiny)
-
-    # Guard against roundoff-level or zero baselines using the input dtype's precision, scaled by camera extent
-    # so small-unit scenes (e.g. 1/1000 scale near the origin) and resolvable half/bfloat16 offset baselines
-    # (e.g. unit baseline at C=+/-200 in float16 or -13 in bfloat16) keep has_baseline=True.
-    has_baseline = both_inv & (diff_sq > (2.0 * in_eps) ** 2 * scale_ref_sq)
-    zero_baseline = both_inv & ~has_baseline
-
-    safe_diff_sq = torch.where(has_baseline, diff_sq, torch.ones_like(diff_sq))
-    s = torch.where(has_baseline, safe_diff_sq.sqrt(), torch.ones_like(diff_sq))
-
-    # Preserve exact [0, 0, 0] origin behavior near the world origin for zero-baseline pairs, while leaving
-    # an O(1) offset when shifted far away so DLT column 3 stays non-zero and lines of sight remain conditioned.
-    offset_unit = torch.zeros_like(c1)
-    offset_unit[..., 0, 0] = 1.0
-    far_origin = c_mid.square().sum(dim=(-2, -1), keepdim=True) > 100.0
-    c_zb = torch.where(far_origin, c_mid - offset_unit, torch.zeros_like(c1))
-
-    # Shifting a far float32/float64 zero-baseline pair to an O(1) offset shrinks column 3 from ||c_mid|| to ~1
-    # without removing O(in_eps * ||c_mid||) center roundoff, so cofactor's rank test scales with that bound
-    # (clamped well below 1.0 and skipped for half precision, where row roundoff already breaks rank-2 detection).
-    if in_eps < 0.0005:
-        zb_tol = torch.where(
-            zero_baseline & far_origin,
-            (4.0 * in_eps * scale_ref_sq.sqrt()).clamp_max(0.05),
-            torch.zeros_like(diff_sq),
-        )
-    else:
-        zb_tol = torch.zeros_like(diff_sq)
-
-    c = torch.where(inv1_col, c1, torch.where(inv2_col, c2, torch.zeros_like(c1)))
-    c = torch.where(both_inv, c_mid, c)
-    c = torch.where(zero_baseline, c_zb, c)
-    return c, s, zb_tol
+def _midpoint_frame(P1: torch.Tensor, P2: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Midpoint ``c`` ``(*, 3, 1)`` and baseline ``s`` ``(*, 1, 1)`` of camera centres; ``(0, 1)`` if undefined."""
+    work = torch.float32 if is_mps_tensor_safe(P1) else torch.float64
+    eps = max(torch.finfo(P1.dtype).eps, torch.finfo(P2.dtype).eps)
+    P = torch.stack(torch.broadcast_tensors(P1, P2), dim=0).to(work)
+    M, p = P[..., :3], P[..., 3:]
+    # Rows of adj(M)^T are r1 x r2, r2 x r0 and r0 x r1, so the centre -M^-1 p is -adj(M) p / det(M).
+    adj_t = torch.linalg.cross(M.roll(-1, -2), M.roll(-2, -2), dim=-1)
+    det = (M[..., :1, :] * adj_t[..., :1, :]).sum(-1, keepdim=True)
+    centre = -(adj_t.mT @ p) / torch.where(det != 0, det, torch.ones_like(det))
+    C1, C2 = centre.unbind(0)
+    b_sq = (C2 - C1).square().sum(-2, keepdim=True)
+    # A singular M, or a zero or roundoff-level baseline, leaves main's world frame in place.
+    ok = (det != 0).all(0) & torch.isfinite(centre).all(0).all(-2, keepdim=True)
+    ok = ok & (b_sq > (4.0 * eps) ** 2 * centre.square().sum((0, -2)).unsqueeze(-1))
+    c = torch.where(ok, 0.5 * (C1 + C2), torch.zeros_like(C1))
+    s = torch.where(ok, b_sq, torch.ones_like(b_sq)).sqrt()
+    return c, s
 
 
 def triangulate_points(
@@ -201,15 +143,16 @@ def triangulate_points(
           baseline ``||C2 - C1||`` in working precision (``float64`` on CPU/CUDA, ``float32`` on MPS) before
           solving, keeping noisy and noise-free reconstructions consistent across world translations, unit changes,
           and view swaps ``(P1, P2, points1, points2) <-> (P2, P1, points2, points1)``. Cameras with singular left
-          :math:`3 \times 3` blocks or zero/roundoff-level baselines fall back without dividing by the baseline (so
-          derivatives with respect to the camera matrices across an exact zero baseline are not smooth).
+          :math:`3 \times 3` blocks or zero/roundoff-level baselines keep the input world frame (so derivatives with
+          respect to the camera matrices across an exact zero baseline are not smooth).
         - Cheirality and baseline are not checked: a point behind a camera is returned with negative depth, and with
           zero baseline the depth is undefined: ``"svd"`` and ``"eigh"`` return an arbitrary point on the line of
           sight, possibly behind the camera or at infinity (NaN), and ``"cofactor"`` returns NaN.
         - A correspondence at infinity, whose homogeneous ``w`` is at the roundoff of the input and compute dtypes,
-          returns NaN. In float16 and bfloat16 that roundoff also covers a point a few tens of units away in the
-          scale of ``t``. Mask those rows before a loss (``out[~out.isnan().any(-1)]``); the gradients with respect
-          to the cameras and the other points stay finite.
+          returns NaN. In float16 and bfloat16 that roundoff also covers points far from the camera midpoint: beyond
+          about 340 baselines in float16 and about 43 baselines in bfloat16 (or in the scale of ``t`` when falling
+          back to the input world frame). Mask those rows before a loss (``out[~out.isnan().any(-1)]``); the
+          gradients with respect to the cameras and the other points stay finite.
         - All solvers form the DLT equations in at least float32 and return the input dtype.
           ``"eigh"`` solves in float64 where available because it squares the DLT matrix's condition number.
           ``"svd"`` solves in float64 for float32 or float64 input, and in float32 for half-precision inputs.
@@ -281,33 +224,25 @@ def _triangulate_points(
 ) -> torch.Tensor:
     dtype1 = torch.promote_types(P1.dtype, points1.dtype)
     dtype2 = torch.promote_types(P2.dtype, points2.dtype)
-    # Record the coarser projection-matrix precision using constant literals so TorchScript/compile remain happy.
-    if torch.bfloat16 in (P1.dtype, P2.dtype):
-        in_eps = 0.0078125
-    elif torch.float16 in (P1.dtype, P2.dtype):
-        in_eps = 0.0009765625
-    elif torch.float32 in (P1.dtype, P2.dtype):
-        in_eps = 1.1920928955078125e-07
-    else:
-        in_eps = 2.220446049250313e-16
+    c_mid, s_base = _midpoint_frame(P1, P2)
 
     half_dtypes = (torch.float16, torch.bfloat16)
     # A half product u * P[2] can overflow or round before subtraction, even when the constraint row is in range.
-    # Form the rows in the solver's float32 precision and retain the original dtype for the output and infinity test.
-    row1_dtype = torch.float64 if dtype1 == torch.float64 else torch.float32
-    row2_dtype = torch.float64 if dtype2 == torch.float64 else torch.float32
+    # Form the rows in float32 and retain the original dtype for the output and infinity test.
     if dtype1 in half_dtypes:
         points1 = points1.float()
     if dtype2 in half_dtypes:
         points2 = points2.float()
 
-    # Translate to the camera midpoint and scale by the baseline in working precision so large -M @ C offsets
-    # cancel cleanly before constructing DLT rows, while keeping row tensors in float32 unless input is float64.
-    shift_dtype = torch.float32 if is_mps_tensor_safe(P1) else torch.float64
-    P1_w, P2_w = torch.broadcast_tensors(P1.to(shift_dtype), P2.to(shift_dtype))
-    c, s, zb_tol = _local_triangulation_frame(P1_w, P2_w, in_eps)
-    P1_loc = torch.cat([P1_w[..., :3, :3], (P1_w[..., :3, :3] @ c + P1_w[..., :3, 3:4]) / s], dim=-1).to(row1_dtype)
-    P2_loc = torch.cat([P2_w[..., :3, :3], (P2_w[..., :3, :3] @ c + P2_w[..., :3, 3:4]) / s], dim=-1).to(row2_dtype)
+    # Translate to the camera midpoint and scale by the baseline in c_mid.dtype before casting back to P's dtype
+    # (or float32 for half inputs) so large -M @ C offsets cancel cleanly before constructing DLT rows.
+    P1_w, P2_w = torch.broadcast_tensors(P1.to(c_mid.dtype), P2.to(c_mid.dtype))
+    P1_loc = torch.cat([P1_w[..., :3], (P1_w[..., :3] @ c_mid + P1_w[..., 3:]) / s_base], dim=-1).to(
+        torch.float32 if P1.dtype in half_dtypes else P1.dtype
+    )
+    P2_loc = torch.cat([P2_w[..., :3], (P2_w[..., :3] @ c_mid + P2_w[..., 3:]) / s_base], dim=-1).to(
+        torch.float32 if P2.dtype in half_dtypes else P2.dtype
+    )
 
     # Build the four DLT constraint rows (each (*, N, 4)) via vectorized broadcasting.
     # P[..., r:r+1, :] broadcasts with points[..., c:c+1] → (*, N, 4).
@@ -327,12 +262,12 @@ def _triangulate_points(
     else:
         compute_dtype = _normalize_to_float32_or_float64(dtype1)
 
+    full_rank: torch.Tensor | None = None
     if solver == "svd":
         X = torch.stack([row0, row1, row2, row3], dim=-2)  # (*, N, 4, 4)
         # SVD: last right singular vector minimises ||Ax|| s.t. ||x||=1.
         _, _, V = _torch_svd_in_work_dtype(X, work_dtype=torch.float32 if out_dtype in half_dtypes else None)
         points3d_h = V[..., -1]  # (*, N, 4)
-        degenerate = torch.zeros_like(points3d_h[..., :1], dtype=torch.bool)
 
     elif solver == "eigh":
         X = torch.stack([row0, row1, row2, row3], dim=-2)  # (*, N, 4, 4)
@@ -350,7 +285,6 @@ def _triangulate_points(
         flat = XTX.flatten(0, -3)  # (M, 4, 4)
         v_flat = _eigh_smallest_vec(flat)  # (M, 4)
         points3d_h = v_flat.reshape(*batch_shape, 4)  # (*, N, 4)
-        degenerate = torch.zeros_like(points3d_h[..., :1], dtype=torch.bool)
 
     elif solver == "cofactor":
         # The null vectors of the four 3x4 sub-systems (each DLT row left out once) are, up to sign, the columns
@@ -375,8 +309,7 @@ def _triangulate_points(
         # baseline): judge each against the product of its row norms, and return NaN when none has full rank.
         h_norms = H.norm(dim=-1)  # (*, N, 4)
         sub_row_norms = row_norms.prod(dim=-1, keepdim=True) / row_norms.flip(-1).clamp_min(tiny)
-        rank_tol = zb_tol.to(compute_dtype).clamp_min(8.0 * torch.finfo(compute_dtype).eps)
-        full_rank = (h_norms > rank_tol * sub_row_norms).any(dim=-1, keepdim=True)
+        full_rank = (h_norms > 8.0 * torch.finfo(compute_dtype).eps * sub_row_norms).any(dim=-1, keepdim=True)
         longest = h_norms.argmax(dim=-1, keepdim=True)[..., None].expand(*H.shape[:-2], 1, 4)
         c_vec = H.gather(-2, longest).squeeze(-2) / h_norms.amax(dim=-1, keepdim=True).clamp_min(tiny)
         w = (H @ c_vec[..., None]).squeeze(-1)  # adj(A)^T c, up to the signs of its entries
@@ -384,28 +317,20 @@ def _triangulate_points(
         v = (H.mT @ w[..., None]).squeeze(-1)  # adj(A) adj(A)^T c: the signs cancel
         v = v / v.norm(dim=-1, keepdim=True).clamp_min(tiny)
         points3d_h = v
-        degenerate = ~full_rank
 
     else:
         raise NotImplementedError(f"Unknown solver '{solver}'. Choose from: 'svd', 'eigh', 'cofactor'.")
 
-    # Dehomogenize and restore the world frame in working precision before masking NaNs so shared s / c never
-    # receive 0 * NaN during backward when an invalid row is masked out before a loss.
-    h_dtype = torch.float32 if (out_dtype in half_dtypes or is_mps_tensor_safe(points3d_h)) else shift_dtype
-    points3d_h = points3d_h.to(h_dtype)
-
     # A correspondence at infinity (parallel rays) has w = 0 up to roundoff; in baseline-normalized local coords
     # (||t_hat|| = 1), 3 * eps(out_dtype) catches parallel half-precision rays while keeping unit-baseline Z/b = 32
-    # finite in bfloat16.
+    # finite in bfloat16. Unscale before masking NaNs so invalid rows leave finite gradients wrt cameras.
     w_scale = 128.0 if solver == "eigh" else 16.0
     w_tol = w_scale * torch.finfo(compute_dtype).eps + 3.0 * torch.finfo(out_dtype).eps
-    at_infinity = points3d_h[..., 3:].abs() <= w_tol * points3d_h.norm(dim=-1, keepdim=True)
-    invalid = at_infinity | degenerate
+    invalid = points3d_h[..., 3:].abs() <= w_tol * points3d_h.norm(dim=-1, keepdim=True)
+    if full_rank is not None:
+        invalid = invalid | ~full_rank
 
-    safe_w = torch.where(invalid, torch.ones_like(points3d_h[..., 3:]), points3d_h[..., 3:])
-    points3d_loc = points3d_h[..., :3] / safe_w
-    c_pt = c.to(h_dtype).squeeze(-1).unsqueeze(-2)
-    s_pt = s.to(h_dtype)
-    points3d = points3d_loc * s_pt + c_pt
+    w = torch.where(invalid, torch.ones_like(points3d_h[..., 3:]), points3d_h[..., 3:])
+    points3d = points3d_h[..., :3] / w * s_base.to(points3d_h.dtype) + c_mid.to(points3d_h.dtype).mT
     points3d = torch.where(invalid, torch.full_like(points3d, float("nan")), points3d)
     return points3d.to(out_dtype)
