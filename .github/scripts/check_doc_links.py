@@ -33,6 +33,13 @@ External links are checked over the network, and only genuine deaths
 as unverified, because a 403 from bot protection says nothing about
 whether the page exists.
 
+Links to numbered issues and pull requests of kornia/kornia are counted
+but not probed. The release notes in CHANGELOG.md link over 1,200 pull
+requests, and probing them one at a time took the weekly job past its time
+limit. Those pages stay up once created (nobody can delete a pull request,
+and only an admin can delete an issue), and a wrong number usually opens
+another issue or pull request, which a probe would not catch either.
+
 Email addresses are reported for human review: whether a mailbox is
 monitored cannot be determined from here, and that is exactly how the
 arraiy address survived for years.
@@ -53,6 +60,9 @@ UA = "Mozilla/5.0 (compatible; kornia-link-check/1.0; +https://www.kornia.org/)"
 
 INCONCLUSIVE = {202, 401, 403, 405, 429, 503, 999}
 SKIP_DIRS = {".git", "node_modules", ".venv", "target", "__pycache__"}
+
+# A numbered issue or pull request page of this repository; see the module docstring.
+OWN_NUMBERED_PAGE_RE = re.compile(r"https?://github\.com/kornia/kornia/(?:issues|pull)/\d+/?(?:[#?].*)?")
 
 # [text](url) and bare <url>
 LINK_RE = re.compile(r"\[[^\]]*\]\(\s*<?([^)\s>]+)>?\s*(?:\"[^\"]*\")?\s*\)")
@@ -126,6 +136,7 @@ def main() -> int:  # noqa: C901
         return 0
 
     external: dict[str, list[str]] = {}
+    own_pages: dict[str, list[str]] = {}
     emails: dict[str, list[str]] = {}
 
     for path in files:
@@ -145,7 +156,8 @@ def main() -> int:  # noqa: C901
 
             parsed = urlparse(target)
             if parsed.scheme in {"http", "https"}:
-                external.setdefault(target, []).append(str(rel))
+                links = own_pages if OWN_NUMBERED_PAGE_RE.fullmatch(target) else external
+                links.setdefault(target, []).append(str(rel))
                 continue
             if parsed.scheme:
                 continue  # tel:, data:, etc.
@@ -170,7 +182,9 @@ def main() -> int:  # noqa: C901
 
     mode = "offline" if offline else "networked"
     print(
-        f"{len(files)} markdown file(s), {len(external)} external link(s), {len(emails)} email address(es)  [{mode}]\n"
+        f"{len(files)} markdown file(s), {len(external)} external link(s), "
+        f"{len(own_pages)} kornia/kornia issue and pull request link(s) (not probed), "
+        f"{len(emails)} email address(es)  [{mode}]\n"
     )
 
     for url in () if offline else sorted(external):
