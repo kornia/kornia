@@ -39,7 +39,9 @@ Coding agents should also follow the [execution checklist in AGENTS.md](AGENTS.m
   [privacy-conscious diagnostic guidance](TESTING.md#diagnosing-reported-problems).
 - Find work in the [roadmap's open-ended areas](ROADMAP.md#areas-seeking-contributors), where you choose
   the question yourself, and in [help wanted issues](https://github.com/kornia/kornia/labels/help%20wanted);
-  check reservations first.
+  check reservations first. The `size:S`, `size:M` and `size:L` labels estimate the work left on an issue:
+  under a day, a few days, and a week or more (or a stack of PRs). They describe effort only and do not
+  approve scope.
 - Support the project through [Open Collective](https://opencollective.com/kornia),
   [GitHub Sponsors](https://github.com/sponsors/kornia), or CUDA testing resources.
 
