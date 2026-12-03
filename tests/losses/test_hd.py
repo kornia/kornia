@@ -412,18 +412,20 @@ class TestHausdorffLoss(BaseTester):
         # Use the SAME quantized probabilities in double, not a more precise softmax. Every spatially constant
         # erroneous channel survives both erosions, including the border, so its depth weight is 1**2 + 2**2 = 5.
         # Keep the independent squared-error formula rather than the implementation's factorization.
-        reference_probabilities = probabilities.detach().to(device="cpu", dtype=torch.float64).requires_grad_()
-        one_hot = torch.cat([target == 0, target == 1], 1).to(device="cpu", dtype=torch.float64)
+        # Cast double references only on CPU; MPS does not support double-precision tensors.
+        reference_probabilities = probabilities.detach().cpu().double().requires_grad_()
+        one_hot = torch.cat([target == 0, target == 1], 1).cpu().double()
         error = (reference_probabilities - one_hot).square() - 0.25
         reference = 5 * error.masked_fill(error <= 0, 0) / 0.75
         expected = reference.mean() if reduction == "mean" else reference.sum()
-        reference_grad = torch.autograd.grad(expected, reference_probabilities)[0].to(probabilities)
+        reference_grad = torch.autograd.grad(expected, reference_probabilities)[0]
+        reference_grad = reference_grad.to(dtype=probabilities.dtype).to(device=probabilities.device)
         expected_grad = torch.autograd.grad(probabilities, logits, reference_grad, retain_graph=True)[0]
 
         actual = hd(k=2, reduction=reduction)(probabilities, target)
         actual_grad = torch.autograd.grad(actual, logits)[0]
         rtol = 2e-2 if dtype in (torch.float16, torch.bfloat16) else 1e-5
-        self.assert_close(actual, expected.to(actual), rtol=rtol, atol=0)
+        self.assert_close(actual.cpu(), expected.to(dtype=actual.dtype), rtol=rtol, atol=0)
         self.assert_close(actual_grad, expected_grad, rtol=rtol, atol=0)
 
     @pytest.mark.parametrize("p_true", [0.5, 0.7, 0.99, 1.0])
