@@ -381,21 +381,16 @@ that should be an identity is one under both settings, and ``warp_affine`` and
 Where the two settings genuinely differ is out-of-bounds sampling, since ``±1``
 covers a slightly different extent of the source image.
 
+:func:`kornia.geometry.transform.remap` with pixel maps and :class:`kornia.geometry.depth.DepthWarper`
+follow the same rule: they normalize with the ``align_corners`` they pass to ``grid_sample``, so an
+identity map or warp reproduces the input under either setting.
+
 The 3-D warps are consistent. ``normal_transform_pixel3d``, ``normalize_homography3d``,
 ``denormalize_homography3d`` and ``create_meshgrid3d`` take the same ``align_corners`` as
 their 2-D counterparts, with the same ``True`` default, and :func:`kornia.geometry.transform.warp_affine3d`,
 :func:`kornia.geometry.transform.warp_perspective3d` and
 :func:`kornia.geometry.transform.homography_warp3d` forward their own flag, so an identity
 warp reproduces the input under either setting.
-
-.. warning::
-
-   :func:`kornia.geometry.transform.remap` is the 2D exception left: it normalizes its
-   pixel maps with the ``align_corners=True`` convention regardless of the flag it passes
-   to ``grid_sample``, so with its default (``None``, i.e. ``False``) even an identity
-   pixel map resamples the image, by ``11.25`` on a 4x4 ``arange`` image. Pass
-   ``align_corners=True`` until this is fixed. Tracked in
-   `#4504 <https://github.com/kornia/kornia/issues/4504>`_.
 
 Bounding boxes
 --------------
