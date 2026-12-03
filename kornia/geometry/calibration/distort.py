@@ -145,6 +145,7 @@ def distort_points(
         - ``points`` must be ``(*, N, 2)``: a trailing size other than 2, or a single ``(2,)`` point, raises
           :class:`~kornia.core.exceptions.ShapeError`.
         - float16 and bfloat16 inputs are distorted in float32 and the result is returned in their dtype.
+          With mixed dtypes, sensor tilt uses the promoted dtype of the normalized points and coefficients.
         - a caller's autocast region does not change the result, outside TorchScript, where a scripted call keeps the
           caller's precision. Under ``torch.compile`` on MPS it still does (torch ignores the nested guard there).
 
@@ -244,7 +245,10 @@ def distort_points(
     # Zero tilt is the identity but has nonzero angle derivatives. Branch on the model's
     # coefficient count, not its values, so calibration can learn tilt from a zero initialization.
     if has_tilt:
-        tilt = tilt_projection(dist[..., 12:13], dist[..., 13:14])
+        # The polynomial arithmetic has already promoted xd/yd with the coefficients. Keep the tilt step in that
+        # dtype too: matmul does not promote a float32 tilt matrix against float64 points.
+        tilt_params = dist[..., 12:].to(dtype=xd.dtype)
+        tilt = tilt_projection(tilt_params[..., :1], tilt_params[..., 1:])
 
         # Transposed untilt points (instead of [x,y,1]^T, we obtain [x,y,1])
         points_untilt = _tilt_matmul(torch.stack([xd, yd, torch.ones_like(xd)], -1), tilt.transpose(-2, -1))
