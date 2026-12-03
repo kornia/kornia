@@ -76,7 +76,8 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
 
     Args:
         *args : a list of kornia augmentation and image operation modules. An instance passed more than once runs
-            at each position.
+            at each position. Multiple mix-augmentation positions, including a repeated mix instance, require
+            ``random_apply``: at most one mix position is selected per forward call.
         same_on_batch: apply the same transformation across the batch.
             If None, it will not overwrite the function-wise settings.
         keepdim: whether to keep the output shape the same as input (True) or broadcast it
@@ -371,8 +372,8 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
             Iterator of ``(name, module)`` pairs.
 
         Raises:
-            ValueError: More than one mix augmentation is present while
-                ``random_apply`` is disabled.
+            ValueError: More than one mix-augmentation position is present while ``random_apply`` is disabled,
+                including when those positions share the same instance.
         """
         if params is None:
             # Mix augmentation can only be applied once per forward
@@ -383,8 +384,8 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
 
             if len(mix_indices) > 1:
                 raise ValueError(
-                    "Multiple mix augmentation is prohibited without enabling random_apply."
-                    f"Detected {len(mix_indices)} mix augmentations."
+                    "Multiple mix augmentation positions are prohibited without enabling random_apply. "
+                    f"Detected {len(mix_indices)} mix positions, including any repeated instances."
                 )
 
             return iter(self._modules.items())
