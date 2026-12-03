@@ -75,7 +75,8 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
     See the Convention block on :class:`~kornia.augmentation.AugmentationBase2D`.
 
     Args:
-        *args : a list of kornia augmentation and image operation modules.
+        *args : a list of kornia augmentation and image operation modules. An instance passed more than once runs
+            at each position.
         same_on_batch: apply the same transformation across the batch.
             If None, it will not overwrite the function-wise settings.
         keepdim: whether to keep the output shape the same as input (True) or broadcast it
@@ -278,7 +279,7 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
 
         multinomial_weights = self.random_apply_weights.clone()
         # Mix augmentation can only be applied once per forward
-        mix_indices = self.get_mix_augmentation_indices(self.named_children())
+        mix_indices = self.get_mix_augmentation_indices(iter(self._modules.items()))
 
         multinomial_weights[mix_indices] = 0
 
@@ -374,7 +375,7 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
         """
         if params is None:
             # Mix augmentation can only be applied once per forward
-            mix_indices = self.get_mix_augmentation_indices(self.named_children())
+            mix_indices = self.get_mix_augmentation_indices(iter(self._modules.items()))
 
             if self.random_apply:
                 return self.get_random_forward_sequence()[0]
@@ -385,7 +386,7 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
                     f"Detected {len(mix_indices)} mix augmentations."
                 )
 
-            return self.named_children()
+            return iter(self._modules.items())
 
         return self.get_children_by_params(params)
 
@@ -603,7 +604,7 @@ def _get_new_batch_shape(param: ParamItem, batch_shape: torch.Size, module: Opti
         if data and isinstance(data[0], PatchParamItem):
             # Patch children transform patches in place; their output_size does not change the image size.
             return batch_shape
-        children = dict(module.named_children()) if module is not None else {}
+        children = module._modules if module is not None else {}
         for p in data:
             batch_shape = _get_new_batch_shape(p, batch_shape, children.get(p.name))
         return batch_shape
