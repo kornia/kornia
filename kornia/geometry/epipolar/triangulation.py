@@ -24,6 +24,7 @@ import torch
 from kornia.core.check import KORNIA_CHECK_SHAPE
 from kornia.core.utils import (
     _autocast_disabled,
+    _needs_derivatives,
     _normalize_to_float32_or_float64,
     _torch_svd_in_work_dtype,
     is_mps_tensor_safe,
@@ -63,10 +64,11 @@ def _eigh_smallest_vec(M: torch.Tensor) -> torch.Tensor:
             V = torch.cat([v for _, v in pairs], dim=0)
 
     v0 = V[..., 0]
-    if not M.requires_grad and not torch.jit.is_tracing():
+    if not _needs_derivatives(M) and not torch.jit.is_tracing():
         return v0
 
-    # Rayleigh-Schrodinger first-order perturbation of v0 avoids 1 / (lambda_j - lambda_i) for i, j > 0.
+    # Second-order Rayleigh-Schrodinger expansion of v0 avoids 1 / (lambda_j - lambda_i) for i, j > 0
+    # while keeping first, second, and forward-mode derivatives exact around M_d.
     tiny = torch.finfo(M.dtype).tiny
     gap = evals[..., 1:] - evals[..., :1]
     valid_gap = torch.isfinite(gap) & (gap > tiny)
@@ -74,7 +76,15 @@ def _eigh_smallest_vec(M: torch.Tensor) -> torch.Tensor:
     inv_gap = torch.where(valid_gap, 1.0 / safe_gap, torch.zeros_like(gap))
     V_upper = V[..., 1:]
     P_inv = (V_upper * inv_gap.unsqueeze(-2)) @ V_upper.mT
-    return v0 - (P_inv @ ((M - M.detach()) @ v0.unsqueeze(-1))).squeeze(-1)
+
+    D = M - M_d
+    d_v0 = (D @ v0.unsqueeze(-1)).squeeze(-1)
+    w1 = -(P_inv @ d_v0.unsqueeze(-1)).squeeze(-1)
+    lam1 = (v0 * d_v0).sum(dim=-1, keepdim=True)
+    Dw1 = (D @ w1.unsqueeze(-1)).squeeze(-1)
+    w2 = -(P_inv @ (Dw1 - lam1 * w1).unsqueeze(-1)).squeeze(-1)
+    u = v0 + w1 + w2
+    return u / u.norm(dim=-1, keepdim=True).clamp_min(tiny)
 
 
 def _sub_system_null_vectors(A: torch.Tensor) -> torch.Tensor:

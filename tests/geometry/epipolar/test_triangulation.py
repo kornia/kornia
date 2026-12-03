@@ -298,6 +298,86 @@ class TestTriangulation(BaseTester):
             fast_mode=True,
         )
 
+    @pytest.mark.applies_to(dtypes=("float32", "float64"), reason="forward-mode AD for float32/float64")
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_jvp_all_solvers(self, solver, device, dtype):
+        P1 = torch.eye(3, 4, device=device, dtype=dtype)[None]
+        P2 = torch.tensor(
+            [[[1.0, 0.0, 0.0, -1.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]],
+            device=device,
+            dtype=dtype,
+        )
+        pts1 = torch.tensor([[[0.25, 0.0]]], device=device, dtype=dtype)
+        pts2 = torch.tensor([[[-0.25, 0.0]]], device=device, dtype=dtype)
+        t_pts1 = torch.tensor([[[1.0, 0.0]]], device=device, dtype=dtype)
+        t_P2 = torch.zeros_like(P2)
+        t_P2[..., 0, 3] = 1.0
+
+        tol = 1e-12 if dtype == torch.float64 else 1e-5
+        _, jvp_pts = torch.func.jvp(
+            lambda x: epi.triangulate_points(P1, P2, x, pts2, solver=solver),
+            (pts1,),
+            (t_pts1,),
+        )
+        self.assert_close(jvp_pts, torch.tensor([[[1.0, 0.0, -4.0]]], device=device, dtype=dtype), atol=tol, rtol=0.0)
+
+        _, jvp_cam = torch.func.jvp(
+            lambda p2: epi.triangulate_points(P1, p2, pts1, pts2, solver=solver),
+            (P2,),
+            (t_P2,),
+        )
+        self.assert_close(jvp_cam, torch.tensor([[[-0.5, 0.0, -2.0]]], device=device, dtype=dtype), atol=tol, rtol=0.0)
+
+    def test_gradgradcheck_eigh(self, device):
+        P1 = torch.tensor(
+            [[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]],
+            device=device,
+            dtype=torch.float64,
+            requires_grad=True,
+        )
+        P2 = torch.tensor(
+            [
+                [
+                    [0.98, 0.0, 0.198997487421324, -1.0],
+                    [0.0, 1.0, 0.0, 0.1],
+                    [-0.198997487421324, 0.0, 0.98, 0.2],
+                ]
+            ],
+            device=device,
+            dtype=torch.float64,
+            requires_grad=True,
+        )
+        points1 = torch.tensor(
+            [[[0.05, -0.03], [-0.08, 0.12], [0.15, 0.07], [-0.11, -0.09]]],
+            device=device,
+            dtype=torch.float64,
+            requires_grad=True,
+        )
+        points2 = torch.tensor(
+            [[[-0.09, -0.01], [-0.19, 0.14], [0.03, 0.09], [-0.24, -0.06]]],
+            device=device,
+            dtype=torch.float64,
+            requires_grad=True,
+        )
+        fn = functools.partial(epi.triangulate_points, solver="eigh")
+        assert torch.autograd.gradgradcheck(fn, (P1, P2, points1, points2), raise_exception=True, fast_mode=True)
+
+        # Analytic depth derivative check: for P1=[I|0], P2=[I|(-1,0,0)] and y=0,
+        # z = 1 / (x1 - x2) => d^2 z / d x1^2 = 16.
+        P1_c = torch.eye(3, 4, device=device, dtype=torch.float64)[None]
+        P2_c = torch.tensor(
+            [[[1.0, 0.0, 0.0, -1.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]],
+            device=device,
+            dtype=torch.float64,
+        )
+        x1 = torch.tensor(0.25, device=device, dtype=torch.float64, requires_grad=True)
+        q1 = torch.stack([x1, torch.zeros_like(x1)]).reshape(1, 1, 2)
+        q2 = torch.tensor([[[-0.25, 0.0]]], device=device, dtype=torch.float64)
+        z = epi.triangulate_points(P1_c, P2_c, q1, q2, solver="eigh")[..., 2].sum()
+        dz = torch.autograd.grad(z, x1, create_graph=True)[0]
+        d2z = torch.autograd.grad(dz, x1)[0]
+        self.assert_close(d2z, torch.tensor(16.0, device=device, dtype=torch.float64), atol=1e-10, rtol=0.0)
+
     @pytest.mark.applies_to(dtypes=("float32", "float64"), reason="backward stability on degenerate poses")
     @pytest.mark.parametrize("solver", SOLVERS)
     def test_degenerate_camera_backward_finite(self, solver, device, dtype):
@@ -994,6 +1074,7 @@ class TestConventionTriangulation(BaseTester):
         q2 = torch.tensor([[[-0.25, 0.0]]], device=device, dtype=dtype, requires_grad=True)
         fn = functools.partial(epi.triangulate_points, solver="eigh")
         assert self.gradcheck(fn, (P1, P2, q1, q2), raise_exception=True, fast_mode=True)
+        assert torch.autograd.gradgradcheck(fn, (P1, P2, q1, q2), raise_exception=True, fast_mode=True)
 
         # Masking a parallel pair (whose DLT Gram matrix also has repeated upper eigenvalues) keeps camera grads finite.
         p1_b = P1.detach().clone().requires_grad_(True)
