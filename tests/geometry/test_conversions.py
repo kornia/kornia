@@ -3218,18 +3218,23 @@ class TestNormalizePixelCoordinates(BaseTester):
     def test_convention_half_pixel_formula(self, device, dtype):
         # Convention pin: align_corners=False maps x -> (2*x + 1)/W - 1, the convention of grid_sample's own
         # default, which then reads the first and last pixel centres back at those pixels.
-        # Snippet used to generate expected (stdlib only, H = 3, W = 5, img = arange(15).view(3, 5)):
-        #   (2 * 0 + 1) / 5 - 1, (2 * 0 + 1) / 3 - 1, (2 * 4 + 1) / 5 - 1, (2 * 2 + 1) / 3 - 1
-        #   -> -0.8, -0.6666666666666667, 0.8, 0.6666666666666667; img[0, 0], img[2, 4] -> 0.0, 14.0
+        # Snippet used to generate expected (stdlib only):
+        #   H = 3, W = 5: (2 * 0 + 1) / 5 - 1, (2 * 0 + 1) / 3 - 1, (2 * 4 + 1) / 5 - 1, (2 * 2 + 1) / 3 - 1
+        #   -> -0.8, -0.6666666666666667, 0.8, 0.6666666666666667
+        #   H = 2, W = 4, img = arange(1, 9).view(2, 4): img[0, 0], img[1, 3] -> 1.0, 8.0
+        # The read-back uses H = 2, W = 4, whose corners (+-0.75, +-0.5) are exact in every dtype: float16 rounds
+        # -0.8 to -0.7998, and on MPS grid_sample then reads pixel (0, 0) of a 3 x 5 ramp 0.0017 off.
         pts = torch.tensor([[0.0, 0.0], [4.0, 2.0]], device=device, dtype=dtype)
 
         out = kornia.geometry.conversions.normalize_pixel_coordinates(pts, 3, 5, align_corners=False)
 
         expected = torch.tensor([[-0.8, -2.0 / 3.0], [0.8, 2.0 / 3.0]], device=device, dtype=dtype)
         self.assert_close(out, expected)
-        img = torch.arange(15.0, device=device, dtype=dtype).view(1, 1, 3, 5)
-        sampled = torch.nn.functional.grid_sample(img, out.view(1, 1, 2, 2), align_corners=False).flatten()
-        self.assert_close(sampled, torch.tensor([0.0, 14.0], device=device, dtype=dtype))
+        corners = torch.tensor([[0.0, 0.0], [3.0, 1.0]], device=device, dtype=dtype)
+        grid = kornia.geometry.conversions.normalize_pixel_coordinates(corners, 2, 4, align_corners=False)
+        img = torch.arange(1.0, 9.0, device=device, dtype=dtype).view(1, 1, 2, 4)
+        sampled = torch.nn.functional.grid_sample(img, grid.view(1, 1, 2, 2), align_corners=False).flatten()
+        self.assert_close(sampled, torch.tensor([1.0, 8.0], device=device, dtype=dtype), atol=0.0, rtol=0.0)
 
     def test_convention_positional_order_is_height_then_width(self, device, dtype):
         # Convention pin: the positional signature is (pixel_coordinates, height, width), which is
