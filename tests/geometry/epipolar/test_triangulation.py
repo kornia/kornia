@@ -991,7 +991,9 @@ class TestConventionTriangulation(BaseTester):
         xa1_u, xa2_u = project(P_aff1_u, X_aff_u), project(P_aff2_u, X_aff_u)
         xp, xa2 = project(P_persp, X_aff), project(P_aff2, X_aff)
         aff_tol = 1e-10 if dtype == torch.float64 else 5e-2
-        mixed_tol = (2e-5 if solver == "eigh" else 1e-10) if dtype == torch.float64 else 5e-2
+        # MPS has no float64; cond ~ 2.8e4 on uncentered focal=500..800 coordinates at |X| ~ 200.
+        f32_mixed_tol = 5e-1 if device.type == "mps" else 5e-2
+        mixed_tol = (2e-5 if solver == "eigh" else 1e-10) if dtype == torch.float64 else f32_mixed_tol
         self.assert_close(
             epi.triangulate_points(P_aff1_u, P_aff2_u, xa1_u, xa2_u, solver=solver), X_aff_u, atol=aff_tol, rtol=0.0
         )
