@@ -236,7 +236,9 @@ CASES = [
         "transform.remap[normalized,nearest]",
         G,
         T.remap,
-        [img, (map_x / (W - 1)) * 2 - 1, (map_y / (H - 1)) * 2 - 1],
+        # map_x sits on half-pixel ties (x + 1.5), where nearest picks a neighbour by rounding noise and a compiled
+        # graph can pick the other one; shift it off the ties so the case compares the operator, not the tie-break.
+        [img, ((map_x + 0.25) / (W - 1)) * 2 - 1, (map_y / (H - 1)) * 2 - 1],
         {"align_corners": True, "normalized_coordinates": True, "mode": "nearest"},
     ),
     case(
