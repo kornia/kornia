@@ -39,7 +39,9 @@ _CUSOLVER_EIGH_BATCH_LIMIT: int = 28_000
 def _eigh_smallest_vec(M: torch.Tensor) -> torch.Tensor:
     """Return the eigenvector for the smallest eigenvalue of each symmetric matrix.
 
-    Handles cuSOLVER's batch-size limit by chunking when necessary.
+    Handles cuSOLVER's batch-size limit by chunking when necessary, and differentiates only the
+    selected eigenvector using its gaps ``evals[1:] - evals[:1]`` so repeated unused upper
+    eigenvalues cannot produce NaN gradients.
 
     Args:
         M: batch of symmetric PSD matrices, shape ``(N, k, k)``.
@@ -48,15 +50,31 @@ def _eigh_smallest_vec(M: torch.Tensor) -> torch.Tensor:
         Eigenvectors of shape ``(N, k)``.
     """
     N = M.shape[0]
-    if N <= _CUSOLVER_EIGH_BATCH_LIMIT:
-        _, V = torch.linalg.eigh(M)
-        return V[..., 0]
+    with torch.no_grad():
+        M_d = M.detach()
+        if N <= _CUSOLVER_EIGH_BATCH_LIMIT:
+            evals, V = torch.linalg.eigh(M_d)
+        else:
+            pairs = [
+                torch.linalg.eigh(M_d[i : i + _CUSOLVER_EIGH_BATCH_LIMIT])
+                for i in range(0, N, _CUSOLVER_EIGH_BATCH_LIMIT)
+            ]
+            evals = torch.cat([e for e, _ in pairs], dim=0)
+            V = torch.cat([v for _, v in pairs], dim=0)
 
-    parts = [
-        torch.linalg.eigh(M[i : i + _CUSOLVER_EIGH_BATCH_LIMIT])[1][..., 0]
-        for i in range(0, N, _CUSOLVER_EIGH_BATCH_LIMIT)
-    ]
-    return torch.cat(parts, dim=0)
+    v0 = V[..., 0]
+    if not M.requires_grad and not torch.jit.is_tracing():
+        return v0
+
+    # Rayleigh-Schrodinger first-order perturbation of v0 avoids 1 / (lambda_j - lambda_i) for i, j > 0.
+    tiny = torch.finfo(M.dtype).tiny
+    gap = evals[..., 1:] - evals[..., :1]
+    valid_gap = torch.isfinite(gap) & (gap > tiny)
+    safe_gap = torch.where(valid_gap, gap, torch.ones_like(gap))
+    inv_gap = torch.where(valid_gap, 1.0 / safe_gap, torch.zeros_like(gap))
+    V_upper = V[..., 1:]
+    P_inv = (V_upper * inv_gap.unsqueeze(-2)) @ V_upper.mT
+    return v0 - (P_inv @ ((M - M.detach()) @ v0.unsqueeze(-1))).squeeze(-1)
 
 
 def _sub_system_null_vectors(A: torch.Tensor) -> torch.Tensor:
@@ -97,10 +115,9 @@ def _sub_system_null_vectors(A: torch.Tensor) -> torch.Tensor:
     return h.flatten(-3, -2)
 
 
-def _midpoint_frame(P1: torch.Tensor, P2: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _midpoint_frame(P1: torch.Tensor, P2: torch.Tensor, eps: float) -> tuple[torch.Tensor, torch.Tensor]:
     """Midpoint ``c`` ``(*, 3, 1)`` and baseline ``s`` ``(*, 1, 1)`` of camera centres; ``(0, 1)`` if undefined."""
     work = torch.float32 if is_mps_tensor_safe(P1) else torch.float64
-    eps = max(torch.finfo(P1.dtype).eps, torch.finfo(P2.dtype).eps)
     P = torch.stack(torch.broadcast_tensors(P1, P2), dim=0).to(work)
     M, p = P[..., :3], P[..., 3:]
     # Rows of adj(M)^T are r1 x r2, r2 x r0 and r0 x r1, so the centre -M^-1 p is -adj(M) p / det(M).
@@ -224,7 +241,10 @@ def _triangulate_points(
 ) -> torch.Tensor:
     dtype1 = torch.promote_types(P1.dtype, points1.dtype)
     dtype2 = torch.promote_types(P2.dtype, points2.dtype)
-    c_mid, s_base = _midpoint_frame(P1, P2)
+    p1_dtype = P1.dtype if P1.dtype.is_floating_point else (dtype1 if dtype1.is_floating_point else torch.float32)
+    p2_dtype = P2.dtype if P2.dtype.is_floating_point else (dtype2 if dtype2.is_floating_point else torch.float32)
+    in_eps = max(torch.finfo(p1_dtype).eps, torch.finfo(p2_dtype).eps)
+    c_mid, s_base = _midpoint_frame(P1, P2, in_eps)
 
     half_dtypes = (torch.float16, torch.bfloat16)
     # A half product u * P[2] can overflow or round before subtraction, even when the constraint row is in range.
@@ -238,10 +258,10 @@ def _triangulate_points(
     # (or float32 for half inputs) so large -M @ C offsets cancel cleanly before constructing DLT rows.
     P1_w, P2_w = torch.broadcast_tensors(P1.to(c_mid.dtype), P2.to(c_mid.dtype))
     P1_loc = torch.cat([P1_w[..., :3], (P1_w[..., :3] @ c_mid + P1_w[..., 3:]) / s_base], dim=-1).to(
-        torch.float32 if P1.dtype in half_dtypes else P1.dtype
+        torch.float32 if p1_dtype in half_dtypes else p1_dtype
     )
     P2_loc = torch.cat([P2_w[..., :3], (P2_w[..., :3] @ c_mid + P2_w[..., 3:]) / s_base], dim=-1).to(
-        torch.float32 if P2.dtype in half_dtypes else P2.dtype
+        torch.float32 if p2_dtype in half_dtypes else p2_dtype
     )
 
     # Build the four DLT constraint rows (each (*, N, 4)) via vectorized broadcasting.
@@ -292,8 +312,8 @@ def _triangulate_points(
         # all are parallel to it when A has rank 3 (noise-free). With noise, a sub-system whose three rows are
         # nearly dependent (a rectified or vertical stereo pair, a camera rolled by 90 degrees, a row through the
         # epipole) has a null vector set by the noise, and no fixed choice or average of two of them avoids it.
-        # So take the longest one and apply one step of inverse iteration with
-        # adj(A) adj(A)^T = det(A)^2 (A^T A)^-1, which suppresses v3 against v4 by a further (s4 / s3)^2: the
+        # So form the view-order-invariant symmetric matrix M = adj(A) adj(A)^T = det(A)^2 (A^T A)^-1,
+        # pick its longest column as seed, and refine once through M (two powers of (A^T A)^-1 total): the
         # svd solution without a LAPACK call, still defined at rank 3, where A^-1 is not.
         # The minors use only arithmetic ops, so promote fp16/bf16 -> fp32 and stay there until the null vector
         # is normalised: the unnormalised minors of pixel-scale rows overflow float16.
@@ -310,11 +330,12 @@ def _triangulate_points(
         h_norms = H.norm(dim=-1)  # (*, N, 4)
         sub_row_norms = row_norms.prod(dim=-1, keepdim=True) / row_norms.flip(-1).clamp_min(tiny)
         full_rank = (h_norms > 8.0 * torch.finfo(compute_dtype).eps * sub_row_norms).any(dim=-1, keepdim=True)
-        longest = h_norms.argmax(dim=-1, keepdim=True)[..., None].expand(*H.shape[:-2], 1, 4)
-        c_vec = H.gather(-2, longest).squeeze(-2) / h_norms.amax(dim=-1, keepdim=True).clamp_min(tiny)
-        w = (H @ c_vec[..., None]).squeeze(-1)  # adj(A)^T c, up to the signs of its entries
-        w = w / w.norm(dim=-1, keepdim=True).clamp_min(tiny)
-        v = (H.mT @ w[..., None]).squeeze(-1)  # adj(A) adj(A)^T c: the signs cancel
+        # H^T H = det(A)^2 (A^T A)^-1 sums h_j h_j^T over all four rows, so its longest column is view-order
+        # invariant even when two subsystem rows of H tie under (P1, x1) <-> (P2, x2).
+        H_normed = H / h_norms.amax(dim=-1, keepdim=True).clamp_min(tiny)[..., None]
+        M = H_normed.mT @ H_normed  # (*, N, 4, 4)
+        best = M.square().sum(dim=-2).argmax(dim=-1, keepdim=True)[..., None].expand(*H.shape[:-2], 4, 1)
+        v = (M @ M.gather(-1, best)).squeeze(-1)
         v = v / v.norm(dim=-1, keepdim=True).clamp_min(tiny)
         points3d_h = v
 
