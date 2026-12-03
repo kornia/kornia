@@ -831,7 +831,7 @@ class TestDecomposeEssentialMatrixNoSVD(BaseTester):
         assert R2.shape == batch_shape
         assert t.shape == batch_shape[:-1] + (1,)
 
-    def test_convention_noncontiguous_leading_dims(self, device, dtype):
+    def test_noncontiguous_leading_dims(self, device, dtype):
         # Exact E = [t]_x for identity rotation, with baselines along x, y, z and twice x.
         generators = torch.tensor(
             [
