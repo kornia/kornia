@@ -269,6 +269,9 @@ class ImageRegistrator(nn.Module):
           gives a shift of :math:`(-t_x, -t_y)`.
         - :meth:`register` always starts from the identity, so a loaded ``state_dict`` drives the warps but is not a
           warm start.
+        - Optimization accumulates gradients only in the transform model's trainable parameters. For source and
+          destination images produced independently of that model, their gradients stay unchanged and their producer
+          graphs remain available to the caller.
         - A ``float16``/``bfloat16`` model or image is optimized in ``float32``: during :meth:`register` both images,
           also when ``allow_shape_mismatch`` resizes ``src_img``, and the model's half parameters and buffers are
           ``float32``, and afterwards those tensors and their gradients return to their own dtype, also when
@@ -459,7 +462,8 @@ class ImageRegistrator(nn.Module):
                 if prev_loss is not None and abs(current_loss - prev_loss) < self.tolerance:
                     break
                 prev_loss = current_loss
-                loss.backward()
+                # Images can share a producer or pyramid graph across iterations; only the transform is optimized.
+                loss.backward(inputs=[parameter for parameter in self.model.parameters() if parameter.requires_grad])
                 if verbose and (i % 10 == 0):
                     print(f"Loss = {current_loss:.4f}, iter={i}")  # noqa: T201 - only with verbose=True
                 opt.step()

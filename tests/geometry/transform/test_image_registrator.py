@@ -417,6 +417,46 @@ class TestConventionsImageRegistrator(BaseTester):
         model = ir.register(src, dst).detach()
         return ir, model, src, dst
 
+    @pytest.mark.parametrize("model_type", ["translation", "homography"])
+    @pytest.mark.parametrize("pyramid_levels", [1, 2])
+    @pytest.mark.parametrize("network_output", [False, True])
+    def test_register_preserves_input_graphs(self, device, dtype, model_type, pyramid_levels, network_output):
+        sampled = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+        self._skip_without_kernels(device, sampled)
+        src_leaf = self._scene(0.0, 0.0, device, dtype).clamp(0, 1).requires_grad_()
+        dst_leaf = self._scene(3.0, -1.5, device, dtype).clamp(0, 1).requires_grad_()
+        src = src_leaf.sigmoid() if network_output else src_leaf
+        dst = dst_leaf.sigmoid() if network_output else dst_leaf
+        src_leaf.grad = torch.full_like(src_leaf, 0.25)
+        dst_leaf.grad = torch.full_like(dst_leaf, -0.5)
+
+        kwargs = {"num_iterations": 3, "pyramid_levels": pyramid_levels, "tolerance": 0.0}
+        reference = ImageRegistrator(model_type, **kwargs).to(device, dtype)
+        expected = reference.register(src.detach(), dst.detach())
+        registrator = ImageRegistrator(model_type, **kwargs).to(device, dtype)
+        # The second backward used to revisit the freed sigmoid or pyramid graph. A single-level leaf call ran,
+        # but accumulated registration gradients in the images even though only transform parameters are optimized.
+        actual = registrator.register(src, dst)
+        exact = {"rtol": 0.0, "atol": 0.0} if device.type == "cpu" else {}
+        self.assert_close(actual, expected, **exact)
+        assert actual.isfinite().all()
+        assert actual[0, :2, 2].count_nonzero() > 0
+        self.assert_close(src_leaf.grad, torch.full_like(src_leaf, 0.25), rtol=0, atol=0)
+        self.assert_close(dst_leaf.grad, torch.full_like(dst_leaf, -0.5), rtol=0, atol=0)
+
+        # Registration must leave both producer graphs usable by the caller's own subsequent loss. The reference
+        # is an independent PyTorch graph, including its native half-precision sigmoid backward rounding.
+        src_reference = src_leaf.detach().clone().requires_grad_()
+        dst_reference = dst_leaf.detach().clone().requires_grad_()
+        ref_src = src_reference.sigmoid() if network_output else src_reference
+        ref_dst = dst_reference.sigmoid() if network_output else dst_reference
+        expected_src_grad, expected_dst_grad = torch.autograd.grad(
+            ref_src.sum() + ref_dst.sum(), (src_reference, dst_reference)
+        )
+        (src.sum() + dst.sum()).backward()
+        self.assert_close(src_leaf.grad, expected_src_grad + 0.25)
+        self.assert_close(dst_leaf.grad, expected_dst_grad - 0.5)
+
     def test_convention_image_registrator_model_maps_dst_to_src(self, device, dtype):
         # register(src, dst) returns the (1, 3, 3) model that maps destination coordinates to source coordinates
         # (homography_warp's src_homo_dst: a pull warp), in normalised [-1, 1] coordinates with align_corners=False.
