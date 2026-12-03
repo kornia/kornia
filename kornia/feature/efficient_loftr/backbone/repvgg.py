@@ -234,6 +234,8 @@ class RepVGGBlock(nn.Module):
         self.rbr_reparam.weight.data = kernel
         if self.rbr_reparam.bias is not None:
             self.rbr_reparam.bias.data = bias
+        # The fused convolution is new: give it the trainability of the branches it replaces.
+        self.rbr_reparam.requires_grad_(self.rbr_dense.conv.weight.requires_grad)
         self.__delattr__("rbr_dense")
         self.__delattr__("rbr_1x1")
         if hasattr(self, "rbr_identity"):

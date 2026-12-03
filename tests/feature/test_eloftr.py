@@ -73,16 +73,18 @@ class TestELoFTR(BaseTester):
         assert len(out["keypoints0"]) > 0  # the fine-level matching ran
         assert any(requested) == mp
 
+    @pytest.mark.parametrize("frozen", [False, True])
     @pytest.mark.parametrize("fused", [False, True])
-    def test_state_dict_round_trip(self, device, dtype, fused):
+    def test_state_dict_round_trip(self, device, dtype, fused, frozen):
         # A pretrained model is fused, so its state_dict has rbr_reparam where a model built without weights has the
-        # branches; loading either into a model built without weights must work.
+        # branches; loading either into a model built without weights must work, and keep it frozen or trainable.
         torch.manual_seed(0)
         source = EfficientLoFTR(pretrained=None).to(device, dtype).eval()
         if fused:
             reparameter(source)
-        restored = EfficientLoFTR(pretrained=None).to(device, dtype).eval()
+        restored = EfficientLoFTR(pretrained=None).to(device, dtype).eval().requires_grad_(not frozen)
         restored.load_state_dict(source.state_dict())
+        assert {parameter.requires_grad for parameter in restored.parameters()} == {not frozen}
         image = torch.rand(1, 1, 64, 96, device=device, dtype=dtype)
         with torch.no_grad():
             expected, actual = source({"image0": image, "image1": image}), restored({"image0": image, "image1": image})
