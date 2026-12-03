@@ -392,6 +392,40 @@ class TestHausdorffLoss(BaseTester):
         self.assert_close(loss, expected, **tolerance)
         self.assert_close(pred.grad, expected_grad)
 
+    @pytest.mark.parametrize("logit_difference", [-0.001, -0.005, -1e-7])
+    @pytest.mark.parametrize("reduction", ["mean", "sum"])
+    @pytest.mark.parametrize(
+        "hd,shape", [(kornia.losses.HausdorffERLoss, (5, 7)), (kornia.losses.HausdorffERLoss3D, (3, 5, 7))]
+    )
+    def test_convention_softmax_threshold_preserves_loss_and_gradient(
+        self, hd, shape, reduction, logit_difference, device, dtype
+    ):
+        # Weakly wrong logits are ordinary early in training. In bfloat16, softmax([-0.005, 0]) gives
+        # [0.498046875, 0.5], but subtracting the true-class target rounds 0.498046875 - 1 to -0.5.
+        # The squared-error subtraction then removes the whole error region and its logit gradient.
+        logits = torch.tensor(
+            [[logit_difference, 0.0], [0.0, logit_difference]], device=device, dtype=dtype, requires_grad=True
+        )
+        probabilities = logits.softmax(-1).view(2, 2, *([1] * len(shape))).expand(2, 2, *shape)
+        target = torch.arange(2, device=device).view(2, 1, *([1] * len(shape))).expand(2, 1, *shape)
+
+        # Use the SAME quantized probabilities in double, not a more precise softmax. Every spatially constant
+        # erroneous channel survives both erosions, including the border, so its depth weight is 1**2 + 2**2 = 5.
+        # Keep the independent squared-error formula rather than the implementation's factorization.
+        reference_probabilities = probabilities.detach().to(device="cpu", dtype=torch.float64).requires_grad_()
+        one_hot = torch.cat([target == 0, target == 1], 1).to(device="cpu", dtype=torch.float64)
+        error = (reference_probabilities - one_hot).square() - 0.25
+        reference = 5 * error.masked_fill(error <= 0, 0) / 0.75
+        expected = reference.mean() if reduction == "mean" else reference.sum()
+        reference_grad = torch.autograd.grad(expected, reference_probabilities)[0].to(probabilities)
+        expected_grad = torch.autograd.grad(probabilities, logits, reference_grad, retain_graph=True)[0]
+
+        actual = hd(k=2, reduction=reduction)(probabilities, target)
+        actual_grad = torch.autograd.grad(actual, logits)[0]
+        rtol = 2e-2 if dtype in (torch.float16, torch.bfloat16) else 1e-5
+        self.assert_close(actual, expected.to(actual), rtol=rtol, atol=0)
+        self.assert_close(actual_grad, expected_grad, rtol=rtol, atol=0)
+
     @pytest.mark.parametrize("p_true", [0.5, 0.7, 0.99, 1.0])
     def test_correct_prediction_scores_zero(self, p_true, device, dtype):
         # Thresholding at 0.5 gets every pixel right, so nothing counts, however uncertain; exactly 0.5 counts as

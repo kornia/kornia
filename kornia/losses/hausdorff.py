@@ -239,7 +239,10 @@ class _HausdorffERLossBase(nn.Module):
         """
         # The soft threshold sits where thresholding ``pred`` at 0.5 starts to get the pixel wrong, so every
         # misclassified pixel counts and no correct one does; a fully wrong pixel gives 1.
-        error = ((pred - target) ** 2 - _MISCLASSIFIED_SQUARED_ERROR) / (1 - _MISCLASSIFIED_SQUARED_ERROR)
+        # Factor about 0.5 before subtracting the target: a probability just below 0.5 can otherwise round to
+        # exactly -0.5 on subtraction from 1, removing the error region and its gradient before erosion.
+        margin = torch.where(target == 1, 0.5 - pred, pred - 0.5)
+        error = margin * (1 + margin) / (1 - _MISCLASSIFIED_SQUARED_ERROR)
         error = error.clamp_min(0)
 
         # The depth weight is a constant, like the distance maps of the paper's HD-DT loss (Eq. 8): the gradient
