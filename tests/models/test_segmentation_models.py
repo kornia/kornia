@@ -21,6 +21,7 @@ import pytest
 import torch
 from torch import nn
 
+from kornia.io import ImageLoadType, load_image
 from kornia.models.segmentation import SegmentationModelsBuilder, SemanticSegmentation
 
 from testing.base import BaseTester
@@ -213,6 +214,52 @@ class TestSemanticSegmentation(BaseTester):
         with pytest.raises(RuntimeError, match="Output type numpy is not supported"):
             model.save(images, directory=str(tmp_path / "numpy"), output_type="numpy")
         assert not (tmp_path / "numpy").exists()
+
+    @pytest.mark.parametrize("as_list", [False, True])
+    @pytest.mark.parametrize("output_type", ["torch", "pil"])
+    def test_save_overlay_retains_image_and_class_colors(
+        self, device, dtype, as_list, output_type, tmp_path, monkeypatch
+    ):
+        model = SemanticSegmentation(nn.Identity(), nn.Identity(), nn.Identity())
+        image = torch.tensor(
+            [[[0.0, 0.25], [0.5, 0.75]], [[0.25, 0.5], [0.75, 1.0]], [[0.5, 0.75], [1.0, 0.0]]],
+            device=device,
+            dtype=dtype,
+        )
+        mask = torch.tensor([[[1.0, 0.0], [0.0, 1.0]], [[0.0, 1.0], [1.0, 0.0]]], device=device, dtype=dtype)
+        # Fix only the colormap so the PNG reference does not depend on a random stream. The real visualization,
+        # blending, uint8 conversion, file writer and decoder all run.
+        colors = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+        monkeypatch.setattr(model, "get_colormap", lambda *args, **kwargs: colors)
+
+        images = torch.stack([image, image.flip(-1)])
+        masks = torch.stack([mask, mask])
+        # Rounded uint8 values of the 50/50 blend with the red/green class colors, evaluated by hand.
+        expected = [
+            torch.tensor([[[128, 32], [64, 223]], [[32, 191], [223, 128]], [[64, 96], [128, 0]]], dtype=torch.uint8),
+            torch.tensor([[[159, 0], [96, 191]], [[64, 159], [255, 96]], [[96, 64], [0, 128]]], dtype=torch.uint8),
+        ]
+        source = torch.tensor(
+            [[[0, 64], [128, 191]], [[64, 128], [191, 255]], [[128, 191], [255, 0]]], dtype=torch.uint8
+        )
+        mask_rgb = torch.tensor([[[255, 0], [0, 255]], [[0, 255], [255, 0]], [[0, 0], [0, 0]]], dtype=torch.uint8)
+        expected_sources = [source, source.flip(-1)]
+        expected_masks = [mask_rgb, mask_rgb]
+        if as_list:
+            # Lists also accept differently sized images; keep the second one's first row only.
+            images = [images[0], images[1, :, :1]]
+            masks = [masks[0], masks[1, :, :1]]
+            expected[1] = expected[1][:, :1]
+            expected_sources[1] = expected_sources[1][:, :1]
+            expected_masks[1] = expected_masks[1][:, :1]
+
+        model.save(images, masks, str(tmp_path), output_type=output_type)
+
+        for suffix, references in (("overlay", expected), ("src", expected_sources), ("mask", expected_masks)):
+            paths = sorted(tmp_path.glob(f"*_{suffix}_*.png"))
+            assert len(paths) == len(references)
+            for path, reference in zip(paths, references, strict=True):
+                self.assert_close(load_image(path, ImageLoadType.RGB8), reference, rtol=0, atol=0)
 
     def test_preprocessing_onnx_export(self, device):
         # The pipeline is documented as ONNX-friendly: export it and compare the runtime against eager.
