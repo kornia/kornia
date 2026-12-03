@@ -343,6 +343,62 @@ class TestExplicitSpacialEncoding(BaseTester):
 
 
 class TestWhitening(BaseTester):
+    @pytest.mark.parametrize("xform", ["lw", "pca", "pcaws", "pcawt"])
+    @pytest.mark.parametrize("reload_statistics", [False, True])
+    def test_training_preserves_source_statistics_and_other_models(self, device, dtype, xform, reload_statistics):
+        statistics = {
+            "mean": torch.tensor([0.125, 0.25, 0.375], device=device, dtype=dtype),
+            "eigvecs": torch.eye(3, device=device, dtype=dtype),
+            "eigvals": torch.tensor([1.0, 0.5, 0.25], device=device, dtype=dtype),
+        }
+        original = {key: value.clone() for key, value in statistics.items()}
+        model = {"lw" if xform == "lw" else "pca": statistics}
+        trained = Whitening(xform, None if reload_statistics else model, in_dims=3, output_dims=2, keval=2)
+        optimizer = torch.optim.SGD(trained.parameters(), lr=0.1)
+        if reload_statistics:
+            # Loading must retain the Parameter objects already registered with the optimizer.
+            trained.load_whitening_parameters(model)
+        independent = Whitening(xform, model, in_dims=3, output_dims=2, keval=2)
+        descriptors = torch.tensor([[0.875, 0.5, 0.25], [0.375, 0.875, 0.625]], device=device, dtype=dtype)
+        expected = independent(descriptors).detach().clone()
+
+        weights = torch.tensor([[1.0, -2.0], [2.0, 0.5]], device=device, dtype=dtype)
+        (trained(descriptors) * weights).sum().backward()
+        for parameter in (trained.mean, trained.evecs):
+            assert parameter.grad is not None
+            assert torch.isfinite(parameter.grad).all()
+        optimizer.step()
+
+        assert not torch.equal(trained(descriptors), expected)
+        for key, value in statistics.items():
+            self.assert_close(value, original[key], rtol=0, atol=0)
+        self.assert_close(independent(descriptors), expected, rtol=0, atol=0)
+        for parameter in trained.parameters():
+            assert parameter.device == descriptors.device
+            assert parameter.dtype == dtype
+
+    @pytest.mark.parametrize("xform", ["lw", "pca", "pcaws", "pcawt"])
+    def test_loaded_parameters_do_not_follow_source_statistics_edits(self, device, dtype, xform):
+        statistics = {
+            "mean": torch.tensor([0.125, 0.25, 0.375], device=device, dtype=dtype),
+            "eigvecs": torch.eye(3, device=device, dtype=dtype),
+            "eigvals": torch.tensor([1.0, 0.5, 0.25], device=device, dtype=dtype),
+        }
+        model = {"lw" if xform == "lw" else "pca": statistics}
+        whitening = Whitening(xform, model, in_dims=3, output_dims=2, keval=2)
+        parameters = {name: value.detach().clone() for name, value in whitening.named_parameters()}
+        descriptors = torch.tensor([[0.875, 0.5, 0.25], [0.375, 0.875, 0.625]], device=device, dtype=dtype)
+        expected = whitening(descriptors).detach().clone()
+
+        # Reusing or updating the training statistics must not edit an already loaded model.
+        statistics["mean"].add_(0.125)
+        statistics["eigvecs"].mul_(0.5)
+        statistics["eigvals"].add_(0.125)
+
+        for name, parameter in whitening.named_parameters():
+            self.assert_close(parameter, parameters[name], rtol=0, atol=0)
+        self.assert_close(whitening(descriptors), expected, rtol=0, atol=0)
+
     @pytest.mark.parametrize(
         "kernel_type,xform,output_dims",
         [

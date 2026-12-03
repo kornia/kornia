@@ -477,6 +477,9 @@ class Whitening(nn.Module):
     def load_whitening_parameters(self, whitening_model: Dict[str, Dict[str, torch.Tensor]]) -> None:
         """Load and adapt whitening statistics for the selected transform.
 
+        Loaded parameters own their storage: training the module or editing the supplied
+        statistics does not change the other.
+
         Args:
             whitening_model: Dictionary containing whitening tensors. The expected
                 entries are model variants such as ``"pca"`` or ``"lw"``, each holding
@@ -484,9 +487,9 @@ class Whitening(nn.Module):
         """
         algo = "lw" if self.xform == "lw" else "pca"
         wh_model = whitening_model[algo]
-        self.mean.data = wh_model["mean"]
-        self.evecs.data = wh_model["eigvecs"][:, : self.output_dims]
-        self.evals.data = wh_model["eigvals"][: self.output_dims]
+        self.mean.data = wh_model["mean"].detach().clone()
+        self.evecs.data = wh_model["eigvecs"][:, : self.output_dims].detach().clone()
+        self.evals.data = wh_model["eigvals"][: self.output_dims].detach().clone()
 
         modifications = {
             "pca": self._modify_pca,
