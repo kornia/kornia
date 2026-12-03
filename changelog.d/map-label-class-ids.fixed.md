@@ -1,0 +1,1 @@
+`mean_average_precision` compares labels as int64 class indices, so large class counts cannot wrap narrow integer labels or round class numbers onto neighbouring floating-point labels. Valid labels retain their classes and background-only inputs remain unscored.

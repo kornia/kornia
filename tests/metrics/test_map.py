@@ -198,7 +198,79 @@ class TestMeanAveragePrecision(BaseTester):
         self.assert_close(mean_ap, expected_map)
         assert ap == expected_ap
 
-    @pytest.mark.parametrize("invalid_label", [-1.0, 3.0, -0.5, 3.5])
+    @pytest.mark.parametrize(
+        "label_dtype,n_classes,classes",
+        [
+            (torch.uint8, 256, [1, 2]),
+            (torch.int8, 128, [1, 2]),
+            (torch.bfloat16, 257, [1, 256]),
+            (torch.float16, 2049, [1, 2048]),
+            (torch.uint8, 300, [1, 2]),
+            (torch.int8, 300, [1, 2]),
+            (torch.bfloat16, 260, [256, 258]),
+            (torch.float16, 2052, [2048, 2050]),
+        ],
+    )
+    @pytest.mark.parametrize("label_source", ["pred_labels", "gt_labels", "both"])
+    def test_class_ids_keep_label_values(self, device, dtype, label_dtype, n_classes, classes, label_source):
+        boxes = torch.tensor([[0.0, 0.0, 10.0, 10.0], [20.0, 20.0, 30.0, 30.0]], device=device, dtype=dtype)
+        labels = torch.tensor(classes, device=device, dtype=torch.long)
+        scores = torch.tensor([0.9, 0.8], device=device, dtype=dtype)
+        pred_labels = labels.to(label_dtype) if label_source in ("pred_labels", "both") else labels
+        gt_labels = labels.to(label_dtype) if label_source in ("gt_labels", "both") else labels
+
+        mean_ap, ap = kornia.metrics.mean_average_precision(
+            [boxes], [pred_labels], [scores], [boxes], [gt_labels], n_classes
+        )
+
+        # Both objects are detected exactly. No other class has objects: a class id must not wrap to a stored
+        # uint8/int8 label, or round to a neighbouring float16/bfloat16 label, when it is compared with that label.
+        self.assert_close(mean_ap, boxes.new_tensor(1.0))
+        assert mean_ap.dtype == dtype
+        assert mean_ap.device == boxes.device
+        assert set(ap) == set(range(1, n_classes))
+        assert {c for c, value in ap.items() if value != -1.0} == set(classes)
+        for c in classes:
+            self.assert_close(ap[c], 1.0)
+
+    @pytest.mark.parametrize("label_dtype", [torch.uint8, torch.int8])
+    @pytest.mark.parametrize("label_source", ["pred_labels", "gt_labels", "both"])
+    def test_large_class_count_keeps_background_excluded(self, device, dtype, label_dtype, label_source):
+        boxes = torch.tensor([[0.0, 0.0, 10.0, 10.0]], device=device, dtype=dtype)
+        labels = torch.zeros(1, device=device, dtype=torch.long)
+        scores = torch.tensor([0.9], device=device, dtype=dtype)
+        pred_labels = labels.to(label_dtype) if label_source in ("pred_labels", "both") else labels
+        gt_labels = labels.to(label_dtype) if label_source in ("gt_labels", "both") else labels
+
+        mean_ap, ap = kornia.metrics.mean_average_precision([boxes], [pred_labels], [scores], [boxes], [gt_labels], 257)
+
+        # Class 256 wraps to zero in either narrow integer dtype. A background-only image has no foreground AP.
+        self.assert_close(mean_ap, boxes.new_tensor(-1.0))
+        assert ap == dict.fromkeys(range(1, 257), -1.0)
+
+    @pytest.mark.parametrize("label_source", ["pred_labels", "gt_labels", "both"])
+    def test_class_ids_survive_mixed_image_label_dtypes(self, device, dtype, label_source):
+        boxes = [torch.tensor([[0.0, 0.0, 10.0, 10.0]], device=device, dtype=dtype)] * 2
+        predictions = [boxes[0] + 20, boxes[1]]
+        scores = [torch.tensor([score], device=device, dtype=dtype) for score in (0.9, 0.8)]
+        labels = [torch.tensor([c], device=device, dtype=torch.long) for c in (257, 256)]
+        mixed = [labels[0], labels[1].to(torch.bfloat16)]
+        originals = [label.clone() for label in mixed]
+        pred_labels = mixed if label_source in ("pred_labels", "both") else labels
+        gt_labels = mixed if label_source in ("gt_labels", "both") else labels
+
+        mean_ap, ap = kornia.metrics.mean_average_precision(predictions, pred_labels, scores, boxes, gt_labels, 260)
+
+        # The first image's class 257 object is missed, the second image's class 256 object is detected.
+        # Concatenating int64 and bfloat16 labels before widening would turn both into class 256.
+        self.assert_close(mean_ap, boxes[0].new_tensor(0.5))
+        assert {c for c, value in ap.items() if value != -1.0} == {256, 257}
+        self.assert_close(ap[256], 1.0)
+        assert ap[257] == 0.0
+        for label, original in zip(mixed, originals):
+            self.assert_close(label, original, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("invalid_label", [-1.0, 3.0, -0.5, 3.5, float("nan"), float("inf"), -float("inf")])
     @pytest.mark.parametrize("label_source", ["pred_labels", "gt_labels"])
     def test_float_label_range_5629(self, device, dtype, invalid_label, label_source):
         boxes = torch.tensor([[0.0, 0.0, 10.0, 20.0]], device=device, dtype=dtype)

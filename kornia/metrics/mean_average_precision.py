@@ -47,6 +47,8 @@ def mean_average_precision(
           the default format of :func:`~kornia.metrics.mean_iou_bbox`, which computes the overlaps.
         - Class 0 is background: its objects and detections are never scored, and ``n_classes`` counts it, so the
           classes ``1`` to ``n_classes - 1`` are scored.
+        - Labels are compared as int64 class indices, so a class number cannot wrap or round to another label
+          in a narrow integer or floating-point dtype.
         - The detections of a class are ranked by score over all images at once, so the AP is not a mean of
           per-image APs. In that order, a detection takes the object of its image and class that it overlaps most;
           it is a true positive when that IoU is strictly greater than ``threshold`` and the object is not taken
@@ -106,7 +108,9 @@ def mean_average_precision(
         gt_images.extend([i] * labels.size(0))
     # (n_objects), n_objects is the total no. of objects across all images
     _gt_boxes = torch.cat(gt_boxes, 0)  # (n_objects, 4)
-    _gt_labels = torch.cat(gt_labels, 0)  # (n_objects)
+    # Normalize each image before concatenating: cat(int64, bfloat16) would already round class 257 to 256.
+    # Leave unsupported complex labels to the range comparisons, which reject them as before.
+    _gt_labels = torch.cat([labels if labels.is_complex() else labels.long() for labels in gt_labels], 0)  # (n_objects)
     _gt_images = torch.tensor(gt_images, device=_gt_boxes.device, dtype=torch.long)
 
     # Store all detections in a single continuous torch.Tensor while keeping track of the image it is from
@@ -118,7 +122,7 @@ def mean_average_precision(
             )
         pred_images.extend([i] * labels.size(0))
     _pred_boxes = torch.cat(pred_boxes, 0)  # (n_detections, 4)
-    _pred_labels = torch.cat(pred_labels, 0)  # (n_detections)
+    _pred_labels = torch.cat([labels if labels.is_complex() else labels.long() for labels in pred_labels], 0)
     _pred_scores = torch.cat(pred_scores, 0)  # (n_detections)
     _pred_images = torch.tensor(pred_images, device=_pred_boxes.device, dtype=torch.long)  # (n_detections)
 
@@ -137,14 +141,22 @@ def mean_average_precision(
         _pred_boxes = _pred_boxes.float()
         _gt_boxes = _gt_boxes.float()
 
+    # Python class ids and n_classes are cast to the tensor dtype by comparisons: 256 wraps to 0 in uint8, and
+    # 257 rounds to 256 in bfloat16. Compare int64 indices instead, retaining the original floats for validation.
     # These data-dependent checks break the compiled graph; in a helper function they would also break it at each call.
-    for name, labels in (("pred_labels", _pred_labels), ("gt_labels", _gt_labels)):
+    for name, originals, indices in (("pred_labels", pred_labels, _pred_labels), ("gt_labels", gt_labels, _gt_labels)):
+        in_range = ((indices >= 0) & (indices < n_classes)).all()
+        floating_labels = [labels for labels in originals if labels.is_floating_point()]
+        values = torch.cat(floating_labels, 0) if floating_labels else None
+        if values is not None:
+            # A negative fraction can truncate to zero, and non-finite values have no valid integer conversion.
+            in_range = in_range & ((values >= 0) & values.isfinite()).all()
         KORNIA_CHECK(
-            bool(((labels >= 0) & (labels < n_classes)).all()),
+            bool(in_range),
             lambda: f"{name} must satisfy 0 <= label < n_classes ({n_classes}).",  # noqa: B023 - called at once
         )
-        if labels.is_floating_point():
-            KORNIA_CHECK(bool((labels == labels.round()).all()), f"{name} must contain integer-valued labels.")
+        if values is not None:
+            KORNIA_CHECK(bool((values == values.round()).all()), f"{name} must contain integer-valued labels.")
 
     # Calculate APs for each class (except background)
     average_precisions = torch.zeros((n_classes - 1), device=_pred_boxes.device, dtype=ap_dtype)  # (n_classes - 1)
