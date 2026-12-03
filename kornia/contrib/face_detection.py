@@ -282,7 +282,10 @@ class FaceDetector(nn.Module):
 
             # clamp here for the compatibility for ONNX
             cls_scores, iou_scores = conf[batch_elem, :, 1], iou[batch_elem, :, 0]
-            scores = (cls_scores * iou_scores.clamp(0.0, 1.0)).sqrt()
+            squared_scores = cls_scores * iou_scores.clamp(0.0, 1.0)
+            # Rejected zero scores must not send 0 * inf from sqrt's backward into the selected detections.
+            zero_scores = squared_scores == 0
+            scores = squared_scores.masked_fill(zero_scores, 1.0).sqrt().masked_fill(zero_scores, 0.0)
 
             # ignore low scores
             inds = scores > self.confidence_threshold

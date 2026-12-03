@@ -163,6 +163,71 @@ class TestFaceDetection(BaseTester):
         face_detector = kornia.contrib.FaceDetector().to(device, dtype)
         assert face_detector(torch.rand(0, 3, 64, 64, device=device, dtype=dtype)) == []
 
+    @pytest.mark.parametrize("rejected_iou", [-0.25, 0.0, 0.125])
+    def test_rejected_scores_do_not_poison_backward(self, device, dtype, monkeypatch, rejected_iou):
+        state_dict = YuNet("test", pretrained=False).state_dict()
+        monkeypatch.setattr("kornia.models.yunet.model.load_state_dict_from_url", lambda *args, **kwargs: state_dict)
+        face_detector = kornia.contrib.FaceDetector().to(device, dtype)
+        # At 64 x 64 YuNet has 235 anchors. Only the first image's first anchor clears the default threshold.
+        loc = torch.zeros(2, 235, 14, device=device, dtype=dtype, requires_grad=True)
+        logits = torch.zeros(2, 235, 2, device=device, dtype=dtype, requires_grad=True)
+        iou = torch.full((2, 235, 1), rejected_iou, device=device, dtype=dtype)
+        iou[0, 0, 0] = 0.5
+        iou.requires_grad_()
+
+        detections = face_detector.postprocess({"loc": loc, "conf": logits.softmax(-1), "iou": iou}, 64, 64)
+        # The first prior has centre (4, 4) and size (10, 10); sqrt(0.5 * 0.5) gives score 0.5.
+        expected = loc.new_tensor([[-1, -1, 9, 9, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 0.5]])
+        self.assert_close(detections[0], expected)
+        assert detections[1].shape == (0, 15)
+
+        loss = sum(detection[:, :4].sum() + detection[:, -1].sum() for detection in detections)
+        loc_grad, logits_grad, iou_grad = torch.autograd.grad(loss, (loc, logits, iou))
+        # The selected geometry has d(xmin + xmax)/d(loc_x) = 2 * 0.1 * 10, likewise for y.
+        expected_loc_grad = torch.zeros_like(loc)
+        expected_loc_grad[0, 0, :2] = 2
+        # d(score)/d(p) = 0.5; softmax at equal logits gives dp/d(logits) = (-0.25, 0.25).
+        expected_logits_grad = torch.zeros_like(logits)
+        expected_logits_grad[0, 0] = logits.new_tensor([-0.125, 0.125])
+        expected_iou_grad = torch.zeros_like(iou)
+        expected_iou_grad[0, 0, 0] = 0.5
+        self.assert_close(loc_grad, expected_loc_grad)
+        self.assert_close(logits_grad, expected_logits_grad)
+        self.assert_close(iou_grad, expected_iou_grad)
+
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"),
+        when=lambda p: not (p["device_name"] == "mps" and p["dtype_name"] == "float64"),
+        reason="Check the ordinary YuNet backward path; MPS does not support float64",
+    )
+    def test_selected_boxes_keep_image_gradients(self, device, dtype, monkeypatch, restore_torch_rng):
+        torch.manual_seed(0)
+        state_dict = YuNet("test", pretrained=False).state_dict()
+        monkeypatch.setattr("kornia.models.yunet.model.load_state_dict_from_url", lambda *args, **kwargs: state_dict)
+        face_detector = kornia.contrib.FaceDetector(confidence_threshold=0.0).to(device, dtype)
+        image = torch.linspace(0, 255, 3 * 64 * 64, device=device, dtype=dtype).reshape(1, 3, 64, 64).requires_grad_()
+        captured = []
+        handle = face_detector.model.register_forward_hook(lambda module, args, output: captured.append(output))
+        try:
+            detections = face_detector(image)
+        finally:
+            handle.remove()
+        raw = captured[0]
+        assert len(detections[0]) > 0
+        assert (raw["iou"] < 0).any()
+        actual_grad = torch.autograd.grad(detections[0][:, :4].sum(), image, retain_graph=True)[0]
+
+        # For a geometry-only loss, scores only make discrete selection decisions. Detaching them preserves the
+        # identical boxes and their image derivative, without traversing unused score roots in backward.
+        reference = face_detector.postprocess(
+            {"loc": raw["loc"], "conf": raw["conf"].detach(), "iou": raw["iou"].detach()}, 64, 64
+        )
+        self.assert_close(detections[0], reference[0], rtol=0, atol=0)
+        reference_grad = torch.autograd.grad(reference[0][:, :4].sum(), image)[0]
+        assert reference_grad.isfinite().all()
+        assert reference_grad.count_nonzero() > 0
+        self.assert_close(actual_grad, reference_grad)
+
     def test_exception(self, face_detector, device, dtype):
         img = torch.rand(1, 4, 320, 320, device=device, dtype=dtype)
 
