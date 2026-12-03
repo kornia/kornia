@@ -113,7 +113,8 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
           through :class:`~kornia.augmentation.container.AugmentationSequential` instead. It also carries no
           ``.transform_matrix`` attribute: the chained matrix is reachable through
           ``get_transformation_matrix``, which needs the recorded ``params=`` handed back to it. To use params
-          from an older call, pass ``recompute=True``.
+          from an older call or when the same module instance occurs more than once in the selected sequence,
+          pass ``recompute=True`` to reconstruct each occurrence's matrix from its recorded parameters.
         - any ``nn.Module`` may sit in the chain next to the augmentations -- the modules of
           ``kornia.filters``, ``kornia.color`` and ``kornia.enhance`` among them. ``random_apply``
           samples ordinary members and mix augmentations through separate paths; a mix member's insertion
@@ -429,8 +430,9 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
         Args:
             input: the input torch.Tensor.
             params: params for the sequence.
-            recompute: if to recompute the transformation matrix according to the params.
-                default: False.
+            recompute: whether to reconstruct each occurrence's matrix from its recorded parameters. Set to True
+                for parameters from an older call or when the same module instance occurs more than once in the
+                selected sequence. The default False uses each module's latest cached matrix.
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
 
         Returns:
