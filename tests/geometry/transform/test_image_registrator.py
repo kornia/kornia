@@ -457,6 +457,30 @@ class TestConventionsImageRegistrator(BaseTester):
         self.assert_close(src_leaf.grad, expected_src_grad + 0.25)
         self.assert_close(dst_leaf.grad, expected_dst_grad - 0.5)
 
+    @pytest.mark.parametrize("model_type", ["translation", "homography"])
+    def test_register_with_frozen_model_preserves_input_graphs(self, device, dtype, model_type):
+        sampled = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+        self._skip_without_kernels(device, sampled)
+        src = self._scene(0.0, 0.0, device, dtype).clamp(0, 1).requires_grad_()
+        dst = self._scene(3.0, -1.5, device, dtype).clamp(0, 1).requires_grad_()
+        src.grad = torch.full_like(src, 0.25)
+        dst.grad = torch.full_like(dst, -0.5)
+        registrator = ImageRegistrator(model_type, num_iterations=3, pyramid_levels=2, tolerance=0.0).to(device, dtype)
+        registrator.model.requires_grad_(False)
+
+        actual, intermediate = registrator.register(src, dst, output_intermediate_models=True)
+
+        expected = torch.eye(3, device=device, dtype=dtype)[None]
+        self.assert_close(actual, expected, rtol=0, atol=0)
+        assert len(intermediate) == 2
+        for model in intermediate:
+            self.assert_close(model, expected, rtol=0, atol=0)
+        self.assert_close(src.grad, torch.full_like(src, 0.25), rtol=0, atol=0)
+        self.assert_close(dst.grad, torch.full_like(dst, -0.5), rtol=0, atol=0)
+        (src.sum() + dst.sum()).backward()
+        self.assert_close(src.grad, torch.full_like(src, 1.25), rtol=0, atol=0)
+        self.assert_close(dst.grad, torch.full_like(dst, 0.5), rtol=0, atol=0)
+
     def test_convention_image_registrator_model_maps_dst_to_src(self, device, dtype):
         # register(src, dst) returns the (1, 3, 3) model that maps destination coordinates to source coordinates
         # (homography_warp's src_homo_dst: a pull warp), in normalised [-1, 1] coordinates with align_corners=False.

@@ -463,7 +463,10 @@ class ImageRegistrator(nn.Module):
                     break
                 prev_loss = current_loss
                 # Images can share a producer or pyramid graph across iterations; only the transform is optimized.
-                loss.backward(inputs=[parameter for parameter in self.model.parameters() if parameter.requires_grad])
+                parameters = [parameter for parameter in self.model.parameters() if parameter.requires_grad]
+                if not parameters:
+                    break
+                loss.backward(inputs=parameters)
                 if verbose and (i % 10 == 0):
                     print(f"Loss = {current_loss:.4f}, iter={i}")  # noqa: T201 - only with verbose=True
                 opt.step()
