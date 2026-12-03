@@ -23,7 +23,7 @@ import torch
 from kornia.core.exceptions import BaseError
 from kornia.feature import EfficientLoFTR
 from kornia.feature.efficient_loftr.backbone.repvgg import RepVGGBlock
-from kornia.feature.efficient_loftr.efficient_loftr import default_cfg
+from kornia.feature.efficient_loftr.efficient_loftr import default_cfg, reparameter
 
 from testing.base import BaseTester
 from testing.reference_data import load_reference_data
@@ -72,6 +72,22 @@ class TestELoFTR(BaseTester):
             out = eloftr({"image0": image, "image1": image})
         assert len(out["keypoints0"]) > 0  # the fine-level matching ran
         assert any(requested) == mp
+
+    @pytest.mark.parametrize("fused", [False, True])
+    def test_state_dict_round_trip(self, device, dtype, fused):
+        # A pretrained model is fused, so its state_dict has rbr_reparam where a model built without weights has the
+        # branches; loading either into a model built without weights must work.
+        torch.manual_seed(0)
+        source = EfficientLoFTR(pretrained=None).to(device, dtype).eval()
+        if fused:
+            reparameter(source)
+        restored = EfficientLoFTR(pretrained=None).to(device, dtype).eval()
+        restored.load_state_dict(source.state_dict())
+        image = torch.rand(1, 1, 64, 96, device=device, dtype=dtype)
+        with torch.no_grad():
+            expected, actual = source({"image0": image, "image1": image}), restored({"image0": image, "image1": image})
+        for name in expected:
+            self.assert_close(actual[name], expected[name], rtol=0.0, atol=0.0)
 
     @pytest.mark.parametrize("batch_size", [1, 2])
     def test_coarse_attention_with_a_region_cropped_on_both_axes(self, device, dtype, batch_size):

@@ -257,4 +257,7 @@ class EfficientLoFTR(nn.Module):
         for k in list(state_dict.keys()):
             if k.startswith("matcher."):
                 state_dict[k.replace("matcher.", "", 1)] = state_dict.pop(k)
+        # A pretrained model fuses its RepVGG blocks, so its state_dict holds rbr_reparam instead of the branches.
+        if any(".rbr_reparam." in k for k in state_dict):
+            reparameter(self)
         return super().load_state_dict(state_dict, *args, **kwargs)
