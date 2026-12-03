@@ -422,6 +422,35 @@ class TestZCA(BaseTester):
         assert result.unexpected_keys == []
         assert not loaded.fitted
 
+    @pytest.mark.parametrize("missing", ["mean_vector", "transform_matrix", "transform_inv"])
+    @pytest.mark.parametrize("keep_metadata", [True, False])
+    @pytest.mark.parametrize("already_fitted", [True, False])
+    @pytest.mark.parametrize("nested", [True, False])
+    def test_incomplete_fitted_state_reports_missing_keys(
+        self, device, dtype, missing, keep_metadata, already_fitted, nested
+    ):
+        data = torch.tensor([[0.0, 0.0], [1.0, 0.0], [0.0, 2.0], [1.0, 2.0]], device=device, dtype=dtype)
+        source = kornia.enhance.ZCAWhitening(compute_inv=True).fit(data)
+        source = torch.nn.Sequential(source) if nested else source
+        state = source.state_dict()
+        missing_key = ("0." if nested else "") + missing
+        del state[missing_key]
+        if not keep_metadata:
+            state = dict(state)
+
+        for strict in (True, False):
+            target = kornia.enhance.ZCAWhitening(compute_inv=True)
+            if already_fitted:
+                target.fit(data + 0.5)
+            target = torch.nn.Sequential(target) if nested else target
+            if strict:
+                with pytest.raises(RuntimeError, match=f'Missing key.*"{missing_key}"'):
+                    target.load_state_dict(state)
+            else:
+                incompatible = target.load_state_dict(state, strict=False)
+                assert incompatible.missing_keys == [missing_key]
+                assert incompatible.unexpected_keys == []
+
     def test_not_fitted(self, device, dtype):
         data = torch.rand(10, 2, device=device, dtype=dtype)
         zca = kornia.enhance.ZCAWhitening()

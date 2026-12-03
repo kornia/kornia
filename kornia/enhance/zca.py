@@ -123,16 +123,23 @@ class ZCAWhitening(nn.Module):
         error_msgs: list[str],
     ) -> None:
         version = local_metadata.get("version")
-        for name in ("mean_vector", "transform_matrix", "transform_inv"):
+        fitted_names = ("mean_vector", "transform_matrix", "transform_inv")
+        has_fitted_state = any(prefix + name in state_dict for name in fitted_names)
+        for name in fitted_names:
             key = prefix + name
             current = self._buffers[name]
             if key in state_dict:
                 if current is None:
                     # An unfitted module has no tensor to copy into: take the saved one's shape, dtype and device.
                     self._buffers[name] = torch.empty_like(state_dict[key])
-            elif current is not None and (version is None or version < 2):
+            elif current is not None and not has_fitted_state and (version is None or version < 2):
                 # An older checkpoint did not save the fit: keep the current one, so strict loading still works.
                 state_dict[key] = current
+            elif current is None and has_fitted_state and strict:
+                # None buffers are excluded from nn.Module's missing-key checks. Any saved fit tensor identifies a
+                # fitted checkpoint, even without metadata, so all three keys must be present instead of silently
+                # loading an unusable fit or mixing it with the destination's previous fit.
+                missing_keys.append(key)
 
         super()._load_from_state_dict(
             state_dict,
