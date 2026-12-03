@@ -15,15 +15,33 @@
 # limitations under the License.
 #
 
-# --------------------------------------------------------
-# RepVGG: Making VGG-style ConvNets Great Again (https://openaccess.thecvf.com/content/CVPR2021/papers/Ding_RepVGG_Making_VGG-Style_ConvNets_Great_Again_CVPR_2021_paper.pdf)
-# Github source: https://github.com/DingXiaoH/RepVGG
-# Licensed under The MIT License [see LICENSE for details]
-# Modified from: https://github.com/DingXiaoH/RepVGG/blob/main/repvgg.py
-# --------------------------------------------------------
+# Adapted from the RepVGG implementation (https://github.com/DingXiaoH/RepVGG), as EfficientLoFTR uses it.
+# RepVGG: Making VGG-style ConvNets Great Again, CVPR 2021.
+#
+# MIT License
+#
+# Copyright (c) 2020 DingXiaoH
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 from __future__ import annotations
 
-import copy
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -132,39 +150,6 @@ class RepVGGBlock(nn.Module):
         id_out = 0 if self.rbr_identity is None else self.rbr_identity(inputs)
 
         return self.nonlinearity(self.se(self.rbr_dense(inputs) + self.rbr_1x1(inputs) + id_out))
-
-    def get_custom_L2(self) -> Tensor:
-        """Optional. This may improve the accuracy and facilitates quantization in some cases.
-
-        1.  Cancel the original weight decay on rbr_dense.conv.weight and rbr_1x1.conv.weight.
-        2.  Use like this.
-            loss = criterion(....)
-            for every RepVGGBlock blk:
-                loss += weight_decay_coefficient * 0.5 * blk.get_cust_L2()
-            optimizer.zero_grad()
-            loss.backward()
-        """
-        K3 = self.rbr_dense.conv.weight
-        K1 = self.rbr_1x1.conv.weight
-        t3 = (
-            (self.rbr_dense.bn.weight / ((self.rbr_dense.bn.running_var + self.rbr_dense.bn.eps).sqrt()))
-            .reshape(-1, 1, 1, 1)
-            .detach()
-        )
-        t1 = (
-            (self.rbr_1x1.bn.weight / ((self.rbr_1x1.bn.running_var + self.rbr_1x1.bn.eps).sqrt()))
-            .reshape(-1, 1, 1, 1)
-            .detach()
-        )
-
-        l2_loss_circle = (K3**2).sum() - (
-            K3[:, :, 1:2, 1:2] ** 2
-        ).sum()  # The L2 loss of the "circle" of weights in 3x3 kernel. Use regular L2 on them.
-        eq_kernel = K3[:, :, 1:2, 1:2] * t3 + K1 * t1  # The equivalent resultant central point of 3x3 kernel.
-        l2_loss_eq_kernel = (
-            eq_kernel**2 / (t3**2 + t1**2)
-        ).sum()  # Normalize for an L2 coefficient comparable to regular L2.
-        return l2_loss_eq_kernel + l2_loss_circle
 
     def get_equivalent_kernel_bias(self) -> Tuple[Tensor, Tensor]:
         """This func derives the equivalent kernel and bias in a DIFFERENTIABLE way.
@@ -305,11 +290,6 @@ class RepVGG(nn.Module):
         return nn.ModuleList(blocks)
 
 
-optional_groupwise_layers = [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26]
-g2_map = dict.fromkeys(optional_groupwise_layers, 2)
-g4_map = dict.fromkeys(optional_groupwise_layers, 4)
-
-
 def create_RepVGG(deploy: bool = False, use_checkpoint: bool = False) -> RepVGG:
     """Create RepVGG."""
     return RepVGG(
@@ -320,31 +300,3 @@ def create_RepVGG(deploy: bool = False, use_checkpoint: bool = False) -> RepVGG:
         deploy=deploy,
         use_checkpoint=use_checkpoint,
     )
-
-
-def repvgg_model_convert(model: torch.nn.Module, save_path: Optional[str] = None, do_copy: bool = True) -> nn.Module:
-    """Use this for converting a RepVGG model or a bigger model with RepVGG as its component.
-
-    Use like this
-    model = create_RepVGG_A0(deploy=False)
-    train model or load weights
-    repvgg_model_convert(model, save_path='repvgg_deploy.pth')
-    If you want to preserve the original model, call with do_copy=True
-
-    ================ for using RepVGG as the backbone of a bigger model, e.g., PSPNet, the pseudo code will be like
-    train_backbone = create_RepVGG_B2(deploy=False)
-    train_backbone.load_state_dict(torch.load('RepVGG-B2-train.pth'))
-    train_pspnet = build_pspnet(backbone=train_backbone)
-    segmentation_train(train_pspnet)
-    deploy_pspnet = repvgg_model_convert(train_pspnet)
-    segmentation_test(deploy_pspnet)
-    ================ example_pspnet.py shows an example
-    """
-    if do_copy:
-        model = copy.deepcopy(model)
-    for module in model.modules():
-        if hasattr(module, "switch_to_deploy"):
-            module.switch_to_deploy()
-    if save_path is not None:
-        torch.save(model.state_dict(), save_path)
-    return model

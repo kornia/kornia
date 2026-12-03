@@ -42,6 +42,11 @@ class TestELoFTR(BaseTester):
             with pytest.raises(BaseError, match="divisible by 32"):
                 eloftr({"image0": image0, "image1": image1})
 
+    def test_pretrained_is_the_first_argument(self):
+        # As for LoFTR: EfficientLoFTR(None) builds the model without weights, so its RepVGG blocks stay unfused.
+        eloftr = EfficientLoFTR(None)
+        assert any(".rbr_dense." in name for name in eloftr.state_dict())
+
     @pytest.mark.parametrize("names", [("mask0",), ("mask1",), ("mask0", "mask1")])
     def test_masks_are_not_supported(self, device, dtype, names):
         eloftr = EfficientLoFTR(pretrained=None).to(device, dtype).eval()
@@ -140,7 +145,8 @@ class TestELoFTR(BaseTester):
     @pytest.mark.parametrize("data", ["loftr_homo"], indirect=True)
     def test_matches_the_upstream_reference(self, device, dtype, data):
         # Upstream EfficientLoFTR at ffd4a4644 on this pair cropped to 448x576, written by
-        # tests/feature/generate_eloftr_reference.py. The CPU matches it bitwise.
+        # tests/feature/generate_eloftr_reference.py. The CPU matches it to float32 rounding: bitwise with torch 2.14,
+        # within one unit in the last place with 2.15.
         expected = load_reference_data("eloftr_outdoor")
         images = {name: data[name][..., :448, :576].to(device, dtype) for name in ("image0", "image1")}
         eloftr = EfficientLoFTR().to(device, dtype).eval()

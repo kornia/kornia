@@ -15,9 +15,9 @@
 # limitations under the License.
 #
 
-"""Linear Transformer proposed in "Transformers are RNNs: Fast Autoregressive Transformers with Linear Attention".
+"""Multi-head softmax attention of the EfficientLoFTR coarse transformer.
 
-Modified from: https://github.com/idiap/fast-transformers/blob/master/fast_transformers/attention/linear_attention.py
+Upstream keeps it in a file named after LoFTR's linear attention, but it computes softmax attention.
 """
 
 from typing import List, Optional

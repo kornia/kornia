@@ -40,7 +40,6 @@ default_cfg = {
     "resolution": (8, 1),
     "fine_window_size": 8,  # window_size in fine_level, must be even
     "mp": False,
-    "replace_nan": True,
     "half": False,
     "backbone": {"block_dims": [64, 128, 256]},
     "coarse": {
@@ -93,8 +92,8 @@ class EfficientLoFTR(nn.Module):
     ``config["mp"] = True`` reproduces.
 
     Args:
-        config: Dict with initialization parameters. Do not pass it, unless you know what you are doing.
         pretrained: Download and set pretrained weights to the model. Options: 'outdoor'
+        config: Dict with initialization parameters. Do not pass it, unless you know what you are doing.
 
     Returns:
         Dictionary with image correspondences and confidence scores.
@@ -111,7 +110,7 @@ class EfficientLoFTR(nn.Module):
         >>> out = eloftr(input)
     """
 
-    def __init__(self, config: dict[str, Any] = default_cfg, pretrained: Optional[str] = "outdoor") -> None:
+    def __init__(self, pretrained: Optional[str] = "outdoor", config: dict[str, Any] = default_cfg) -> None:
         super().__init__()
         # Misc
         self.config = config
@@ -213,10 +212,6 @@ class EfficientLoFTR(nn.Module):
         n1, _, _, c1 = feat_c1.shape
         feat_c1 = feat_c1.reshape(n1, -1, c1)
 
-        # detect NaN during mixed precision training
-        # if self.config['replace_nan'] and (torch.any(torch.isnan(feat_c0)) or torch.any(torch.isnan(feat_c1))):
-        #     detect_NaN(feat_c0, feat_c1)
-
         # 3. match coarse-level
         self.coarse_matching(feat_c0, feat_c1, _data)
 
@@ -226,11 +221,6 @@ class EfficientLoFTR(nn.Module):
 
         # 4. fine-level refinement
         feat_f0_unfold, feat_f1_unfold = self.fine_preprocess(feat_c0, feat_c1, _data)
-
-        # detect NaN during mixed precision training
-        # if self.config['replace_nan'] and (torch.any(torch.isnan(feat_f0_unfold))
-        #     or torch.any(torch.isnan(feat_f1_unfold))):
-        #     detect_NaN(feat_f0_unfold, feat_f1_unfold)
 
         del feat_c0, feat_c1
 
