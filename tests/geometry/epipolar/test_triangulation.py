@@ -362,22 +362,6 @@ class TestTriangulation(BaseTester):
         fn = functools.partial(epi.triangulate_points, solver="eigh")
         assert torch.autograd.gradgradcheck(fn, (P1, P2, points1, points2), raise_exception=True, fast_mode=True)
 
-        # Analytic depth derivative check: for P1=[I|0], P2=[I|(-1,0,0)] and y=0,
-        # z = 1 / (x1 - x2) => d^2 z / d x1^2 = 16.
-        P1_c = torch.eye(3, 4, device=device, dtype=torch.float64)[None]
-        P2_c = torch.tensor(
-            [[[1.0, 0.0, 0.0, -1.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]],
-            device=device,
-            dtype=torch.float64,
-        )
-        x1 = torch.tensor(0.25, device=device, dtype=torch.float64, requires_grad=True)
-        q1 = torch.stack([x1, torch.zeros_like(x1)]).reshape(1, 1, 2)
-        q2 = torch.tensor([[[-0.25, 0.0]]], device=device, dtype=torch.float64)
-        z = epi.triangulate_points(P1_c, P2_c, q1, q2, solver="eigh")[..., 2].sum()
-        dz = torch.autograd.grad(z, x1, create_graph=True)[0]
-        d2z = torch.autograd.grad(dz, x1)[0]
-        self.assert_close(d2z, torch.tensor(16.0, device=device, dtype=torch.float64), atol=1e-10, rtol=0.0)
-
     @pytest.mark.applies_to(dtypes=("float32", "float64"), reason="backward stability on degenerate poses")
     @pytest.mark.parametrize("solver", SOLVERS)
     def test_degenerate_camera_backward_finite(self, solver, device, dtype):
@@ -1059,48 +1043,3 @@ class TestConventionTriangulation(BaseTester):
         out = epi.triangulate_points(P1, P2, pts1, pts2, solver=solver)
         assert out.dtype == dtype
         self.assert_close(out, torch.tensor([[[0.0, 0.0, 2.0]]], device=device, dtype=dtype), atol=1e-5, rtol=0.0)
-
-    @pytest.mark.applies_to(
-        dtypes=("float64",), reason="finite eigh gradients under repeated upper eigenvalues from centering"
-    )
-    def test_eigh_repeated_eigenvalue_backward_and_masked_parallel(self, device, dtype):
-        P1 = torch.eye(3, 4, device=device, dtype=dtype)[None].requires_grad_(True)
-        P2 = torch.tensor(
-            [[[1.0, 0.0, 0.0, -1.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]],
-            device=device,
-            dtype=dtype,
-            requires_grad=True,
-        )
-        # Midpoint centering makes the horizon pair's upper Gram eigenvalues equal (0, 0.625, 2, 2).
-        q1 = torch.tensor([[[0.25, 0.0]]], device=device, dtype=dtype, requires_grad=True)
-        q2 = torch.tensor([[[-0.25, 0.0]]], device=device, dtype=dtype, requires_grad=True)
-        fn = functools.partial(epi.triangulate_points, solver="eigh")
-        assert self.gradcheck(fn, (P1, P2, q1, q2), raise_exception=True, fast_mode=True)
-        assert torch.autograd.gradgradcheck(fn, (P1, P2, q1, q2), raise_exception=True, fast_mode=True)
-
-        # Masking a parallel pair (whose DLT Gram matrix also has repeated upper eigenvalues) keeps camera grads finite.
-        p1_b = P1.detach().clone().requires_grad_(True)
-        p2_b = P2.detach().clone().requires_grad_(True)
-        q1_b = torch.tensor([[[0.0, 0.0], [0.25, 0.1]]], device=device, dtype=dtype, requires_grad=True)
-        q2_b = torch.tensor([[[0.0, 0.0], [-0.25, 0.1]]], device=device, dtype=dtype, requires_grad=True)
-        out_b = epi.triangulate_points(p1_b, p2_b, q1_b, q2_b, solver="eigh")
-        out_b[~out_b.isnan().any(-1)].sum().backward()
-        for t in (p1_b, p2_b, q1_b, q2_b):
-            assert t.grad is not None
-            assert torch.isfinite(t.grad).all()
-
-    @pytest.mark.applies_to(dtypes=("float32", "float64"), reason="view-order invariance on tied cofactor seeds")
-    def test_convention_triangulate_cofactor_tied_seed_view_swap(self, device, dtype):
-        P1 = torch.tensor(
-            [[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, -1.0], [0.0, 0.0, 1.0, 0.0]]], device=device, dtype=dtype
-        )
-        P2 = torch.tensor(
-            [[[1.0, 0.0, 0.0, -1.0], [0.0, 1.0, 0.0, -1.0], [0.0, 0.0, 1.0, 0.0]]], device=device, dtype=dtype
-        )
-        tol = 1e-12 if dtype == torch.float64 else 1e-5
-        for p1_xy, p2_xy in (((0.25, 0.125), (-0.25, -0.125)), ((0.25, 0.0), (-0.25, 0.0))):
-            x1 = torch.tensor([[p1_xy]], device=device, dtype=dtype)
-            x2 = torch.tensor([[p2_xy]], device=device, dtype=dtype)
-            o12 = epi.triangulate_points(P1, P2, x1, x2, solver="cofactor")
-            o21 = epi.triangulate_points(P2, P1, x2, x1, solver="cofactor")
-            self.assert_close(o12, o21, atol=tol, rtol=0.0)

@@ -24,7 +24,6 @@ import torch
 from kornia.core.check import KORNIA_CHECK_SHAPE
 from kornia.core.utils import (
     _autocast_disabled,
-    _needs_derivatives,
     _normalize_to_float32_or_float64,
     _torch_svd_in_work_dtype,
     is_mps_tensor_safe,
@@ -40,9 +39,7 @@ _CUSOLVER_EIGH_BATCH_LIMIT: int = 28_000
 def _eigh_smallest_vec(M: torch.Tensor) -> torch.Tensor:
     """Return the eigenvector for the smallest eigenvalue of each symmetric matrix.
 
-    Handles cuSOLVER's batch-size limit by chunking when necessary, and differentiates only the
-    selected eigenvector using its gaps ``evals[1:] - evals[:1]`` so repeated unused upper
-    eigenvalues cannot produce NaN gradients.
+    Handles cuSOLVER's batch-size limit by chunking when necessary.
 
     Args:
         M: batch of symmetric PSD matrices, shape ``(N, k, k)``.
@@ -51,40 +48,15 @@ def _eigh_smallest_vec(M: torch.Tensor) -> torch.Tensor:
         Eigenvectors of shape ``(N, k)``.
     """
     N = M.shape[0]
-    with torch.no_grad():
-        M_d = M.detach()
-        if N <= _CUSOLVER_EIGH_BATCH_LIMIT:
-            evals, V = torch.linalg.eigh(M_d)
-        else:
-            pairs = [
-                torch.linalg.eigh(M_d[i : i + _CUSOLVER_EIGH_BATCH_LIMIT])
-                for i in range(0, N, _CUSOLVER_EIGH_BATCH_LIMIT)
-            ]
-            evals = torch.cat([e for e, _ in pairs], dim=0)
-            V = torch.cat([v for _, v in pairs], dim=0)
+    if N <= _CUSOLVER_EIGH_BATCH_LIMIT:
+        _, V = torch.linalg.eigh(M)
+        return V[..., 0]
 
-    v0 = V[..., 0]
-    if not _needs_derivatives(M) and not torch.jit.is_tracing():
-        return v0
-
-    # Second-order Rayleigh-Schrodinger expansion of v0 avoids 1 / (lambda_j - lambda_i) for i, j > 0
-    # while keeping first, second, and forward-mode derivatives exact around M_d.
-    tiny = torch.finfo(M.dtype).tiny
-    gap = evals[..., 1:] - evals[..., :1]
-    valid_gap = torch.isfinite(gap) & (gap > tiny)
-    safe_gap = torch.where(valid_gap, gap, torch.ones_like(gap))
-    inv_gap = torch.where(valid_gap, 1.0 / safe_gap, torch.zeros_like(gap))
-    V_upper = V[..., 1:]
-    P_inv = (V_upper * inv_gap.unsqueeze(-2)) @ V_upper.mT
-
-    D = M - M_d
-    d_v0 = (D @ v0.unsqueeze(-1)).squeeze(-1)
-    w1 = -(P_inv @ d_v0.unsqueeze(-1)).squeeze(-1)
-    lam1 = (v0 * d_v0).sum(dim=-1, keepdim=True)
-    Dw1 = (D @ w1.unsqueeze(-1)).squeeze(-1)
-    w2 = -(P_inv @ (Dw1 - lam1 * w1).unsqueeze(-1)).squeeze(-1)
-    u = v0 + w1 + w2
-    return u / u.norm(dim=-1, keepdim=True).clamp_min(tiny)
+    parts = [
+        torch.linalg.eigh(M[i : i + _CUSOLVER_EIGH_BATCH_LIMIT])[1][..., 0]
+        for i in range(0, N, _CUSOLVER_EIGH_BATCH_LIMIT)
+    ]
+    return torch.cat(parts, dim=0)
 
 
 def _sub_system_null_vectors(A: torch.Tensor) -> torch.Tensor:
@@ -322,8 +294,8 @@ def _triangulate_points(
         # all are parallel to it when A has rank 3 (noise-free). With noise, a sub-system whose three rows are
         # nearly dependent (a rectified or vertical stereo pair, a camera rolled by 90 degrees, a row through the
         # epipole) has a null vector set by the noise, and no fixed choice or average of two of them avoids it.
-        # So form the view-order-invariant symmetric matrix M = adj(A) adj(A)^T = det(A)^2 (A^T A)^-1,
-        # pick its longest column as seed, and refine once through M (two powers of (A^T A)^-1 total): the
+        # So take the longest one and apply one step of inverse iteration with
+        # adj(A) adj(A)^T = det(A)^2 (A^T A)^-1, which suppresses v3 against v4 by a further (s4 / s3)^2: the
         # svd solution without a LAPACK call, still defined at rank 3, where A^-1 is not.
         # The minors use only arithmetic ops, so promote fp16/bf16 -> fp32 and stay there until the null vector
         # is normalised: the unnormalised minors of pixel-scale rows overflow float16.
@@ -340,12 +312,11 @@ def _triangulate_points(
         h_norms = H.norm(dim=-1)  # (*, N, 4)
         sub_row_norms = row_norms.prod(dim=-1, keepdim=True) / row_norms.flip(-1).clamp_min(tiny)
         full_rank = (h_norms > 8.0 * torch.finfo(compute_dtype).eps * sub_row_norms).any(dim=-1, keepdim=True)
-        # H^T H = det(A)^2 (A^T A)^-1 sums h_j h_j^T over all four rows, so its longest column is view-order
-        # invariant even when two subsystem rows of H tie under (P1, x1) <-> (P2, x2).
-        H_normed = H / h_norms.amax(dim=-1, keepdim=True).clamp_min(tiny)[..., None]
-        M = H_normed.mT @ H_normed  # (*, N, 4, 4)
-        best = M.square().sum(dim=-2).argmax(dim=-1, keepdim=True)[..., None].expand(*H.shape[:-2], 4, 1)
-        v = (M @ M.gather(-1, best)).squeeze(-1)
+        longest = h_norms.argmax(dim=-1, keepdim=True)[..., None].expand(*H.shape[:-2], 1, 4)
+        c_vec = H.gather(-2, longest).squeeze(-2) / h_norms.amax(dim=-1, keepdim=True).clamp_min(tiny)
+        w = (H @ c_vec[..., None]).squeeze(-1)  # adj(A)^T c, up to the signs of its entries
+        w = w / w.norm(dim=-1, keepdim=True).clamp_min(tiny)
+        v = (H.mT @ w[..., None]).squeeze(-1)  # adj(A) adj(A)^T c: the signs cancel
         v = v / v.norm(dim=-1, keepdim=True).clamp_min(tiny)
         points3d_h = v
 
