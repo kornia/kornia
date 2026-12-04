@@ -92,6 +92,13 @@ class DeDoDe(nn.Module):
         - :meth:`detect` and :meth:`describe` run the detector and descriptor separately. The default descriptor,
           ``G``, combines VGG19 with a frozen DINOv2 ViT-L/14 backbone and loads the backbone's weights in the
           constructor. Descriptor ``B`` uses VGG19 alone.
+        - :meth:`forward`, :meth:`detect` and :meth:`describe` keep the caller's grad mode and the model's training
+          mode. For inference, call them under ``torch.inference_mode()`` or ``torch.no_grad()`` on a model in
+          evaluation mode, as :meth:`from_pretrained` returns it; ``DeDoDe()`` builds its networks in training mode,
+          where batch normalization uses the statistics of the batch. With gradients enabled, the descriptions
+          require grad and keep the descriptor's activations alive, gigabytes for a 784 x 784 image, so ``detach()``
+          them before ``.numpy()``. The keypoint sampling runs without gradients, so the keypoints and scores never
+          require grad, and the frozen DINOv2 backbone of ``G`` always runs without them.
         - For :class:`LightGlueMatcher`, construct LAFs centred on the keypoints minus 0.5 and pass them with the
           descriptors in ``"dedodeb"`` or ``"dedodeg"`` mode, matching the descriptor variant.
         - :meth:`forward`, :meth:`detect` and :meth:`describe` take RGB images in the range :math:`[0, 1]` and apply
@@ -136,9 +143,10 @@ class DeDoDe(nn.Module):
     Example:
         >>> dedode = DeDoDe.from_pretrained(detector_weights="L-C4-v2", descriptor_weights="B-upright")
         >>> images = torch.rand(1, 3, 256, 256)
-        >>> keypoints, scores = dedode.detect(images)
-        >>> descriptions = dedode.describe(images, keypoints = keypoints)
-        >>> keypoints, scores, features = dedode(images) # alternatively do both
+        >>> with torch.inference_mode():
+        ...     keypoints, scores = dedode.detect(images)
+        ...     descriptions = dedode.describe(images, keypoints=keypoints)
+        ...     keypoints, scores, features = dedode(images)  # alternatively do both
 
     """
 
@@ -211,7 +219,6 @@ class DeDoDe(nn.Module):
         )
         return dedode_denormalize_pixel_coordinates(keypoints, H, W), scores, descriptions
 
-    @torch.no_grad()
     def detect(
         self,
         images: torch.Tensor,
@@ -222,11 +229,6 @@ class DeDoDe(nn.Module):
         crop_w: Optional[int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Detect keypoints in the input images.
-
-        .. note::
-            This method unconditionally sets the model to eval mode via ``self.train(False)``
-            so that BatchNorm and Dropout behave deterministically. This is intentional: the
-            detector is only used at inference time and its statistics must be frozen.
 
         Args:
             images: A torch.Tensor of shape ``(B, 3, H, W)`` containing the RGB input images in the range
@@ -247,7 +249,6 @@ class DeDoDe(nn.Module):
 
         """
         KORNIA_CHECK_SHAPE(images, ["B", "3", "H", "W"])
-        self.train(False)
         B, _C, H, W = images.shape
         images = self._preprocess(images, apply_imagenet_normalization, pad_if_not_divisible)
         logits = self.detector.forward(images)
@@ -263,7 +264,6 @@ class DeDoDe(nn.Module):
         keypoints, confidence = sample_keypoints(scoremap, num_samples=n)
         return keypoints, confidence
 
-    @torch.no_grad()
     def describe(
         self,
         images: torch.Tensor,
@@ -274,11 +274,6 @@ class DeDoDe(nn.Module):
         crop_w: Optional[int] = None,
     ) -> torch.Tensor:
         """Describe keypoints in the input images. If keypoints are not provided, returns the dense descriptors.
-
-        .. note::
-            This method unconditionally sets the model to eval mode via ``self.train(False)``
-            so that BatchNorm and Dropout behave deterministically. This is intentional: the
-            descriptor is only used at inference time and its statistics must be frozen.
 
         Args:
             images: A torch.Tensor of shape ``(B, 3, H, W)`` containing the RGB input images in the range
@@ -304,7 +299,6 @@ class DeDoDe(nn.Module):
         if keypoints is not None:
             KORNIA_CHECK_SHAPE(keypoints, ["B", "N", "2"])
         images = self._preprocess(images, apply_imagenet_normalization, pad_if_not_divisible)
-        self.train(False)
         descriptions = self.descriptor.forward(images)
         if crop_h is not None and crop_w is not None:
             H, W = crop_h, crop_w

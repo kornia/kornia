@@ -380,7 +380,7 @@ class TestDeDoDeDefaultAmpDtype5934(BaseTester):
         assert model.descriptor.encoder.frozen_dinov2.dinov2_vitl14[0].cls_token.dtype == amp_dtype
 
 
-class TestDeDoDeNoGrad(BaseTester):
+class TestDeDoDeGradMode(BaseTester):
     @staticmethod
     def _model(device, dtype):
         # Random weights: the compiled graph does not depend on the pretrained values, and nothing is downloaded.
@@ -392,28 +392,54 @@ class TestDeDoDeNoGrad(BaseTester):
         gen = torch.Generator().manual_seed(7)
         return torch.rand(1, 3, 56, 84, generator=gen).to(device, dtype)
 
-    def test_outputs_are_ordinary_tensors_without_grad_5737(self, device, dtype):
-        # `detect` and `describe` run under `torch.no_grad()`, not `torch.inference_mode()`: inference tensors
-        # are what made inductor raise "Cannot set version_counter for inference tensor" on these two methods.
+    def test_convention_dedode_follows_the_callers_grad_mode(self, device, dtype):
+        # `detect`, `describe` and `forward` set no grad mode: the caller picks it, as for DISK, ALIKED and LightGlue.
+        model = self._model(device, dtype)
+        x = self._image(device, dtype)
+        with torch.no_grad():
+            outs = (*model(x, n=4), model.describe(x))
+        assert not any(out.requires_grad or out.is_inference() for out in outs)
+        with torch.inference_mode():
+            outs = (*model(x, n=4), model.describe(x))
+        assert all(out.is_inference() for out in outs)
+        keypoints, scores, descriptions = model(x, n=4)
+        # `sample_keypoints` runs without gradients, so only the descriptions, read from the descriptor's map, carry
+        # them, and a backward pass reaches the descriptor alone.
+        assert not keypoints.requires_grad
+        assert not scores.requires_grad
+        assert descriptions.requires_grad
+        descriptions.sum().backward()
+        assert any(p.grad is not None for p in model.descriptor.parameters())
+        assert all(p.grad is None for p in model.detector.parameters())
+
+    def test_convention_dedode_keeps_the_training_mode(self, device, dtype):
+        # `detect` and `describe` no longer call `self.train(False)`: the model keeps the mode its owner set, as the
+        # shared rule of the pretrained-model conventions says. `from_pretrained` returns it in evaluation mode.
         model = TestDeDoDePadding._model(device, dtype)
-        x = TestDeDoDePadding._image(device, dtype).requires_grad_()
-        kpts, scores = model.detect(x, n=4)
-        descs = model.describe(x, kpts)
-        for out in (kpts, scores, descs, model.describe(x)):
-            assert not out.is_inference()
-            assert not out.requires_grad
-        # `sample_keypoints` has a `no_grad` of its own, so the outputs of `detect` cannot show whether the network
-        # ran with gradients off: check what the networks were fed.
-        assert not model.detector.seen[0].requires_grad
-        assert not model.descriptor.seen[0].requires_grad
+        x = TestDeDoDePadding._image(device, dtype)
+        model.train()
+        model(x, n=4)
+        model.detect(x, n=4)
+        model.describe(x)
+        assert model.training
+        assert model.detector.training
+        assert model.descriptor.training
+        model.eval()
+        model(x, n=4)
+        assert not model.training
+        assert not model.detector.training
+        assert not model.descriptor.training
 
     @COMPILED_FULL_PRECISION
     def test_dynamo_detect_5737(self, device, dtype, torch_optimizer, cudnn_tf32_follows_option):
+        # #5737: an `inference_mode` decorator on the method broke inductor. The caller's `inference_mode` block, the
+        # documented way to run inference, compiles.
         model = self._model(device, dtype)
         x = self._image(device, dtype)
         n = 100
-        kpts, scores = model.detect(x, n=n)
-        kpts_c, scores_c = torch_optimizer(model.detect)(x, n=n)
+        with torch.inference_mode():
+            kpts, scores = model.detect(x, n=n)
+            kpts_c, scores_c = torch_optimizer(model.detect)(x, n=n)
         # The compiled top-k may order equal scores differently and move a coordinate by one float32 ulp, so the
         # keypoints are compared as sets: each one has a neighbour in the other set far closer than a pixel.
         # (`torch.cdist` is not used: its matmul path returns 5e-4 for two identical float32 points.)
@@ -426,16 +452,17 @@ class TestDeDoDeNoGrad(BaseTester):
     def test_dynamo_describe_5737(self, device, dtype, torch_optimizer, cudnn_tf32_follows_option):
         model = self._model(device, dtype)
         x = self._image(device, dtype)
-        kpts, _ = model.detect(x, n=100)
-        descs_c = torch_optimizer(model.describe)(x, kpts)
-        self.assert_close(descs_c, model.describe(x, kpts), rtol=1e-3, atol=1e-4)
+        with torch.inference_mode():
+            kpts, _ = model.detect(x, n=100)
+            descs_c = torch_optimizer(model.describe)(x, kpts)
+            self.assert_close(descs_c, model.describe(x, kpts), rtol=1e-3, atol=1e-4)
 
 
 class TestDeDoDe:
     # Only the B descriptor: the G descriptor builds a DINOv2 backbone, whose 2.2 GB of weights CI does not cache.
     @pytest.mark.slow
     def test_smoke(self, dtype, device):
-        dedode = DeDoDe(descriptor_model="B", detector_model="L", amp_dtype=dtype).to(device, dtype)
+        dedode = DeDoDe(descriptor_model="B", detector_model="L", amp_dtype=dtype).to(device, dtype).eval()
         shape = (2, 3, 128, 128)
         n = 1000
         inp = torch.randn(*shape, device=device, dtype=dtype)
