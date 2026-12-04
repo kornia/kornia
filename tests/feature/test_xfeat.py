@@ -161,8 +161,8 @@ class TestInterpolateSparse2dHalfPrecision(BaseTester):
 
 
 class TestXFeat(BaseTester):
-    # No gradcheck or torch.compile test: detectAndCompute runs under no_grad, and its NMS is data-dependent
-    # control flow.
+    # No gradcheck or torch.compile test: detectAndCompute selects keypoints with a data-dependent NMS and top-k,
+    # and its descriptors are sampled at the selected cells.
 
     def test_empty_batch_6266(self, device):
         """An empty batch gives no per-image results, an empty dense batch and no match lists."""
@@ -639,30 +639,55 @@ def test_xfeat_star_refines_an_image_matched_with_itself_in_place_6418(device, d
 
 
 class TestConventionsXFeat(BaseTester):
-    def test_convention_xfeat_methods_return_ordinary_tensors_6533(self, device):
-        # The four public methods run under torch.no_grad(), not torch.inference_mode(): an inference tensor cannot be
-        # saved for backward, so LightGlueMatcher raised on XFeat's outputs in the default grad mode.
+    def test_convention_xfeat_methods_follow_the_callers_grad_mode_6533(self, device):
+        # The four public methods do not change the grad mode: whether a call records a graph is the caller's choice,
+        # as for LoFTR, LightGlue, DISK and CLIDD. They used to run under torch.inference_mode(), so every output was
+        # an inference tensor that LightGlueMatcher could not save for backward in the default grad mode.
         torch.manual_seed(0)
         model = XFeat(top_k=32, detection_threshold=0.0).to(device).eval()
         gen = torch.Generator().manual_seed(7)
         img1 = torch.rand(2, 3, 96, 96, generator=gen).to(device)
         img2 = torch.rand(2, 3, 96, 96, generator=gen).to(device)
 
-        sparse = model.detectAndCompute(img1)
-        dense = model.detectAndComputeDense(img1)
-        pairs = model.match_xfeat(img1, img2)
-        star = model.match_xfeat_star(img1, img2)
-        tensors = [t for per_image in sparse for t in per_image.values()]
-        tensors += list(dense.values())
-        tensors += [t for pair in (pairs, star) for t in pair]
-        # every output carries at least one element, so a vacuous pass on empty results cannot hide a regression
-        assert len(sparse[0]["keypoints"]) > 0
-        assert dense["keypoints"].numel() > 0
-        assert len(pairs[0]) > 0
-        assert len(tensors) == 2 * 3 + 3 + 2 * 2
+        def call_all():
+            sparse = model.detectAndCompute(img1)
+            dense = model.detectAndComputeDense(img1)
+            pairs = model.match_xfeat(img1, img2)
+            star = model.match_xfeat_star(img1, img2)
+            # Random weights give matches for these three, so an empty result cannot hide a regression. The star
+            # matches come back empty with random weights; their mode flags are still checked below.
+            assert len(sparse[0]["keypoints"]) > 0
+            assert dense["keypoints"].numel() > 0
+            assert len(pairs[0]) > 0
+            tensors = [t for per_image in sparse for t in per_image.values()]
+            tensors += list(dense.values())
+            tensors += [t for pair in (pairs, star) for t in pair]
+            assert len(tensors) == 2 * 3 + 3 + 2 * 2
+            return sparse, dense, pairs, star, tensors
+
+        with torch.no_grad():
+            _, _, _, _, tensors = call_all()
+        for t in tensors:
+            assert not t.requires_grad
+            assert not t.is_inference()
+
+        with torch.inference_mode():
+            _, _, _, _, tensors = call_all()
+        for t in tensors:
+            assert t.is_inference()
+
+        sparse, dense, _, star, tensors = call_all()  # gradients enabled, the default grad mode
         for t in tensors:
             assert not t.is_inference()
-            assert not t.requires_grad
+        assert sparse[0]["scores"].requires_grad
+        assert sparse[0]["descriptors"].requires_grad
+        assert dense["descriptors"].requires_grad
+        assert all(keypoints.requires_grad for keypoints in star)
+        model.zero_grad()
+        sparse[0]["descriptors"].sum().backward()
+        grads = [p.grad for p in model.net.parameters() if p.grad is not None]
+        assert len(grads) > 0
+        assert any(g.abs().sum() > 0 for g in grads)
 
     def test_smoke_xfeat_outputs_reach_lightglue_matcher_with_gradients_enabled_6533(self, device, monkeypatch):
         # Random weights: the point is the grad mode, not the trained matcher, and nothing is downloaded.

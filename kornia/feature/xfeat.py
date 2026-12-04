@@ -339,10 +339,11 @@ class XFeat(nn.Module):
         - ``XFeat()`` builds random weights in training mode. Batch normalisation can raise on a single small image;
           call ``.eval()`` for inference. :meth:`from_pretrained` returns the trained model in evaluation mode.
         - :meth:`detectAndCompute`, :meth:`detectAndComputeDense`, :meth:`match_xfeat` and :meth:`match_xfeat_star`
-          run under ``torch.no_grad()``: their outputs do not require grad and are ordinary tensors, so they go into
-          :class:`LightGlueMatcher` with gradients enabled, the default grad mode. Called inside a
-          ``torch.inference_mode()`` block of your own, they return inference tensors, which autograd cannot save for
-          a backward pass: keep the matcher inside that block, or ``clone()`` the outputs.
+          do not change the grad mode: run them under ``torch.inference_mode()`` or ``torch.no_grad()`` for
+          inference. With gradients enabled they record a graph, and the scores, the descriptors and the
+          :meth:`match_xfeat_star` keypoints require grad, so ``detach()`` them before ``.numpy()``. Under
+          ``torch.inference_mode()`` the outputs are inference tensors, which autograd cannot save for a backward
+          pass: call :class:`LightGlueMatcher` inside that block too, or ``clone()`` the outputs first.
         - The image is ``(B, C, H, W)`` with any channel count. Each extraction resizes the image it gets
           bilinearly to ``(H', W')``: ``H`` and ``W`` rounded down to multiples of 32, with a minimum of 32.
           :class:`XFeatModel` then averages the channels and instance-normalises the result, so an affine change of the
@@ -702,7 +703,6 @@ class XFeat(nn.Module):
     # Public API
     # ------------------------------------------------------------------
 
-    @torch.no_grad()
     def detectAndCompute(
         self,
         x: torch.Tensor,
@@ -766,7 +766,6 @@ class XFeat(nn.Module):
             results.append({"keypoints": mkpts[b][rows], "scores": scores[b][rows], "descriptors": feats[b][rows]})
         return results
 
-    @torch.no_grad()
     def detectAndComputeDense(
         self,
         x: torch.Tensor,
@@ -811,7 +810,6 @@ class XFeat(nn.Module):
             cell = self._cell_scales(x, 1.0, mkpts)
         return {"keypoints": mkpts, "descriptors": feats, "scales": sc, "cell_scales": cell}
 
-    @torch.no_grad()
     def match_xfeat(
         self,
         img1: torch.Tensor,
@@ -855,7 +853,6 @@ class XFeat(nn.Module):
             return [torch.cat(pair, dim=-1) for pair in pairs]
         return pairs[0]
 
-    @torch.no_grad()
     def match_xfeat_star(
         self,
         im_set1: torch.Tensor,
