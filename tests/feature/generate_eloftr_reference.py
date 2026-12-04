@@ -53,7 +53,7 @@ PAIR_URL = (
     "https://raw.githubusercontent.com/kornia/data_test/fbd2207fe384be85897e105346ae3b85649adec2/"
     "loftr_outdoor_and_homography_data.safetensors"
 )
-CHECKPOINT_URL = "https://huggingface.co/kornia/Efficient_LOFTR/resolve/main/eloftr_outdoor_modified.ckpt"
+CHECKPOINT_URL = "https://huggingface.co/kornia/Efficient_LOFTR/resolve/main/eloftr_outdoor.safetensors"
 
 
 def main(output: str) -> None:
@@ -61,11 +61,13 @@ def main(output: str) -> None:
         path = Path(tmp) / "pair.safetensors"
         torch.hub.download_url_to_file(PAIR_URL, str(path), progress=False)
         pair = load_file(str(path))
+        checkpoint = Path(tmp) / "eloftr_outdoor.safetensors"
+        torch.hub.download_url_to_file(CHECKPOINT_URL, str(checkpoint), progress=False)
+        state = load_file(str(checkpoint))
     image0, image1 = (pair[name][..., :448, :576].contiguous() for name in ("image0", "image1"))
 
     matcher = LoFTR(config=deepcopy(full_default_cfg))
-    state = torch.hub.load_state_dict_from_url(CHECKPOINT_URL, map_location="cpu", weights_only=True)["state_dict"]
-    matcher.load_state_dict({key.removeprefix("matcher."): value for key, value in state.items()})
+    matcher.load_state_dict(state)
     matcher = reparameter(matcher).eval()
 
     batch = {"image0": image0, "image1": image1}

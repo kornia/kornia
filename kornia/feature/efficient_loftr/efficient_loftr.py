@@ -24,7 +24,8 @@ import torch
 from torch import Tensor, nn
 
 from kornia.core.check import KORNIA_CHECK
-from kornia.core.download import load_state_dict_from_url
+from kornia.core.download import download_file_from_url
+from kornia.core.safetensors import check_safetensors, load_safetensors
 
 from .backbone import build_backbone
 from .eloftr_module import FinePreprocess, LocalFeatureTransformer
@@ -32,7 +33,7 @@ from .utils.coarse_matching import CoarseMatching
 from .utils.fine_matching import FineMatching
 
 urls: dict[str, str] = {}
-urls["outdoor"] = "https://huggingface.co/kornia/Efficient_LOFTR/resolve/main/eloftr_outdoor_modified.ckpt"
+urls["outdoor"] = "https://huggingface.co/kornia/Efficient_LOFTR/resolve/main/eloftr_outdoor.safetensors"
 
 default_cfg = {
     "backbone_type": "RepVGG",
@@ -124,8 +125,8 @@ class EfficientLoFTR(nn.Module):
         if pretrained is not None:
             if pretrained not in urls:
                 raise ValueError(f"pretrained should be None or one of {urls.keys()}")
-            pretrained_dict = load_state_dict_from_url(urls[pretrained], map_location=torch.device("cpu"))
-            self.load_state_dict(pretrained_dict["state_dict"])
+            path = download_file_from_url(urls[pretrained], validate=check_safetensors)
+            self.load_state_dict(load_safetensors(path))
             reparameter(self)
         self.eval()
 
