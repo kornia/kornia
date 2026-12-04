@@ -167,9 +167,11 @@ class _BlurNet(torch.nn.Module):
         super().__init__()
         self.out_channels = out_channels
         self.seen = []
+        self.grad_enabled = []
 
     def forward(self, images):
         self.seen.append(images)
+        self.grad_enabled.append(torch.is_grad_enabled())
         blurred = torch.nn.functional.avg_pool2d(images, 15, stride=1, padding=7)
         return blurred[:, : self.out_channels]
 
@@ -393,7 +395,8 @@ class TestDeDoDeGradMode(BaseTester):
         return torch.rand(1, 3, 56, 84, generator=gen).to(device, dtype)
 
     def test_convention_dedode_follows_the_callers_grad_mode(self, device, dtype):
-        # `detect`, `describe` and `forward` set no grad mode: the caller picks it, as for DISK, ALIKED and LightGlue.
+        # `describe`, and so `forward`, sets no grad mode: the caller picks it for the descriptions, as for DISK, ALIKED
+        # and LightGlue.
         model = self._model(device, dtype)
         x = self._image(device, dtype)
         with torch.no_grad():
@@ -403,14 +406,30 @@ class TestDeDoDeGradMode(BaseTester):
             outs = (*model(x, n=4), model.describe(x))
         assert all(out.is_inference() for out in outs)
         keypoints, scores, descriptions = model(x, n=4)
-        # `sample_keypoints` runs without gradients, so only the descriptions, read from the descriptor's map, carry
-        # them, and a backward pass reaches the descriptor alone.
+        # The keypoint sampling cannot be differentiated, so only the descriptions, read from the descriptor's map,
+        # carry gradients, and a backward pass reaches the descriptor alone.
         assert not keypoints.requires_grad
         assert not scores.requires_grad
         assert descriptions.requires_grad
         descriptions.sum().backward()
         assert any(p.grad is not None for p in model.descriptor.parameters())
         assert all(p.grad is None for p in model.detector.parameters())
+
+    def test_convention_detect_runs_the_detector_without_grad(self, device, dtype):
+        # Nothing `detect` returns can carry a gradient, so it runs the detector without them rather than record a graph
+        # that is freed unused (5.5 instead of 0.9 GiB at peak for a 784 x 784 image on CUDA). The descriptor follows
+        # the caller's grad mode.
+        model = TestDeDoDePadding._model(device, dtype)
+        x = TestDeDoDePadding._image(device, dtype)
+        model(x, n=4)
+        model.detect(x, n=4)
+        model.describe(x)
+        assert model.detector.grad_enabled == [False, False]
+        assert model.descriptor.grad_enabled == [True, True]
+        with torch.no_grad():
+            model(x, n=4)
+        assert model.detector.grad_enabled[-1] is False
+        assert model.descriptor.grad_enabled[-1] is False
 
     def test_convention_dedode_keeps_the_training_mode(self, device, dtype):
         # `detect` and `describe` no longer call `self.train(False)`: the model keeps the mode its owner set, as the
