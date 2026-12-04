@@ -32,7 +32,7 @@ from .utils.coarse_matching import CoarseMatching
 from .utils.fine_matching import FineMatching
 
 urls: dict[str, str] = {}
-urls["outdoor"] = "https://huggingface.co/kornia/Efficient_LOFTR/resolve/main/eloftr_outdoor_modified.ckpt"
+urls["outdoor"] = "https://huggingface.co/kornia/Efficient_LOFTR/resolve/main/eloftr_outdoor_weights.pth"
 
 default_cfg = {
     "backbone_type": "RepVGG",

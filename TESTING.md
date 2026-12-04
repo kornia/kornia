@@ -30,7 +30,7 @@ Git hook with `pixi run pre-commit-install`. Task definitions live in [pixi.toml
 
 `pixi run doctest` skips examples needing an uncached checkpoint. Use
 `pixi run doctest-weights` (or `KORNIA_DOCTEST_DOWNLOAD=1`) to exercise them with downloads
-(about 838 MB on a cold cache). PR CI uses the restored cache and skips misses; scheduled
+(about 950 MB on a cold cache). PR CI uses the restored cache and skips misses; scheduled
 runs on `main` at 00:23 and 12:23 UTC download and exercise those examples.
 
 ## Running Tests

@@ -143,8 +143,8 @@ MODELS: dict[str, "str | list[str]"] = {
         "https://cmp.felk.cvut.cz/~mishkdmy/models/loftr_indoor.ckpt",
     ],
     # EfficientLoFTR: its tests instantiate the outdoor weights.
-    "eloftr_outdoor_modified.ckpt": (
-        "https://huggingface.co/kornia/Efficient_LOFTR/resolve/main/eloftr_outdoor_modified.ckpt"
+    "eloftr_outdoor_weights.pth": (
+        "https://huggingface.co/kornia/Efficient_LOFTR/resolve/main/eloftr_outdoor_weights.pth"
     ),
     # LightGlue pins its own cache names; these keys are not the URL basenames.
     "superpoint_lightglue_v0-1_arxiv-pth": [
