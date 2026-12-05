@@ -197,8 +197,6 @@ Subtract 0.5 from DeDoDe's keypoints first to convert its half-pixel centres to 
 the network saw, before refining the first point. These coordinates differ from the raw top-left cell
 positions returned by ``detectAndComputeDense``; see :class:`XFeat` for the measured accuracy and convention.
 
-XFeat returns inference tensors. Match these outputs under ``torch.no_grad()`` or ``torch.inference_mode()``
-(`#6533 <https://github.com/kornia/kornia/issues/6533>`_).
 The :doc:`image matching guide </applications/image_matching>` compares the speed and accuracy of the four
 keypoint models with the authors' code on each device.
 
