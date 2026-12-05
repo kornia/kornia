@@ -22,6 +22,20 @@ contribution:
    not solve them with AI tools.
 3. **Bug reports need a human-reproduced minimal reproducer.** A human ran it on current `main`;
    include it and its actual output. Do not file unverified findings from an AI tool.
-4. **Claim before you work.** Comment on the issue that you are taking it, then open a draft pull
-   request that links it (`Closes #N`) within 7 days, after any required scope agreement.
-   Otherwise the claim lapses and anyone may take the issue by saying so.
+4. **Ask to be assigned before you work.**
+   - Check the assignees, recent comments and linked pull requests first. Ask on the issue to be
+     assigned, with a one-line plan, and wait. Work starts when a maintainer assigns the issue to
+     you. Where scope agreement is required (CONTRIBUTING.md), the assignment comes with it.
+   - Only a human maintainer assigns or unassigns issues. No agent does, not even a core
+     maintainer's agent (org policy, section 3). In kornia-rs and kornia-slam a core maintainer's
+     own pull request assigns its unassigned linked issues to them automatically.
+   - A pull request links its issue (`Closes #N`, at most five issues). In kornia-rs and
+     kornia-slam a pull request that links no issue, or an issue that is not assigned to its
+     author, is closed automatically. It reopens when a maintainer assigns the issue, or when its
+     description is edited after that. A core maintainer may also reopen it by hand.
+   - The kornia-rs and kornia-slam check skips the core maintainers (the catch-all code owners) and bots that maintainers
+     configure.
+   - Open a draft pull request within 7 days of the assignment, or the assignment lapses: a
+     maintainer removes it and may assign someone else.
+   - One assignment per issue. Your agents count as you. Do not run several agents on one issue
+     unless a maintainer asks for a comparison.
