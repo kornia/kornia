@@ -31,9 +31,10 @@ contribution:
    - Only a human core maintainer assigns or unassigns issues. No agent does, not even a core
      maintainer's agent (org policy, section 3); it may mark a request with the
      `assignment:requested` label. In kornia-rs and kornia-slam a core maintainer's own pull
-     request assigns its unassigned linked issues to them automatically.
-   - An issue assigned to a core maintainer is reserved: its description starts with
-     `**Reserved for maintainer**`, and it is not open for requests or outside pull requests.
+     request assigns its unassigned linked issues in that repository to them automatically.
+   - An issue assigned only to core maintainers is reserved: it is not open for requests or
+     outside pull requests. In kornia-rs and kornia-slam the workflow starts its description with
+     `**Reserved for maintainer**`.
    - A pull request links its issue (`Closes #N`, at most five issues). `Part of #N` links count
      only when the pull request closes no issue. In kornia-rs and kornia-slam a pull request that
      links no issue, or an issue that a core maintainer did not assign to its author, is closed
