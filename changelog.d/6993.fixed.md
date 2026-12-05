@@ -1,0 +1,1 @@
+`resize`, `Resize`, `LongestMaxSize` and `SmallestMaxSize` with an integer size export with dynamic height and width on torch 2.9 and newer (2.14 and newer inside `AugmentationSequential`): each input gets its own output size, in either orientation, instead of the size computed for the example input.

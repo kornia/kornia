@@ -89,8 +89,8 @@ class ResizeGenerator(RandomGeneratorBase):
 
         if not (
             len(output_size) == 2
-            and isinstance(output_size[0], (int,))
-            and isinstance(output_size[1], (int,))
+            and isinstance(output_size[0], (int, torch.SymInt))
+            and isinstance(output_size[1], (int, torch.SymInt))
             and output_size[0] > 0
             and output_size[1] > 0
         ):

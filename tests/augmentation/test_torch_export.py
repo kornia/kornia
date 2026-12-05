@@ -41,6 +41,7 @@ import torch
 from torch.export.graph_signature import InputKind
 
 import kornia.augmentation as K
+from kornia.core._compat import torch_version_ge
 
 from testing.base import DYNAMO_UNAVAILABLE_REASON, dynamo_is_available
 
@@ -196,6 +197,33 @@ def test_torch_export_container_int_size_resize_6024(
     out = exported.module()(x)
     assert out.shape == eager.shape, f"{name}: shape {out.shape} vs {eager.shape}"
     torch.testing.assert_close(out, eager, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+@pytest.mark.skipif(not torch_version_ge(2, 9), reason="export resolves torch.sym_min/sym_max statically before 2.9")
+@pytest.mark.parametrize("name,factory", INT_SIZE_RESIZES, ids=[n for n, _ in INT_SIZE_RESIZES])
+@pytest.mark.parametrize("in_sequential", [False, True], ids=["module", "sequential"])
+@pytest.mark.device_agnostic
+def test_torch_export_int_size_resize_dynamic_hw(
+    name: str, factory: Callable[[], torch.nn.Module], in_sequential: bool
+) -> None:
+    """With dynamic H and W, an exported integer-size resize sizes every input from its own shape.
+
+    The example is landscape; portrait and square inputs must not hit a guard on the orientation.
+    """
+    if in_sequential and not torch_version_ge(2, 14):
+        pytest.skip("torch 2.9's exported guard function raises NameError: name 'L' is not defined (fine from 2.14)")
+    torch.manual_seed(0)
+    aug = K.AugmentationSequential(factory(), data_keys=["input"]) if in_sequential else factory()
+    dims = {2: torch.export.Dim("h", min=8, max=128), 3: torch.export.Dim("w", min=8, max=128)}
+    dynamic_shapes = {"args": (dims,)} if in_sequential else {"input": dims}
+    exported = torch.export.export(aug, (torch.randn(1, 3, 24, 40),), dynamic_shapes=dynamic_shapes, strict=False)
+    for shape in [(24, 40), (30, 32), (40, 24), (21, 21)]:
+        x = torch.randn(1, 3, *shape)
+        expected = aug(x)
+        out = exported.module()(x)
+        assert out.shape == expected.shape, f"{name} {shape}: shape {tuple(out.shape)} vs {tuple(expected.shape)}"
+        torch.testing.assert_close(out, expected)
 
 
 PAD_TO_FOLLOWERS: list[Tuple[str, Callable[[], list[torch.nn.Module]]]] = [
