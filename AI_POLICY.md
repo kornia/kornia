@@ -22,6 +22,29 @@ contribution:
    not solve them with AI tools.
 3. **Bug reports need a human-reproduced minimal reproducer.** A human ran it on current `main`;
    include it and its actual output. Do not file unverified findings from an AI tool.
-4. **Claim before you work.** Comment on the issue that you are taking it, then open a draft pull
-   request that links it (`Closes #N`) within 7 days, after any required scope agreement.
-   Otherwise the claim lapses and anyone may take the issue by saying so.
+4. **Ask to be assigned before you work.**
+   - Check the assignees, recent comments and linked pull requests first. Ask on the issue to be
+     assigned, with a one-line plan, and wait. Work starts when a core maintainer assigns the
+     issue to you; where scope agreement is required, the assignment comes with it. Asking first
+     gives no right to the issue. A request with no answer after 14 days has lapsed; ask again if
+     you still want it.
+   - Only a human core maintainer assigns or unassigns issues. No agent does, not even a core
+     maintainer's agent (org policy, section 3); it may mark a request with the
+     `assignment:requested` label. In kornia-rs and kornia-slam a core maintainer's own pull
+     request assigns its unassigned linked issues in that repository to them automatically.
+   - An issue assigned only to core maintainers is reserved: it is not open for requests or
+     outside pull requests. In kornia-rs and kornia-slam the workflow starts its description with
+     `**Reserved for maintainer**`.
+   - A pull request links its issue (`Closes #N`, at most five issues). `Part of #N` links count
+     only when the pull request closes no issue. In kornia-rs and kornia-slam a pull request that
+     links no issue, or an issue that a core maintainer did not assign to its author, is closed
+     automatically. It reopens when a core maintainer assigns the issue, or when its description
+     is edited after that. Do not open a second pull request instead. A core maintainer may also
+     reopen it by hand.
+   - The kornia-rs and kornia-slam check skips the core maintainers (the catch-all code owners)
+     and the bot accounts listed in its workflow.
+   - Open a draft pull request within 7 days of the assignment, or the assignment lapses: a core
+     maintainer removes it and may assign someone else. A core maintainer's own assignment does
+     not lapse.
+   - One assignment per issue. Your agents count as you. Do not run several agents on one issue
+     unless a maintainer asks for a comparison.
