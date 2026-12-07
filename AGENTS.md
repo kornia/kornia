@@ -97,8 +97,7 @@ Apply [Correctness and backend support](ROADMAP.md#correctness-and-backend-suppo
   `Posted on behalf of @<github-handle> by <Agent> (<actual model>).`
 - Follow the hard rules in [AI_POLICY.md](AI_POLICY.md): commits with AI-written content carry
   `Assisted-by: <agent>:<model>` (a tool-added `Co-Authored-By:` also counts); never take an
-  issue labelled `good first issue`; your submitter asks to be assigned, and after a maintainer
-  assigns the issue, open a draft PR with `Closes #N` within 7 days.
+  issue labelled `good first issue`; claim, then open a draft PR with `Closes #N` within 7 days.
 - Base the PR's human-involvement section on the actual interaction and its outcome,
   updating it after scope or review decisions. Name substantive steering, diagnosis,
   design decisions, and supervision, even without human file edits. Distinguish reviews
