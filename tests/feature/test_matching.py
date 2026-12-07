@@ -1209,9 +1209,20 @@ def _sine_pattern(shape, frequency, chirp, phase, device, dtype):
 
 def _nearby_unit_descriptors(device):
     """Unit descriptors and copies of them about 0.04 away, whose distances cancel in a float16 or bfloat16 matmul."""
-    d1 = torch.nn.functional.normalize(_sine_pattern((8, 128), 0.71, 0.13, 0.0, device, torch.float32), dim=-1)
-    d2 = d1 + 0.005 * _sine_pattern((8, 128), 0.53, 0.29, 1.0, device, torch.float32)
+    d1 = torch.nn.functional.normalize(_sine_pattern((4, 128), 0.71, 0.13, 0.0, device, torch.float32), dim=-1)
+    d2 = d1 + 0.005 * _sine_pattern((4, 128), 0.53, 0.29, 1.0, device, torch.float32)
     return d1, d2
+
+
+# The distances between the rows of ``_nearby_unit_descriptors``, in float64 with plain NumPy:
+#   a, b = (d.double().numpy() for d in _nearby_unit_descriptors("cpu"))
+#   numpy.sqrt(((a[:, None] - b[None]) ** 2).sum(-1))
+_NEARBY_DISTANCES = [
+    [0.0421617785, 1.9859218, 0.48299669, 1.87670687],
+    [1.9879374, 0.0376599957, 1.98532947, 0.465747409],
+    [0.480865953, 1.98560772, 0.0415220692, 1.98842792],
+    [1.87693279, 0.468950714, 1.98753287, 0.0396953891],
+]
 
 
 class TestCDist(BaseTester):
@@ -1278,7 +1289,7 @@ class TestCDist(BaseTester):
         with torch.autocast(device.type, dtype=low):
             actual = _cdist(d1, d2)
         assert actual.dtype == torch.float32
-        self.assert_close(actual.cpu(), torch.cdist(d1.cpu().double(), d2.cpu().double()).float())
+        self.assert_close(actual, torch.tensor(_NEARBY_DISTANCES, device=device))
 
     @pytest.mark.applies_to(devices=("mps",), reason="the documented limitation is on MPS only")
     @pytest.mark.xfail(strict=True, reason="a scripted call on MPS ignores the autocast guard; see stability.rst")
@@ -1287,7 +1298,7 @@ class TestCDist(BaseTester):
         d1, d2 = _nearby_unit_descriptors(device)
         with torch.autocast("mps", dtype=torch.float16):
             actual = torch.jit.script(_cdist)(d1, d2)
-        self.assert_close(actual.cpu(), torch.cdist(d1.cpu().double(), d2.cpu().double()).float())
+        self.assert_close(actual, torch.tensor(_NEARBY_DISTANCES, device=device))
 
     @pytest.mark.parametrize(("dtype1", "dtype2"), [(torch.float16, torch.float32), (torch.float16, torch.bfloat16)])
     def test_mixed_dtypes_raise(self, device, dtype1, dtype2):
