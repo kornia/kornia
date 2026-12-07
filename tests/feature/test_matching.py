@@ -1207,10 +1207,17 @@ def _sine_pattern(shape, frequency, chirp, phase, device, dtype):
     return values.to(dtype).to(device)
 
 
+def _nearby_unit_descriptors(device):
+    """Unit descriptors and copies of them about 0.04 away, whose distances cancel in a float16 or bfloat16 matmul."""
+    d1 = torch.nn.functional.normalize(_sine_pattern((8, 128), 0.71, 0.13, 0.0, device, torch.float32), dim=-1)
+    d2 = d1 + 0.005 * _sine_pattern((8, 128), 0.53, 0.29, 1.0, device, torch.float32)
+    return d1, d2
+
+
 class TestCDist(BaseTester):
     @pytest.mark.applies_to(
-        when=lambda p: not p["use_autocast"] or p["device_name"] in ("cpu", "cuda"),
-        reason="autocast coverage requires CPU or CUDA",
+        when=lambda p: not p["use_autocast"] or p["device_name"] in ("cpu", "cuda", "mps"),
+        reason="autocast region of CPU, CUDA and MPS only",
     )
     @pytest.mark.parametrize("desc_dtype", [torch.float16, torch.bfloat16])
     @pytest.mark.parametrize("use_autocast", [False, True])
@@ -1223,7 +1230,7 @@ class TestCDist(BaseTester):
         # Only one coordinate differs, so its absolute difference is the Euclidean distance.
         expected = torch.tensor([[0.03125, 0.0078125]], device=device, dtype=desc_dtype)
         distance_fn = torch.jit.script(_cdist) if scripted else _cdist
-        autocast_device = "cuda" if device.type == "cuda" else "cpu"
+        autocast_device = device.type if device.type in ("cuda", "mps") else "cpu"
         with torch.autocast(device_type=autocast_device, enabled=use_autocast):
             actual = distance_fn(desc1, desc2)
             distances, indices = match_nn(desc1, desc2)
@@ -1258,6 +1265,29 @@ class TestCDist(BaseTester):
             actual = _cdist(desc1, desc2)
         self.assert_close(actual, torch.tensor([[0.03125, 0.0078125]], device=device, dtype=desc_dtype))
         assert actual.dtype == desc_dtype
+
+    @pytest.mark.applies_to(devices=("cpu", "cuda", "mps"), reason="autocast region of CPU, CUDA and MPS only")
+    @pytest.mark.parametrize("low", [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize("exporting", [False, True])
+    def test_fallback_under_mixed_precision_keeps_nearby_distances_7022(self, device, monkeypatch, exporting, low):
+        # MPS takes the matmul fallback below torch 2.13 (forced here on newer torch too) and export takes it on every
+        # device. Autocast must not lower that matmul, or the distances between nearby descriptors cancel.
+        monkeypatch.setattr(matching, "_MPS_HAS_CDIST_BACKWARD", False)
+        monkeypatch.setattr(matching, "is_exporting", lambda: exporting)
+        d1, d2 = _nearby_unit_descriptors(device)
+        with torch.autocast(device.type, dtype=low):
+            actual = _cdist(d1, d2)
+        assert actual.dtype == torch.float32
+        self.assert_close(actual.cpu(), torch.cdist(d1.cpu().double(), d2.cpu().double()).float())
+
+    @pytest.mark.applies_to(devices=("mps",), reason="the documented limitation is on MPS only")
+    @pytest.mark.xfail(strict=True, reason="a scripted call on MPS ignores the autocast guard; see stability.rst")
+    def test_scripted_fallback_under_mixed_precision_on_mps_7022(self, device):
+        # TorchScript does not apply the MPS autocast-off region, so the scripted fallback still lowers the matmul.
+        d1, d2 = _nearby_unit_descriptors(device)
+        with torch.autocast("mps", dtype=torch.float16):
+            actual = torch.jit.script(_cdist)(d1, d2)
+        self.assert_close(actual.cpu(), torch.cdist(d1.cpu().double(), d2.cpu().double()).float())
 
     @pytest.mark.parametrize(("dtype1", "dtype2"), [(torch.float16, torch.float32), (torch.float16, torch.bfloat16)])
     def test_mixed_dtypes_raise(self, device, dtype1, dtype2):
