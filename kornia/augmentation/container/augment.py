@@ -25,6 +25,7 @@ from torch import nn
 from kornia.augmentation._2d.base import RigidAffineAugmentationBase2D, _InputMetadata
 from kornia.augmentation._2d.geometric.elastic_transform import RandomElasticTransform
 from kornia.augmentation._2d.geometric.fisheye import RandomFisheye
+from kornia.augmentation._2d.geometric.grid_distortion import RandomGridDistortion
 from kornia.augmentation._2d.geometric.thin_plate_spline import RandomThinPlateSpline
 from kornia.augmentation._3d.base import AugmentationBase3D, RigidAffineAugmentationBase3D
 from kornia.augmentation.base import _AugmentationBase
@@ -57,7 +58,7 @@ _IMG_OPTIONS = (DataKey.INPUT, DataKey.IMAGE)
 _MSK_OPTIONS = (DataKey.MASK,)
 _CLS_OPTIONS = (DataKey.CLASS, DataKey.LABEL)
 # Warps without a transformation matrix: they move the image but not keypoints or boxes (#4420).
-_NON_RIGID_WARPS = (RandomElasticTransform, RandomFisheye, RandomThinPlateSpline)
+_NON_RIGID_WARPS = (RandomElasticTransform, RandomFisheye, RandomGridDistortion, RandomThinPlateSpline)
 
 MaskDataType = Union[torch.Tensor, List[torch.Tensor]]
 
@@ -228,12 +229,14 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           mode still rejects a plain image sequence, and ``skip`` records no matrix.
 
     .. note::
-        :class:`~kornia.augmentation.RandomElasticTransform`, :class:`~kornia.augmentation.RandomThinPlateSpline`
+        :class:`~kornia.augmentation.RandomElasticTransform`, :class:`~kornia.augmentation.RandomGridDistortion`,
+        :class:`~kornia.augmentation.RandomThinPlateSpline`
         and :class:`~kornia.augmentation.RandomFisheye` warp the image without a transformation matrix, so a
         keypoint or box data key raises ``NotImplementedError`` when any of them is in the pipeline, nested
         containers included. The check reads the pipeline, not the sampled gates: it raises at ``p=0`` and when
         ``random_apply`` does not draw the warp. A ``mask`` key follows the image through
-        :class:`~kornia.augmentation.RandomElasticTransform` and raises on the other two
+        :class:`~kornia.augmentation.RandomElasticTransform` and :class:`~kornia.augmentation.RandomGridDistortion`
+        and raises on the other two
         (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
 
     .. note::

@@ -45,6 +45,7 @@
     "RandomGaussianIllumination",
     "RandomGaussianNoise",
     "RandomGrayscale",
+    "RandomGridDistortion",
     "RandomHorizontalFlip",
     "RandomHorizontalFlip3D",
     "RandomHue",
