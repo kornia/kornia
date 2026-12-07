@@ -1317,9 +1317,9 @@ def remap(
     pixel coordinates, not displacements, so the identity maps are the two channels of
     :func:`~kornia.geometry.grid.create_meshgrid` with ``normalized_coordinates=False``; with
     ``normalized_coordinates=True`` they are the :math:`[-1, 1]` coordinates of
-    :func:`torch.nn.functional.grid_sample`. Maps of batch 1 serve every image. With pixel maps, pass
-    ``align_corners=True``: the default resamples even an identity map. For a warp given by a matrix, use
-    :func:`warp_affine` or :func:`warp_perspective`.
+    :func:`torch.nn.functional.grid_sample`. Maps of batch 1 serve every image. A pixel map is normalized with the
+    ``align_corners`` that reaches ``grid_sample``, so an identity map returns the input under either setting. For a
+    warp given by a matrix, use :func:`warp_affine` or :func:`warp_perspective`.
 
     .. image:: _static/img/remap.png
 
@@ -1328,9 +1328,8 @@ def remap(
 
     Convention:
         - align_corners: ``None`` by default, resolved to ``False`` internally
-        - pixel maps are normalized with the ``align_corners=True`` convention whatever flag
-          reaches ``grid_sample``, so at ``False``/``None`` even an identity map resamples the image;
-          pass ``align_corners=True`` (`#4504 <https://github.com/kornia/kornia/issues/4504>`_)
+        - pixel maps are normalized with the same ``align_corners`` value that is passed
+          to ``grid_sample``, so an identity pixel map reproduces the input under either setting
         - the output spatial size comes from the maps; a zero map axis returns an
           autograd-connected empty output, including when the matching source axis is empty
 
@@ -1398,9 +1397,9 @@ def remap(
     if _runs_in_float32(image, map_xy):
         image, map_xy = image.float(), map_xy.float()
 
-    # F.normalize coordinates if not already normalized
+    # Normalize pixel coordinates according to align_corners.
     if not normalized_coordinates:
-        map_xy = normalize_pixel_coordinates(map_xy, height, width)
+        map_xy = normalize_pixel_coordinates(map_xy, height, width, align_corners=align_corners)
 
     # simulate broadcasting since grid_sample does not support it
     map_xy = map_xy.expand(batch_size, -1, -1, -1)
