@@ -3345,6 +3345,34 @@ class TestRandomCrop(BaseTester):
         expected[:2, 2] = (scale - 1) / 2 - params["src"][0, 0].to(scale)
         self.assert_close(transform[0], expected)
 
+    @pytest.mark.device_agnostic
+    @pytest.mark.parametrize("cropping_mode", ["slice", "resample"])
+    @pytest.mark.parametrize("padding", [None, 1])
+    def test_crop_matrices_are_built_where_the_parameters_are_4531(self, cropping_mode, padding):
+        """The matrices are built on the parameters' device and copied to the input's device once.
+
+        Each small operation on MPS is a kernel launch, which cost ``RandomCrop`` about 1 ms per call (#4531).
+        ``meta`` stands in for the accelerator, so this runs on CPU-only machines too.
+        """
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        class InputDeviceOps(TorchDispatchMode):
+            def __init__(self) -> None:
+                super().__init__()
+                self.ops: list = []
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if any(isinstance(arg, torch.Tensor) and arg.device.type == "meta" for arg in args):
+                    self.ops.append(func.overloadpacket.__name__)
+                return func(*args, **(kwargs or {}))
+
+        aug = RandomCrop((4, 5), padding=padding, cropping_mode=cropping_mode, p=1.0)
+        params = aug.forward_parameters((2, 3, 8, 9))
+        with InputDeviceOps() as mode:
+            matrix = aug.compute_transformation(torch.empty(2, 3, 8, 9, device="meta"), params, aug.flags)
+        assert matrix.device.type == "meta"
+        assert mode.ops == []
+
     def test_fill_accepts_one_value_per_channel(self, device, dtype):
         image = torch.zeros(1, 3, 2, 2, device=device, dtype=dtype)
         fill = (0.25, 0.5, 0.75)
