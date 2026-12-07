@@ -1330,8 +1330,7 @@ The learned models in ``kornia.feature`` that take a ``pretrained`` flag (``Hard
 only its ``KeyNet`` network in evaluation mode: the detector itself stays in training mode, and an ``ori_module`` or
 ``aff_module`` you pass keeps its own mode. ``DISK``, ``DeDoDe``, ``ALIKED``, ``XFeat`` and ``CLIDD`` build their
 learned weights at random in their constructor and load them with ``from_pretrained``. ``DeDoDe`` with its default ``G``
-descriptor also downloads a frozen, pretrained DINOv2 backbone in its constructor, and ``DeDoDe.detect`` and
-``describe`` switch the model to evaluation mode themselves. ``LoFTR(pretrained=None)`` and
+descriptor also downloads a frozen, pretrained DINOv2 backbone in its constructor. ``LoFTR(pretrained=None)`` and
 ``LightGlue(features=None)`` are random. Until ``.eval()`` is called, a random ``LoFTR`` runs its supervised training
 branch, which raises without ground-truth matches. See :ref:`pretrained-models-conventions` for the shared mode rule.
 
