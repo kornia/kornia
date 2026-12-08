@@ -50,11 +50,13 @@ def _exact_in_float64(stored: Any, numbers: Optional[List[float]], device: torch
         return stored
     if stored.numel() != len(numbers):
         return stored
-    # The copies to a CUDA input do not wait for the GPU: ``Normalize`` keeps its statistics on the CPU, so a blocking
-    # copy here made every float64 call wait for all queued work, three times per statistic (#6761).
+    # The copies to a CUDA input do not wait for the GPU: ``Normalize`` keeps its statistics on the CPU, and a blocking
+    # copy would make every float64 call wait for all queued work. The numbers are built on the CPU, not on the default
+    # device, which can be MPS, where float64 does not exist.
     stored = _to_device_nonblocking(stored, device)  # the input's device: MPS, where a module may live, has no float64
-    built = _to_device_nonblocking(torch.tensor(numbers), device, stored.dtype).reshape(stored.shape)
-    exact = _to_device_nonblocking(torch.tensor(numbers, dtype=torch.float64), device).reshape(stored.shape)
+    cpu = torch.device("cpu")
+    built = _to_device_nonblocking(torch.tensor(numbers, device=cpu), device, stored.dtype).reshape(stored.shape)
+    exact = _to_device_nonblocking(torch.tensor(numbers, dtype=torch.float64, device=cpu), device).reshape(stored.shape)
     stored64 = stored.to(torch.float64)
     # ``stored64 - stored64.detach()`` is zero, so the value stays exact while the gradient reaches ``stored``. It is
     # NaN for an infinite entry (``inf - inf``), so an infinite statistic, or a number beyond the float32 range
