@@ -181,11 +181,30 @@ class PatchEmbedding(nn.Module):
         # A synthetic forward must not update training state. Restore each flag to preserve mixed modes.
         backbone = self.backbone
         modes = [(module, module.training) for module in backbone.modules()] if isinstance(backbone, nn.Module) else []
+        device: torch.device | None = None
+        dtype: torch.dtype | None = None
+        if isinstance(backbone, nn.Module):
+            first_tensor = next(backbone.parameters(), None)
+            if first_tensor is None:
+                first_tensor = next(backbone.buffers(), None)
+            if first_tensor is not None:
+                device = first_tensor.device
+            float_tensor = next((p for p in backbone.parameters() if p.is_floating_point()), None)
+            if float_tensor is None:
+                float_tensor = next((b for b in backbone.buffers() if b.is_floating_point()), None)
+            if float_tensor is not None:
+                dtype = float_tensor.dtype
         try:
             for module, _ in modes:
                 module.training = False
             with torch.no_grad():
-                out = backbone(torch.zeros(1, *image_size))
+                try:
+                    out = backbone(torch.zeros(1, *image_size, device=device, dtype=dtype))
+                except (RuntimeError, TypeError):
+                    if dtype is None or dtype == torch.get_default_dtype():
+                        raise
+                    # Fall back to the default dtype when a mixed-dtype backbone expects it.
+                    out = backbone(torch.zeros(1, *image_size, device=device))
         finally:
             for module, training in modes:
                 module.training = training
