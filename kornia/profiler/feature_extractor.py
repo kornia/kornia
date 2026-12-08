@@ -23,6 +23,8 @@ from torch import nn
 
 
 class FeatureExtractor:
+    """Capture intermediate features from selected model layers."""
+
     def __init__(self, model: nn.Module, layers: Optional[List[str]] = None, processing: str = "none"):
         r"""Initialize a feature extractor for selected model layers.
 

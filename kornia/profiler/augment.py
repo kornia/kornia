@@ -72,6 +72,8 @@ AUGMENTATION_REGISTRY = {
 
 
 class AugmentationPipeline:
+    """Apply configured image augmentations in sequence or independently."""
+
     def __init__(self, augmentations_config=None, mode="sequential"):
         r"""Initialize an augmentation pipeline.
 
