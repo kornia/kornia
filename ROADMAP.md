@@ -139,7 +139,7 @@ issues own live status and acceptance decisions.
 
 - **Coordinated repairs and Tier A v1:** settle box, camera, sampling, and augmentation
   conventions with executable old/new examples and a collective migration note. Concrete
-  cases include bbox width arithmetic ([#3934](https://github.com/kornia/kornia/issues/3934))
+  cases include box conventions ([#6710](https://github.com/kornia/kornia/issues/6710))
   and the split `align_corners` defaults in augmentation ([#4412](https://github.com/kornia/kornia/issues/4412)),
   both reserved for maintainer implementation. Follow
   the stability policy's warning period and minor boundary for deliberate changes;
