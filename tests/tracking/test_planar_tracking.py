@@ -16,12 +16,14 @@
 #
 
 import copy
+import platform
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
 from kornia.contrib import ImageStitcher
+from kornia.core._compat import torch_version_lt
 from kornia.core.exceptions import BaseError
 from kornia.feature import DescriptorMatcher, GFTTAffNetHardNet, LocalFeatureMatcher, LoFTR, SIFTFeature
 from kornia.feature.loftr.loftr import default_cfg
@@ -514,6 +516,35 @@ class _ExactMatcher(torch.nn.Module):
             "keypoints1": kp1.to(device),
             "batch_indexes": torch.zeros(len(kp0), dtype=torch.long, device=device),
         }
+
+
+# Before torch 2.10, grid_sample on an arm64 CPU segfaults on a +inf or very large coordinate (pytorch/pytorch#24823):
+# measured on macOS with torch 2.5.1 and 2.9.1, not with 2.10.0 or later. Remove with the torch < 2.10 CI legs.
+_ARM64_CPU_GRID_SAMPLE_CRASHES_ON_INF = platform.machine() in ("arm64", "aarch64") and torch_version_lt(2, 10, 0)
+
+
+class TestHomographyTrackerPriorScale(BaseTester):
+    @pytest.mark.parametrize("scale", [-2.0, 0.0625])
+    @pytest.mark.parametrize("h22", [0.0, 1.0])
+    def test_convention_search_window_is_independent_of_prior_scale(self, device, dtype, scale, h22):
+        if h22 == 0.0 and device.type == "cpu" and _ARM64_CPU_GRID_SAMPLE_CRASHES_ON_INF:
+            pytest.skip("the window samples the frame at +inf, where torch < 2.10's arm64 CPU grid_sample segfaults")
+        # Even with h22=0 the prior is invertible and maps points away from x=0 to finite frame pixels.
+        prior = torch.tensor([[1.1, 0.0, 7.0], [0.0, 0.95, 4.0], [0.025, 0.0, h22]], device=device, dtype=dtype)
+        frame = torch.linspace(0.0, 1.0, 60 * 70, device=device, dtype=dtype).view(1, 1, 60, 70)
+        fast = _ExactMatcher()
+        tracker = HomographyTracker(_ExactMatcher(), fast, minimum_inliers_num=10)
+        tracker.set_target(frame[..., :44, :54])
+        windows = []
+        for factor in (1.0, scale):
+            tracker.previous_homography = factor * prior
+            with patch.object(fast, "forward", wraps=fast.forward) as match:
+                tracker.track_next_frame(frame)
+            windows.append(match.call_args.args[0]["image1"])
+        assert (windows[0].isfinite() & (windows[0] != 0)).any()
+        # When h22=0 the target origin maps to infinity.
+        self.assert_close(windows[0].isnan(), windows[1].isnan())
+        self.assert_close(windows[0].nan_to_num(), windows[1].nan_to_num())
 
 
 class TestHomographyTrackerConventions:

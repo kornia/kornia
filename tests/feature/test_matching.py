@@ -51,23 +51,8 @@ from kornia.feature.matching import (
 )
 from kornia.feature.steerers import DiscreteSteerer
 
-from testing.base import BaseTester, supports_matmul
+from testing.base import BaseTester, host_synchronizations, supports_matmul
 from testing.casts import dict_to
-
-
-def _host_synchronizations(match, *args):
-    """Count the CUDA host synchronizations of one call to ``match``, after a warm-up call."""
-    match(*args)
-    torch.cuda.synchronize()
-    previous = torch.cuda.get_sync_debug_mode()
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        torch.cuda.set_sync_debug_mode("warn")
-        try:
-            match(*args)
-        finally:
-            torch.cuda.set_sync_debug_mode(previous)
-    return sum("called a synchronizing CUDA operation" in str(warning.message) for warning in caught)
 
 
 def _descriptors_with_planted_matches(device, swap):
@@ -152,7 +137,7 @@ class TestMatchMNN(BaseTester):
     @pytest.mark.applies_to(devices=("cuda",), reason="Host synchronization is observable on CUDA only.")
     @pytest.mark.parametrize("swap", [False, True])
     def test_waits_for_the_device_once(self, device, swap):
-        assert _host_synchronizations(match_mnn, *_descriptors_with_planted_matches(device, swap)) == 1
+        assert host_synchronizations(match_mnn, *_descriptors_with_planted_matches(device, swap)) == 1
 
 
 class TestMatchSNN(BaseTester):
@@ -225,7 +210,7 @@ class TestMatchSNN(BaseTester):
     @pytest.mark.applies_to(devices=("cuda",), reason="Host synchronization is observable on CUDA only.")
     @pytest.mark.parametrize("swap", [False, True])
     def test_waits_for_the_device_once(self, device, swap):
-        assert _host_synchronizations(match_snn, *_descriptors_with_planted_matches(device, swap), 0.9) == 1
+        assert host_synchronizations(match_snn, *_descriptors_with_planted_matches(device, swap), 0.9) == 1
 
 
 class TestFirstToSecondNearestRatio(BaseTester):
@@ -576,7 +561,7 @@ class TestMatchSMNN(BaseTester):
     @pytest.mark.applies_to(devices=("cuda",), reason="Host synchronization is observable on CUDA only.")
     @pytest.mark.parametrize("swap", [False, True])
     def test_waits_for_the_device_once(self, device, swap):
-        assert _host_synchronizations(match_smnn, *_descriptors_with_planted_matches(device, swap), 0.9) == 1
+        assert host_synchronizations(match_smnn, *_descriptors_with_planted_matches(device, swap), 0.9) == 1
 
     @pytest.mark.parametrize("swap", [False, True])
     def test_matches_the_definition_on_random_descriptors(self, device, dtype, swap):
@@ -1460,7 +1445,7 @@ class TestSquaredDistanceMatching(BaseTester):
     def test_waits_for_the_device_once(self, device, match):
         desc1, desc2 = _descriptors_for_the_squared_path(device, torch.float32)
         assert _squared_distances(desc1, desc2) is not None
-        assert _host_synchronizations(match, desc1, desc2) == 1
+        assert host_synchronizations(match, desc1, desc2) == 1
 
     @SQUARED_PATH
     @pytest.mark.parametrize("match", [match_nn, match_mnn, match_snn, match_smnn])
@@ -1968,6 +1953,38 @@ class TestConventionsMatching(BaseTester):
             assert idxs.tolist() == [[0, 0]]  # a ratio equal to th is kept
             self.assert_close(dists, torch.tensor([[0.5]], device=device, dtype=dtype))
             assert run(dm, 0.49)[1].shape[0] == 0
+
+    @pytest.mark.parametrize("matcher", ["snn", "smnn", "smnn-reverse", "smnn-blocked", "fginn"])
+    def test_ambiguous_ratio_does_not_poison_distance_gradients(self, device, dtype, matcher):
+        # The first and last queries each have two exact matches. Only (1, 2) is kept.
+        dm = torch.tensor([[0.0, 0.0, 3.0], [2.0, 4.0, 1.0], [0.0, 0.0, 5.0]], device=device, dtype=dtype)
+        reverse = matcher in ("smnn-reverse", "smnn-blocked")
+        if reverse:
+            # Make the reverse ratio 1/2 dominate the forward ratio 1/3.
+            dm[0, 2] = 2.0
+            dm[1, 0] = 3.0
+        if matcher == "smnn-blocked":
+            # More than two blocks of 512 rows exercise the CPU column reduction.
+            dm = torch.cat([dm, dm[2:].expand(1022, -1)])
+        dm.requires_grad_()
+        desc1 = dm.new_zeros((dm.shape[0], 2))
+        desc2 = dm.new_zeros((dm.shape[1], 2))
+        if matcher == "snn":
+            ratios, indices = match_snn(desc1, desc2, dm=dm)
+        elif matcher == "fginn":
+            lafs = self._lafs([[0.0, 0.0], [20.0, 0.0], [40.0, 0.0]], device, dtype)
+            ratios, indices = match_fginn(desc1, desc2, lafs, lafs, dm=dm)
+        else:
+            ratios, indices = match_smnn(desc1, desc2, dm=dm)
+
+        assert indices.tolist() == [[1, 2]]
+        self.assert_close(ratios, dm.new_tensor([[0.5]]))
+        (gradient,) = torch.autograd.grad(ratios.sum(), dm)
+        # The only output is a 1/2 quotient with derivatives 1/2 and -1/4.
+        expected = torch.zeros_like(dm)
+        expected[1, 2] = 0.5
+        expected[0 if reverse else 1, 2 if reverse else 0] = -0.25
+        self.assert_close(gradient, expected, rtol=0, atol=0)
 
     def test_convention_match_mnn_keeps_mutual_nearest_neighbours_only(self, device, dtype):
         d1, d2 = self._descriptors(device, dtype)

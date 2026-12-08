@@ -277,10 +277,8 @@ def affine3d(
 
     ``out = affine3d(tensor, matrix)`` warps ``(C, D, H, W)`` or ``(B, C, D, H, W)`` volumes by ``(B, 3, 4)``
     source→destination voxel affine matrices and returns them at their own size, as :func:`warp_affine3d` with
-    ``dsize=(D, H, W)`` does; one matrix serves every volume of a batch. Pass ``align_corners=True``: at the default
-    ``False`` the warp mixes two voxel normalizations, so a translation of ``t`` voxels moves the volume
-    ``t * size / (size - 1)`` voxels along that axis (`#4503 <https://github.com/kornia/kornia/issues/4503>`_). For
-    images, use :func:`affine`.
+    ``dsize=(D, H, W)`` does; one matrix serves every volume of a batch. A translation of ``t`` voxels moves the
+    volume ``t`` voxels under either ``align_corners`` setting. For images, use :func:`affine`.
 
     Convention:
         - ``matrix`` is the source→destination **pixel** affine matrix ``(B, 3, 4)``
@@ -300,7 +298,7 @@ def affine3d(
         The warped image, with the shape of the input.
 
     See Also:
-        - :func:`affine`: the 2D warp of images, whose default ``align_corners=True`` is correct.
+        - :func:`affine`: the 2D warp of images, which defaults to ``align_corners=True``.
         - :func:`warp_affine3d`: the same warp with an explicit output size.
         - :func:`rotate3d`: rotate a volume about its centre without building the matrix.
 
@@ -449,10 +447,7 @@ def rotate3d(
     axis-angle vector ``(yaw, pitch, roll)`` in degrees, ``(B,)`` each, about ``center`` (``(B, 3)`` ``(x, y, z)``
     pixels, by default the volume centre), and returns them at their size. Positive angles follow the right-hand rule,
     so a positive ``roll``, about ``z``, turns clockwise on screen, the opposite of :func:`rotate`
-    (3D rotations are right-handed by design). Pass ``align_corners=True``: at the default ``False`` the
-    warp mixes two voxel normalizations, which changes the rotation unless it turns about the volume centre in a plane
-    whose two sizes are equal, as any rotation of a cube about its centre does
-    (`#4503 <https://github.com/kornia/kornia/issues/4503>`_).
+    (3D rotations are right-handed by design). Both ``align_corners`` settings give the same rotation.
 
     Convention:
         - ``center`` is ``(x, y, z)`` in pixels, origin at the top-left of the first depth
@@ -755,16 +750,14 @@ def shear(
     return affine(tensor, shear_matrix[..., :2, :3], mode, padding_mode, align_corners)
 
 
-def _side_to_image_size(side_size: int, aspect_ratio: float, side: str = "short") -> Tuple[int, int]:
+def _side_to_image_size(side_size: int, height: int, width: int, side: str = "short") -> Tuple[int, int]:
     if side not in ("short", "long", "vert", "horz"):
         raise ValueError(f"side can be one of 'short', 'long', 'vert', and 'horz'. Got '{side}'")
-    if side == "vert":
-        return side_size, int(side_size * aspect_ratio)
-    if side == "horz":
-        return int(side_size / aspect_ratio), side_size
-    if (side == "short") ^ (aspect_ratio < 1.0):
-        return side_size, int(side_size * aspect_ratio)
-    return int(side_size / aspect_ratio), side_size
+    # Keep the ratio exact until truncation so an integral result cannot round down by one.
+    resize_height = side == "vert" or (side in ("short", "long") and ((side == "short") == (height <= width)))
+    if resize_height:
+        return side_size, (side_size * width) // height
+    return (side_size * height) // width, side_size
 
 
 def resize(
@@ -848,8 +841,7 @@ def resize(
             # degenerate input does not have. Reject it with the message the warping ops use,
             # rather than letting the division below fail with a bare ZeroDivisionError.
             raise ValueError(f"Input image size must be positive. Got height={h}, width={w}.")
-        aspect_ratio = w / h
-        size = _side_to_image_size(size, aspect_ratio, side)
+        size = _side_to_image_size(size, h, w, side)
     if len(original_shape) == 2:
         # (H, W) -> (1, 1, H, W)
         input = input.unsqueeze(0).unsqueeze(0)

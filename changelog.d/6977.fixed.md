@@ -1,0 +1,1 @@
+Preserve the tensor-exponent derivative of `Quaternion.__pow__` at integer exponents on its documented negative-real-axis branch. Forward integer powers and gradients with respect to the quaternion are unchanged.

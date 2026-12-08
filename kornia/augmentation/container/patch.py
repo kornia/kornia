@@ -457,7 +457,7 @@ class PatchSequential(ImageSequential):
                     else:
                         yield ParamItem(s[0], None), i
         else:
-            for i, nchild in enumerate(self.named_children()):
+            for i, nchild in enumerate(self._modules.items()):
                 if isinstance(nchild[1], (_AugmentationBase, SequentialBase, K.MixAugmentationBaseV2)):
                     yield ParamItem(nchild[0], nchild[1].forward_parameters(torch.Size(batch_shape[1:]))), i
                 else:

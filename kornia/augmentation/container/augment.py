@@ -84,6 +84,15 @@ def _is_numpy_array(arg: Any) -> bool:
 _VOLUME_BATCH_SHAPES = "either (D, H, W) or (B, C, D, H, W)"
 
 
+def _contains_3d_augmentation(module: nn.Module) -> bool:
+    """Inspect image-sequence children without entering containers with their own video or patch layout."""
+    if isinstance(module, AugmentationBase3D):
+        return True
+    if isinstance(module, ImageSequential) and not isinstance(module, (VideoSequential, PatchSequential)):
+        return any(_contains_3d_augmentation(child) for child in module.children())
+    return False
+
+
 class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
     r"""Augment aligned images, masks, boxes, keypoints and labels with one parameter draw.
 
@@ -451,7 +460,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             if isinstance(arg, VideoSequential):
                 self.contains_video_sequential = True
             # NOTE: only for images are supported for 3D.
-            if isinstance(arg, AugmentationBase3D):
+            if _contains_3d_augmentation(arg):
                 self.contains_3d_augmentation = True
         self._transform_matrix = None
         extra_args = extra_args or {DataKey.MASK: {"resample": Resample.NEAREST, "align_corners": None}}

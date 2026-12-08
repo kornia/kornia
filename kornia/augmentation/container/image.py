@@ -75,7 +75,9 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
     See the Convention block on :class:`~kornia.augmentation.AugmentationBase2D`.
 
     Args:
-        *args : a list of kornia augmentation and image operation modules.
+        *args : a list of kornia augmentation and image operation modules. An instance passed more than once runs
+            at each position. Multiple mix-augmentation positions, including a repeated mix instance, require
+            ``random_apply``: at most one mix position is selected per forward call.
         same_on_batch: apply the same transformation across the batch.
             If None, it will not overwrite the function-wise settings.
         keepdim: whether to keep the output shape the same as input (True) or broadcast it
@@ -112,7 +114,8 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
           through :class:`~kornia.augmentation.container.AugmentationSequential` instead. It also carries no
           ``.transform_matrix`` attribute: the chained matrix is reachable through
           ``get_transformation_matrix``, which needs the recorded ``params=`` handed back to it. To use params
-          from an older call, pass ``recompute=True``.
+          from an older call or when the same module instance occurs more than once in the selected sequence,
+          pass ``recompute=True`` to reconstruct each occurrence's matrix from its recorded parameters.
         - any ``nn.Module`` may sit in the chain next to the augmentations -- the modules of
           ``kornia.filters``, ``kornia.color`` and ``kornia.enhance`` among them. ``random_apply``
           samples ordinary members and mix augmentations through separate paths; a mix member's insertion
@@ -278,7 +281,7 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
 
         multinomial_weights = self.random_apply_weights.clone()
         # Mix augmentation can only be applied once per forward
-        mix_indices = self.get_mix_augmentation_indices(self.named_children())
+        mix_indices = self.get_mix_augmentation_indices(iter(self._modules.items()))
 
         multinomial_weights[mix_indices] = 0
 
@@ -369,23 +372,23 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
             Iterator of ``(name, module)`` pairs.
 
         Raises:
-            ValueError: More than one mix augmentation is present while
-                ``random_apply`` is disabled.
+            ValueError: More than one mix-augmentation position is present while ``random_apply`` is disabled,
+                including when those positions share the same instance.
         """
         if params is None:
             # Mix augmentation can only be applied once per forward
-            mix_indices = self.get_mix_augmentation_indices(self.named_children())
+            mix_indices = self.get_mix_augmentation_indices(iter(self._modules.items()))
 
             if self.random_apply:
                 return self.get_random_forward_sequence()[0]
 
             if len(mix_indices) > 1:
                 raise ValueError(
-                    "Multiple mix augmentation is prohibited without enabling random_apply."
-                    f"Detected {len(mix_indices)} mix augmentations."
+                    "Multiple mix augmentation positions are prohibited without enabling random_apply. "
+                    f"Detected {len(mix_indices)} mix positions, including any repeated instances."
                 )
 
-            return self.named_children()
+            return iter(self._modules.items())
 
         return self.get_children_by_params(params)
 
@@ -428,8 +431,9 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
         Args:
             input: the input torch.Tensor.
             params: params for the sequence.
-            recompute: if to recompute the transformation matrix according to the params.
-                default: False.
+            recompute: whether to reconstruct each occurrence's matrix from its recorded parameters. Set to True
+                for parameters from an older call or when the same module instance occurs more than once in the
+                selected sequence. The default False uses each module's latest cached matrix.
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
 
         Returns:
@@ -603,7 +607,7 @@ def _get_new_batch_shape(param: ParamItem, batch_shape: torch.Size, module: Opti
         if data and isinstance(data[0], PatchParamItem):
             # Patch children transform patches in place; their output_size does not change the image size.
             return batch_shape
-        children = dict(module.named_children()) if module is not None else {}
+        children = module._modules if module is not None else {}
         for p in data:
             batch_shape = _get_new_batch_shape(p, batch_shape, children.get(p.name))
         return batch_shape
@@ -633,7 +637,7 @@ def _get_new_batch_shape(param: ParamItem, batch_shape: torch.Size, module: Opti
         if size is None:
             return batch_shape
         if isinstance(module, K.Resize) and isinstance(size, int):
-            size = _side_to_image_size(size, batch_shape[-1] / batch_shape[-2], module.flags["side"])
+            size = _side_to_image_size(size, batch_shape[-2], batch_shape[-1], module.flags["side"])
         new_batch_shape = list(batch_shape)
         new_batch_shape[-len(size) :] = [operator.index(dim) for dim in size]
         return torch.Size(new_batch_shape)
@@ -661,7 +665,7 @@ def _get_new_batch_shape(param: ParamItem, batch_shape: torch.Size, module: Opti
             if size is None or (isinstance(module, (K.CenterCrop3D, K.RandomCrop3D)) and module.p_batch == 0.0):
                 return batch_shape
             if isinstance(module, K.Resize) and isinstance(size, int):
-                size = _side_to_image_size(size, batch_shape[-1] / batch_shape[-2], module.flags["side"])
+                size = _side_to_image_size(size, batch_shape[-2], batch_shape[-1], module.flags["side"])
             new_batch_shape = list(batch_shape)
             new_batch_shape[-data["output_size"].shape[-1] :] = [operator.index(dim) for dim in size]
             return torch.Size(new_batch_shape)

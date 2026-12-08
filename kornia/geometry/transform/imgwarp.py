@@ -21,9 +21,8 @@ The matrix warps take channels-first images ``(B, C, H, W)`` or volumes ``(B, C,
 ``dsize``, ``(h, w)`` or ``(d, h, w)``. Their matrix maps **source** pixel coordinates to **destination** pixel
 coordinates, with pixel centres at integers and ``x`` the column, except that :func:`homography_warp` and
 :func:`homography_warp3d` take a destination→source homography, in normalized :math:`[-1, 1]` coordinates by default.
-``align_corners`` defaults differ between these functions, and ``warp_affine3d``, ``warp_perspective3d`` and
-``homography_warp3d`` in normalized coordinates are correct only at ``align_corners=True``
-(`#4503 <https://github.com/kornia/kornia/issues/4503>`_).
+``align_corners`` defaults differ between these functions; each normalizes under the same setting it hands to
+``grid_sample``.
 
 Which function to use:
 
@@ -997,21 +996,16 @@ def _normalize_warped_pixel_grid3d(
 ) -> torch.Tensor:
     """Map a ``(N, D, H, W, 3)`` grid of ``(x, y, z)`` source voxels to the ``[-1, 1]`` coordinates of ``grid_sample``.
 
-    ``depth``, ``height`` and ``width`` are the source's. With ``align_corners=True`` the map is
-    :func:`~kornia.geometry.conversions.normal_transform_pixel3d`, the one :func:`warp_perspective3d` conjugates its
-    voxel homography with, applied per axis. With ``False`` it is the half-voxel map ``(2v + 1) / size - 1``.
+    ``depth``, ``height`` and ``width`` are the source's. The map is
+    :func:`~kornia.geometry.conversions.normal_transform_pixel3d` under ``align_corners``, the one
+    :func:`warp_perspective3d` conjugates its voxel homography with, applied per axis.
     """
-    if align_corners:
-        norm = normal_transform_pixel3d(depth, height, width, device=grid.device, dtype=grid.dtype)[0]
-        scale = torch.stack((norm[0, 0], norm[1, 1], norm[2, 2]))
-        offset = torch.stack((norm[0, 3], norm[1, 3], norm[2, 3]))
-        return grid * scale + offset
-    # normal_transform_pixel3d has no align_corners yet, so the half-voxel map is written out here; #4503 gives the
-    # helper align_corners, and normal_transform_pixel3d(..., align_corners=False) then replaces these lines.
-    x = (2.0 * grid[..., 0:1] + 1.0) / width - 1.0
-    y = (2.0 * grid[..., 1:2] + 1.0) / height - 1.0
-    z = (2.0 * grid[..., 2:3] + 1.0) / depth - 1.0
-    return torch.cat((x, y, z), -1)
+    norm = normal_transform_pixel3d(
+        depth, height, width, device=grid.device, dtype=grid.dtype, align_corners=align_corners
+    )[0]
+    scale = torch.stack((norm[0, 0], norm[1, 1], norm[2, 2]))
+    offset = torch.stack((norm[0, 3], norm[1, 3], norm[2, 3]))
+    return grid * scale + offset
 
 
 def _unit_square_to_quad(points: torch.Tensor) -> torch.Tensor:
@@ -1022,19 +1016,13 @@ def _unit_square_to_quad(points: torch.Tensor) -> torch.Tensor:
     direct formulation (no linear solve) so it lowers cleanly to ONNX.
 
     Args:
-        points: ``(B, 4, 2)`` tensor of quadrilateral vertices.
+        points: ``(..., 4, 2)`` tensor of quadrilateral vertices.
 
     Returns:
-        ``(B, 3, 3)`` perspective transformation matrix.
+        ``(..., 3, 3)`` perspective transformation matrix.
     """
-    x0 = points[..., 0, 0]
-    y0 = points[..., 0, 1]
-    x1 = points[..., 1, 0]
-    y1 = points[..., 1, 1]
-    x2 = points[..., 2, 0]
-    y2 = points[..., 2, 1]
-    x3 = points[..., 3, 0]
-    y3 = points[..., 3, 1]
+    x0, x1, x2, x3 = points[..., 0].unbind(-1)
+    y0, y1, y2, y3 = points[..., 1].unbind(-1)
 
     dx1 = x1 - x2
     dx2 = x3 - x2
@@ -1048,17 +1036,12 @@ def _unit_square_to_quad(points: torch.Tensor) -> torch.Tensor:
     a32 = (dx1 * sy - dy1 * sx) / denom
     a11 = x1 - x0 + a31 * x1
     a12 = x3 - x0 + a32 * x3
-    a13 = x0
     a21 = y1 - y0 + a31 * y1
     a22 = y3 - y0 + a32 * y3
-    a23 = y0
 
-    one = torch.ones_like(x0)
-
-    row0 = torch.stack([a11, a12, a13], dim=-1)
-    row1 = torch.stack([a21, a22, a23], dim=-1)
-    row2 = torch.stack([a31, a32, one], dim=-1)
-    return torch.stack([row0, row1, row2], dim=-2)
+    # One stack of the nine entries, row-major, rather than three row stacks and a stack of rows.
+    entries = [a11, a12, x0, a21, a22, y0, a31, a32, torch.ones_like(x0)]
+    return torch.stack(entries, dim=-1).unflatten(-1, (3, 3))
 
 
 def _get_perspective_transform_closed_form(points_src: torch.Tensor, points_dst: torch.Tensor) -> torch.Tensor:
@@ -1078,8 +1061,9 @@ def _get_perspective_transform_closed_form(points_src: torch.Tensor, points_dst:
     """
     dtype = points_src.dtype
     work_dtype = _normalize_to_float32_or_float64(dtype)
-    h_s = _unit_square_to_quad(points_src.to(work_dtype))
-    h_d = _unit_square_to_quad(points_dst.to(work_dtype))
+    # Both unit-square maps come from one pass over the stacked point sets: the arithmetic is elementwise, so each
+    # entry is the one a separate call computes, with half the small-tensor operations, which dominate at these sizes.
+    h_s, h_d = _unit_square_to_quad(torch.stack([points_src, points_dst]).to(work_dtype)).unbind(0)
     transform = h_d @ _inverse_3x3_closed_form(h_s)
     # The ``H[2, 2] = 1`` form is kept wherever it is finite in the output dtype, so those results are unchanged. It is
     # not when ``H[2, 2]`` is exactly zero (a homography that sends the source origin to infinity) or when it overflows
@@ -1333,9 +1317,9 @@ def remap(
     pixel coordinates, not displacements, so the identity maps are the two channels of
     :func:`~kornia.geometry.grid.create_meshgrid` with ``normalized_coordinates=False``; with
     ``normalized_coordinates=True`` they are the :math:`[-1, 1]` coordinates of
-    :func:`torch.nn.functional.grid_sample`. Maps of batch 1 serve every image. With pixel maps, pass
-    ``align_corners=True``: the default resamples even an identity map. For a warp given by a matrix, use
-    :func:`warp_affine` or :func:`warp_perspective`.
+    :func:`torch.nn.functional.grid_sample`. Maps of batch 1 serve every image. A pixel map is normalized with the
+    ``align_corners`` that reaches ``grid_sample``, so an identity map returns the input under either setting. For a
+    warp given by a matrix, use :func:`warp_affine` or :func:`warp_perspective`.
 
     .. image:: _static/img/remap.png
 
@@ -1344,9 +1328,8 @@ def remap(
 
     Convention:
         - align_corners: ``None`` by default, resolved to ``False`` internally
-        - pixel maps are normalized with the ``align_corners=True`` convention whatever flag
-          reaches ``grid_sample``, so at ``False``/``None`` even an identity map resamples the image;
-          pass ``align_corners=True`` (`#4504 <https://github.com/kornia/kornia/issues/4504>`_)
+        - pixel maps are normalized with the same ``align_corners`` value that is passed
+          to ``grid_sample``, so an identity pixel map reproduces the input under either setting
         - the output spatial size comes from the maps; a zero map axis returns an
           autograd-connected empty output, including when the matching source axis is empty
 
@@ -1414,9 +1397,9 @@ def remap(
     if _runs_in_float32(image, map_xy):
         image, map_xy = image.float(), map_xy.float()
 
-    # F.normalize coordinates if not already normalized
+    # Normalize pixel coordinates according to align_corners.
     if not normalized_coordinates:
-        map_xy = normalize_pixel_coordinates(map_xy, height, width)
+        map_xy = normalize_pixel_coordinates(map_xy, height, width, align_corners=align_corners)
 
     # simulate broadcasting since grid_sample does not support it
     map_xy = map_xy.expand(batch_size, -1, -1, -1)
@@ -1861,17 +1844,18 @@ def warp_affine3d(
 
     ``out = warp_affine3d(src, M, dsize)`` takes volumes ``(B, C, D, H, W)`` and one ``(B, 3, 4)`` affine matrix per
     volume that maps **source** voxels ``(x, y, z)`` to **destination** voxels, and returns the ``(B, C, d, h, w)``
-    destination volumes for ``dsize = (d, h, w)``; ``flags`` is the interpolation mode. Keep the default
-    ``align_corners=True``: at ``False`` the matrix is normalized for corner-aligned voxels while ``grid_sample`` reads
-    half-voxel ones, so a translation of ``t`` voxels moves the volume ``t * size / (size - 1)`` voxels along that
-    axis (`#4503 <https://github.com/kornia/kornia/issues/4503>`_). For a ``(B, 4, 4)`` homography, use
-    :func:`warp_perspective3d`; for images, :func:`warp_affine`; to keep the input size, :func:`affine3d`.
+    destination volumes for ``dsize = (d, h, w)``; ``flags`` is the interpolation mode. For a ``(B, 4, 4)``
+    homography, use :func:`warp_perspective3d`; for images, :func:`warp_affine`; to keep the input size,
+    :func:`affine3d`.
 
     .. warning::
         This API signature it is experimental and might suffer some changes in the future.
 
     Convention:
-        - align_corners: ``True`` by default
+        - align_corners: ``True`` by default. It selects the normalization of the homography as
+          well as the ``grid_sample`` call, so a whole-voxel translation moves the volume by
+          exactly that many voxels under either setting; the two differ only in out-of-bounds
+          handling
         - padding_mode: ``'zeros'`` by default
         - ``M`` has the batch of ``src``: one matrix is not shared by a larger batch
         - under ``align_corners=True``, a one-voxel source axis is sampled like a longer one, so positions outside it
@@ -1893,7 +1877,8 @@ def warp_affine3d(
           ``'bilinear'`` | ``'nearest'``.
         padding_mode: padding mode for outside grid values
           ``'zeros'`` | ``'border'`` | ``'reflection'``.
-        align_corners : mode for grid_generation.
+        align_corners: which :py:func:`torch.nn.functional.grid_sample` convention to use. It is
+          forwarded to both the homography normalization and the sampler so the two agree.
 
     Returns:
         torch.Tensor: the warped 3d torch.tensor with shape ``(B, C, d, h, w)``, spatial sizes
@@ -1901,8 +1886,7 @@ def warp_affine3d(
 
     See Also:
         - :func:`warp_affine`: the 2D warp of images by ``(B, 2, 3)`` matrices.
-        - :func:`warp_perspective3d`: a ``(B, 4, 4)`` homography; its default ``align_corners=False`` resamples even an
-          identity.
+        - :func:`warp_perspective3d`: a ``(B, 4, 4)`` homography.
         - :func:`affine3d`: keeps the input size and accepts an unbatched ``(C, D, H, W)`` volume.
         - :func:`get_projective_transform`: the ``(B, 3, 4)`` matrix of a rotation and a scale about a centre.
         - :func:`crop_by_transform_mat3d`: calls this warp with the top three rows of a ``(B, 3, 4)`` or ``(B, 4, 4)``
@@ -1939,7 +1923,9 @@ def warp_affine3d(
         M_4x4 = convert_affinematrix_to_homography3d(M)  # Bx4x4
 
         # we need to F.normalize the transformation since grid sample needs -1/1 coordinates
-        dst_norm_trans_src_norm: torch.Tensor = normalize_homography3d(M_4x4, size_src, size_out)  # Bx4x4
+        dst_norm_trans_src_norm: torch.Tensor = normalize_homography3d(
+            M_4x4, size_src, size_out, align_corners=align_corners
+        )  # Bx4x4
 
         src_norm_trans_dst_norm = _torch_inverse_cast(dst_norm_trans_src_norm)
         P_norm: torch.Tensor = src_norm_trans_dst_norm[:, :3]  # Bx3x4
@@ -2342,9 +2328,8 @@ def warp_perspective3d(
     ``out = warp_perspective3d(src, M, dsize)`` takes volumes ``(B, C, D, H, W)`` and one ``(B, 4, 4)`` homography per
     volume that maps **source** voxels ``(x, y, z)`` to **destination** voxels, and returns the ``(B, C, d, h, w)``
     destination volumes for ``dsize = (d, h, w)``; ``flags`` is the interpolation mode and ``border_mode`` the padding
-    mode. Pass ``align_corners=True``: at the default ``False`` the sampling grid is corner-aligned while
-    ``grid_sample`` reads half-voxel coordinates, so even an identity ``M`` resamples the volume
-    (`#4503 <https://github.com/kornia/kornia/issues/4503>`_). For images, use :func:`warp_perspective`; for a
+    mode. An identity ``M`` reproduces the volume under either ``align_corners`` setting. For images, use
+    :func:`warp_perspective`; for a
     ``(B, 3, 4)`` affine matrix, :func:`warp_affine3d`.
 
     Each output voxel samples the source at:
@@ -2358,7 +2343,9 @@ def warp_perspective3d(
         - ``M`` is the source→destination **pixel** homography ``(B, 4, 4)``, with the batch of ``src``; an
           unbatched ``(4, 4)`` ``M`` is accepted for a single volume
         - align_corners: ``False`` by default (differs from the 2D :func:`warp_perspective`,
-          whose default is ``True``)
+          whose default is ``True``). It selects the normalization of the homography and of the
+          sampling grid as well as the ``grid_sample`` call, so an identity homography reproduces
+          the input under either setting
         - border_mode: ``'zeros'`` by default
         - under ``align_corners=True``, a one-voxel source axis is sampled like a longer one, so positions outside it
           get ``border_mode``: ``'zeros'`` reads it as the first of two voxels, the second holding the padding
@@ -2376,14 +2363,15 @@ def warp_perspective3d(
           ``'bilinear'`` | ``'nearest'``.
         border_mode: padding mode for outside grid values
           ``'zeros'`` | ``'border'`` | ``'reflection'``.
-        align_corners: interpolation flag.
+        align_corners: which :py:func:`torch.nn.functional.grid_sample` convention to use. It is
+          forwarded to the homography normalization, the sampling grid and the sampler.
 
     Returns:
         the warped input image ``(B, C, d, h, w)``, spatial sizes given by ``dsize``.
 
     See Also:
         - :func:`warp_perspective`: the 2D warp of images by ``(B, 3, 3)`` homographies.
-        - :func:`warp_affine3d`: a ``(B, 3, 4)`` affine matrix, correct at its default ``align_corners=True``.
+        - :func:`warp_affine3d`: a ``(B, 3, 4)`` affine matrix.
         - :func:`homography_warp3d`: a destination→source homography, in normalized coordinates by default.
         - :func:`get_perspective_transform3d`: the homography that maps box corners onto box corners.
 
@@ -2572,10 +2560,14 @@ def _transform_warp_impl3d(
     """Compute the transform in normalized coordinates and perform the warping."""
     # Outside a caller's autocast region, except the sampling; see warp_perspective.
     if torch.jit.is_scripting():
-        dst_norm_trans_src_norm: torch.Tensor = normalize_homography3d(dst_pix_trans_src_pix, dsize_src, dsize_dst)
+        dst_norm_trans_src_norm: torch.Tensor = normalize_homography3d(
+            dst_pix_trans_src_pix, dsize_src, dsize_dst, align_corners=align_corners
+        )
     else:
         with _autocast_disabled(src.device.type):
-            dst_norm_trans_src_norm = normalize_homography3d(dst_pix_trans_src_pix, dsize_src, dsize_dst)
+            dst_norm_trans_src_norm = normalize_homography3d(
+                dst_pix_trans_src_pix, dsize_src, dsize_dst, align_corners=align_corners
+            )
 
     src_norm_trans_dst_norm = _torch_inverse_cast(dst_norm_trans_src_norm)
     return homography_warp3d(src, src_norm_trans_dst_norm, dsize_dst, grid_mode, padding_mode, align_corners, True)
@@ -2595,12 +2587,10 @@ def homography_warp3d(
     ``out = homography_warp3d(patch_src, src_homo_dst, dsize)`` takes volumes ``(N, C, D, H, W)`` and one
     ``(N, 4, 4)`` homography per volume that maps **destination** points ``(x, y, z)`` to **source** points in
     **normalized** :math:`[-1, 1]` coordinates, and returns the ``(N, C, d, h, w)`` destination volumes for
-    ``dsize = (d, h, w)``. In normalized coordinates, pass ``align_corners=True``: the normalized grid is always
-    corner-aligned, so at the default ``False`` even an identity resamples the volume
-    (`#4503 <https://github.com/kornia/kornia/issues/4503>`_). For a source→destination homography in voxel
-    coordinates, use :func:`warp_perspective3d` with ``align_corners=True``, which at its default ``False`` resamples
-    even an identity for the same reason, or pass the inverse of that homography here with
-    ``normalized_coordinates=False``. This function has no ``normalized_homography`` switch.
+    ``dsize = (d, h, w)``. The normalized grid follows ``align_corners``, so an identity reproduces the volume under
+    either setting. For a source→destination homography in voxel coordinates, use :func:`warp_perspective3d`, or pass
+    the inverse of that homography here with ``normalized_coordinates=False``. This function has no
+    ``normalized_homography`` switch.
 
     Convention:
         - input: ``(N, C, D, H, W)``; ``dsize`` is the output size ``(d, h, w)``
@@ -2623,9 +2613,13 @@ def homography_warp3d(
         - with ``normalized_coordinates=True`` a caller's autocast region does not change the sampling grid, outside
           TorchScript
           (in the region, a patch and homography that mix float32 and half dtypes run in float32)
-        - align_corners: ``False`` by default. With ``normalized_coordinates=False``, a voxel homography samples
-          the same positions under both settings, which then differ only in ``padding_mode="reflection"`` and,
-          with ``mode="nearest"``, in which voxel a sample exactly halfway between two voxels takes
+        - align_corners: ``False`` by default. With ``normalized_coordinates=True`` it selects the
+          normalization of the sampling grid as well as the ``grid_sample`` call, so the two agree and an
+          identity homography reproduces the input under either setting. With
+          ``normalized_coordinates=False`` and a source axis longer than one voxel, a voxel homography
+          samples the same positions under both settings, which then differ only in
+          ``padding_mode="reflection"`` and, with ``mode="nearest"``, in which voxel a sample exactly halfway
+          between two voxels takes
         - padding_mode: ``'zeros'`` by default
         - negative output dimensions raise ``ValueError``
 
@@ -2677,6 +2671,7 @@ def homography_warp3d(
             normalized_coordinates=True,
             device=patch_src.device,
             dtype=torch.promote_types(patch_src.dtype, src_homo_dst.dtype),
+            align_corners=align_corners,
         )
         # ``create_meshgrid3d`` follows kornia's ``(d, x, y)`` convention, which
         # ``normalize_pixel_coordinates3d`` and ``conv_soft_argmax3d`` rely on. ``warp_grid3d`` and

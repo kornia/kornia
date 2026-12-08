@@ -22,6 +22,7 @@ from typing import Any, Optional
 
 import torch
 from torch import nn
+from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
 
 from kornia.core.download import hf_url, load_state_dict_from_url
 
@@ -324,7 +325,7 @@ class LoFTR(nn.Module):
         return out
 
     def load_state_dict(self, state_dict: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
-        """Load a checkpoint state dictionary into the module.
+        """Load a checkpoint without modifying the caller's state dictionary or its metadata.
 
         Args:
             state_dict: Checkpoint state dictionary whose keys are adapted to this module layout.
@@ -334,7 +335,11 @@ class LoFTR(nn.Module):
         Returns:
             Result returned by the parent `load_state_dict` implementation.
         """
-        for k in list(state_dict.keys()):
-            if k.startswith("matcher."):
-                state_dict[k.replace("matcher.", "", 1)] = state_dict.pop(k)
+        # Adapt training checkpoints on shallow copies: callers can reuse the original mapping, and the weights
+        # stay shared for assign=True. Module-version metadata needs the same prefix adaptation as tensor keys;
+        # copy its entries too because PyTorch records assign=True in each module's local metadata.
+        state_dict = copy.copy(state_dict)
+        if hasattr(state_dict, "_metadata"):
+            state_dict._metadata = {key: copy.copy(value) for key, value in state_dict._metadata.items()}
+        consume_prefix_in_state_dict_if_present(state_dict, "matcher.")
         return super().load_state_dict(state_dict, *args, **kwargs)

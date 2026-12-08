@@ -71,6 +71,7 @@ class RandomMosaic(MixAugmentationBaseV2):
         - ``p`` is per sample and this class fixes ``same_on_batch=False``. It composes ``mosaic_grid[0]`` tiles
           along width and ``mosaic_grid[1]`` tiles along height, then crops each result. It supports
           every box key in addition to image inputs; it does not support masks, keypoints, or class labels.
+        - Both cropping modes propagate gradients to the selected image pixels, including repeated source images.
         - Both ``cropping_mode`` values take an ``output_size`` window of the composed canvas at the drawn corner,
           without rescaling; where the window passes the canvas edge it is zero. With an explicit ``output_size`` an
           unselected sample is zero-padded or cropped to that size rather than returned unchanged. The boxes of a
@@ -215,7 +216,6 @@ class RandomMosaic(MixAugmentationBaseV2):
     ) -> torch.Tensor:
         raise RuntimeError(f"{self.__class__.__name__} does not support `TAG` types.")
 
-    @torch.no_grad()
     def _compose_images(
         self, input: torch.Tensor, params: Dict[str, torch.Tensor], flags: Dict[str, Any]
     ) -> torch.Tensor:

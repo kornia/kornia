@@ -196,12 +196,12 @@ def dx_project_points_z1(points_in_camera: torch.Tensor) -> torch.Tensor:
     z = points_in_camera[..., 2]
 
     z_inv = 1.0 / z
-    z_sq = z_inv * z_inv
     zeros = torch.zeros_like(z_inv)
+    # Scale each coordinate before the second reciprocal to avoid overflowing or underflowing z_inv**2.
     return torch.stack(
         [
-            torch.stack([z_inv, zeros, -x * z_sq], dim=-1),
-            torch.stack([zeros, z_inv, -y * z_sq], dim=-1),
+            torch.stack([z_inv, zeros, -x * z_inv * z_inv], dim=-1),
+            torch.stack([zeros, z_inv, -y * z_inv * z_inv], dim=-1),
         ],
         dim=-2,
     )

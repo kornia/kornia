@@ -579,6 +579,42 @@ class TestRandomCutMixV2(BaseTester):
 
 
 class TestRandomMosaic(BaseTester):
+    @pytest.mark.parametrize("cropping_mode", ["slice", "resample"])
+    @pytest.mark.parametrize("batch_prob, repeats", [([1.0, 1.0], [6.0, 2.0]), ([1.0, 0.0], [4.0, 1.0])])
+    def test_image_gradients(self, device, dtype, cropping_mode, batch_prob, repeats):
+        image = (torch.arange(8, device=device, dtype=dtype) / 8).reshape(2, 1, 2, 2).requires_grad_()
+        aug = RandomMosaic(output_size=(4, 4), start_ratio_range=(0.0, 0.0), cropping_mode=cropping_mode, p=1.0)
+        params = aug.forward_parameters(image.shape)
+        params["permutation"] = torch.tensor([[0, 0, 0, 0], [1, 1, 0, 0]])
+        params["batch_prob"] = torch.tensor(batch_prob)
+
+        output = aug(image, params=params)
+        # The first mosaic contains four copies of image 0. The second contains two copies of each image,
+        # or one copy of image 1 and zero padding when its gate is off. Each copied pixel contributes once.
+        expected = image.new_tensor(repeats).view(2, 1, 1, 1).expand_as(image)
+        gradient = torch.autograd.grad(output.sum(), image)[0]
+        self.assert_close(gradient, expected)
+
+    @pytest.mark.parametrize("cropping_mode", ["slice", "resample"])
+    def test_gradcheck(self, device, cropping_mode):
+        image = torch.rand(2, 1, 2, 2, device=device, dtype=torch.float64)
+        aug = RandomMosaic(start_ratio_range=(0.5, 0.5), cropping_mode=cropping_mode, p=1.0)
+        params = aug.forward_parameters(image.shape)
+        params["permutation"] = torch.tensor([[0, 1, 0, 1], [1, 0, 1, 0]])
+
+        self.gradcheck(lambda x: aug(x, params=params), (image,))
+
+    @pytest.mark.parametrize("cropping_mode", ["slice", "resample"])
+    def test_dynamo_image_gradients(self, device, dtype, torch_optimizer, cropping_mode):
+        image = torch.rand(2, 1, 2, 2, device=device, dtype=dtype).requires_grad_()
+        aug = RandomMosaic(output_size=(4, 4), start_ratio_range=(0.0, 0.0), cropping_mode=cropping_mode, p=1.0)
+        params = aug.forward_parameters(image.shape)
+        params["permutation"] = torch.tensor([[0, 0, 0, 0], [1, 1, 0, 0]])
+
+        output = torch_optimizer(aug)(image, params=params)
+        expected = image.new_tensor([6.0, 2.0]).view(2, 1, 1, 1).expand_as(image)
+        self.assert_close(torch.autograd.grad(output.sum(), image)[0], expected)
+
     def test_non_square_input_preserves_hw_4438(self):
         torch.manual_seed(0)
 

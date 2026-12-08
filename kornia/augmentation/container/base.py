@@ -147,7 +147,8 @@ class BasicSequentialBase(nn.Sequential):
         Yields:
             ``(name, module)`` pairs matching ``indices`` order.
         """
-        modules = list(self.named_children())
+        # Execution follows positions, as nn.Sequential does. named_children() drops repeated instances.
+        modules = list(self._modules.items())
         for idx in indices:
             yield modules[idx]
 
@@ -160,10 +161,10 @@ class BasicSequentialBase(nn.Sequential):
         Yields:
             ``(name, module)`` pairs matching ``params`` order.
         """
-        modules = list(self.named_children())
+        modules = list(self._modules.items())
         # TODO: Wrong params passed here when nested ImageSequential
         for param in params:
-            yield modules[list(dict(self.named_children()).keys()).index(param.name)]
+            yield modules[list(self._modules).index(param.name)]
 
     def get_params_by_module(self, named_modules: Iterator[Tuple[str, nn.Module]]) -> Iterator[ParamItem]:
         """Create placeholder params for a module iterator.
