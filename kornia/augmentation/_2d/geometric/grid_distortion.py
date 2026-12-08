@@ -259,9 +259,11 @@ class RandomGridDistortion(AugmentationBase2D):
         transform: Optional[torch.Tensor] = None,
         **kwargs: Any,
     ) -> torch.Tensor:
-        """Default mask interpolation to ``'nearest'`` unless ``resample`` is explicitly given."""
-        if "resample" not in kwargs and "resample" in (self.flags if flags is None else flags):
+        """Default mask interpolation to ``'nearest'`` and keep ``align_corners`` unless explicitly overridden."""
+        if kwargs.get("resample") is None and "resample" in (self.flags if flags is None else flags):
             kwargs["resample"] = Resample.get("nearest")
+        if kwargs.get("align_corners") is None:
+            kwargs.pop("align_corners", None)
         return super().transform_masks(input, params, flags, transform=transform, **kwargs)
 
     def apply_transform_mask(

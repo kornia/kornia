@@ -19,6 +19,7 @@ import pytest
 import torch
 
 from kornia.augmentation import AugmentationSequential, RandomGridDistortion
+from kornia.constants import DataKey
 from kornia.geometry.boxes import Boxes
 from kornia.geometry.keypoints import Keypoints
 
@@ -167,6 +168,36 @@ class TestRandomGridDistortion(BaseTester):
         # Direct transform_masks also defaults to nearest interpolation.
         direct_mask = aug.transform_masks(mask, params=aug._params, flags=aug.flags)
         self.assert_close(direct_mask, out_mask)
+
+        # Default align_corners=None mask override from AugmentationSequential must preserve image alignment.
+        ramp = torch.arange(5, device=device, dtype=dtype).reshape(1, 1, 1, 5).expand(1, 1, 3, 5).clone()
+        aug_unnorm = RandomGridDistortion(
+            num_steps=1,
+            distort_limit=(1.0, 1.0),
+            normalized=False,
+            resample="nearest",
+            padding_mode="reflection",
+            align_corners=True,
+            p=1.0,
+        )
+        seq_unnorm = AugmentationSequential(aug_unnorm, data_keys=["input", "mask"])
+        warped_img, warped_mask = seq_unnorm(ramp, ramp)
+        self.assert_close(warped_mask, warped_img)
+
+        # Explicit Boolean mask override must still take effect.
+        warped_override = aug_unnorm.transform_masks(
+            ramp, params=aug_unnorm._params, flags=aug_unnorm.flags, align_corners=False
+        )
+        assert not torch.equal(warped_override, warped_img)
+
+        seq_override = AugmentationSequential(
+            aug_unnorm,
+            data_keys=["input", "mask"],
+            extra_args={DataKey.MASK: {"align_corners": False}},
+        )
+        warped_img2, warped_mask2 = seq_override(ramp, ramp)
+        self.assert_close(warped_img2, warped_img)
+        self.assert_close(warped_mask2, warped_override)
 
     def test_mask_skipped_by_probability_and_class_passthrough(self, device, dtype):
         img = torch.rand(2, 1, 8, 8, device=device, dtype=dtype)
