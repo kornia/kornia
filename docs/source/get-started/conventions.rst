@@ -417,7 +417,9 @@ Bounding boxes
   ``width = x_max - x_min``, so ``to_tensor('xyxy')`` and ``compute_area`` agree
   with torchvision and COCO, and normalized boxes round-trip
   (`#6710 <https://github.com/kornia/kornia/issues/6710>`_). Pass
-  ``to_tensor('vertices_plus')`` to the ``kornia.geometry.bbox`` helpers.
+  ``to_tensor('vertices_plus')`` to the shape and mask helpers of
+  ``kornia.geometry.bbox``, and ``to_tensor('xyxy')`` to its
+  :func:`~kornia.geometry.bbox.nms`.
 - :meth:`kornia.geometry.boxes.Boxes.transform_boxes` reads its matrix on pixel
   centres, as kornia's image matrices are, and applies it to the exclusive corners
   as ``e' = M (e - 1/2) + 1/2``: a flip of a ``W``-wide image maps ``x' = W - x``

@@ -30,7 +30,11 @@ pixel larger per axis.
 
 For annotation boxes, :func:`nms` takes exclusive ``(N, 4)`` ``xyxy`` boxes, such as ``to_tensor('xyxy')`` from an
 unbatched :class:`~kornia.geometry.boxes.Boxes`. :func:`transform_bbox` takes ``xyxy`` or ``xywh`` boxes, or corners,
-and adds no ``+1``. See :doc:`Conventions & Pitfalls </get-started/conventions>` for other box formats in Kornia.
+adds no ``+1`` and applies the matrix to the coordinates as given. The image matrices of kornia act on pixel centres;
+for exclusive boxes under such a matrix use :meth:`~kornia.geometry.boxes.Boxes.transform_boxes`, which converts the
+frame: the matrix of a ``2x`` resize with ``align_corners=False`` maps ``[0, 0, 2, 2]`` to ``[0, 0, 4, 4]`` there and
+to ``[0.5, 0.5, 4.5, 4.5]`` in :func:`transform_bbox`. See :doc:`Conventions & Pitfalls </get-started/conventions>`
+for other box formats in Kornia.
 
 Which function to use:
 
@@ -848,6 +852,8 @@ def transform_bbox(
         restoration sorts their endpoints after a flip; polygon vertices retain their
         transformed cyclic order. ``'xywh'`` boxes are converted with ``xmax = xmin + width``, without the
         inclusive ``+1`` of the corner functions of this module. ``boxes`` is not modified.
+        The matrix is applied to the coordinates as given, with no frame conversion. For exclusive boxes under an
+        image matrix of kornia, which acts on pixel centres, use :meth:`~kornia.geometry.boxes.Boxes.transform_boxes`.
 
     Args:
         trans_mat: The transformation matrix to be applied, with supported shape ``(B, 3, 3)``.
