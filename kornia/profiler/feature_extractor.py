@@ -23,6 +23,8 @@ from torch import nn
 
 
 class FeatureExtractor:
+    """Capture intermediate features from selected model layers."""
+
     def __init__(self, model: nn.Module, layers: Optional[List[str]] = None, processing: str = "none"):
         r"""Initialize a feature extractor for selected model layers.
 
@@ -36,7 +38,7 @@ class FeatureExtractor:
                 (except the root module) are selected.
             processing: Feature processing method. Supported options:
                 - ``"none"``: No processing.
-                - ``"flatten"``: Flatten features to shape :math:`(B, D)`.
+                - ``"flatten"``: Flatten features to shape ``(B, D)``.
                 - ``"gap"``: Apply global average pooling for 4D tensors,
                   otherwise fallback to flatten.
 

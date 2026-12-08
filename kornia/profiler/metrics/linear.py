@@ -29,8 +29,8 @@ def linear_cka(x: Tensor, y: Tensor) -> float:
     may differ, but sample counts and devices must match.
 
     Args:
-        x: Floating-point feature matrix of shape :math:`(N, D_x)`.
-        y: Floating-point feature matrix of shape :math:`(N, D_y)`.
+        x: Floating-point feature matrix of shape ``(N, D_x)``.
+        y: Floating-point feature matrix of shape ``(N, D_y)``.
 
     Returns:
         Scalar similarity score. Computation uses float64 for stability.
