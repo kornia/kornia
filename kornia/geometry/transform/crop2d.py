@@ -20,7 +20,8 @@
 The crop functions take channels-first images ``(B, C, H, W)`` and raise for an unbatched one. A box is
 ``(B, 4, 2)``: four ``(x, y)`` pixel corners, top-left, top-right, bottom-right, bottom-left, with **inclusive**
 coordinates, so box ``(1, 1)``..``(2, 2)`` is a 2x2 pixel block, and the corners of an exclusive ``xyxy`` box
-(torchvision) select one more row and column (`#3934 <https://github.com/kornia/kornia/issues/3934>`_). Sizes are
+(torchvision) select one more row and column. These are pixel-index windows, not annotation boxes
+(`#6710 <https://github.com/kornia/kornia/issues/6710>`_). Sizes are
 ``(h, w)``. Except for the integer slicing of :func:`crop_by_indices` and of the default mode of
 :class:`CenterCrop2D`, the crops resample by a source→destination pixel matrix through
 :func:`~kornia.geometry.transform.warp_affine` or :func:`~kornia.geometry.transform.warp_perspective`, into an output
