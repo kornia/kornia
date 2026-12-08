@@ -36,7 +36,7 @@ class FeatureExtractor:
                 (except the root module) are selected.
             processing: Feature processing method. Supported options:
                 - ``"none"``: No processing.
-                - ``"flatten"``: Flatten features to shape :math:`(B, D)`.
+                - ``"flatten"``: Flatten features to shape ``(B, D)``.
                 - ``"gap"``: Apply global average pooling for 4D tensors,
                   otherwise fallback to flatten.
 
