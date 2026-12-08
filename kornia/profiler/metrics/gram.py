@@ -29,10 +29,10 @@ def gram_matrix(fmap: Tensor) -> Tensor:
     commonly used in style-based similarity metrics.
 
     Args:
-        fmap: Input feature map of shape :math:`(B, C, H, W)`.
+        fmap: Input feature map of shape ``(B, C, H, W)``.
 
     Returns:
-        Gram matrix of shape :math:`(B, C, C)`.
+        Gram matrix of shape ``(B, C, C)``.
 
     Raises:
         ValueError: If the input tensor is not 4-dimensional.

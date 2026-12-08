@@ -95,10 +95,10 @@ of training flags and different model input structures. The test file
 parametrizes CPU and CUDA; unavailable CUDA cases are skipped. Inspect failures
 and skips rather than interpreting every skip as a failure.
 
-The recorded 46-test pass belongs to the v0.8.3 integration environment.
-Current-main profiler tests also cover JSON export without pandas, CSV export
-with pandas, single-image metric selection and reuse of original features. See [the validation notes](../../PROFILER_VALIDATION.md)
-for the broader suite results and remaining work.
+The tests also cover JSON export without pandas, CSV export with pandas,
+single-image metric selection and reuse of original features. The validation
+results and the remaining work are recorded in
+[#5747](https://github.com/kornia/kornia/pull/5747).
 
 ## Input and metric semantics
 

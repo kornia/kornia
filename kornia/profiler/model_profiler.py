@@ -42,6 +42,8 @@ METRIC_REGISTRY = {
 
 
 class ModelProfiler:
+    """Measure feature similarity between input groups at selected model layers."""
+
     def __init__(self, model, layers=None, processing="flatten"):
         r"""Initialize the model profiler.
 
