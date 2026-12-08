@@ -23,12 +23,14 @@ with ``(x, y, z)`` corners. Corners are inclusive pixel centres: a box covering 
 ``9`` and width ``x_max - x_min + 1 = 10``. These are pixel-index windows, first to last pixel, the model of the crop
 functions and of a homography between pixel grids, not annotation boxes: the exclusive boxes of torchvision, COCO,
 albumentations and :class:`~kornia.geometry.boxes.Boxes` are regions, ``x_max - x_min`` wide
-(`#6710 <https://github.com/kornia/kornia/issues/6710>`_). The generators and the shape and mask functions share this
-convention. :func:`nms` and :func:`transform_bbox` work on annotation boxes: :func:`nms` takes exclusive ``(N, 4)``
-``xyxy`` boxes, and :func:`transform_bbox` takes ``xyxy`` or ``xywh`` boxes, or corners, and adds no ``+1``. From an
-unbatched :class:`~kornia.geometry.boxes.Boxes`, pass its ``to_tensor('vertices_plus')`` export, which holds these
-inclusive corners; its ``'vertices'`` export holds the exclusive region corners, which read one pixel larger here. See
-:doc:`Conventions & Pitfalls </get-started/conventions>` for the box formats of the rest of kornia.
+(`#6710 <https://github.com/kornia/kornia/issues/6710>`_). The generators, shape helpers and mask helpers use inclusive
+pixel-index corners. For the 2D shape and mask helpers, pass ``to_tensor('vertices_plus')`` from an unbatched
+:class:`~kornia.geometry.boxes.Boxes`. Passing its ``'vertices'`` export to :func:`infer_bbox_shape` gives an extent one
+pixel larger per axis.
+
+For annotation boxes, :func:`nms` takes exclusive ``(N, 4)`` ``xyxy`` boxes, such as ``to_tensor('xyxy')`` from an
+unbatched :class:`~kornia.geometry.boxes.Boxes`. :func:`transform_bbox` takes ``xyxy`` or ``xywh`` boxes, or corners,
+and adds no ``+1``. See :doc:`Conventions & Pitfalls </get-started/conventions>` for other box formats in Kornia.
 
 Which function to use:
 
@@ -411,7 +413,8 @@ def bbox_to_mask(
         The size is ``size=(height, width)``, as for :func:`bbox_to_mask3d` and
         :meth:`~kornia.geometry.boxes.Boxes.to_mask`; the deprecated ``width, height`` arguments come in the
         opposite order. Only vertices 0 (top-left) and 2 (bottom-right) are read. Pass the ``'vertices_plus'`` export
-        of :class:`~kornia.geometry.boxes.Boxes`; its ``'vertices'`` export fills one more row and column.
+        of :class:`~kornia.geometry.boxes.Boxes`. Its ``'vertices'`` export can fill an extra row and column where
+        those pixels fall within the output.
         ``(B, N, 4, 2)`` raises :class:`~kornia.core.exceptions.ShapeError`.
 
     .. warning::
