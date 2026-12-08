@@ -227,31 +227,32 @@ class RandomCrop(GeometricAugmentationBase2D):
 
         return input
 
-    def _padding_offset(
-        self, input: torch.Tensor, params: Dict[str, torch.Tensor], device: Optional[torch.device] = None
-    ) -> torch.Tensor:
+    def _padding_offset(self, input: torch.Tensor, params: Dict[str, torch.Tensor]) -> torch.Tensor:
         padding = params.get("padding_size")
         if is_exporting() or not isinstance(padding, torch.Tensor):
             # Recompute the canvas from the module flags, as ``precrop_padding`` does for the pixels.
             padding = _constant_tensor(tuple(self.compute_padding(tuple(input.shape))), dtype=torch.long)[None]
-        return _to_device_nonblocking(padding[:, ::2], input.device if device is None else device, input.dtype)
+        return _to_device_nonblocking(padding[:, ::2], input.device, input.dtype)
 
     def compute_transformation(
         self, input: torch.Tensor, params: Dict[str, torch.Tensor], flags: Dict[str, Any]
     ) -> torch.Tensor:
-        transform = self._compute_crop_transformation(input, params, flags)
-        # Column vectors: M = crop @ padding, including the existing oversized-crop scale.
-        offset = self._padding_offset(input, params, transform.device)
+        # The crop is built on the CPU when the parameters are there and copied to the input's device once: on MPS
+        # each of its small operations costs a kernel launch, 1.0 ms in all at any batch size against 0.16 ms (#4531).
+        transform = _to_device_nonblocking(self._compute_crop_transformation(input, params, flags), input.device)
+        # Column vectors: M = crop @ padding, including the existing oversized-crop scale. The padding term stays on
+        # the input's device, where ``apply_transform`` removes it again: under autocast both products round alike.
+        offset = self._padding_offset(input, params)
         transform[:, :2, 2] += (transform[:, :2, :2] @ offset[..., None]).squeeze(-1)
-        # Built where the parameters are, usually the CPU, and copied to the input's device once: on MPS each of the
-        # small operations above costs a kernel launch, 1.0 ms in all at any batch size against 0.16 ms (#4531).
-        return _to_device_nonblocking(transform, input.device)
+        return transform
 
     def _compute_crop_transformation(
         self, input: torch.Tensor, params: Dict[str, torch.Tensor], flags: Dict[str, Any]
     ) -> torch.Tensor:
         if flags["cropping_mode"] in ("resample", "slice"):
-            device = params["src"].device
+            # Parameters on another device, such as a replay of MPS parameters on a float64 CPU input, are moved to
+            # the input's device as before.
+            device = params["src"].device if params["src"].device.type == "cpu" else input.device
             src = _to_device_nonblocking(params["src"], device, input.dtype)
             dst = _to_device_nonblocking(params["dst"], device, input.dtype)
             transform = _crop_translation(src, dst)
