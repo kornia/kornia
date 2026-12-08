@@ -41,6 +41,11 @@ class TestRandomGridDistortion(BaseTester):
         with pytest.raises(ValueError):
             RandomGridDistortion(**kwargs)
 
+    @pytest.mark.device_agnostic
+    def test_scalar_distort_limit_floors_lower_bound(self):
+        aug = RandomGridDistortion(distort_limit=2.0)
+        assert aug.flags["distort_limit"] == (-1.0, 2.0)
+
     @pytest.mark.parametrize("keepdim", [False, True])
     def test_smoke_and_keepdim(self, device, dtype, keepdim):
         img = torch.rand(3, 8, 10, device=device, dtype=dtype)
@@ -91,6 +96,44 @@ class TestRandomGridDistortion(BaseTester):
         out_unnorm = aug_unnorm(img, params=params_unnorm)
         # Source coordinates shrink to [0, 2], so right border col 4 reads x=2.0 instead of 4.0.
         self.assert_close(out_unnorm[..., -1], img[..., 2])
+
+    def test_normalized_small_and_zero_step_totals_preserve_borders(self, device, dtype):
+        if not supports_bilinear_2d_grid_sample(device, dtype):
+            pytest.skip("2D bilinear grid sampling is unavailable for this device/dtype")
+        img = torch.arange(5, device=device, dtype=dtype).repeat(5, 1).reshape(1, 1, 5, 5)
+
+        # Tiny positive step totals (< 1e-6) must normalize by actual sum so borders stay pinned.
+        aug_tiny = RandomGridDistortion(num_steps=2, normalized=True, align_corners=True, p=1.0)
+        out_tiny = aug_tiny(
+            img,
+            params={
+                "steps_x": torch.tensor([[1e-8, 3e-8]], device=device, dtype=torch.float32),
+                "steps_y": torch.tensor([[1e-8, 1e-8]], device=device, dtype=torch.float32),
+                "batch_prob": torch.tensor([True], device=device),
+            },
+        )
+        self.assert_close(out_tiny[..., 0], img[..., 0])
+        self.assert_close(out_tiny[..., -1], img[..., -1])
+        self.assert_close(out_tiny[..., 2], img[..., 1])
+
+        # Zero total steps (distort_limit=(-1, -1)) fall back to an identity mapping preserving borders.
+        aug_zero = RandomGridDistortion(
+            num_steps=2, distort_limit=(-1.0, -1.0), normalized=True, align_corners=True, p=1.0
+        )
+        self.assert_close(aug_zero(img), img)
+
+    def test_per_call_flag_overrides_and_mismatched_replay(self, device, dtype):
+        img = torch.rand(1, 2, 8, 8, device=device, dtype=dtype)
+        aug = RandomGridDistortion(num_steps=5, distort_limit=(-0.3, 0.3), p=1.0)
+
+        out = aug(img, num_steps=2, distort_limit=(0.0, 0.0))
+        assert aug._params["steps_x"].shape == (1, 2)
+        assert aug._params["steps_y"].shape == (1, 2)
+        if supports_bilinear_2d_grid_sample(device, dtype):
+            self.assert_close(out, img)
+
+        with pytest.raises(ValueError, match="Expected parameter step length"):
+            aug(img, params=aug._params, num_steps=3)
 
     def test_replay_and_same_on_batch(self, device, dtype):
         torch.manual_seed(0)

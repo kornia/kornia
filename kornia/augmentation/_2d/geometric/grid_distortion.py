@@ -20,8 +20,10 @@ from typing import Any, Dict, Optional, Tuple, Union
 import torch
 
 from kornia.augmentation._2d.base import AugmentationBase2D
+from kornia.augmentation.utils import override_parameters
 from kornia.augmentation.utils.param_validation import _range_bound
 from kornia.constants import Resample, SamplePadding
+from kornia.core.ops import _constant_tensor
 from kornia.core.utils import _samples_half_in_float32, _to_device_nonblocking
 from kornia.geometry.boxes import Boxes
 from kornia.geometry.keypoints import Keypoints
@@ -47,8 +49,15 @@ def _build_axis_map(
     zeros = torch.zeros((batch_size, 1), device=device, dtype=dtype)
     raw_cum = torch.cumsum(steps, dim=-1)
     if normalized:
-        total = raw_cum[:, -1:].clamp(min=1e-6)
-        cum_nodes = torch.cat([zeros, raw_cum / total], dim=-1) * float(length - 1)
+        total = raw_cum[:, -1:]
+        positive = total > 0
+        safe_total = torch.where(positive, total, torch.ones_like(total))
+        norm_nodes = raw_cum / safe_total
+        uniform_nodes = torch.arange(1, num_steps + 1, device=device, dtype=dtype).unsqueeze(0).expand(
+            batch_size, num_steps
+        ) / float(num_steps)
+        cum_suffix = torch.where(positive, norm_nodes, uniform_nodes)
+        cum_nodes = torch.cat([zeros, cum_suffix], dim=-1) * float(length - 1)
     else:
         cum_nodes = torch.cat([zeros, raw_cum], dim=-1) * (float(length - 1) / float(num_steps))
 
@@ -72,7 +81,8 @@ class RandomGridDistortion(AugmentationBase2D):
     Args:
         num_steps: Number of grid cells along each spatial axis. Must be an integer ``>= 1``.
         distort_limit: Range ``(min, max)`` or symmetric bound for per-cell distortion factors added to ``1.0``.
-            A scalar ``d >= 0`` gives ``(-d, d)``. Must satisfy ``min >= -1.0``.
+            An explicit pair must satisfy ``min >= -1.0``. A scalar ``d >= 0`` expands to ``(-d, d)`` with the
+            lower bound floored at ``-1.0``.
         normalized: If ``True``, rescale cumulative cell widths so total extent keeps the image borders pinned at
             ``0`` and ``size - 1``. If ``False``, cells expand or contract around the top-left origin without
             renormalizing total length.
@@ -145,10 +155,23 @@ class RandomGridDistortion(AugmentationBase2D):
             "align_corners": align_corners,
         }
 
-    def generate_parameters(self, shape: Tuple[int, ...]) -> Dict[str, torch.Tensor]:
+    @staticmethod
+    def _validate_num_steps(num_steps: Any) -> int:
+        if not isinstance(num_steps, int) or isinstance(num_steps, bool) or num_steps < 1:
+            raise ValueError(f"num_steps must be an integer >= 1, got {num_steps!r}.")
+        return num_steps
+
+    def _resolve_sampling_config(self, flags: Optional[Dict[str, Any]] = None) -> Tuple[int, Tuple[float, float]]:
+        effective = self.flags if flags is None else flags
+        num_steps = self._validate_num_steps(effective["num_steps"])
+        bound = _range_bound(effective["distort_limit"], "distort_limit", center=0.0, bounds=(-1.0, float("inf")))
+        return num_steps, (float(bound[0]), float(bound[1]))
+
+    def _generate_parameters_for_flags(
+        self, shape: Tuple[int, ...], flags: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, torch.Tensor]:
         B = shape[0]
-        num_steps = self.flags["num_steps"]
-        low, high = self.flags["distort_limit"]
+        num_steps, (low, high) = self._resolve_sampling_config(flags)
         sample_b = 1 if self.same_on_batch else B
         span = high - low
 
@@ -158,6 +181,24 @@ class RandomGridDistortion(AugmentationBase2D):
             steps_x = steps_x.expand(B, num_steps)
             steps_y = steps_y.expand(B, num_steps)
         return {"steps_x": steps_x, "steps_y": steps_y}
+
+    def generate_parameters(self, shape: Tuple[int, ...]) -> Dict[str, torch.Tensor]:
+        return self._generate_parameters_for_flags(shape, self.flags)
+
+    def forward(
+        self, input: torch.Tensor, params: Optional[Dict[str, torch.Tensor]] = None, **kwargs: Any
+    ) -> torch.Tensor:
+        if params is None and ("num_steps" in kwargs or "distort_limit" in kwargs):
+            in_tensor = self.transform_tensor(self.__unpack_input__(input))
+            batch_shape = in_tensor.shape
+            effective_flags = override_parameters(self.flags, kwargs, in_place=False)
+            generated = self._generate_parameters_for_flags(batch_shape, effective_flags)
+            generated["batch_prob"] = self.__batch_prob_generator__(
+                batch_shape, self.p, self.p_batch, self.same_on_batch
+            )
+            generated["forward_input_shape"] = _constant_tensor(batch_shape, dtype=torch.long)
+            params = generated
+        return super().forward(input, params=params, **kwargs)
 
     def apply_transform(
         self,
@@ -171,11 +212,16 @@ class RandomGridDistortion(AugmentationBase2D):
             input = input.float()
 
         B, _, H, W = input.shape
+        num_steps = self._validate_num_steps(flags["num_steps"])
         work_dtype = torch.float64 if input.dtype == torch.float64 else torch.float32
         steps_x = _to_device_nonblocking(params["steps_x"], input.device, work_dtype)
         steps_y = _to_device_nonblocking(params["steps_y"], input.device, work_dtype)
+        if steps_x.shape[-1] != num_steps or steps_y.shape[-1] != num_steps:
+            raise ValueError(
+                f"Expected parameter step length {num_steps}, got steps_x={steps_x.shape[-1]} "
+                f"and steps_y={steps_y.shape[-1]}."
+            )
 
-        num_steps = flags["num_steps"]
         normalized = flags["normalized"]
         map_x_1d = _build_axis_map(steps_x, W, num_steps, normalized)
         map_y_1d = _build_axis_map(steps_y, H, num_steps, normalized)
