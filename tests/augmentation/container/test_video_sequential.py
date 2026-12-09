@@ -75,6 +75,98 @@ class TestVideoChannelDropout(BaseTester):
         self.assert_close(seq(video, params=seq._params), out)
 
 
+class TestVideoParameterReplay(BaseTester):
+    @pytest.mark.parametrize("data_format", ["BTCHW", "BCTHW"])
+    @pytest.mark.parametrize("same_on_frame", [True, False])
+    @pytest.mark.parametrize(
+        ("augmentation", "options"),
+        [
+            pytest.param(K.RandomCrop, {"size": (5, 6), "padding": 1, "same_on_batch": False}, id="crop"),
+            pytest.param(K.RandomCrop, {"size": (5, 6), "padding": 1, "same_on_batch": True}, id="shared_crop"),
+            pytest.param(K.Resize, {"size": (5, 6)}, id="resize"),
+            pytest.param(K.CenterCrop, {"size": (5, 6)}, id="center_crop"),
+            pytest.param(K.PadTo, {"size": (10, 11)}, id="pad"),
+            pytest.param(K.RandomRotation, {"degrees": 30.0, "same_on_batch": False, "p": 1.0}, id="rotation"),
+            pytest.param(K.RandomRotation, {"degrees": 30.0, "same_on_batch": True, "p": 1.0}, id="shared_rotation"),
+            pytest.param(K.RandomHorizontalFlip, {"same_on_batch": False, "p": 1.0}, id="flip"),
+            pytest.param(K.RandomHorizontalFlip, {"same_on_batch": True, "p": 1.0}, id="shared_flip"),
+        ],
+    )
+    def test_annotations_replay_without_video(self, augmentation, options, same_on_frame, data_format, device, dtype):
+        batch_size, frame_num = 2, 3
+        video = torch.zeros(batch_size, frame_num, 1, 7, 9, device=device, dtype=dtype)
+        mask = (torch.arange(video.numel(), device=device).reshape(video.shape) % 7).to(dtype)
+        if data_format == "BCTHW":
+            video, mask = video.transpose(1, 2), mask.transpose(1, 2)
+        points = torch.tensor([[2.0, 3.0], [4.0, 2.0]], device=device, dtype=dtype).repeat(batch_size, frame_num, 1, 1)
+        boxes = torch.tensor([[2.0, 2.0], [4.0, 2.0], [4.0, 4.0], [2.0, 4.0]], device=device, dtype=dtype)
+        boxes = boxes.repeat(batch_size, frame_num, 1, 1, 1)
+        keys = ["keypoints", "mask", "bbox"]
+        seq = K.AugmentationSequential(
+            K.VideoSequential(augmentation(**options), same_on_frame=same_on_frame, data_format=data_format)
+        )
+
+        torch.manual_seed(0)
+        params = seq.forward_parameters(video.shape)
+        # The joint path can use the matrix computed with the actual flattened images.
+        actual = seq(points, mask, boxes, params=params, data_keys=keys)
+        _, *expected = seq(video, points, mask, boxes, params=params, data_keys=["input", *keys])
+        for replayed, with_video in zip(actual, expected):
+            self.assert_close(replayed, with_video)
+
+        child_params = params[0].data[0].data
+        # RandomCrop records the canvas with one pixel of padding on each edge.
+        height, width = (9, 11) if augmentation is K.RandomCrop else (7, 9)
+        assert child_params["forward_input_shape"].tolist() == [batch_size * frame_num, 1, height, width]
+        assert child_params["video_batch_size"].item() == batch_size
+
+    @pytest.mark.parametrize("container", [K.ImageSequential, K.AugmentationSequential])
+    def test_nested_replay_uses_resized_frame_canvas(self, container, device, dtype):
+        seq = K.AugmentationSequential(
+            K.VideoSequential(K.PadTo((6, 7)), container(K.RandomHorizontalFlip(p=1.0)), same_on_frame=False)
+        )
+        params = seq.forward_parameters(torch.Size((2, 3, 1, 4, 5)))
+        points = torch.tensor([[[[1.0, 2.0]]]], device=device, dtype=dtype).expand(2, 3, 1, 2)
+        # PadTo preserves coordinates; horizontal flip on width 7 maps x=1.0 to 7 - 1 - 1 = 5.0.
+        expected = torch.tensor([[[[5.0, 2.0]]]], device=device, dtype=dtype).expand_as(points)
+        self.assert_close(seq(points, params=params, data_keys=["keypoints"]), expected)
+
+        nested_params = params[0].data[1].data[0].data
+        assert nested_params["forward_input_shape"].tolist() == [6, 1, 6, 7]
+        assert nested_params["video_batch_size"].item() == 2
+
+    @pytest.mark.parametrize("data_format", ["BTCHW", "BCTHW"])
+    @pytest.mark.parametrize("fresh", [False, True], ids=["overwritten_matrix", "fresh_container"])
+    def test_inverse_with_saved_params(self, data_format, fresh, device, dtype):
+        video = torch.arange(120, device=device, dtype=dtype).reshape(2, 3, 1, 4, 5) / 120
+        if data_format == "BCTHW":
+            video = video.transpose(1, 2)
+        points = torch.tensor([[1.0, 2.0]], device=device, dtype=dtype).repeat(2, 3, 1, 1)
+
+        def make_sequence():
+            return K.AugmentationSequential(
+                K.VideoSequential(K.RandomHorizontalFlip(p=1.0), data_format=data_format),
+                data_keys=["input", "keypoints"],
+            )
+
+        seq = make_sequence()
+        flipped, flipped_points = seq(video, points)
+        params = seq._params
+        self.assert_close(flipped, video.flip(-1))
+        # Horizontal flip on width 5 maps x=1.0 to 5 - 1 - 1 = 3.0.
+        self.assert_close(flipped_points, torch.tensor([[[[3.0, 2.0]]]], device=device, dtype=dtype).expand_as(points))
+
+        if fresh:
+            seq = make_sequence()
+        else:
+            # A narrower video records a different flip matrix.
+            seq(video[..., :-1], points)
+
+        restored_video, restored_points = seq.inverse(flipped, flipped_points, params=params)
+        self.assert_close(restored_video, video)
+        self.assert_close(restored_points, points)
+
+
 class TestVideoSequential:
     @pytest.mark.parametrize("shape", [(3, 4), (2, 3, 4), (2, 3, 5, 6), (2, 3, 4, 5, 6, 7)])
     @pytest.mark.parametrize("data_format", ["BCTHW", "BTCHW"])
@@ -596,6 +688,8 @@ class TestVideoSequential:
         assert params["crop_src"].shape == (num_mix, flat, 4, 2)
         assert params["image_shape"].shape == (2,)
         assert params["batch_prob"].shape == (flat,)
+        assert params["forward_input_shape"].tolist() == [flat, 3, 8, 8]
+        assert params["video_batch_size"].item() == batch_size
 
         pairs = params["mix_pairs"].view(num_mix, batch_size, frame_num)
         boxes = params["crop_src"].view(num_mix, batch_size, frame_num, 4, 2)
