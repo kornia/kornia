@@ -237,6 +237,57 @@ class TestAffineShapeKernelBuffer(BaseTester):
 
 
 class TestLAFAffineShapeEstimator(BaseTester):
+    @pytest.mark.parametrize("layout", ["contiguous", "sliced", "transposed"])
+    @pytest.mark.parametrize("preserve_orientation", [False, True])
+    def test_selected_laf_layouts(self, device, dtype, layout, preserve_orientation):
+        # Keeping the first K detections per image leaves gaps between batches. Transposing image/feature axes
+        # also produces a valid (B, N, 2, 3) layout whose first two axes cannot be flattened with view.
+        centers = torch.tensor(
+            [[[12.0, 14.0], [20.0, 15.0], [14.0, 24.0]], [[17.0, 16.0], [22.0, 20.0], [24.0, 28.0]]],
+            device=device,
+            dtype=dtype,
+        )
+        shape = torch.tensor([[4.0, 1.0], [-1.0, 5.0]], device=device, dtype=dtype)
+        laf = torch.cat([shape.expand(2, 3, 2, 2), centers[..., None]], dim=-1).requires_grad_()
+        if layout == "sliced":
+            laf, centers = laf[:, :2], centers[:, :2]
+        elif layout == "transposed":
+            laf, centers = laf.transpose(0, 1), centers.transpose(0, 1)
+        assert laf.is_contiguous() == (layout == "contiguous")
+        image = torch.rand(laf.shape[0], 1, 40, 40, device=device, dtype=dtype, requires_grad=True)
+        estimator = LAFAffineShapeEstimator(9, preserve_orientation=preserve_orientation).to(device, dtype)
+
+        # The existing caller workaround must give the same adaptation and gradients, without reordering LAFs.
+        dense_laf = laf.detach().contiguous().requires_grad_()
+        dense_image = image.detach().clone().requires_grad_()
+        expected = estimator(dense_laf, dense_image)
+        actual = estimator(laf, image)
+        self.assert_close(actual, expected)
+        assert actual.dtype == dtype
+        assert actual.device == device
+        self.assert_close(actual[..., 2], centers)
+        # All input shapes have determinant 4 * 5 - 1 * (-1) = 21; adaptation preserves their scale.
+        expected_scale = torch.full((*laf.shape[:2], 1, 1), math.sqrt(21.0), device=device, dtype=dtype)
+        self.assert_close(get_laf_scale(actual), expected_scale)
+        if preserve_orientation:
+            self.assert_close(get_laf_orientation(actual), get_laf_orientation(laf))
+        else:
+            self.assert_close(actual[..., 0, 1], torch.zeros_like(actual[..., 0, 1]))
+
+        actual_grads = torch.autograd.grad(actual.square().sum(), (laf, image))
+        expected_grads = torch.autograd.grad(expected.square().sum(), (dense_laf, dense_image))
+        for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+            assert torch.isfinite(actual_grad).all()
+            assert actual_grad.abs().sum() > 0
+            self.assert_close(actual_grad, expected_grad)
+
+    def test_dynamo_selected_lafs(self, device, dtype, torch_optimizer):
+        laf = torch.tensor([[[[4.0, 1.0, 16.0], [-1.0, 5.0, 18.0]]]], device=device, dtype=dtype)
+        laf = laf.repeat(2, 3, 1, 1)[:, :2]
+        image = torch.rand(2, 1, 40, 40, device=device, dtype=dtype)
+        estimator = LAFAffineShapeEstimator(9).to(device, dtype)
+        self.assert_close(torch_optimizer(estimator)(laf, image), estimator(laf.contiguous(), image))
+
     def test_shape_batch(self, device):
         inp = torch.rand(2, 1, 32, 32, device=device)
         laf = torch.rand(2, 34, 2, 3, device=device)

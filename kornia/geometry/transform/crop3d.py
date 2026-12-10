@@ -168,6 +168,7 @@ def crop_and_resize3d(
     # [x, y, z] destination
     # from front to back
     # top-left, top-right, bottom-right, bottom-left
+    # Keep the size's voxel coordinates exact before the float32 box solve: bfloat16 would round 257 to 256.
     points_dst: torch.Tensor = torch.tensor(
         [
             [
@@ -181,7 +182,7 @@ def crop_and_resize3d(
                 [0, dst_h - 1, dst_d - 1],
             ]
         ],
-        dtype=tensor.dtype,
+        dtype=torch.float32 if _samples_half_in_float32(tensor) else tensor.dtype,
         device=tensor.device,
     ).expand(points_src.shape[0], -1, -1)
 

@@ -25,6 +25,62 @@ from testing.base import BaseTester, supports_bilinear_3d_grid_sample, supports_
 
 
 class TestCropAndResize3D(BaseTester):
+    @staticmethod
+    def _large_identity_volume(axis, device, dtype):
+        # The last output voxel is 257 (bfloat16) or 2049 (float16), which the image dtype cannot hold exactly.
+        length = 2050 if dtype == torch.float16 else 258
+        ramp = (torch.arange(length, device=device) % 5).to(dtype) / 4
+        volume = ramp.view(1, 1, length, 1, 1).expand(1, 1, length, 2, 3)
+        volume = torch.cat([volume, 1 - volume]).movedim(2, axis + 2).contiguous()
+        d, h, w = volume.shape[-3:]
+        box = torch.tensor(
+            [
+                [
+                    [0, 0, 0],
+                    [w - 1, 0, 0],
+                    [w - 1, h - 1, 0],
+                    [0, h - 1, 0],
+                    [0, 0, d - 1],
+                    [w - 1, 0, d - 1],
+                    [w - 1, h - 1, d - 1],
+                    [0, h - 1, d - 1],
+                ]
+            ],
+            device=device,
+            dtype=torch.float64 if dtype == torch.float64 else torch.float32,
+        )
+        return volume, box
+
+    @pytest.mark.parametrize("axis", [0, 1, 2], ids=["depth", "height", "width"])
+    @pytest.mark.parametrize("align_corners", [False, True])
+    def test_large_destination_keeps_identity(self, axis, align_corners, device, dtype):
+        if not supports_nearest_3d_grid_sample(device, torch.promote_types(dtype, torch.float32)):
+            pytest.skip("nearest 3D grid_sample is unavailable for this device and dtype")
+        volume, box = self._large_identity_volume(axis, device, dtype)
+        volume.requires_grad_()
+        actual = kornia.geometry.transform.crop_and_resize3d(
+            volume, box, volume.shape[-3:], interpolation="nearest", align_corners=align_corners
+        )
+        self.assert_close(actual, volume, rtol=0, atol=0)
+        actual.sum().backward()
+        self.assert_close(volume.grad, torch.ones_like(volume), rtol=0, atol=0)
+
+        # Supplying both exact boxes already worked; generating the destination from size must agree with it.
+        with torch.no_grad():
+            explicit = kornia.geometry.transform.crop_by_boxes3d(
+                volume, box, box, interpolation="nearest", align_corners=align_corners
+            )
+        self.assert_close(actual, explicit, rtol=0, atol=0)
+
+    def test_dynamo_large_destination(self, device, dtype, torch_optimizer):
+        if not supports_nearest_3d_grid_sample(device, torch.promote_types(dtype, torch.float32)):
+            pytest.skip("nearest 3D grid_sample is unavailable for this device and dtype")
+        volume, box = self._large_identity_volume(0, device, dtype)
+        actual = torch_optimizer(kornia.geometry.transform.crop_and_resize3d)(
+            volume, box, volume.shape[-3:], interpolation="nearest"
+        )
+        self.assert_close(actual, volume, rtol=0, atol=0)
+
     @pytest.mark.parametrize("operation", ["resize", "boxes"])
     def test_preserves_voxel_corners(self, device, dtype, operation):
         """The output corners sample the eight specified source voxels, without rounding the crop matrix."""

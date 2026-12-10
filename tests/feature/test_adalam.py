@@ -39,6 +39,63 @@ from kornia.feature.adalam.utils import (
 from testing.base import BaseTester
 
 
+class TestAdalamConfig(BaseTester):
+    @pytest.mark.parametrize("config_kind", ["default", "empty", "device", "disable_filters"])
+    def test_partial_config_matches_translation(self, device, dtype, config_kind):
+        if config_kind == "default":
+            config = None
+        elif config_kind == "empty":
+            config = {}
+        elif config_kind == "device":
+            config = {"device": device}
+        else:
+            config = {"orientation_difference_threshold": None, "scale_rate_threshold": None}
+        original = None if config is None else config.copy()
+
+        # Twelve distinct correspondences support real local affine fits, beyond the few-point ratio fallback.
+        points = torch.tensor(
+            [[100 + 16 * col, 100 + 16 * row] for row in range(3) for col in range(4)], device=device, dtype=dtype
+        )
+        moved = points + points.new_tensor([8, 16])
+        descriptors = torch.eye(12, device=device, dtype=dtype)
+        orientations = None if config_kind == "disable_filters" else torch.zeros(12, device=device, dtype=dtype)
+        scales = None if config_kind == "disable_filters" else torch.ones(12, device=device, dtype=dtype)
+        image_shape = (480, 640)
+
+        matches, quality = AdalamFilter(config).match_and_filter(
+            points,
+            moved,
+            descriptors,
+            descriptors,
+            image_shape,
+            image_shape,
+            orientations,
+            orientations,
+            scales,
+            scales,
+            return_dist=True,
+        )
+        expected_device = device if config_kind == "device" else torch.device("cpu")
+        indices = torch.arange(12, device=expected_device)
+        self.assert_close(matches, torch.stack((indices, indices), dim=-1))
+        assert quality.shape == (12, 1)
+        assert quality.dtype == torch.float32
+        assert quality.device == expected_device
+        assert torch.isfinite(quality).all()
+        assert ((quality > 0) & (quality <= 1 / 200)).all()
+
+        # The functional wrapper already fills omitted defaults; both public entry points must agree.
+        lafs = laf_from_center_scale_ori(points[None])
+        moved_lafs = lafs.clone()
+        moved_lafs[..., 2] = moved[None]
+        expected_quality, expected_matches = match_adalam(
+            descriptors, descriptors, lafs, moved_lafs, config=config, hw1=image_shape, hw2=image_shape
+        )
+        self.assert_close(matches, expected_matches.to(matches))
+        self.assert_close(quality, expected_quality.to(quality))
+        assert config == original
+
+
 class TestAdalamExact(BaseTester):
     @pytest.mark.applies_to(dtypes=("float32", "float64"), reason="filter_matches requires full-precision coordinates")
     @pytest.mark.parametrize("seed", [0, 1, 2])

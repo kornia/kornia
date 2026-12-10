@@ -800,7 +800,7 @@ def decompose_essential_matrix_no_svd(E_mat: torch.Tensor) -> Tuple[torch.Tensor
 
 def _decompose_essential_matrix_no_svd(E_mat: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if len(E_mat.shape) != 3:
-        E_mat = E_mat.view(-1, 3, 3)
+        E_mat = E_mat.reshape(-1, 3, 3)
 
     B = E_mat.shape[0]
 

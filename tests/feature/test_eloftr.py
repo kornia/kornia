@@ -1,0 +1,159 @@
+# LICENSE HEADER MANAGED BY add-license-header
+#
+# Copyright 2018 Kornia Team
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+import copy
+
+import pytest
+import torch
+
+from kornia.core.exceptions import BaseError
+from kornia.feature import EfficientLoFTR
+from kornia.feature.efficient_loftr.backbone.repvgg import RepVGGBlock
+from kornia.feature.efficient_loftr.efficient_loftr import default_cfg, reparameter
+
+from testing.base import BaseTester
+from testing.reference_data import load_reference_data
+
+
+class TestELoFTR(BaseTester):
+    @pytest.mark.parametrize("shape1", [(64, 88), (56, 96)])
+    def test_image_sides_must_be_divisible_by_32(self, device, dtype, shape1):
+        # The coarse features are 1/8 of the image, and the attention aggregates 4x4 of them: 88 and 56 are multiples
+        # of 8 but not of 32.
+        eloftr = EfficientLoFTR(pretrained=None).to(device, dtype).eval()
+        image0 = torch.rand(1, 1, 64, 96, device=device, dtype=dtype)
+        image1 = torch.rand(1, 1, *shape1, device=device, dtype=dtype)
+        with torch.no_grad():
+            eloftr({"image0": image0, "image1": image0})
+            with pytest.raises(BaseError, match="divisible by 32"):
+                eloftr({"image0": image0, "image1": image1})
+
+    def test_pretrained_is_the_first_argument(self):
+        # As for LoFTR: EfficientLoFTR(None) builds the model without weights, so its RepVGG blocks stay unfused.
+        eloftr = EfficientLoFTR(None)
+        assert any(".rbr_dense." in name for name in eloftr.state_dict())
+
+    @pytest.mark.parametrize("names", [("mask0",), ("mask1",), ("mask0", "mask1")])
+    def test_masks_are_not_supported(self, device, dtype, names):
+        eloftr = EfficientLoFTR(pretrained=None).to(device, dtype).eval()
+        image = torch.rand(1, 1, 64, 96, device=device, dtype=dtype)
+        data = {"image0": image, "image1": image, **{name: torch.ones(1, 64, 96, device=device) for name in names}}
+        with torch.no_grad(), pytest.raises(ValueError, match="does not support"):
+            eloftr(data)
+
+    @pytest.mark.applies_to(dtypes=("float32",), reason="the autocast choice does not depend on the dtype")
+    @pytest.mark.parametrize("mp", [False, True])
+    def test_fine_matching_autocasts_only_with_mp(self, device, dtype, mp, monkeypatch):
+        # Upstream autocasts the fine-level matching on CUDA with every config; here only with `half` or `mp`. The spy
+        # records what each autocast asks for and runs it disabled, so the test means the same on every device.
+        requested = []
+        autocast = torch.autocast
+
+        def spy(*args, **kwargs):
+            requested.append(kwargs["enabled"])
+            return autocast(*args, **{**kwargs, "enabled": False})
+
+        monkeypatch.setattr(torch, "autocast", spy)
+        config = copy.deepcopy(default_cfg)
+        config["mp"] = mp
+        torch.manual_seed(0)
+        eloftr = EfficientLoFTR(config=config, pretrained=None).to(device, dtype).eval()
+        image = torch.rand(1, 1, 64, 96, device=device, dtype=dtype)
+        with torch.no_grad():
+            out = eloftr({"image0": image, "image1": image})
+        assert len(out["keypoints0"]) > 0  # the fine-level matching ran
+        assert any(requested) == mp
+
+    @pytest.mark.parametrize("frozen", [False, True])
+    @pytest.mark.parametrize("fused", [False, True])
+    def test_state_dict_round_trip(self, device, dtype, fused, frozen):
+        # A pretrained model is fused, so its state_dict has rbr_reparam where a model built without weights has the
+        # branches; loading either into a model built without weights must work, and keep it frozen or trainable.
+        torch.manual_seed(0)
+        source = EfficientLoFTR(pretrained=None).to(device, dtype).eval()
+        if fused:
+            reparameter(source)
+        restored = EfficientLoFTR(pretrained=None).to(device, dtype).eval().requires_grad_(not frozen)
+        restored.load_state_dict(source.state_dict())
+        assert {parameter.requires_grad for parameter in restored.parameters()} == {not frozen}
+        image = torch.rand(1, 1, 64, 96, device=device, dtype=dtype)
+        with torch.no_grad():
+            expected, actual = source({"image0": image, "image1": image}), restored({"image0": image, "image1": image})
+        for name in expected:
+            self.assert_close(actual[name], expected[name], rtol=0.0, atol=0.0)
+
+    @pytest.mark.parametrize("batch_size", [1, 2])
+    def test_coarse_attention_with_a_region_cropped_on_both_axes(self, device, dtype, batch_size):
+        # A valid top-left 4x4 region of an 8x8 coarse grid: padding it back on one axis at a time used to crash.
+        torch.manual_seed(0)
+        eloftr = EfficientLoFTR(pretrained=None).to(device, dtype).eval()
+        feat = torch.rand(batch_size, 256, 8, 8, device=device, dtype=dtype)
+        mask = torch.zeros(batch_size, 8, 8, dtype=torch.bool, device=device)
+        mask[:, :4, :4] = True
+        with torch.no_grad():
+            feat0, feat1 = eloftr.loftr_coarse(feat, feat, mask, mask)
+        assert feat0.shape == feat1.shape == feat.shape
+        if batch_size == 1:  # a single image is cropped to its valid region and padded back with zeros
+            assert not feat0[..., 4:, :].any()
+            assert not feat0[..., :4, 4:].any()
+
+    @pytest.mark.parametrize("identity", [False, True])
+    def test_repvgg_fusion_keeps_the_device_and_dtype(self, device, dtype, identity):
+        # The fused convolution used to get a float32 CPU zero for a missing branch, and an identity kernel cached in
+        # the device and dtype of its first use: here a float64 CPU one, from before the block was converted.
+        torch.manual_seed(0)
+        in_channels, stride = (8, 1) if identity else (4, 2)
+        block = RepVGGBlock(in_channels, 8, kernel_size=3, stride=stride, padding=1).eval()
+        with torch.no_grad():
+            for norm in block.modules():
+                if isinstance(norm, torch.nn.BatchNorm2d):
+                    norm.running_mean.uniform_(-0.5, 0.5)
+                    norm.running_var.uniform_(0.5, 2.0)
+            block.double().get_equivalent_kernel_bias()
+        block = block.to(device, dtype)
+        x = torch.rand(1, in_channels, 16, 16, device=device, dtype=dtype)
+        with torch.no_grad():
+            expected = block(x)
+            block.switch_to_deploy()
+            actual = block(x)
+        assert block.rbr_reparam.weight.dtype == block.rbr_reparam.bias.dtype == dtype
+        # The fused convolution rounds once where the branches round three times: in bfloat16 that moves the outputs
+        # by up to two units in the last place, while both stay as close to a float64 run.
+        self.assert_close(actual, expected, low_tolerance=dtype == torch.bfloat16)
+
+    @pytest.mark.slow
+    def test_pretrained_outdoor_smoke(self, device, dtype):
+        eloftr = EfficientLoFTR().to(device, dtype)
+        assert eloftr is not None
+
+    @pytest.mark.slow
+    @pytest.mark.applies_to(dtypes=("float32",), reason="the reference matches were computed in float32")
+    @pytest.mark.parametrize("data", ["loftr_homo"], indirect=True)
+    def test_matches_the_upstream_reference(self, device, dtype, data):
+        # Upstream EfficientLoFTR at ffd4a4644 on this pair cropped to 448x576, written by
+        # tests/feature/generate_eloftr_reference.py. The CPU matches it to float32 rounding: bitwise with torch 2.14,
+        # within one unit in the last place with 2.15.
+        expected = load_reference_data("eloftr_outdoor")
+        images = {name: data[name][..., :448, :576].to(device, dtype) for name in ("image0", "image1")}
+        eloftr = EfficientLoFTR().to(device, dtype).eval()
+        with torch.no_grad():
+            out = eloftr(images)
+
+        self.assert_close(out["keypoints0"], expected["keypoints0"].to(device))
+        self.assert_close(out["keypoints1"], expected["keypoints1"].to(device))
+        # MPS differs from the CPU reference by up to 1.7e-5 in the confidences, above the float32 default atol of 1e-5.
+        self.assert_close(out["confidence"], expected["confidence"].to(device), rtol=0.0, atol=1e-4)

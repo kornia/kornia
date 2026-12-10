@@ -51,23 +51,8 @@ from kornia.feature.matching import (
 )
 from kornia.feature.steerers import DiscreteSteerer
 
-from testing.base import BaseTester, supports_matmul
+from testing.base import BaseTester, host_synchronizations, supports_matmul
 from testing.casts import dict_to
-
-
-def _host_synchronizations(match, *args):
-    """Count the CUDA host synchronizations of one call to ``match``, after a warm-up call."""
-    match(*args)
-    torch.cuda.synchronize()
-    previous = torch.cuda.get_sync_debug_mode()
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        torch.cuda.set_sync_debug_mode("warn")
-        try:
-            match(*args)
-        finally:
-            torch.cuda.set_sync_debug_mode(previous)
-    return sum("called a synchronizing CUDA operation" in str(warning.message) for warning in caught)
 
 
 def _descriptors_with_planted_matches(device, swap):
@@ -152,7 +137,7 @@ class TestMatchMNN(BaseTester):
     @pytest.mark.applies_to(devices=("cuda",), reason="Host synchronization is observable on CUDA only.")
     @pytest.mark.parametrize("swap", [False, True])
     def test_waits_for_the_device_once(self, device, swap):
-        assert _host_synchronizations(match_mnn, *_descriptors_with_planted_matches(device, swap)) == 1
+        assert host_synchronizations(match_mnn, *_descriptors_with_planted_matches(device, swap)) == 1
 
 
 class TestMatchSNN(BaseTester):
@@ -225,7 +210,7 @@ class TestMatchSNN(BaseTester):
     @pytest.mark.applies_to(devices=("cuda",), reason="Host synchronization is observable on CUDA only.")
     @pytest.mark.parametrize("swap", [False, True])
     def test_waits_for_the_device_once(self, device, swap):
-        assert _host_synchronizations(match_snn, *_descriptors_with_planted_matches(device, swap), 0.9) == 1
+        assert host_synchronizations(match_snn, *_descriptors_with_planted_matches(device, swap), 0.9) == 1
 
 
 class TestFirstToSecondNearestRatio(BaseTester):
@@ -576,7 +561,7 @@ class TestMatchSMNN(BaseTester):
     @pytest.mark.applies_to(devices=("cuda",), reason="Host synchronization is observable on CUDA only.")
     @pytest.mark.parametrize("swap", [False, True])
     def test_waits_for_the_device_once(self, device, swap):
-        assert _host_synchronizations(match_smnn, *_descriptors_with_planted_matches(device, swap), 0.9) == 1
+        assert host_synchronizations(match_smnn, *_descriptors_with_planted_matches(device, swap), 0.9) == 1
 
     @pytest.mark.parametrize("swap", [False, True])
     def test_matches_the_definition_on_random_descriptors(self, device, dtype, swap):
@@ -1503,7 +1488,7 @@ class TestSquaredDistanceMatching(BaseTester):
     def test_waits_for_the_device_once(self, device, match):
         desc1, desc2 = _descriptors_for_the_squared_path(device, torch.float32)
         assert _squared_distances(desc1, desc2) is not None
-        assert _host_synchronizations(match, desc1, desc2) == 1
+        assert host_synchronizations(match, desc1, desc2) == 1
 
     @SQUARED_PATH
     @pytest.mark.parametrize("match", [match_nn, match_mnn, match_snn, match_smnn])
