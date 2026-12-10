@@ -667,7 +667,10 @@ def _get_new_batch_shape(param: ParamItem, batch_shape: torch.Size, module: Opti
             if isinstance(module, K.Resize) and isinstance(size, int):
                 size = _side_to_image_size(size, batch_shape[-2], batch_shape[-1], module.flags["side"])
             new_batch_shape = list(batch_shape)
-            new_batch_shape[-data["output_size"].shape[-1] :] = [operator.index(dim) for dim in size]
+            # ``operator.index`` would pin a symbolic size from a dynamic-shape export to its example value.
+            new_batch_shape[-data["output_size"].shape[-1] :] = [
+                dim if isinstance(dim, torch.SymInt) else operator.index(dim) for dim in size
+            ]
             return torch.Size(new_batch_shape)
         # Inline check for common PyTorch float torch.Tensor case
         batch_prob = data.get("batch_prob", None)

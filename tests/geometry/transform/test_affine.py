@@ -24,6 +24,7 @@ import pytest
 import torch
 
 import kornia
+from kornia.core._compat import torch_version_ge
 from kornia.core.check import are_checks_enabled, disable_checks, enable_checks
 from kornia.core.exceptions import DeviceError, ShapeError, TypeCheckError
 
@@ -115,6 +116,25 @@ class TestResize(BaseTester):
         self.assert_close(
             resized, kornia.geometry.transform.resize(image, expected, interpolation="nearest"), atol=0, rtol=0
         )
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+    @pytest.mark.skipif(
+        not torch_version_ge(2, 9), reason="export resolves torch.sym_min/sym_max statically before 2.9"
+    )
+    @pytest.mark.parametrize("side", ["short", "long", "vert", "horz"])
+    def test_integer_side_dynamic_export_follows_each_input(self, side, device, dtype):
+        # The example is landscape; portrait and square inputs must not hit a guard on the orientation.
+        class IntSideResize(torch.nn.Module):
+            def forward(self, image: torch.Tensor) -> torch.Tensor:
+                return kornia.geometry.transform.resize(image, 16, side=side, interpolation="nearest")
+
+        module = IntSideResize()
+        dims = {2: torch.export.Dim("h", min=8, max=128), 3: torch.export.Dim("w", min=8, max=128)}
+        example = torch.rand(1, 1, 24, 40, device=device, dtype=dtype)
+        exported = torch.export.export(module, (example,), dynamic_shapes={"image": dims}, strict=False).module()
+        for shape in [(24, 40), (30, 32), (40, 24), (21, 21)]:
+            image = torch.rand(1, 1, *shape, device=device, dtype=dtype)
+            self.assert_close(exported(image), module(image), atol=0, rtol=0)
 
     def test_smoke(self, device, dtype):
         inp = torch.rand(1, 3, 3, 4, device=device, dtype=dtype)
