@@ -734,6 +734,37 @@ class TestFindHomographyDLT(BaseTester):
             assert H.isfinite().all().item()
             self.assert_close(kornia.geometry.transform_points(H, points1), points2, rtol=1e-4, atol=1e-3)
 
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"),
+        reason="Pins pixel reprojection accuracy above the spacing of half-precision coordinates.",
+    )
+    @pytest.mark.parametrize("noise", [0.0, 0.02])
+    def test_lu_similarity_with_zero_sum_7041(self, noise, device, dtype):
+        points1 = torch.tensor(
+            [[15, 27], [97, 32], [23, 148], [126, 230], [90, 51], [92, 269], [270, 27], [259, 183]],
+            device=device,
+            dtype=dtype,
+        ).expand(2, -1, -1)
+        sine = 3**0.5 / 2
+        rotation = torch.tensor(
+            [[[-0.5, -sine], [sine, -0.5]], [[-0.5, sine], [-sine, -0.5]]], device=device, dtype=dtype
+        )
+        # Hartley normalization removes the scale and translation. The remaining ±120° rotation
+        # has matrix entries that sum to zero, so a right-hand side of ones misses its null vector.
+        clean = (points1 @ rotation.mT) * 1.7 + torch.tensor([120, -80], device=device, dtype=dtype)
+        perturbation = torch.tensor(
+            [[-1, 1], [1, 0], [0, -1], [0, 1], [-1, 0], [1, -1], [0, 1], [-1, -1]], device=device, dtype=dtype
+        )
+        points2 = clean + noise * perturbation
+        weights = torch.tensor([1, 0.1, 0.8, 0.5, 2, 1.4, 0.6, 1], device=device, dtype=dtype).expand(2, -1)
+        atol = 3 * noise or (5e-4 if dtype == torch.float32 else 1e-8)
+        for homography in (
+            find_homography_dlt(points1, points2),
+            find_homography_dlt(points1, points2, weights),
+            find_homography_dlt_iterated(points1, points2, weights),
+        ):
+            self.assert_close(kornia.geometry.transform_points(homography, points1), clean, rtol=0.0, atol=atol)
+
     def test_collinear_points_lu_give_nan(self, device, dtype):
         # Roundoff can leave the normal matrix of collinear points with tiny non-zero leading pivots and a
         # zero last one, which must not be taken for the unique homography of exact correspondences.

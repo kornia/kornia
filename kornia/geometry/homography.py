@@ -803,8 +803,7 @@ def _homography_from_dlt_system(
         w_full = weights.repeat_interleave(2, dim=1).unsqueeze(1)
 
     # Only the minimal four-point LU path works from the design matrix itself (see below).
-    # Every other case forms the normal equations in the exact operand order the pre-gauge
-    # implementation used, so weighted results stay bit-identical to it.
+    # Every other case forms the normal equations in the same operand order.
     minimal_lu = solver == "lu" and num_points == 4
     if not minimal_lu:
         A = A.transpose(-2, -1) @ A if w_full is None else (A.transpose(-2, -1) * w_full) @ A
@@ -813,10 +812,21 @@ def _homography_from_dlt_system(
         H = _svd_null_vector(A).view(-1, 3, 3)
     elif solver == "lu":
         if not minimal_lu:
-            B = torch.ones(A.shape[0], A.shape[1], device=device, dtype=dtype)
-            sol, _, valid = safe_solve_with_mask(B, A)
+            # Inverse iteration with an all-ones seed misses a null vector whose entries sum to
+            # zero. Solve for the coordinate vectors too: at least one overlaps the null space.
+            # Each seed has max abs 1, so greater amplification means a smaller homogeneous
+            # residual after scaling the solution to max abs 1. Require an n-fold reduction
+            # to keep the existing fit when the seed responses are comparable.
+            n = A.shape[-1]
+            seeds = torch.cat(
+                (torch.ones(n, 1, device=device, dtype=dtype), torch.eye(n, device=device, dtype=dtype)), dim=-1
+            )
+            solutions, _, valid = safe_solve_with_mask(seeds.expand(A.shape[0], -1, -1), A)
+            strength = solutions.abs().amax(dim=-2, keepdim=True)
+            strength = torch.cat((n * strength[..., :1], strength[..., 1:]), dim=-1)
+            sol = solutions.gather(-1, strength.argmax(dim=-1, keepdim=True).expand(-1, n, -1))
             # Exact correspondences leave the normal matrix singular, and its null vector is the homography.
-            # Roundoff usually keeps the LU pivots non-zero and the solve above lands on that vector, but an
+            # Roundoff usually keeps the LU pivots non-zero and the strongest solve lands on that vector, but an
             # exactly zero last pivot (identical point sets after Hartley normalization, an integer shift)
             # makes the solve fail. With only that pivot zero the rank is 8, so the homography is unique and
             # the leading 8x8 block determines it with h[8] = 1. Any other singular system (an earlier zero
