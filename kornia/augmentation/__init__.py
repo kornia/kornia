@@ -46,6 +46,7 @@ Image size and geometry:
     - ``RandomShear`` and ``RandomTranslate``: sample only shear or translation.
     - ``RandomPerspective``: perturb the four image corners for a projective warp.
     - ``RandomElasticTransform``: warp with a smoothed random displacement field.
+    - ``RandomGridDistortion``: stretch or squeeze cells on a coarse coordinate grid.
     - ``RandomThinPlateSpline``: warp with displaced control points.
     - ``RandomFisheye``: apply a radial distortion around a sampled center.
 
@@ -140,6 +141,7 @@ from kornia.augmentation._2d import (
     RandomGaussianIllumination,
     RandomGaussianNoise,
     RandomGrayscale,
+    RandomGridDistortion,
     RandomHorizontalFlip,
     RandomHue,
     RandomInvert,
@@ -250,6 +252,7 @@ __all__ = [
     "RandomGaussianIllumination",
     "RandomGaussianNoise",
     "RandomGrayscale",
+    "RandomGridDistortion",
     "RandomHorizontalFlip",
     "RandomHorizontalFlip3D",
     "RandomHue",

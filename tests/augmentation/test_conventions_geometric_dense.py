@@ -113,13 +113,14 @@ class TestDenseGeometricConventions(BaseTester):
         aug = K.RandomThinPlateSpline(scale=0, align_corners=align_corners, p=1)
         self.assert_close(aug(image), image)
 
-    @pytest.mark.parametrize("kind", ["elastic", "fisheye", "tps"])
+    @pytest.mark.parametrize("kind", ["elastic", "fisheye", "grid_distortion", "tps"])
     def test_convention_dense_shape_and_matrix_interface(self, device, dtype, kind):
         aug = {
             "elastic": lambda: K.RandomElasticTransform(kernel_size=(3, 3), p=1),
             "fisheye": lambda: K.RandomFisheye(
                 torch.tensor([0.0, 0.0]), torch.tensor([0.0, 0.0]), torch.tensor([1.0, 1.0]), p=1
             ),
+            "grid_distortion": lambda: K.RandomGridDistortion(p=1),
             "tps": lambda: K.RandomThinPlateSpline(scale=0, p=1),
         }[kind]()
         image = torch.ones(2, 1, 5, 7, device=device, dtype=dtype)
