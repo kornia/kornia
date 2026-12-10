@@ -71,7 +71,11 @@ def _cdist(d1: torch.Tensor, d2: torch.Tensor) -> torch.Tensor:
         distances = torch.cdist(d1, d2)
     else:
         # Autocast would lower the matmul precision again and cancel nearby distances.
-        with torch.autocast(device_type="cpu", enabled=False), torch.autocast(device_type="cuda", enabled=False):
+        with (
+            torch.autocast(device_type="cpu", enabled=False),
+            torch.autocast(device_type="cuda", enabled=False),
+            torch.autocast(device_type="mps", enabled=False),
+        ):
             d1_sq = (d1**2).sum(dim=1, keepdim=True)
             d2_sq = (d2**2).sum(dim=1, keepdim=True)
             dm = d1_sq + d2_sq.t() - 2.0 * d1 @ d2.t()
