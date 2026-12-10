@@ -15,14 +15,18 @@
 # limitations under the License.
 #
 
+from copy import deepcopy
+
 import pytest
 import torch
 
 import kornia
 import kornia.augmentation as K
+from kornia.augmentation.container.image import _get_new_batch_shape
+from kornia.augmentation.container.params import ParamItem
 
 from testing.augmentation.utils import assert_close, reproducibility_test
-from testing.base import BaseTester, autocast_for
+from testing.base import BaseTester, autocast_for, supports_bilinear_2d_grid_sample_backward
 
 
 class TestVideoChannelDropout(BaseTester):
@@ -710,3 +714,200 @@ class TestVideoSequential:
 
         fresh = K.VideoSequential(K.RandomHorizontalFlip(p=0.5))
         assert_close(fresh.inverse(fresh(video, params=saved)), video)
+
+    @pytest.mark.parametrize("batch_size", [0, 2])
+    @pytest.mark.parametrize("data_format", ["BTCHW", "BCTHW"])
+    @pytest.mark.parametrize("same_on_frame", [False, True])
+    @pytest.mark.parametrize("p", [0.0, 0.5, 1.0])
+    def test_zero_frame_video_forward_replay_inverse_4429(
+        self, batch_size, data_format, same_on_frame, p, device, dtype, monkeypatch
+    ):
+        seq = K.VideoSequential(
+            K.RandomCrop((6, 7), padding=(1, 2, 3, 4), cropping_mode="resample", p=p),
+            K.LongestMaxSize(10),
+            data_format=data_format,
+            same_on_frame=same_on_frame,
+        )
+        in_shape = (batch_size, 0, 3, 9, 11) if data_format == "BTCHW" else (batch_size, 3, 0, 9, 11)
+        out_shape = (batch_size, 0, 3, 8, 10) if data_format == "BTCHW" else (batch_size, 3, 0, 8, 10)
+        video = torch.empty(in_shape, device=device, dtype=dtype, requires_grad=True)
+
+        out = seq(video)
+        assert out.shape == out_shape
+        assert out.device == device
+        assert out.dtype == dtype
+
+        saved = deepcopy(seq._params)
+        assert saved[0].data["forward_input_shape"][-2:].tolist() == [9, 11]
+        assert saved[1].data["forward_input_shape"][-2:].tolist() == [6, 7]
+
+        def fail_resample(*args, **kwargs):
+            pytest.fail("Saved zero-frame parameters must not be sampled again")
+
+        monkeypatch.setattr(seq, "forward_parameters", fail_resample)
+        replayed = seq(video, params=saved)
+        assert replayed.shape == out_shape
+        assert replayed.device == device
+        assert replayed.dtype == dtype
+
+        restored = seq.inverse(replayed, params=saved)
+        assert restored.shape == in_shape
+        assert restored.device == device
+        assert restored.dtype == dtype
+        if supports_bilinear_2d_grid_sample_backward(device, dtype):
+            restored.sum().backward()
+            assert video.grad is not None
+            assert video.grad.shape == in_shape
+
+    @pytest.mark.parametrize(
+        "make_child,expected_hw",
+        [
+            (lambda: K.RandomChannelDropout(num_drop_channels=1, p=1.0), (8, 8)),
+            (lambda: K.RandomGaussianNoise(p=1.0, same_on_batch=True), (8, 8)),
+            (lambda: K.RandomMixUpV2(p=1.0), (8, 8)),
+            (lambda: K.PatchMix(patch_size=2, p=1.0), (8, 8)),
+            (lambda: K.RandomMosaic(output_size=(10, 12), p=1.0), (10, 12)),
+            (lambda: K.RandomCutMixV2(p=1.0, use_correct_lambda=True), (8, 8)),
+        ],
+        ids=["channel-dropout", "gaussian-noise-shared", "mixup", "patchmix", "mosaic", "cutmix"],
+    )
+    @pytest.mark.parametrize("data_format", ["BTCHW", "BCTHW"])
+    @pytest.mark.parametrize("same_on_frame", [False, True])
+    def test_zero_frame_video_mix_and_batch_index_4429(
+        self, make_child, expected_hw, data_format, same_on_frame, device, dtype
+    ):
+        seq = K.VideoSequential(make_child(), data_format=data_format, same_on_frame=same_on_frame)
+        in_shape = (2, 0, 3, 8, 8) if data_format == "BTCHW" else (2, 3, 0, 8, 8)
+        out_shape = (2, 0, 3, *expected_hw) if data_format == "BTCHW" else (2, 3, 0, *expected_hw)
+        video = torch.empty(in_shape, device=device, dtype=dtype, requires_grad=True)
+
+        out = seq(video)
+        assert out.shape == out_shape
+        assert out.device == device
+        assert out.dtype == dtype
+
+        replayed = seq(video, params=deepcopy(seq._params))
+        assert replayed.shape == out_shape
+        replayed.sum().backward()
+        assert video.grad is not None
+        assert video.grad.shape == in_shape
+
+    def test_video_to_frame_indices_zero_frames_4429(self, device):
+        empty = torch.empty(0, dtype=torch.long, device=device)
+        out = K.VideoSequential._video_to_frame_indices(empty, 0)
+        assert out.shape == (0,)
+        assert out.device == device
+        assert out.dtype == torch.long
+
+    @pytest.mark.parametrize("same_on_frame", [False, True])
+    def test_zero_frame_video_annotations_round_trip_4429(self, same_on_frame, device, dtype):
+        video_seq = K.VideoSequential(
+            K.RandomCrop((4, 5), cropping_mode="resample", p=1.0),
+            K.RandomHorizontalFlip(p=1.0),
+            data_format="BTCHW",
+            same_on_frame=same_on_frame,
+        )
+        aug = K.AugmentationSequential(video_seq, data_keys=["input", "mask"])
+        video = torch.empty(2, 0, 3, 8, 8, device=device, dtype=dtype, requires_grad=True)
+        mask = torch.empty(2, 0, 1, 8, 8, device=device, dtype=dtype, requires_grad=True)
+
+        out_video, out_mask = aug(video, mask)
+        assert out_video.shape == (2, 0, 3, 4, 5)
+        assert out_mask.shape == (2, 0, 1, 4, 5)
+
+        inv_video, inv_mask = aug.inverse(out_video, out_mask)
+        assert inv_video.shape == video.shape
+        assert inv_mask.shape == mask.shape
+
+        if supports_bilinear_2d_grid_sample_backward(device, dtype):
+            (inv_video.sum() + inv_mask.sum()).backward()
+            assert video.grad is not None
+            assert mask.grad is not None
+            assert video.grad.shape == video.shape
+            assert mask.grad.shape == mask.shape
+
+        # Direct tensor box/keypoint methods already carry (B, T) and must stay consistent at T = 0.
+        params = deepcopy(aug._params[0].data)
+        boxes = torch.empty(2, 0, 3, 4, 2, device=device, dtype=dtype)
+        keypoints = torch.empty(2, 0, 4, 2, device=device, dtype=dtype)
+        out_boxes = video_seq.transform_boxes(boxes, params)
+        out_kps = video_seq.transform_keypoints(keypoints, params)
+        assert out_boxes.shape == boxes.shape
+        assert out_kps.shape == keypoints.shape
+        assert video_seq.inverse_boxes(out_boxes, params).shape == boxes.shape
+        assert video_seq.inverse_keypoints(out_kps, params).shape == keypoints.shape
+
+    @pytest.mark.parametrize("same_on_frame", [False, True])
+    @pytest.mark.parametrize("same_on_batch", [False, True])
+    def test_empty_video_padded_crop_inverse_shape_4429(self, same_on_frame, same_on_batch, device, dtype):
+        seq = K.VideoSequential(
+            K.RandomCrop((6, 7), padding=(1, 2, 3, 4), cropping_mode="resample", same_on_batch=same_on_batch, p=1.0),
+            data_format="BTCHW",
+            same_on_frame=same_on_frame,
+        )
+        video = torch.empty(0, 2, 3, 9, 11, device=device, dtype=dtype, requires_grad=True)
+        out = seq(video)
+        assert out.shape == (0, 2, 3, 6, 7)
+        restored = seq.inverse(out)
+        assert restored.shape == video.shape
+        if supports_bilinear_2d_grid_sample_backward(device, dtype):
+            restored.sum().backward()
+            assert video.grad is not None
+            assert video.grad.shape == video.shape
+
+    def test_zero_frame_video_nested_4429(self, device, dtype):
+        seq = K.VideoSequential(
+            K.ImageSequential(K.RandomHorizontalFlip(p=1.0), K.Resize((4, 5))),
+            K.RandomCrop((2, 3), cropping_mode="resample", p=1.0),
+            data_format="BTCHW",
+            same_on_frame=False,
+        )
+        video = torch.empty(2, 0, 3, 8, 8, device=device, dtype=dtype, requires_grad=True)
+        params = deepcopy(seq.forward_parameters(video.shape))
+        assert params[1].data["forward_input_shape"][-2:].tolist() == [4, 5]
+
+        out = seq(video, params=params)
+        assert out.shape == (2, 0, 3, 2, 3)
+        assert out.device == device
+        assert out.dtype == dtype
+
+        restored = seq.inverse(out, params=params)
+        assert restored.shape == video.shape
+        assert restored.device == device
+        assert restored.dtype == dtype
+        if supports_bilinear_2d_grid_sample_backward(device, dtype):
+            restored.sum().backward()
+            assert video.grad is not None
+            assert video.grad.shape == video.shape
+
+    @pytest.mark.applies_to(
+        when=lambda p: p.get("optimizer_backend") not in (None, "", "jit"),
+        reason="VideoSequential inverse replay requires torch.compile",
+    )
+    def test_zero_frame_video_nested_dynamo_4429(self, torch_optimizer, optimizer_backend, device, dtype):
+        seq = K.VideoSequential(
+            K.ImageSequential(K.RandomHorizontalFlip(p=1.0), K.Resize((4, 5))),
+            data_format="BTCHW",
+            same_on_frame=False,
+        )
+        video = torch.empty(2, 0, 3, 8, 8, device=device, dtype=dtype)
+        params = deepcopy(seq.forward_parameters(video.shape))
+
+        def run(inp):
+            out = seq(inp, params=params)
+            return out, seq.inverse(out, params=params)
+
+        eager_out, eager_inv = run(video)
+        assert eager_out.shape == (2, 0, 3, 4, 5)
+        assert eager_inv.shape == video.shape
+
+        compiled = torch_optimizer(run)
+        comp_out, comp_inv = compiled(video)
+        assert comp_out.shape == eager_out.shape
+        assert comp_inv.shape == eager_inv.shape
+
+    def test_get_new_batch_shape_empty_prob_with_nonzero_video_batch_4429(self, device):
+        resize = K.Resize((4, 5))
+        param = ParamItem("resize", {"batch_prob": torch.empty(0, device=device), "output_size": torch.empty(0, 2)})
+        assert _get_new_batch_shape(param, torch.Size([2, 3, 8, 8]), resize) == torch.Size([2, 3, 4, 5])
+        assert _get_new_batch_shape(param, torch.Size([2, 3, 8, 8]), None) == torch.Size([2, 3, 8, 8])
