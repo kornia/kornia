@@ -123,7 +123,7 @@ class RandomErasing(IntensityAugmentationBase2D):
         _, _, h, w = input.size()
         values = _to_device_nonblocking(params["values"].view(-1, 1, 1, 1), input.device, input.dtype)
 
-        if self.same_on_batch:
+        if self.same_on_batch and input.shape[0] > 0:
             # Every sample shares one rectangle, so write that single region directly instead of
             # building a full-image mask and `where`-blending the whole tensor. Equivalent to the
             # masked path (the mask covers [x, x+width) x [y, y+height), clipped to the image), but
