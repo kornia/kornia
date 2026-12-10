@@ -22,6 +22,8 @@ import torch
 from torch.overrides import TorchFunctionMode
 
 from kornia.core.exceptions import BaseError
+from kornia.feature.integrated import LightGlueMatcher
+from kornia.feature.laf import laf_from_center_scale_ori
 from kornia.feature.lightglue import LightGlue
 from kornia.feature.xfeat import InterpolateSparse2d, XFeat, XFeatModel
 
@@ -159,8 +161,8 @@ class TestInterpolateSparse2dHalfPrecision(BaseTester):
 
 
 class TestXFeat(BaseTester):
-    # No gradcheck or torch.compile test: detectAndCompute runs under inference_mode, and its NMS is data-dependent
-    # control flow.
+    # No gradcheck or torch.compile test: detectAndCompute selects keypoints with a data-dependent NMS and top-k,
+    # and its descriptors are sampled at the selected cells.
 
     def test_empty_batch_6266(self, device):
         """An empty batch gives no per-image results, an empty dense batch and no match lists."""
@@ -386,6 +388,14 @@ class TestXFeat(BaseTester):
         model = XFeat().to(device).eval()
         with pytest.raises(BaseError, match="same number of images"):
             model.match_xfeat(torch.rand(2, 3, 64, 64, device=device), torch.rand(1, 3, 64, 64, device=device))
+
+    def test_match_xfeat_star_batch_size_mismatch_6533(self, device):
+        # Without the check the mismatch reached torch.bmm in the refinement and raised a RuntimeError about batch2.
+        model = XFeat().to(device).eval()
+        with pytest.raises(BaseError, match="same number of images"):
+            model.match_xfeat_star(torch.rand(2, 3, 64, 64, device=device), torch.rand(1, 3, 64, 64, device=device))
+        with pytest.raises(BaseError, match="same number of images"):
+            model.match_xfeat_star(torch.rand(1, 3, 64, 64, device=device), torch.rand(2, 3, 64, 64, device=device))
 
     @pytest.mark.slow
     def test_pretrained_smoke(self, device):
@@ -629,6 +639,75 @@ def test_xfeat_star_refines_an_image_matched_with_itself_in_place_6418(device, d
 
 
 class TestConventionsXFeat(BaseTester):
+    def test_convention_xfeat_methods_follow_the_callers_grad_mode_6533(self, device):
+        # The four public methods do not change the grad mode: whether a call records a graph is the caller's choice,
+        # as for LoFTR, LightGlue, DISK and CLIDD. They used to run under torch.inference_mode(), so every output was
+        # an inference tensor that LightGlueMatcher could not save for backward in the default grad mode.
+        torch.manual_seed(0)
+        model = XFeat(top_k=32, detection_threshold=0.0).to(device).eval()
+        gen = torch.Generator().manual_seed(7)
+        img1 = torch.rand(2, 3, 96, 96, generator=gen).to(device)
+        img2 = torch.rand(2, 3, 96, 96, generator=gen).to(device)
+
+        def call_all():
+            sparse = model.detectAndCompute(img1)
+            dense = model.detectAndComputeDense(img1)
+            pairs = model.match_xfeat(img1, img2)
+            star = model.match_xfeat_star(img1, img2)
+            # Random weights give matches for these three, so an empty result cannot hide a regression. The star
+            # matches come back empty with random weights; their mode flags are still checked below.
+            assert len(sparse[0]["keypoints"]) > 0
+            assert dense["keypoints"].numel() > 0
+            assert len(pairs[0]) > 0
+            tensors = [t for per_image in sparse for t in per_image.values()]
+            tensors += list(dense.values())
+            tensors += [t for pair in (pairs, star) for t in pair]
+            assert len(tensors) == 2 * 3 + 3 + 2 * 2
+            return sparse, dense, pairs, star, tensors
+
+        with torch.no_grad():
+            _, _, _, _, tensors = call_all()
+        for t in tensors:
+            assert not t.requires_grad
+            assert not t.is_inference()
+
+        with torch.inference_mode():
+            _, _, _, _, tensors = call_all()
+        for t in tensors:
+            assert t.is_inference()
+
+        sparse, dense, _, star, tensors = call_all()  # gradients enabled, the default grad mode
+        for t in tensors:
+            assert not t.is_inference()
+        assert sparse[0]["scores"].requires_grad
+        assert sparse[0]["descriptors"].requires_grad
+        assert dense["descriptors"].requires_grad
+        assert all(keypoints.requires_grad for keypoints in star)
+        model.zero_grad()
+        sparse[0]["descriptors"].sum().backward()
+        grads = [p.grad for p in model.net.parameters() if p.grad is not None]
+        assert len(grads) > 0
+        assert any(g.abs().sum() > 0 for g in grads)
+
+    def test_smoke_xfeat_outputs_reach_lightglue_matcher_with_gradients_enabled_6533(self, device, monkeypatch):
+        # Random weights: the point is the grad mode, not the trained matcher, and nothing is downloaded.
+        monkeypatch.setattr("kornia.feature.lightglue.load_state_dict_from_url", lambda *args, **kwargs: {})
+        torch.manual_seed(0)
+        model = XFeat(top_k=64, detection_threshold=0.0).to(device).eval()
+        gen = torch.Generator().manual_seed(7)
+        out0, out1 = model.detectAndCompute(torch.rand(2, 3, 96, 96, generator=gen).to(device))
+        # LightGlueMatcher returns before its network when a side has fewer than two descriptors, which would let the
+        # call below pass without ever saving a tensor for backward.
+        assert out0["descriptors"].shape[0] >= 2
+        assert out1["descriptors"].shape[0] >= 2
+        matcher = LightGlueMatcher("xfeat", {"n_layers": 1}).to(device).eval()
+        lafs0 = laf_from_center_scale_ori(out0["keypoints"][None])
+        lafs1 = laf_from_center_scale_ori(out1["keypoints"][None])
+        assert torch.is_grad_enabled()
+        scores, idxs = matcher(out0["descriptors"], out1["descriptors"], lafs0, lafs1)
+        assert scores.shape == (idxs.shape[0], 1)
+        assert idxs.shape[1] == 2
+
     @pytest.mark.parametrize("batch_idx", [0, 1])
     @pytest.mark.parametrize("reverse_target", [False, True])
     def test_convention_xfeat_star_anchors_both_cells_at_bin_three_6640(self, device, dtype, batch_idx, reverse_target):

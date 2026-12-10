@@ -49,7 +49,7 @@
 - **编译与导出。** 几乎所有已探测的算子配置都可在 `torch.compile` 下运行，并与 eager 执行结果一致；超过 1,000 个配置可导出为 ONNX。每个算子的结果都列在[导出支持页面](https://kornia.readthedocs.io/en/latest/get-started/export-support.html)。
 - **在设计目标场景中速度快：GPU 上的批量张量。** 在已发布的 0.9.0 旗舰基准测试中（RTX 4090，批量大小 32），许多滤波器、图像变换、特征匹配步骤和图像指标在 eager 模式下，比 CPU 上逐张执行的 OpenCV 或 scikit-image 快约 10× 至 70×；使用 `torch.compile` 后，其中一些超过 100×。在同一 GPU 上与 torchvision 重叠的少量操作中，eager Kornia 较慢；编译后的 Kornia 在色调调整、颜色扰动和高斯模糊上较快，在翻转、裁剪和亮度调整上仍较慢。对于 CPU 上的单张 `uint8` 图像处理，OpenCV 更快。结果会随硬件和工作负载而变化；所有数值、优势和劣势都公开在[性能页面](https://kornia.readthedocs.io/en/latest/get-started/performance.html)。
 
-这些算子在输入所在的设备上运行，无需经由 NumPy 往返转换，且大多数可微分；鲁棒估计（`RANSAC`）以及 DeDoDe、XFeat 等学习型特征的提取方法不计算梯度。对于参数固定的单个操作，例如一次模糊或缩放，几行 PyTorch 或 torchvision 代码也同样合适。
+这些算子在输入所在的设备上运行，无需经由 NumPy 往返转换，且大多数可微分；鲁棒估计（`RANSAC`）不计算梯度。对于参数固定的单个操作，例如一次模糊或缩放，几行 PyTorch 或 torchvision 代码也同样合适。
 
 ## 主要组件
 

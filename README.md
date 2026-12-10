@@ -77,9 +77,8 @@ Kornia pays off where a hand-written version gets long or fragile, or where the 
   [performance page](https://kornia.readthedocs.io/en/latest/get-started/performance.html).
 
 These operators run on the input's device with no NumPy round trip, and most are differentiable; robust estimation
-(`RANSAC`) and the extraction methods of learned features such as DeDoDe and XFeat run without gradients. For a
-single fixed-parameter operation, such as one blur or one resize, a few lines of PyTorch or torchvision are just as
-good.
+(`RANSAC`) runs without gradients. For a single fixed-parameter operation, such as one blur or one resize, a few
+lines of PyTorch or torchvision are just as good.
 
 ## Key Components
 1. **Differentiable Image Processing**<br>
