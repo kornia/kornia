@@ -782,7 +782,7 @@ class TestMatchFGINN(BaseTester):
         lafs1 = laf_from_center_scale_ori(torch.rand(1, desc1.shape[0], 2, generator=gen).to(device) * 640.0)
         lafs2 = laf_from_center_scale_ori(torch.rand(1, desc2.shape[0], 2, generator=gen).to(device) * 640.0)
         expected_syncs = 2 if mutual and th > 0 else 1
-        assert _host_synchronizations(match_fginn, desc1, desc2, lafs1, lafs2, th, 10.0, mutual) == expected_syncs
+        assert host_synchronizations(match_fginn, desc1, desc2, lafs1, lafs2, th, 10.0, mutual) == expected_syncs
         dists, idxs = match_fginn(desc1, desc2, lafs1, lafs2, th, 10.0, mutual)
         assert (idxs.shape[0] == 0) == (th < 0)
         assert dists.shape == (idxs.shape[0], 1)

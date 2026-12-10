@@ -832,7 +832,7 @@ def match_fginn(
 
     distance_matrix = _get_lazy_distance_matrix(desc1, desc2, dm)
 
-    if desc1.shape[0] == 0 or desc2.shape[0] < 2:  # We cannot perform snn check, so output empty matches
+    if desc2.shape[0] < 2:  # We cannot perform snn check, so output empty matches
         return _no_match(distance_matrix)
 
     num_candidates = max(2, min(10, desc2.shape[0]))
