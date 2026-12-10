@@ -173,6 +173,76 @@ class TestSOLD2_detector(BaseTester):
             self.assert_close(segments, expected_segments)
 
 
+class TestCandidateSuppression(BaseTester):
+    def test_candidate_suppression_collinear_diagonal(self, device, dtype):
+        junctions = torch.tensor([[10, 10], [22, 22], [34, 34]], device=device, dtype=dtype)
+        candidates = torch.tensor([[0, 1, 1], [0, 0, 1], [0, 0, 0]], device=device, dtype=torch.int32)
+        expected = torch.tensor([[0, 1, 0], [0, 0, 1], [0, 0, 0]], device=device, dtype=torch.int32)
+
+        actual = LineSegmentDetectionModule().candidate_suppression(junctions, candidates)
+
+        self.assert_close(actual, expected)
+
+    def test_detect_with_candidate_suppression_collinear_diagonal(self, device, dtype):
+        junctions = torch.tensor([[10, 10], [22, 22], [34, 34]], device=device, dtype=dtype)
+        heatmap = torch.eye(40, device=device, dtype=dtype)
+        config = LineDetectorCfg(use_heatmap_refinement=False, use_junction_refinement=False)
+        expected = torch.tensor([[0, 1, 0], [1, 0, 1], [0, 1, 0]], device=device, dtype=torch.int32)
+
+        line_map, detected_junctions, _ = LineSegmentDetectionModule(config).detect(junctions, heatmap)
+
+        self.assert_close(line_map, expected)
+        self.assert_close(detected_junctions, junctions)
+
+    @pytest.mark.applies_to(devices=("cpu",), reason="Exhaustive integer collinear sweep on CPU")
+    def test_candidate_suppression_collinear_grid(self, device, dtype):
+        detector = LineSegmentDetectionModule(LineDetectorCfg(nms_dist_tolerance=0.125))
+        candidates = torch.tensor([[0, 1, 1], [0, 0, 1], [0, 0, 0]], device=device, dtype=torch.int32)
+        expected = torch.tensor([[0, 1, 0], [0, 0, 1], [0, 0, 0]], device=device, dtype=torch.int32)
+        failures = []
+        for dx in range(1, 20):
+            for dy in range(1, 20):
+                junctions = torch.tensor([[0, 0], [dx, dy], [2 * dx, 2 * dy]], device=device, dtype=dtype)
+                actual = detector.candidate_suppression(junctions, candidates.clone())
+                if not torch.equal(actual, expected):
+                    failures.append((dx, dy))
+
+        assert not failures, f"{len(failures)}/361 collinear triplets had incorrect suppression: {failures}"
+
+    @pytest.mark.parametrize(
+        "junction", [(10.25, 160), (10, 9), (10, 311)], ids=["too-far", "before-start", "after-end"]
+    )
+    def test_candidate_suppression_preserves_segment(self, device, dtype, junction):
+        detector = LineSegmentDetectionModule(LineDetectorCfg(nms_dist_tolerance=0.125))
+        junctions = torch.tensor([(10, 10), junction, (10, 310)], device=device, dtype=dtype)
+        candidate = torch.tensor([[0, 0, 1], [0, 0, 0], [0, 0, 0]], device=device, dtype=torch.int32)
+
+        actual = detector.candidate_suppression(junctions, candidate.clone())
+
+        self.assert_close(actual, candidate)
+
+    def test_candidate_suppression_preserves_zero_length_segment(self, device, dtype):
+        junctions = torch.full((3, 2), 10, device=device, dtype=dtype)
+        candidate = torch.tensor([[0, 0, 1], [0, 0, 0], [0, 0, 0]], device=device, dtype=torch.int32)
+
+        actual = LineSegmentDetectionModule().candidate_suppression(junctions, candidate.clone())
+
+        self.assert_close(actual, candidate)
+
+    def test_candidate_suppression_places_indices_on_junction_device(self, device, monkeypatch):
+        detector = LineSegmentDetectionModule()
+        junctions = torch.tensor([[10.0, 10.0], [10.0, 34.0]], device=device)
+        candidate = torch.tensor([[0, 1], [0, 0]], device=device, dtype=torch.int32)
+        arange = torch.arange
+
+        def checked_arange(*args, **kwargs):
+            assert kwargs.get("device") == junctions.device
+            return arange(*args, **kwargs)
+
+        monkeypatch.setattr(torch, "arange", checked_arange)
+        self.assert_close(detector.candidate_suppression(junctions, candidate.clone()), candidate)
+
+
 class TestJunctionsAndSegments(BaseTester):
     def test_bilinear_integer_coordinates(self, device, dtype):
         detector = LineSegmentDetectionModule()
