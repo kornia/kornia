@@ -880,7 +880,11 @@ class TestVideoSequential:
             assert video.grad is not None
             assert video.grad.shape == video.shape
 
-    def test_zero_frame_video_nested_dynamo_4429(self, torch_optimizer, device, dtype):
+    @pytest.mark.applies_to(
+        when=lambda p: p.get("optimizer_backend") not in (None, "", "jit"),
+        reason="VideoSequential inverse replay requires torch.compile",
+    )
+    def test_zero_frame_video_nested_dynamo_4429(self, torch_optimizer, optimizer_backend, device, dtype):
         seq = K.VideoSequential(
             K.ImageSequential(K.RandomHorizontalFlip(p=1.0), K.Resize((4, 5))),
             data_format="BTCHW",
