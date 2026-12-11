@@ -237,8 +237,11 @@ class RandomCrop(GeometricAugmentationBase2D):
     def compute_transformation(
         self, input: torch.Tensor, params: Dict[str, torch.Tensor], flags: Dict[str, Any]
     ) -> torch.Tensor:
-        transform = self._compute_crop_transformation(input, params, flags)
-        # Column vectors: M = crop @ padding, including the existing oversized-crop scale.
+        # The crop is built on the CPU when the parameters are there and copied to the input's device once: on MPS
+        # each of its small operations costs a kernel launch, 1.0 ms in all at any batch size against 0.16 ms (#4531).
+        transform = _to_device_nonblocking(self._compute_crop_transformation(input, params, flags), input.device)
+        # Column vectors: M = crop @ padding, including the existing oversized-crop scale. The padding term stays on
+        # the input's device, where ``apply_transform`` removes it again: under autocast both products round alike.
         offset = self._padding_offset(input, params)
         transform[:, :2, 2] += (transform[:, :2, :2] @ offset[..., None]).squeeze(-1)
         return transform
@@ -247,8 +250,11 @@ class RandomCrop(GeometricAugmentationBase2D):
         self, input: torch.Tensor, params: Dict[str, torch.Tensor], flags: Dict[str, Any]
     ) -> torch.Tensor:
         if flags["cropping_mode"] in ("resample", "slice"):
-            src = _to_device_nonblocking(params["src"], input.device, input.dtype)
-            dst = _to_device_nonblocking(params["dst"], input.device, input.dtype)
+            # Parameters on another device, such as a replay of MPS parameters on a float64 CPU input, are moved to
+            # the input's device as before.
+            device = params["src"].device if params["src"].device.type == "cpu" else input.device
+            src = _to_device_nonblocking(params["src"], device, input.dtype)
+            dst = _to_device_nonblocking(params["dst"], device, input.dtype)
             transform = _crop_translation(src, dst)
 
             # Scale against the canvas represented by the effective replay parameters.
@@ -273,12 +279,12 @@ class RandomCrop(GeometricAugmentationBase2D):
                     transform[:, 1, 1] *= h_out / h
                 return transform
 
-            padding_size = _to_device_nonblocking(padding_size, input.device)
+            padding_size = _to_device_nonblocking(padding_size, device)
             canvas = params.get("forward_input_shape")
             if isinstance(canvas, torch.Tensor) and input.shape[0] > 0:
                 # The recorded padded canvas: an inverse passes the crop output as ``input``, and its shape would
                 # lose the scale of an oversized crop. A forward call records the canvas it is given, so it agrees.
-                canvas = _to_device_nonblocking(canvas, input.device)
+                canvas = _to_device_nonblocking(canvas, device)
                 padded_h = canvas[-2].expand(input.shape[0])
                 padded_w = canvas[-1].expand(input.shape[0])
             else:
