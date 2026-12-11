@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import math
 import warnings
-from functools import lru_cache
+from functools import cache
 from typing import Optional
 
 import torch
@@ -84,7 +84,8 @@ _CRAMER_INDEX_VALUES = (
 _DERIV_INDEX_VALUES = (14, 16, 22, 12, 10, 4, 17, 23, 25, 15, 21, 19, 11, 5, 7, 9, 3, 1)
 
 
-@lru_cache(maxsize=16)
+# Entries are never evicted, so no block is freed under a pending cross-stream read (5 small tensors per device).
+@cache
 def _cached_long_tensor(values: tuple[int, ...], device: torch.device) -> torch.Tensor:
     # Build outside inference mode: an inference tensor in the cache would make later autograd calls fail when
     # index_select saves indices for backward. Synchronize once on CUDA so later calls on any stream can read it.
