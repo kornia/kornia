@@ -1,0 +1,1 @@
+`projections_from_fundamental` now keeps epipole gradients finite when the two nonzero singular values of `F_mat` are equal (such as for an essential matrix) and computes half-precision inputs in float32; `projection_from_KRt`, `depth_from_point`, and `projections_from_fundamental` preserve working precision under a caller's `torch.autocast` region.
