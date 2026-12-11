@@ -2628,6 +2628,25 @@ class TestRectangleRandomErasing(BaseTester):
         res = f(input)
         self.assert_close(res[0], res[1])
 
+    @pytest.mark.parametrize("p", [0.0, 0.5, 1.0])
+    def test_empty_shared_batch_4429(self, p, device, dtype):
+        image = torch.empty(0, 3, 16, 24, device=device, dtype=dtype, requires_grad=True)
+        mask = torch.empty(0, 1, 16, 24, device=device, dtype=torch.long)
+        erase = RandomErasing(same_on_batch=True, p=p)
+
+        erased = erase(image)
+        replayed = erase(image, params=erase._params)
+        sequence = kornia.augmentation.AugmentationSequential(erase, data_keys=["input", "mask"])
+        erased_image, erased_mask = sequence(image, mask)
+        replayed_image, replayed_mask = sequence(image, mask, params=sequence._params)
+
+        for result in (erased, replayed, erased_image, replayed_image):
+            self.assert_close(result, image)
+            (gradient,) = torch.autograd.grad(result.sum(), image)
+            self.assert_close(gradient, torch.zeros_like(image))
+        self.assert_close(erased_mask, mask)
+        self.assert_close(replayed_mask, mask)
+
     @pytest.mark.applies_to(
         devices=("cpu",), reason="This regression exercises the CPU sampler with half tensor parameters."
     )
