@@ -1505,7 +1505,9 @@ class TestPackedQuadraticFit(BaseTester):
             kornia.geometry.subpix.conv_quad_interp3d(sample, dilation_radius=dilation_radius)
         events = {event.key: event.count for event in profile.key_averages()}
         assert events.get("aten::nonzero", 0) == 2
-        assert events.get("aten::_local_scalar_dense", 0) == 0
+        # MPS aten::nonzero reads its output size once (cf. test_border_mask_has_no_host_scalar_reads); kornia adds 0.
+        expected_reads = events.get("aten::nonzero", 0) if device.type == "mps" else 0
+        assert events.get("aten::_local_scalar_dense", 0) == expected_reads
 
     def test_iterative_quad_interp3d_sync_count(self, device, dtype):
         sample = torch.rand(1, 1, 5, 16, 16, device=device, dtype=dtype)
@@ -1514,7 +1516,9 @@ class TestPackedQuadraticFit(BaseTester):
             kornia.geometry.subpix.iterative_quad_interp3d(sample)
         events = {event.key: event.count for event in profile.key_averages()}
         assert events.get("aten::nonzero", 0) == 1
-        assert events.get("aten::_local_scalar_dense", 0) == 0
+        # MPS aten::nonzero reads its output size once (cf. test_border_mask_has_no_host_scalar_reads); kornia adds 0.
+        expected_reads = events.get("aten::nonzero", 0) if device.type == "mps" else 0
+        assert events.get("aten::_local_scalar_dense", 0) == expected_reads
 
     @pytest.mark.parametrize("op_name", ["conv_quad_interp3d", "iterative_quad_interp3d"])
     def test_cached_indices_created_under_inference_mode_support_autograd(self, device, dtype, op_name):
