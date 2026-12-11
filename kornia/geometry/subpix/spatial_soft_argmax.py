@@ -21,12 +21,14 @@ from __future__ import annotations
 
 import math
 import warnings
+from functools import cache
 from typing import Optional
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
+from kornia.core.utils import is_compiling, is_exporting
 from kornia.geometry.conversions import normalize_pixel_coordinates, normalize_pixel_coordinates3d
 from kornia.geometry.grid import create_meshgrid, create_meshgrid3d
 
@@ -36,19 +38,84 @@ from .nms import nms3d
 # Flat offsets for gathering the full 3x3x3 neighbourhood of a voxel.
 # Layout: patch[k] = inp[bc, d+dd, h+dh, w+dw]  where
 #   k = (dd+1)*9 + (dh+1)*3 + (dw+1),  center k=13.
-# Defined once at module level to avoid per-call allocation.
-_PATCH_DD = torch.tensor(
-    [-1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1],
-    dtype=torch.long,
+_PATCH_DD_VALUES = (-1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+_PATCH_DH_VALUES = (-1, -1, -1, 0, 0, 0, 1, 1, 1, -1, -1, -1, 0, 0, 0, 1, 1, 1, -1, -1, -1, 0, 0, 0, 1, 1, 1)
+_PATCH_DW_VALUES = (-1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1)
+# Row-major H followed by H with successive columns replaced by the RHS (for packed Cramer solve).
+_CRAMER_INDEX_VALUES = (
+    0,
+    3,
+    4,
+    3,
+    1,
+    5,
+    4,
+    5,
+    2,
+    6,
+    3,
+    4,
+    7,
+    1,
+    5,
+    8,
+    5,
+    2,
+    0,
+    6,
+    4,
+    3,
+    7,
+    5,
+    4,
+    8,
+    2,
+    0,
+    3,
+    6,
+    3,
+    1,
+    7,
+    4,
+    5,
+    8,
 )
-_PATCH_DH = torch.tensor(
-    [-1, -1, -1, 0, 0, 0, 1, 1, 1, -1, -1, -1, 0, 0, 0, 1, 1, 1, -1, -1, -1, 0, 0, 0, 1, 1, 1],
-    dtype=torch.long,
-)
-_PATCH_DW = torch.tensor(
-    [-1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1],
-    dtype=torch.long,
-)
+# Patch tap indices for packed 3D finite differences on CUDA.
+_DERIV_INDEX_VALUES = (14, 16, 22, 12, 10, 4, 17, 23, 25, 15, 21, 19, 11, 5, 7, 9, 3, 1)
+
+
+# Entries are never evicted, so no block is freed under a pending cross-stream read (5 small tensors per device).
+@cache
+def _cached_long_tensor(values: tuple[int, ...], device: torch.device) -> torch.Tensor:
+    # Build outside inference mode: an inference tensor in the cache would make later autograd calls fail when
+    # index_select saves indices for backward. Synchronize once on CUDA so later calls on any stream can read it.
+    with torch.inference_mode(False):
+        tensor = torch.tensor(values, device=device, dtype=torch.long)
+    if tensor.is_cuda:
+        torch.cuda.current_stream(tensor.device).synchronize()
+    return tensor
+
+
+def _long_tensor_on(values: tuple[int, ...], device: torch.device) -> torch.Tensor:
+    """Return a cached constant int64 index tensor on ``device`` outside graph capture."""
+    if (
+        torch.jit.is_scripting()
+        or torch.jit.is_tracing()
+        or is_compiling()
+        or is_exporting()
+        or torch._C._are_functorch_transforms_active()
+    ):
+        return torch.tensor(values, device=device, dtype=torch.long)
+    return _cached_long_tensor(values, device)
+
+
+def _patch_offsets_3d(hw: int, w: int, device: torch.device) -> torch.Tensor:
+    """Compute flat 3x3x3 neighbourhood offsets on ``device`` without host-to-device copies."""
+    return (
+        _long_tensor_on(_PATCH_DD_VALUES, device) * hw
+        + _long_tensor_on(_PATCH_DH_VALUES, device) * w
+        + _long_tensor_on(_PATCH_DW_VALUES, device)
+    )
 
 
 def _warn_strict_maxima_bonus() -> None:
@@ -831,16 +898,7 @@ def _solve_cramer_sym3x3_cuda(
     """
     system = torch.stack(_scale_to_unit_hessian(dxx, dyy, dss, dxy, dxs, dys, r0, r1, r2), 1)
     # Row-major H followed by H with successive columns replaced by the RHS.
-    indices = torch.tensor(
-        (
-            (0, 3, 4, 3, 1, 5, 4, 5, 2),
-            (6, 3, 4, 7, 1, 5, 8, 5, 2),
-            (0, 6, 4, 3, 7, 5, 4, 8, 2),
-            (0, 3, 6, 3, 1, 7, 4, 5, 8),
-        ),
-        device=dxx.device,
-        dtype=torch.long,
-    ).flatten()
+    indices = _long_tensor_on(_CRAMER_INDEX_VALUES, dxx.device)
     a, b, c, d, e, f, g, h, i = system.index_select(1, indices).reshape(-1, 4, 9).unbind(2)
     determinants = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
     det = determinants[:, 0:1]
@@ -855,11 +913,7 @@ def _solve_cramer_sym3x3_cuda(
 
 def _quadratic_derivatives3d(patch: torch.Tensor) -> tuple[torch.Tensor, ...]:
     """Pack x/y/scale finite differences from an N x 27 neighbourhood on CUDA."""
-    indices = torch.tensor(
-        (14, 16, 22, 12, 10, 4, 17, 23, 25, 15, 21, 19, 11, 5, 7, 9, 3, 1),
-        device=patch.device,
-        dtype=torch.long,
-    )
+    indices = _long_tensor_on(_DERIV_INDEX_VALUES, patch.device)
     plus, minus, cross_a, cross_b, cross_c, cross_d = patch.index_select(1, indices).reshape(-1, 6, 3).unbind(1)
     gradient = 0.5 * (plus - minus)
     diagonal = plus - 2.0 * patch[:, 13:14] + minus
@@ -1098,12 +1152,11 @@ def conv_quad_interp3d(
     bc_dil = bc_idx.unsqueeze(1).expand(-1, K).reshape(-1)
 
     # Keep only interior positions (Hessian needs ±1 neighbours in all dims).
+    # Mask the flat voxel index once rather than masking bc/d/h/w separately:
+    # each boolean-mask gather forces an aten::nonzero host sync on CUDA.
     keep = (d_dil >= 1) & (d_dil <= D - 2) & (h_dil >= 1) & (h_dil <= H - 2) & (w_dil >= 1) & (w_dil <= W - 2)
-    bc_u = bc_dil[keep]
-    d_u = d_dil[keep]
-    h_u = h_dil[keep]
-    w_u = w_dil[keep]
-    # Note: bc_u/d_u/h_u/w_u may contain duplicate positions (multiple NMS maxima sharing
+    center_flat = (bc_dil * DHW + d_dil * HW + h_dil * W + w_dil)[keep]
+    # Note: center_flat may contain duplicate positions (multiple NMS maxima sharing
     # a dilated neighbour).  We intentionally skip torch.unique here because:
     # (a) torch.unique output size depends on VALUES not shapes → causes torch.compile
     #     to recompile whenever the unique-element count changes across images, producing
@@ -1115,8 +1168,7 @@ def conv_quad_interp3d(
 
     # ── Step 3: gather 3x3x3 neighbourhood for all kept dilated positions ────
     inp_flat = input.reshape(-1)
-    patch_offsets = _PATCH_DD.to(device) * HW + _PATCH_DH.to(device) * W + _PATCH_DW.to(device)  # (27,)
-    center_flat = bc_u * DHW + d_u * HW + h_u * W + w_u
+    patch_offsets = od * HW + oh * W + ow if r == 1 else _patch_offsets_3d(HW, W, device)  # (27,)
     patch = inp_flat[center_flat.unsqueeze(1) + patch_offsets.unsqueeze(0)]  # (NU, 27)
 
     # Named patch elements.  Flat index: k = (dd+1)*9 + (dh+1)*3 + (dw+1), center k=13.
@@ -1168,9 +1220,9 @@ def conv_quad_interp3d(
     # Memory: 1 x BC*D*H*W x int32  (4 bytes/elem)
     #     vs  5 x BC*D*H*W x float32 + 1 x bool  (21 bytes/elem previously)
     #     → ~5x reduction.  For a 640x800x6 octave: 12 MB vs 62 MB.
-    NK = bc_u.shape[0]
+    NK = center_flat.shape[0]
     lut = torch.full((BC * DHW,), -1, dtype=torch.int32, device=device)
-    lut[bc_u * DHW + d_u * HW + h_u * W + w_u] = torch.arange(NK, dtype=torch.int32, device=device)
+    lut[center_flat] = torch.arange(NK, dtype=torch.int32, device=device)
 
     # ── Step 6: iterative lookup — no .any().item() sync ─────────────────────
     d_cur = d_idx.clone()
@@ -1488,7 +1540,7 @@ def iterative_quad_interp3d(
         w_idx = w_idx[keep]
         N = int(keep.shape[0])
 
-    patch_offsets = _PATCH_DD.to(device) * HW + _PATCH_DH.to(device) * W + _PATCH_DW.to(device)
+    patch_offsets = _patch_offsets_3d(HW, W, device)
 
     d_cur = d_idx.clone()
     h_cur = h_idx.clone()
