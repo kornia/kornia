@@ -29,6 +29,7 @@ from testing.base import (
     BaseTester,
     deterministic_algorithms_on_cuda,
     dynamo_is_available,
+    host_synchronizations,
     supports_bilinear_2d_grid_sample,
 )
 
@@ -788,6 +789,54 @@ class TestCropByBoxes(BaseTester):
 
         self.gradcheck(kornia.geometry.transform.crop_by_boxes, (inp, src, dst), requires_grad=(True, False, False))
 
+    def test_crop_by_boxes_rejects_mismatched_and_nan_dst_boxes(self, device, dtype):
+        if not supports_bilinear_2d_grid_sample(device, dtype):
+            pytest.skip("bilinear 2D grid_sample is unavailable for this device and dtype")
+        inp = torch.rand(2, 1, 8, 8, device=device, dtype=dtype)
+        src = torch.tensor([[[1.0, 1.0], [3.0, 1.0], [3.0, 3.0], [1.0, 3.0]]], device=device, dtype=dtype).repeat(
+            2, 1, 1
+        )
+        mismatched_dst = torch.tensor(
+            [
+                [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]],
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        with pytest.raises(AssertionError, match="Cropping height, width and depth must be exact same in a batch"):
+            kornia.geometry.transform.crop_by_boxes(inp, src, mismatched_dst)
+
+        scripted = torch.jit.script(kornia.geometry.transform.crop_by_boxes)
+        with pytest.raises(torch.jit.Error, match="Cropping height, width and depth must be exact same in a batch"):
+            scripted(inp, src, mismatched_dst)
+
+        nan_dst = torch.full((1, 4, 2), float("nan"), device=device, dtype=dtype)
+        with pytest.raises(AssertionError, match="Cropping height, width and depth must be exact same in a batch"):
+            kornia.geometry.transform.crop_by_boxes(inp[:1], src[:1], nan_dst)
+
+        nan_second_dst = torch.cat([mismatched_dst[:1], nan_dst], dim=0)
+        with pytest.raises(AssertionError, match="Cropping height, width and depth must be exact same in a batch"):
+            kornia.geometry.transform.crop_by_boxes(inp, src, nan_second_dst)
+
+    def test_crop_by_boxes_single_host_transfer(self, device, dtype):
+        if not supports_bilinear_2d_grid_sample(device, dtype):
+            pytest.skip("bilinear 2D grid_sample is unavailable for this device and dtype")
+        inp = torch.rand(2, 3, 16, 16, device=device, dtype=dtype)
+        src = torch.tensor([[[1.0, 1.0], [6.0, 1.0], [6.0, 6.0], [1.0, 6.0]]], device=device, dtype=dtype).repeat(
+            2, 1, 1
+        )
+        dst = torch.tensor([[[0.0, 0.0], [5.0, 0.0], [5.0, 5.0], [0.0, 5.0]]], device=device, dtype=dtype).repeat(
+            2, 1, 1
+        )
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+            out = kornia.geometry.transform.crop_by_boxes(inp, src, dst)
+        assert out.shape == (2, 3, 6, 6)
+        scalar_reads = sum(e.count for e in profile.key_averages() if e.key == "aten::_local_scalar_dense")
+        assert scalar_reads == 0
+        if device.type == "cuda":
+            assert host_synchronizations(kornia.geometry.transform.crop_by_boxes, inp, src, dst) <= 1
+
 
 class TestCropByTransform(BaseTester):
     def test_crop_by_transform_no_resizing(self, device, dtype):
@@ -1244,6 +1293,25 @@ class TestCropByIndices(BaseTester):
 
         with pytest.raises(ValueError, match="All boxes in the batch must have the same height and width"):
             kornia.geometry.transform.crop_by_indices(img, src_box, size=None)
+
+    def test_crop_by_indices_size_none_uniform_no_scalar_reads(self, device, dtype):
+        img = torch.rand(4, 2, 6, 7, device=device, dtype=dtype)
+        src_box, _ = self._per_row_boxes_4531(device)
+        expected = kornia.geometry.transform.crop_by_indices(img, src_box, size=(3, 4))
+
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+            actual = kornia.geometry.transform.crop_by_indices(img, src_box, size=None)
+
+        scalar_reads = sum(e.count for e in profile.key_averages() if e.key == "aten::_local_scalar_dense")
+        assert scalar_reads == 0
+        self.assert_close(actual, expected, atol=0.0, rtol=0.0)
+
+        neg_box = torch.tensor([[[-1, 0], [1, 0], [1, 1], [-1, 1]]], device=device, dtype=torch.int64)
+        out_neg = kornia.geometry.transform.crop_by_indices(img[:1], neg_box, size=None, shape_compensation="pad")
+        expected_neg = kornia.geometry.transform.crop_by_indices(
+            img[:1], neg_box, size=(2, 3), shape_compensation="pad"
+        )
+        self.assert_close(out_neg, expected_neg, atol=0.0, rtol=0.0)
 
     @pytest.mark.parametrize("shape_compensation", ["resise", "unknown"])
     def test_crop_by_indices_rejects_invalid_shape_compensation_6402(self, shape_compensation, device, dtype):
