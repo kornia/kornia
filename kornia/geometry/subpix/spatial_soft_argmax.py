@@ -86,7 +86,13 @@ _DERIV_INDEX_VALUES = (14, 16, 22, 12, 10, 4, 17, 23, 25, 15, 21, 19, 11, 5, 7, 
 
 @lru_cache(maxsize=16)
 def _cached_long_tensor(values: tuple[int, ...], device: torch.device) -> torch.Tensor:
-    return torch.tensor(values, device=device, dtype=torch.long)
+    # Build outside inference mode: an inference tensor in the cache would make later autograd calls fail when
+    # index_select saves indices for backward. Synchronize once on CUDA so later calls on any stream can read it.
+    with torch.inference_mode(False):
+        tensor = torch.tensor(values, device=device, dtype=torch.long)
+    if tensor.is_cuda:
+        torch.cuda.current_stream(tensor.device).synchronize()
+    return tensor
 
 
 def _long_tensor_on(values: tuple[int, ...], device: torch.device) -> torch.Tensor:

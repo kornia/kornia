@@ -1516,6 +1516,22 @@ class TestPackedQuadraticFit(BaseTester):
         assert events.get("aten::nonzero", 0) == 1
         assert events.get("aten::_local_scalar_dense", 0) == 0
 
+    @pytest.mark.parametrize("op_name", ["conv_quad_interp3d", "iterative_quad_interp3d"])
+    def test_cached_indices_created_under_inference_mode_support_autograd(self, device, dtype, op_name):
+        from kornia.geometry.subpix import spatial_soft_argmax as subpix
+
+        op = getattr(subpix, op_name)
+        subpix._cached_long_tensor.cache_clear()
+        probe = torch.rand(1, 1, 5, 9, 9, device=device, dtype=dtype)
+        with torch.inference_mode():
+            op(probe)
+        sample = probe.clone().requires_grad_()
+        coords, values = op(sample)
+        loss = coords.square().mean() + values.square().mean()
+        (grad,) = torch.autograd.grad(loss, sample)
+        assert grad.shape == sample.shape
+        assert bool(torch.isfinite(grad).all())
+
 
 def _bump3d(device, dtype):
     # One smooth off-grid peak, built without the RNG: a strict NMS maximum at (1, 3, 3) whose
