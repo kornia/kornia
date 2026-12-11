@@ -1494,6 +1494,28 @@ class TestPackedQuadraticFit(BaseTester):
         grad_ref = torch.autograd.grad(sum(t.square().mean() for t in expected), sample)[0]
         self.assert_close(grad.cpu(), grad_ref)
 
+    @pytest.mark.parametrize("dilation_radius", [1, 2])
+    def test_conv_quad_interp3d_sync_count(self, device, dtype, dilation_radius):
+        # Filtering the flat dilated voxel index once instead of masking bc/d/h/w separately keeps
+        # aten::nonzero to 2 calls (NMS where + flat keep mask) with zero scalar reads.
+        sample = torch.rand(1, 1, 5, 16, 16, device=device, dtype=dtype)
+        # Warm up device-cached index tensors before profiling.
+        kornia.geometry.subpix.conv_quad_interp3d(sample, dilation_radius=dilation_radius)
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+            kornia.geometry.subpix.conv_quad_interp3d(sample, dilation_radius=dilation_radius)
+        events = {event.key: event.count for event in profile.key_averages()}
+        assert events.get("aten::nonzero", 0) == 2
+        assert events.get("aten::_local_scalar_dense", 0) == 0
+
+    def test_iterative_quad_interp3d_sync_count(self, device, dtype):
+        sample = torch.rand(1, 1, 5, 16, 16, device=device, dtype=dtype)
+        kornia.geometry.subpix.iterative_quad_interp3d(sample)
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+            kornia.geometry.subpix.iterative_quad_interp3d(sample)
+        events = {event.key: event.count for event in profile.key_averages()}
+        assert events.get("aten::nonzero", 0) == 1
+        assert events.get("aten::_local_scalar_dense", 0) == 0
+
 
 def _bump3d(device, dtype):
     # One smooth off-grid peak, built without the RNG: a strict NMS maximum at (1, 3, 3) whose
