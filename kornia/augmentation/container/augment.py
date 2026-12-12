@@ -174,7 +174,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           masks is not repeated. A single ``(1, T, C, H, W)`` mask is repeated the same way next to a
           ``(B, T, C, H, W)`` video. Next to a BTCHW video a ``(B, T, H, W)`` mask is read with one channel and
           returned as ``(B, T, 1, H, W)``, and a single ``(1, T, H, W)`` mask is repeated too. Any other mask rank
-          next to a video, or a 5D mask next to a non-video image, raises ``ValueError`` instead of guessing. A
+          next to a video, or a 5D mask next to a 2D image, raises ``ValueError`` instead of guessing. A
           replay with no image (``params=`` given, no ``INPUT`` key) reads the batch to repeat to from the recorded
           params instead. A wrong input rank raises :class:`~kornia.core.exceptions.InputRankError` with the message
           a bare augmentation gives; next to a video or 3D child it lists the shapes the container runs, the
@@ -215,6 +215,10 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           The mask limitations above apply; a handler the subclass does not implement raises
           ``NotImplementedError``. A non-rigid warp child has no matrix, so the coordinate keys are refused; see
           the note below.
+        - a direct :class:`~kornia.augmentation.RandomAffine3D` child accepts a ``(B, C, D, H, W)`` volume
+          paired with one ``(B, 1, D, H, W)`` categorical mask on the same device. Forward and paired replay
+          use one grid, the image's ``align_corners`` and nearest sampling for the mask. The mask keeps its
+          dtype. Mask-only replay, mask lists and independent mask transforms are unsupported for this child.
         - ``.inverse()`` undoes the 2D geometric steps and leaves intensity, custom rigid and non-rigid steps
           applied. 3D geometric children raise ``NotImplementedError``, mix children ``RuntimeError``. Tensor
           boxes come back as axis-aligned enclosures; pass :class:`~kornia.geometry.boxes.Boxes` to keep rotated
@@ -433,7 +437,6 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 )
             if isinstance(arg, VideoSequential):
                 self.contains_video_sequential = True
-            # NOTE: only for images are supported for 3D.
             if _contains_3d_augmentation(arg):
                 self.contains_3d_augmentation = True
         self._transform_matrix = None
@@ -768,7 +771,11 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                             self.mask_dtype = arg[0].dtype
                     else:
                         self.mask_dtype = cast(torch.Tensor, arg).dtype
-                inp.append(self._preproc_mask(arg, working_dtype, image_batch))
+                if self.contains_3d_augmentation and isinstance(arg, torch.Tensor) and arg.ndim == 5:
+                    # The half-precision volume warp uses a float32 grid. Keep its labels at that precision too.
+                    inp.append(self._cast_mask(arg, _normalize_to_float32_or_float64(working_dtype)))
+                else:
+                    inp.append(self._preproc_mask(arg, working_dtype, image_batch))
             elif DataKey.get(dcate) in _KEYPOINTS_OPTIONS:
                 inp.append(self._preproc_keypoints(arg, dcate))
             elif DataKey.get(dcate) in _BOXES_OPTIONS:
