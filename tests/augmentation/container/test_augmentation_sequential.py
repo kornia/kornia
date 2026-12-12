@@ -33,7 +33,7 @@ from kornia.geometry.boxes import Boxes
 from kornia.geometry.transform import resize
 
 from testing.augmentation.utils import oversized_random_crop_params, reproducibility_test
-from testing.base import BaseTester, assert_close, autocast_for, supports_bilinear_2d_grid_sample
+from testing.base import BaseTester, assert_close, autocast_for, raises_value_check, supports_bilinear_2d_grid_sample
 
 
 class TestAugmentationSequential:
@@ -1267,17 +1267,19 @@ class TestVolumeMaskAffine(BaseTester):
         self.assert_close(labels, out.long() * 257, atol=0, rtol=0)
         assert grid.call_count == 1
 
-    def test_label_precision_after_volume_cast(self):
+    @pytest.mark.cuda_device_assert
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS does not support float64")
+    def test_label_precision_after_volume_cast(self, device, capfd):
         # A plain child can change the image dtype after the container's integer label check.
         class ToFloat(torch.nn.Module):
             def forward(self, image):
                 return image.float()
 
-        image = torch.ones(1, 1, 3, 3, 5, dtype=torch.float64)
+        image = torch.ones(1, 1, 3, 3, 5, device=device, dtype=torch.float64)
         mask = torch.full_like(image, 2**24 + 2, dtype=torch.long)
         aug = K.AugmentationSequential(ToFloat(), K.RandomAffine3D(0.0, p=1.0), data_keys=["input", "mask"])
         self.assert_close(aug(image, mask)[1], mask, atol=0, rtol=0)
-        with pytest.raises(RuntimeError, match="must be exactly representable"):
+        with raises_value_check(device, "must be exactly representable", capfd):
             aug(image, mask - 1)
 
     def test_singleton_depth_and_skipped_gradient(self, device, dtype):
