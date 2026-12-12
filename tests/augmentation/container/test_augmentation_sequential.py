@@ -3678,13 +3678,16 @@ class TestRandomAffine3DMaskSequential(BaseTester):
         assert torch.equal(replay_mask, out_mask)
 
         # Direct mask-only replay using the same params and transform matrix must also match.
+        mask_work_dtype = torch.float32 if vol.dtype in (torch.float16, torch.bfloat16) else vol.dtype
         mask_only = (
             seq[0]
             .transform_masks(
-                mask.to(vol.dtype),
+                mask.to(mask_work_dtype),
                 params=seq._params[0].data,
                 flags=seq[0].flags,
-                transform=seq[0].transform_matrix,
+                transform=seq[0].generate_transformation_matrix(
+                    mask.to(mask_work_dtype), seq._params[0].data, seq[0].flags
+                ),
             )
             .to(mask.dtype)
         )
