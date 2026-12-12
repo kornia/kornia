@@ -3635,3 +3635,219 @@ class TestPadToMosaicShapePropagation(BaseTester):
             params = ParamItem("op", op.forward_parameters(shape))
             with patch("kornia.augmentation.container.image.is_exporting", return_value=exporting):
                 assert _get_new_batch_shape(params, shape, op) == (batch, 3, *size)
+
+
+class TestRandomAffine3DMaskSequential(BaseTester):
+    @pytest.mark.parametrize("as_dict", [False, True])
+    @pytest.mark.parametrize("batch_size", [1, 2])
+    def test_random_affine_3d_volume_and_mask_pairing(self, as_dict, batch_size, device, dtype):
+        from testing.base import supports_bilinear_3d_grid_sample
+
+        if not supports_bilinear_3d_grid_sample(device, dtype):
+            pytest.skip("3D bilinear grid sampling is unsupported for this device/dtype.")
+
+        torch.manual_seed(42)
+        vol = torch.rand(batch_size, 2, 6, 8, 8, device=device, dtype=dtype)
+        mask = torch.randint(0, 4, (batch_size, 1, 6, 8, 8), device=device, dtype=torch.int64)
+
+        affine_args = {"degrees": 30.0, "translate": (0.1, 0.1, 0.1), "scale": (0.9, 1.1), "p": 1.0}
+        if as_dict:
+            seq = K.AugmentationSequential(K.RandomAffine3D(**affine_args), data_keys=None)
+            out = seq({"input": vol, "mask": mask})
+            out_vol, out_mask = out["input"], out["mask"]
+        else:
+            seq = K.AugmentationSequential(K.RandomAffine3D(**affine_args), data_keys=["input", "mask"])
+            out_vol, out_mask = seq(vol, mask)
+
+        assert out_vol.shape == vol.shape
+        assert out_vol.dtype == vol.dtype
+        assert out_mask.shape == mask.shape
+        assert out_mask.dtype == mask.dtype
+
+        # Nearest-neighbor interpolation must preserve categorical labels (no intermediate values).
+        assert set(out_mask.unique().tolist()).issubset({0, 1, 2, 3})
+
+        # Replay with captured params must reproduce identical volume and mask.
+        if as_dict:
+            replay = seq({"input": vol, "mask": mask}, params=seq._params)
+            replay_vol, replay_mask = replay["input"], replay["mask"]
+        else:
+            replay_vol, replay_mask = seq(vol, mask, params=seq._params)
+
+        self.assert_close(replay_vol, out_vol)
+        assert torch.equal(replay_mask, out_mask)
+
+        # Direct mask-only replay using the same params and transform matrix must also match.
+        mask_work_dtype = torch.float32 if vol.dtype in (torch.float16, torch.bfloat16) else vol.dtype
+        mask_only = (
+            seq[0]
+            .transform_masks(
+                mask.to(mask_work_dtype),
+                params=seq._params[0].data,
+                flags=seq[0].flags,
+                transform=seq[0].generate_transformation_matrix(
+                    mask.to(mask_work_dtype), seq._params[0].data, seq[0].flags
+                ),
+            )
+            .to(mask.dtype)
+        )
+        assert torch.equal(mask_only, out_mask)
+
+        # Verify spatial alignment by replaying a matching indicator block in both volume and mask.
+        marker = torch.zeros((batch_size, 1, 6, 8, 8), device=device, dtype=torch.int64)
+        marker[:, :, 1:5, 2:6, 2:6] = 1
+        marker_vol = marker.expand(batch_size, 2, 6, 8, 8).to(dtype)
+        if as_dict:
+            aligned = seq({"input": marker_vol, "mask": marker}, params=seq._params)
+            aligned_vol, aligned_mask = aligned["input"][:, :1], aligned["mask"]
+        else:
+            aligned_vol, aligned_mask = seq(marker_vol, marker, params=seq._params)
+            aligned_vol = aligned_vol[:, :1]
+        assert not torch.equal(aligned_mask, marker)
+        assert (aligned_vol[aligned_mask == 1] > 0.0).all()
+        assert (aligned_mask[aligned_vol == 0.0] == 0).all()
+
+    @pytest.mark.parametrize("mask_dtype", [torch.uint8, torch.int16, torch.int32, torch.int64])
+    def test_random_affine_3d_preserves_mask_dtype(self, mask_dtype, device):
+        from testing.base import supports_bilinear_3d_grid_sample
+
+        if not supports_bilinear_3d_grid_sample(device, torch.float32):
+            pytest.skip("3D bilinear grid sampling is unsupported for this device/dtype.")
+
+        torch.manual_seed(7)
+        vol = torch.rand(2, 1, 6, 8, 8, device=device, dtype=torch.float32)
+        mask = torch.randint(0, 5, (2, 1, 6, 8, 8), device=device, dtype=mask_dtype)
+
+        seq = K.AugmentationSequential(
+            K.RandomAffine3D(degrees=20.0, translate=(0.1, 0.1, 0.1), p=1.0),
+            data_keys=["input", "mask"],
+        )
+        out_vol, out_mask = seq(vol, mask)
+
+        assert out_vol.dtype == torch.float32
+        assert out_mask.dtype == mask_dtype
+        assert set(out_mask.unique().tolist()).issubset({0, 1, 2, 3, 4})
+
+    def test_random_affine_3d_skipped_batch_elements(self, device):
+        from testing.base import supports_bilinear_3d_grid_sample
+
+        if not supports_bilinear_3d_grid_sample(device, torch.float32):
+            pytest.skip("3D bilinear grid sampling is unsupported for this device/dtype.")
+
+        torch.manual_seed(0)
+        vol = torch.rand(3, 1, 6, 8, 8, device=device, dtype=torch.float32)
+        mask = torch.randint(0, 4, (3, 1, 6, 8, 8), device=device, dtype=torch.int64)
+
+        op = K.RandomAffine3D(degrees=30.0, translate=(0.2, 0.2, 0.2), p=0.5)
+        params = op.forward_parameters(vol.shape)
+        # Force sample 0 and 2 to be skipped, sample 1 to be transformed.
+        params["batch_prob"] = torch.tensor([False, True, False], device=device)
+        seq = K.AugmentationSequential(op, data_keys=["input", "mask"])
+        param_items = [ParamItem(name="RandomAffine3D_0", data=params)]
+
+        out_vol, out_mask = seq(vol, mask, params=param_items)
+
+        assert torch.equal(out_vol[0], vol[0])
+        assert torch.equal(out_vol[2], vol[2])
+        assert torch.equal(out_mask[0], mask[0])
+        assert torch.equal(out_mask[2], mask[2])
+        assert not torch.equal(out_mask[1], mask[1])
+
+    @pytest.mark.parametrize("keepdim", [False, True])
+    @pytest.mark.parametrize(
+        "vol_shape,mask_shape,expected_mask_shape_keepdim_false,expected_mask_shape_keepdim_true",
+        [
+            ((6, 8, 8), (6, 8, 8), (1, 1, 6, 8, 8), (6, 8, 8)),
+            ((1, 1, 6, 8, 8), (1, 6, 8, 8), (1, 1, 6, 8, 8), (1, 6, 8, 8)),
+            ((2, 1, 6, 8, 8), (2, 6, 8, 8), (2, 1, 6, 8, 8), (2, 6, 8, 8)),
+            ((2, 2, 6, 8, 8), (2, 6, 8, 8), (2, 1, 6, 8, 8), (2, 6, 8, 8)),
+            ((1, 3, 6, 8, 8), (3, 6, 8, 8), (1, 3, 6, 8, 8), (3, 6, 8, 8)),
+            ((2, 1, 6, 8, 8), (2, 1, 6, 8, 8), (2, 1, 6, 8, 8), (2, 1, 6, 8, 8)),
+        ],
+    )
+    def test_random_affine_3d_mask_shapes(
+        self,
+        keepdim,
+        vol_shape,
+        mask_shape,
+        expected_mask_shape_keepdim_false,
+        expected_mask_shape_keepdim_true,
+        device,
+    ):
+        from testing.base import supports_bilinear_3d_grid_sample
+
+        if not supports_bilinear_3d_grid_sample(device, torch.float32):
+            pytest.skip("3D bilinear grid sampling is unsupported for this device/dtype.")
+
+        torch.manual_seed(11)
+        vol = torch.rand(vol_shape, device=device, dtype=torch.float32)
+        mask = torch.randint(0, 3, mask_shape, device=device, dtype=torch.int64)
+
+        seq = K.AugmentationSequential(
+            K.RandomAffine3D(degrees=15.0, p=1.0),
+            data_keys=["input", "mask"],
+            keepdim=keepdim,
+        )
+        out_vol, out_mask = seq(vol, mask)
+
+        expected_shape = expected_mask_shape_keepdim_true if keepdim else expected_mask_shape_keepdim_false
+        assert out_mask.shape == expected_shape
+        if keepdim:
+            assert out_vol.shape == vol_shape
+
+    def test_random_affine_3d_list_of_masks(self, device):
+        from testing.base import supports_bilinear_3d_grid_sample
+
+        if not supports_bilinear_3d_grid_sample(device, torch.float32):
+            pytest.skip("3D bilinear grid sampling is unsupported for this device/dtype.")
+
+        torch.manual_seed(5)
+        vol = torch.rand(2, 1, 6, 8, 8, device=device, dtype=torch.float32)
+        masks = [
+            torch.randint(0, 3, (1, 1, 6, 8, 8), device=device, dtype=torch.int64),
+            torch.randint(0, 3, (1, 1, 6, 8, 8), device=device, dtype=torch.int64),
+        ]
+
+        seq = K.AugmentationSequential(
+            K.RandomAffine3D(degrees=20.0, p=1.0),
+            data_keys=["input", "mask"],
+        )
+        out_vol, out_masks = seq(vol, masks)
+
+        assert out_vol.shape == vol.shape
+        assert isinstance(out_masks, list)
+        assert len(out_masks) == 2
+        for m in out_masks:
+            assert m.shape == (1, 1, 6, 8, 8)
+            assert m.dtype == torch.int64
+            assert set(m.unique().tolist()).issubset({0, 1, 2})
+
+    @pytest.mark.parametrize(
+        "op_factory",
+        [
+            lambda: K.RandomCrop3D((4, 4, 4), p=1.0),
+            lambda: K.RandomHorizontalFlip3D(p=1.0),
+        ],
+    )
+    def test_unsupported_3d_mask_ops_raise(self, op_factory, device):
+        vol = torch.rand(2, 1, 6, 8, 8, device=device, dtype=torch.float32)
+        mask = torch.randint(0, 3, (2, 1, 6, 8, 8), device=device, dtype=torch.int64)
+        seq = K.AugmentationSequential(op_factory(), data_keys=["input", "mask"])
+        with pytest.raises(NotImplementedError):
+            seq(vol, mask)
+
+    def test_random_affine_3d_mask_inverse_raises(self, device):
+        from testing.base import supports_bilinear_3d_grid_sample
+
+        if not supports_bilinear_3d_grid_sample(device, torch.float32):
+            pytest.skip("3D bilinear grid sampling is unsupported for this device/dtype.")
+
+        vol = torch.rand(2, 1, 6, 8, 8, device=device, dtype=torch.float32)
+        mask = torch.randint(0, 3, (2, 1, 6, 8, 8), device=device, dtype=torch.int64)
+        seq = K.AugmentationSequential(
+            K.RandomAffine3D(degrees=20.0, p=1.0),
+            data_keys=["input", "mask"],
+        )
+        out_vol, out_mask = seq(vol, mask)
+        with pytest.raises(NotImplementedError):
+            seq.inverse(out_vol, out_mask)

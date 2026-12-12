@@ -15,7 +15,12 @@
 # limitations under the License.
 #
 
+from typing import Any, Dict, Optional
+
+import torch
+
 from kornia.augmentation._3d.base import RigidAffineAugmentationBase3D
+from kornia.constants import Resample
 
 
 class GeometricAugmentationBase3D(RigidAffineAugmentationBase3D):
@@ -52,3 +57,41 @@ class GeometricAugmentationBase3D(RigidAffineAugmentationBase3D):
         - :class:`AugmentationBase3D`: base class for general 3D augmentations.
 
     """
+
+    def apply_non_transform_mask(
+        self,
+        input: torch.Tensor,
+        params: Dict[str, torch.Tensor],
+        flags: Dict[str, Any],
+        transform: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Process masks corresponding to the inputs that are no transformation applied."""
+        return input
+
+    def transform_masks(
+        self,
+        input: torch.Tensor,
+        params: Dict[str, torch.Tensor],
+        flags: Dict[str, Any],
+        transform: Optional[torch.Tensor] = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        if "resample" not in kwargs and "resample" in (self.flags if flags is None else flags):
+            kwargs["resample"] = Resample.get("nearest")
+
+        return super().transform_masks(input, params, flags, transform=transform, **kwargs)
+
+    def apply_transform_mask(
+        self,
+        input: torch.Tensor,
+        params: Dict[str, torch.Tensor],
+        flags: Dict[str, Any],
+        transform: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Process masks corresponding to the inputs that are transformed."""
+        mask_flags = dict(flags)
+        mask_flags.setdefault("resample", Resample.get("nearest"))
+        if "align_corners" in mask_flags and mask_flags["align_corners"] is None:
+            mask_flags["align_corners"] = self.flags.get("align_corners", False)
+
+        return self.apply_transform(input, params, mask_flags, transform)

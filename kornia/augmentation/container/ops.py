@@ -546,9 +546,10 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
         """
         extra_args = _filter_child_options(module, extra_args, param)
 
-        if isinstance(module, K.RigidAffineAugmentationBase2D) and not isinstance(
-            module, K.IntensityAugmentationBase2D
-        ):
+        if (
+            isinstance(module, K.RigidAffineAugmentationBase2D)
+            and not isinstance(module, K.IntensityAugmentationBase2D)
+        ) or isinstance(module, K.RandomAffine3D):
             extra_args = cls._mask_extra_args(module, extra_args)
             input = module.transform_masks(
                 input,
@@ -617,7 +618,7 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
             One transformed mask per sample, in the same order.
         """
         extra_args = _filter_child_options(module, extra_args, param)
-        if isinstance(module, K.GeometricAugmentationBase3D):
+        if isinstance(module, K.GeometricAugmentationBase3D) and not isinstance(module, K.RandomAffine3D):
             raise NotImplementedError("3D mask lists are not supported.")
         if isinstance(module, (K.VideoSequential, K.MixAugmentationBaseV2)):
             raise NotImplementedError(f"{type(module).__name__} does not support mask lists.")
@@ -634,9 +635,10 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
         if isinstance(module, _AugmentationBase):
             params = cls.get_instance_module_param(param)
             transform = None
-            if isinstance(module, K.RigidAffineAugmentationBase2D) and not isinstance(
-                module, K.IntensityAugmentationBase2D
-            ):
+            if (
+                isinstance(module, K.RigidAffineAugmentationBase2D)
+                and not isinstance(module, K.IntensityAugmentationBase2D)
+            ) or isinstance(module, K.RandomAffine3D):
                 extra_args = cls._mask_extra_args(module, extra_args)
                 transform = cls.get_transform_matrix(module, param, input)
             output = [
