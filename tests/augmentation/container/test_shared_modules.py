@@ -92,6 +92,56 @@ class TestSharedSequentialModules(BaseTester):
         shared(image)
         self.assert_close(sequence(image, params=params), output)
 
+    @pytest.mark.parametrize("container", [K.ImageSequential, K.AugmentationSequential])
+    @pytest.mark.parametrize("mask_list", [False, True])
+    def test_nested_shared_geometry_follows_each_image_call(self, container, mask_list, device, dtype):
+        class CenterPeak(K.RandomAffine):
+            def compute_transformation(self, input, params, flags):
+                peak = input.sum(dim=(1, 2)).argmax(dim=-1)
+                matrix = self.identity_matrix(input).clone()
+                matrix[:, 0, 2] = input.shape[-1] // 2 - peak
+                return matrix
+
+        # The first draw moves the bright column from 2 to 4. The second sees it already centered.
+        # Recomputing the first matrix from shape and params alone cannot recover its input pixels.
+        shared = CenterPeak(0.0, resample="nearest", align_corners=True, p=1.0)
+        seq = K.AugmentationSequential(container(shared, shared), data_keys=["input", "mask", "keypoints", "bbox_xyxy"])
+        image = torch.zeros(1, 1, 9, 9, device=device, dtype=dtype)
+        image[..., 3:6, 2] = 1
+        mask = image.long()
+        points = image.new_tensor([[[2, 4]]])
+        boxes = image.new_tensor([[[1, 3, 3, 5]]])
+
+        result, labels, moved, bounds = seq(image, [mask] if mask_list else mask, points, boxes)
+
+        expected = torch.zeros_like(image)
+        expected[..., 3:6, 4] = 1
+        self.assert_close(result, expected)
+        self.assert_close(labels[0] if mask_list else labels, expected.long())
+        self.assert_close(moved, points.new_tensor([[[4, 4]]]))
+        self.assert_close(bounds, boxes.new_tensor([[[3, 3, 5, 5]]]))
+        self.assert_close(seq.transform_matrix, image.new_tensor([[[1, 0, 2], [0, 1, 0], [0, 0, 1]]]))
+
+    def test_repeated_affine_mask_uses_the_image_draw(self, device, dtype):
+        # The first displacement rounds to 0.5 in half precision. The integer mask is sampled in at
+        # least float32, so rebuilding the matrix for it can put nearest samples on the other side of a tie.
+        affine = K.RandomAffine(0.0, translate=(0.2, 0.2), resample="nearest", align_corners=True, p=1.0)
+        nested = K.AugmentationSequential(affine, random_apply=2)
+        seq = K.AugmentationSequential(nested, data_keys=["input", "mask"])
+        image = (torch.arange(33, device=device) % 2).expand(1, 1, 33, 33).to(dtype)
+        params = seq.forward_parameters(image.shape)
+        first, second = params[0].data
+        first.data["translations"].zero_()
+        first.data["translations"][:, 0] = 0.5001
+        second.data["translations"].zero_()
+
+        result, mask = seq(image, image.long(), params=params)
+
+        self.assert_close(mask, result.long())
+        assert nested._params is params[0].data
+        first.data["translations"].zero_()
+        self.assert_close(seq(image.long(), params=params, data_keys=["mask"]), image.long())
+
     def test_shared_module_at_each_patch_location(self, device, dtype):
         shared = K.Normalize(0.0, 2.0)
         sequence = K.PatchSequential(shared, shared, grid_size=(1, 2), random_apply=False, padding="valid")

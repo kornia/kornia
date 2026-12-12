@@ -42,7 +42,14 @@ from kornia.image.utils import image_to_tensor
 
 from .base import TransformMatrixMinIn, _DeferredMatrix
 from .image import ImageSequential
-from .ops import AugmentationSequentialOps, DataType, InputSequentialOps, _filter_child_options, _validate_extra_args
+from .ops import (
+    AugmentationSequentialOps,
+    DataType,
+    InputSequentialOps,
+    _filter_child_options,
+    _remember_repeated_draws,
+    _validate_extra_args,
+)
 from .params import ParamItem
 from .patch import PatchSequential
 from .video import VideoSequential
@@ -902,6 +909,16 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             outputs: Union[torch.Tensor, List[DataType]] = in_args
             for param in params:
                 module = self.get_submodule(param.name)
+                if (
+                    type(module) in (ImageSequential, AugmentationSequential)
+                    and DataKey.INPUT in original_data_keys
+                    and not is_exporting()
+                    and (
+                        (type(module) is ImageSequential and self._transformation_matrix_arg in ("silent", "silence"))
+                        or any(key in _MSK_OPTIONS + _BOXES_OPTIONS + _KEYPOINTS_OPTIONS for key in original_data_keys)
+                    )
+                ):
+                    param = _remember_repeated_draws(module, param, set())
                 outputs = self.transform_op.transform(*outputs, module=module, param=param, extra_args=extra_args)
                 if len(self.transform_op.data_keys) == 1 or not isinstance(outputs, (list, tuple)):
                     # One data key can itself hold a mask list; keep it as one argument for the next child.
