@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 from numbers import Integral
+from typing import Optional
 
 import torch
 from torch import nn
@@ -26,7 +27,7 @@ from torch.nn.functional import interpolate
 from kornia.core.check import KORNIA_CHECK, KORNIA_CHECK_IS_TENSOR, KORNIA_CHECK_SHAPE, KORNIA_CHECK_TYPE
 
 from .blur import box_blur
-from .filter import _to_floating
+from .filter import _pad, _to_floating
 from .kernels import _unpack_2d_ks
 
 
@@ -70,6 +71,121 @@ def _preprocess_fast_guided_blur(
     return guidance_sub, input_sub, (ky, kx)
 
 
+Moments = tuple[torch.Tensor, Optional[torch.Tensor]]
+
+
+def _merge_moments(a: Moments, b: Moments, n_a: int, n_b: int, n_guidance: int) -> Moments:
+    """Merge the means and co-moments of two disjoint groups of ``n_a`` and ``n_b`` pixels.
+
+    A state is ``(mean, M)``: ``mean`` is ``(B, D, H, W)`` and ``M`` is ``(B, n_guidance, D, H, W)``, the sums of
+    ``(x_i - mean_i) * (x_j - mean_j)`` of the first ``n_guidance`` channels against all ``D``, or ``None`` for single
+    pixels, whose co-moments are zero. The pairwise update of Chan, Golub and LeVeque adds the spread of the two means
+    to the two co-moments, ``M = M_a + M_b + d_i * d_j * n_a * n_b / n`` with ``d = mean_b - mean_a``, so it never
+    subtracts two large, nearly equal numbers as ``E[x*y] - E[x]*E[y]`` does.
+    """
+    (mean_a, m_a), (mean_b, m_b) = a, b
+    n = n_a + n_b
+    d = mean_b - mean_a
+    mean = torch.add(mean_a, d, alpha=n_b / n)
+    # Two passes over the co-moments at most: they are the largest tensors here.
+    d_guidance = d[:, :n_guidance].unsqueeze(2).mul(n_a * n_b / n)
+    if m_a is None and m_b is None:
+        return mean, d_guidance * d.unsqueeze(1)
+    if m_a is None or m_b is None:
+        return mean, torch.addcmul(m_b if m_a is None else m_a, d_guidance, d.unsqueeze(1))
+    return mean, torch.addcmul(m_a, d_guidance, d.unsqueeze(1)).add_(m_b)
+
+
+def _narrow_moments(state: Moments, dim: int, start: int, length: int) -> Moments:
+    mean, m = state
+    return mean.narrow(dim, start, length), None if m is None else m.narrow(dim, start, length)
+
+
+def _window_moments_1d(state: Moments, k: int, dim: int, unit: int, n_guidance: int) -> Moments:
+    """Merge every ``k`` consecutive states along ``dim``, each standing for ``unit`` pixels.
+
+    States for 1, 2, 4, ... consecutive entries are built by merging pairs, and the ones that make up ``k`` are merged,
+    so the cost grows with ``log2(k)`` instead of ``k``, and a non-finite value only reaches the windows that contain
+    it.
+    """
+    n_out = state[0].shape[dim] - k + 1
+    # Each piece is merged into the total as soon as it is made, so only the total and the current level stay alive.
+    total: Optional[Moments] = _narrow_moments(state, dim, 0, n_out) if k & 1 else None
+    n_total = unit if k & 1 else 0
+    width, part = 1, state
+    while 2 * width <= k:
+        length = part[0].shape[dim] - width
+        part = _merge_moments(
+            _narrow_moments(part, dim, 0, length),
+            _narrow_moments(part, dim, width, length),
+            width * unit,
+            width * unit,
+            n_guidance,
+        )
+        width *= 2
+        if k & width:
+            piece = _narrow_moments(part, dim, n_total // unit, n_out)
+            total = piece if total is None else _merge_moments(total, piece, n_total, width * unit, n_guidance)
+            n_total += width * unit
+    # ``k >= 1`` has a highest set bit, so there is always at least one piece.
+    if total is None:
+        raise AssertionError("unreachable: k >= 1 always yields a piece")
+    return total
+
+
+def _window_statistics(
+    g: torch.Tensor,
+    p: Optional[torch.Tensor],
+    kernel_size: tuple[int, int],
+    border_type: str,
+    separable: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return the window means of ``g`` and ``p`` and the covariances of ``g`` with ``g`` and with ``p``.
+
+    ``g`` is ``(B, C_g, H, W)`` and ``p`` is ``(B, C_i, H, W)``, or ``None`` when the input is the guidance. The means
+    are ``(B, C_g, H, W)`` and ``(B, C_i, H, W)``, the covariances ``(B, C_g, C_g, H, W)`` and ``(B, C_g, C_i, H, W)``.
+
+    In float32, ``E[g*g] - E[g]**2`` loses the local variance of a smooth, bright guidance to cancellation: its error
+    is about ``1e-7 * E[g]**2``, which ``eps=1e-6`` no longer hides (#7038). float32 statistics are therefore merged
+    from smaller groups of pixels with :func:`_merge_moments`, in float32 on every device, MPS included. Other dtypes
+    keep the box-filter means of the products.
+    """
+    n_g = g.shape[1]
+    if g.dtype != torch.float32:
+        mean_g = box_blur(g, kernel_size, border_type, separable=separable)
+        corr_gg = box_blur(
+            (g.unsqueeze(2) * g.unsqueeze(1)).flatten(1, 2), kernel_size, border_type, separable=separable
+        )
+        cov_gg = torch.addcmul(corr_gg.unflatten(1, (n_g, n_g)), mean_g.unsqueeze(2), mean_g.unsqueeze(1), value=-1)
+        if p is None:
+            return mean_g, mean_g, cov_gg, cov_gg
+        mean_p = box_blur(p, kernel_size, border_type, separable=separable)
+        corr_gp = box_blur(
+            (g.unsqueeze(2) * p.unsqueeze(1)).flatten(1, 2), kernel_size, border_type, separable=separable
+        )
+        cov_gp = torch.addcmul(
+            corr_gp.unflatten(1, (n_g, p.shape[1])), mean_g.unsqueeze(2), mean_p.unsqueeze(1), value=-1
+        )
+        return mean_g, mean_p, cov_gg, cov_gp
+
+    border = str(border_type).lower()
+    KORNIA_CHECK(
+        border in ("constant", "reflect", "replicate", "circular"),
+        f"Invalid border, {border_type}. Expected one of constant, reflect, replicate, circular",
+    )
+    ky, kx = kernel_size
+    # :func:`box_blur`'s padding and anchor, so the windows are the same.
+    x = _pad(g if p is None else torch.cat([g, p], 1), [(kx - 1) // 2, kx // 2, (ky - 1) // 2, ky // 2], border)
+    state = _window_moments_1d((x, None), kx, -1, 1, n_g)
+    mean, m = _window_moments_1d(state, ky, -2, kx, n_g)
+    if m is None:  # a 1x1 window: every co-moment is zero
+        m = mean.new_zeros(mean.shape[0], n_g, *mean.shape[1:])
+    cov = m / (ky * kx)
+    if p is None:
+        return mean, mean, cov, cov
+    return mean[:, :n_g], mean[:, n_g:], cov[:, :, :n_g], cov[:, :, n_g:]
+
+
 def _guided_blur_grayscale_guidance(
     guidance: torch.Tensor,
     input: torch.Tensor,
@@ -80,20 +196,16 @@ def _guided_blur_grayscale_guidance(
     separable: bool = False,
 ) -> torch.Tensor:
     guidance_sub, input_sub, kernel_size = _preprocess_fast_guided_blur(guidance, input, kernel_size, subsample)
-
-    mean_I = box_blur(guidance_sub, kernel_size, border_type, separable=separable)
-    corr_I = box_blur(guidance_sub.square(), kernel_size, border_type, separable=separable)
-    # Fuse the multiply/subtract to avoid an image-sized intermediate.
-    var_I = torch.addcmul(corr_I, mean_I, mean_I, value=-1)
-
-    if input is guidance:
-        mean_p = mean_I
-        cov_Ip = var_I
-
-    else:
-        mean_p = box_blur(input_sub, kernel_size, border_type, separable=separable)
-        corr_Ip = box_blur(guidance_sub * input_sub, kernel_size, border_type, separable=separable)
-        cov_Ip = torch.addcmul(corr_Ip, mean_I, mean_p, value=-1)
+    dtype = torch.promote_types(guidance.dtype, input.dtype)
+    mean_I, mean_p, var_I, cov_Ip = _window_statistics(
+        guidance_sub.to(dtype),
+        None if input is guidance else input_sub.to(dtype),
+        kernel_size,
+        border_type,
+        separable,
+    )
+    mean_I, var_I, cov_Ip = mean_I.to(guidance.dtype), var_I[:, 0].to(guidance.dtype), cov_Ip[:, 0]
+    mean_p = mean_p.to(input.dtype)
 
     if isinstance(eps, torch.Tensor):
         eps = eps.view(-1, 1, 1, 1)  # N -> NCHW
@@ -126,25 +238,17 @@ def _guided_blur_multichannel_guidance(
     # ``Tensor.to`` is a no-op when the dtypes already match, so every other pair is unaffected.
     guidance = guidance.to(torch.promote_types(guidance.dtype, input.dtype))
     guidance_sub, input_sub, kernel_size = _preprocess_fast_guided_blur(guidance, input, kernel_size, subsample)
-    B, C, H, W = guidance_sub.shape
+    B, C = guidance_sub.shape[:2]
     # The input channel count is spelled out instead of inferred with ``-1``: an empty batch has no elements, so
     # ``reshape``/``view`` cannot infer that size and raise (#4429).
     C_in = input.shape[1]
 
-    mean_I = box_blur(guidance_sub, kernel_size, border_type, separable=separable).permute(0, 2, 3, 1)
-    II = (guidance_sub.unsqueeze(1) * guidance_sub.unsqueeze(2)).flatten(1, 2)
-    corr_I = box_blur(II, kernel_size, border_type, separable=separable).permute(0, 2, 3, 1)
-    var_I = torch.addcmul(corr_I.reshape(B, H, W, C, C), mean_I.unsqueeze(-2), mean_I.unsqueeze(-1), value=-1)
-
-    if guidance is input:
-        mean_p = mean_I
-        cov_Ip = var_I
-
-    else:
-        mean_p = box_blur(input_sub, kernel_size, border_type, separable=separable).permute(0, 2, 3, 1)
-        Ip = (input_sub.unsqueeze(1) * guidance_sub.unsqueeze(2)).flatten(1, 2)
-        corr_Ip = box_blur(Ip, kernel_size, border_type, separable=separable).permute(0, 2, 3, 1)
-        cov_Ip = torch.addcmul(corr_Ip.reshape(B, H, W, C, C_in), mean_p.unsqueeze(-2), mean_I.unsqueeze(-1), value=-1)
+    mean_I, mean_p, var_I, cov_Ip = _window_statistics(
+        guidance_sub, None if guidance is input else input_sub, kernel_size, border_type, separable
+    )
+    # B, H, W, C (means) and B, H, W, C, C_in (covariances)
+    mean_I, mean_p = mean_I.permute(0, 2, 3, 1), mean_p.permute(0, 2, 3, 1)
+    var_I, cov_Ip = var_I.permute(0, 3, 4, 1, 2), cov_Ip.permute(0, 3, 4, 1, 2)
 
     if isinstance(eps, torch.Tensor):
         _eps = torch.eye(C, device=guidance.device, dtype=guidance.dtype).view(1, 1, 1, C, C) * eps.view(-1, 1, 1, 1, 1)
@@ -214,6 +318,11 @@ def guided_blur(
           the coefficients are solved in float32 as well (in float64 with a float64 tensor ``eps``). Autocast is
           disabled inside the filter, so a float32 call in an autocast region returns float32. The result has the
           dtype of the rule above.
+        - float32 window statistics (the local means, variances and covariances) are not taken as
+          ``E[g*g] - E[g]**2``, which loses the local variance of a smooth, bright guidance to cancellation at small
+          ``eps`` (#7038). They are merged from the means and co-moments of smaller groups of pixels instead, in
+          float32 on every device, MPS included, so they can differ from the box-filter form in the last bits.
+          float64 statistics keep the box-filter form.
 
     Args:
         guidance: image whose edges are kept, with shape ``(B, C_g, H, W)``.

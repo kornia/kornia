@@ -29,7 +29,7 @@ import torch.nn.functional as F
 
 from kornia.core.exceptions import BaseError, TypeCheckError
 from kornia.filters import GuidedBlur, box_blur, guided_blur
-from kornia.filters.guided import _preprocess_fast_guided_blur, _subsample_indices
+from kornia.filters.guided import _preprocess_fast_guided_blur, _subsample_indices, _window_statistics
 
 from testing.base import BaseTester, supports_reflect_padding, supports_replicate_padding
 
@@ -159,6 +159,69 @@ class TestGuidedBlur(BaseTester):
         guide32 = guide.float()
         expected = guided_blur(guide32, image.float() if separate_input else guide32, 5, 1e-4).to(dtype)
         self.assert_close(guided_blur(guide, image, 5, 1e-4), expected, rtol=0, atol=0)
+
+    @pytest.mark.applies_to(dtypes=("float32",), reason="float32 window-statistics cancellation (#7038)")
+    @pytest.mark.parametrize("case", ["smooth", "bright_region", "rgb", "rgb_k31", "constant_border"])
+    def test_float32_bright_smooth_guidance_7038(self, case, device, dtype):
+        """float32 matches the float64 filter of the same values where ``E[g*g] - E[g]**2`` cancels (#7038).
+
+        A smooth, bright 8-bit guidance (sky, wall, skin) with ``eps=1e-6``. With the window statistics taken as
+        ``E[g*g] - E[g]**2`` in float32, the result here was off by up to 0.8 8-bit levels with grayscale guidance and
+        5.8 with RGB guidance on CPU. The tolerance is a hundredth of an 8-bit level. The float64 reference runs on the
+        CPU, so the check also covers MPS, which has no float64.
+        """
+        yy, xx = torch.meshgrid(torch.arange(32), torch.arange(40), indexing="ij")
+        smooth = ((0.85 + 0.08 * torch.sin(xx / 40.0) * torch.cos(yy / 30.0)) * 255).round() / 255
+        guide = smooth[None, None]
+        border_type, kernel_size = "reflect", 9
+        if case == "bright_region":
+            # Per-image centring would not help here: the window mean is far from the image mean.
+            guide = torch.full_like(guide, 0.05)
+            guide[..., :8] = smooth[:, :8]
+        elif case in ("rgb", "rgb_k31"):
+            guide = guide.repeat(1, 3, 1, 1) * torch.tensor([1.0, 0.95, 0.9]).view(1, 3, 1, 1)
+            if case == "rgb_k31":
+                kernel_size = 31
+        elif case == "constant_border":
+            border_type = "constant"
+        image = torch.rand(1, 1, 32, 40, generator=torch.Generator().manual_seed(0))
+
+        actual = guided_blur(
+            guide.to(device, dtype), image.to(device, dtype), kernel_size, 1e-6, border_type=border_type
+        )
+        expected = guided_blur(guide.double(), image.double(), kernel_size, 1e-6, border_type=border_type)
+        assert actual.dtype == dtype
+        self.assert_close(actual, expected.to(device, dtype), rtol=0, atol=0.01 / 255)
+
+    @pytest.mark.applies_to(dtypes=("float32",), reason="the merged window statistics are the float32 path (#7038)")
+    @pytest.mark.parametrize("guide_dim", [1, 3])
+    @pytest.mark.parametrize("separate_input", [False, True])
+    @pytest.mark.parametrize("kernel_size", [1, (3, 4), (5, 2), 7])
+    @pytest.mark.parametrize("border_type", ["constant", "reflect", "replicate", "circular"])
+    def test_window_statistics_7038(self, guide_dim, separate_input, kernel_size, border_type, device, dtype):
+        """The merged float32 means and covariances match float64 ones taken from the padded windows directly."""
+        generator = torch.Generator().manual_seed(0)
+        g = 0.8 + 0.1 * torch.rand(2, guide_dim, 6, 7, generator=generator)
+        p = torch.rand(2, 2, 6, 7, generator=generator) if separate_input else None
+        ky, kx = (kernel_size, kernel_size) if isinstance(kernel_size, int) else kernel_size
+
+        actual = _window_statistics(
+            g.to(device, dtype), None if p is None else p.to(device, dtype), (ky, kx), border_type, False
+        )
+
+        x = (g if p is None else torch.cat([g, p], 1)).double()
+        pad = [(kx - 1) // 2, kx // 2, (ky - 1) // 2, ky // 2]
+        x = F.pad(x, pad) if border_type == "constant" else F.pad(x, pad, mode=border_type)
+        windows = x.unfold(-2, ky, 1).unfold(-2, kx, 1).flatten(-2)  # B, D, H, W, ky * kx
+        mean = windows.mean(-1)
+        centred = windows - mean.unsqueeze(-1)
+        cov = torch.einsum("bihwn,bjhwn->bijhw", centred[:, :guide_dim], centred) / (ky * kx)
+        expected = (mean[:, :guide_dim], mean[:, guide_dim:], cov[:, :, :guide_dim], cov[:, :, guide_dim:])
+        if p is None:
+            expected = (expected[0], expected[0], expected[2], expected[2])
+        for a, e in zip(actual, expected):
+            assert a.dtype == dtype
+            self.assert_close(a, e.to(device, dtype), rtol=0, atol=1e-6)
 
     @pytest.mark.parametrize("guide_dim", [1, 3])
     def test_meta_tensors(self, guide_dim):
