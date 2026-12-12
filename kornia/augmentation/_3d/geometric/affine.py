@@ -23,6 +23,7 @@ import torch
 from kornia.augmentation import random_generator as rg
 from kornia.augmentation._3d.geometric.base import GeometricAugmentationBase3D
 from kornia.constants import Resample
+from kornia.core.check import _check_async
 from kornia.core.utils import _to_device_nonblocking, _torch_grid_sample
 from kornia.geometry.transform.imgwarp import (
     _pad_one_pixel_axes,
@@ -92,7 +93,7 @@ class RandomAffine3D(GeometricAugmentationBase3D):
         - a two-value ``scale=(a, b)`` is isotropic: one factor per sample is drawn from ``[a, b]`` and applied
           to all three axes, as the 2D :class:`~kornia.augmentation.RandomAffine` does. The three-pair form
           ``((a, b), (c, d), (e, f))`` draws each axis independently.
-        - in :class:`~kornia.augmentation.AugmentationSequential` with ``data_keys=["input", "mask"]``,
+        - in :class:`~kornia.augmentation.container.AugmentationSequential` with ``data_keys=["input", "mask"]``,
           a categorical mask of shape ``(B, 1, D, H, W)`` follows the volume's sampling grid with nearest
           interpolation. Replaying the pair with ``params=`` uses the same per-sample decisions.
 
@@ -241,8 +242,13 @@ class RandomAffine3D(GeometricAugmentationBase3D):
         )
         labels = mask
         if grid is not None:
-            source = _pad_one_pixel_axes(mask, "zeros") if align else mask
-            labels = _torch_grid_sample(source.to(grid.dtype), grid, mode="nearest", align_corners=align).to(mask.dtype)
+            source = mask.to(grid.dtype)
+            # An earlier child can narrow the volume after the container checked the labels.
+            if mask.dtype == torch.float64 and grid.dtype == torch.float32:
+                _check_async((source == mask).all(), "Volume mask labels must be exactly representable in float32.")
+            if align:
+                source = _pad_one_pixel_axes(source, "zeros")
+            labels = _torch_grid_sample(source, grid, mode="nearest", align_corners=align).to(mask.dtype)
             # Release the three-coordinate grid before allocating the blended volume.
             del grid, source
         if self.p != 1.0 or self.p_batch != 1.0:

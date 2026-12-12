@@ -1267,6 +1267,19 @@ class TestVolumeMaskAffine(BaseTester):
         self.assert_close(labels, out.long() * 257, atol=0, rtol=0)
         assert grid.call_count == 1
 
+    def test_label_precision_after_volume_cast(self):
+        # A plain child can change the image dtype after the container's integer label check.
+        class ToFloat(torch.nn.Module):
+            def forward(self, image):
+                return image.float()
+
+        image = torch.ones(1, 1, 3, 3, 5, dtype=torch.float64)
+        mask = torch.full_like(image, 2**24 + 2, dtype=torch.long)
+        aug = K.AugmentationSequential(ToFloat(), K.RandomAffine3D(0.0, p=1.0), data_keys=["input", "mask"])
+        self.assert_close(aug(image, mask)[1], mask, atol=0, rtol=0)
+        with pytest.raises(RuntimeError, match="must be exactly representable"):
+            aug(image, mask - 1)
+
     def test_singleton_depth_and_skipped_gradient(self, device, dtype):
         # With align_corners=True, a singleton axis needs the same zero pad on the image and the mask.
         # Moving the only slice by one voxel takes the whole first sample out of the output.
