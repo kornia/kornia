@@ -433,7 +433,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 )
             if isinstance(arg, VideoSequential):
                 self.contains_video_sequential = True
-            # NOTE: only for images are supported for 3D.
+            # NOTE: only images and RandomAffine3D masks are supported for 3D.
             if _contains_3d_augmentation(arg):
                 self.contains_3d_augmentation = True
         self._transform_matrix = None

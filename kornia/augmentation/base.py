@@ -511,7 +511,7 @@ class _AugmentationBase(_BasicAugmentationBase):
         # helpers read it from the ``forward_input_shape`` tensor, a data-dependent branch that breaks
         # ``torch.compile(fullgraph=True)`` for a ``(B, H, W)`` mask (#5598). Scalar gates keep the shape helpers.
         channel_dim: Optional[int] = None
-        if input.dim() == 3 and batch_prob.dim() == 1:
+        if input.dim() == 3 and batch_prob.dim() == 1 and len(shape) == 4:
             channel_dim = 1 if input.shape[0] == batch_prob.shape[0] else 0
             input = input.unsqueeze(channel_dim)
 
