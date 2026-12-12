@@ -842,6 +842,10 @@ def resize(
             # rather than letting the division below fail with a bare ZeroDivisionError.
             raise ValueError(f"Input image size must be positive. Got height={h}, width={w}.")
         size = _side_to_image_size(size, h, w, side)
+    if len(original_shape) >= 3 and original_shape[-3] == 0 and h > 0 and w > 0 and size[0] > 0 and size[1] > 0:
+        # An instance mask with no objects (#7048) has no channels to interpolate.
+        # Expand before flattening to keep autograd and avoid a zero-axis reshape in legacy ONNX export.
+        return input[..., :1, :1].expand(*original_shape[:-2], size[0], size[1])
     if len(original_shape) == 2:
         # (H, W) -> (1, 1, H, W)
         input = input.unsqueeze(0).unsqueeze(0)
@@ -869,10 +873,6 @@ def resize(
         output = zero.reshape(*([1] * input.dim())).expand(*input.shape[:-2], size[0], size[1])
     elif h <= 0 or w <= 0:
         raise ValueError(f"Input image size must be positive. Got height={h}, width={w}.")
-    elif input.shape[1] == 0:
-        # An instance mask can have no objects (#7048). Interpolation rejects zero channels,
-        # but reshaping the empty tensor preserves its dtype, device and autograd connection.
-        output = input.reshape(input.shape[0], 0, size[0], size[1])
     else:
         factors = (h / size[0], w / size[1])
         antialias = antialias and (max(factors) > 1)
