@@ -176,6 +176,16 @@ class TestResize(BaseTester):
         out = kornia.geometry.transform.resize(inp, (3, 1), align_corners=False)
         assert out.shape == (1, 2, 3, 2, 1, 3, 3, 1)
 
+    @pytest.mark.parametrize("shape", [(0, 4, 6), (2, 0, 4, 6), (2, 3, 0, 4, 6)])
+    def test_zero_channels(self, shape, device, dtype):
+        inp = torch.empty(shape, device=device, dtype=dtype, requires_grad=True)
+        out = kornia.geometry.transform.resize(inp, 2, antialias=True)
+        assert out.shape == (*shape[:-2], 2, 3)
+        assert out.device == inp.device
+        assert out.dtype == inp.dtype
+        (grad,) = torch.autograd.grad(out.sum(), inp)
+        assert grad.shape == inp.shape
+
     def test_zero_output_size(self, device, dtype):
         # A zero output side gives an empty image, matching warp_affine,
         # warp_perspective and center_crop on the same argument.
