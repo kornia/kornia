@@ -1602,6 +1602,23 @@ class TestConventionAugmentationSequential(BaseTester):
         for i, mask in enumerate(inverse_list):
             self.assert_close(mask, inverse_tensor[i : i + 1].expand(-1, i + 1, -1, -1))
 
+    def test_mask_list_resize_without_instances(self, device, dtype):
+        # Only the first image has no annotated objects. Each channel represents one instance.
+        image = torch.rand(2, 3, 4, 6, device=device, dtype=dtype)
+        empty = torch.empty(0, 4, 6, device=device, dtype=torch.uint8)
+        expected = torch.tensor([[[0, 1, 0], [1, 1, 0]]], device=device, dtype=torch.uint8)
+        annotated = expected.repeat_interleave(2, -2).repeat_interleave(2, -1)
+        seq = K.AugmentationSequential(K.Resize((2, 3)), data_keys=["input", "mask"], keepdim=True)
+        out, masks = seq(image, [empty, annotated])
+        assert masks[0].shape == (0, 2, 3)
+        assert masks[0].dtype == empty.dtype
+        assert masks[0].device == empty.device
+        self.assert_close(masks[1], expected)
+
+        _, restored = seq.inverse(out, masks, params=seq._params)
+        self.assert_close(restored[0], empty)
+        self.assert_close(restored[1], annotated)
+
     def test_empty_mask_list_4477(self, device, dtype):
         image = torch.rand(0, 1, 4, 6, device=device, dtype=dtype)
         seq = K.AugmentationSequential(K.RandomHorizontalFlip(p=1.0), data_keys=["input", "mask"])
