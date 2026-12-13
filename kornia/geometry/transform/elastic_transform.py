@@ -214,7 +214,8 @@ def elastic_transform2d(
     )
 
 
-# Averaged fixed-point steps of the keypoint solver: each one shrinks the error by (1 + L) / 2 where |grad D| <= L < 1.
+# Iterates the keypoint solver scores: the start and 39 averaged fixed-point steps, each shrinking the error by
+# (1 + L) / 2 where |grad D| <= L < 1.
 _POINT_SOLVER_STEPS = 40
 
 

@@ -470,13 +470,17 @@ class TestElasticTransformPoints(BaseTester):
         noise = torch.zeros(1, 2, 4, 8, device=device, dtype=dtype)
         noise[:, 0, :, 3] = 0.5
         noise[:, 0, :, 4] = -0.5
-        points = torch.tensor([[[3.0, 1.0], [4.0, 1.0]]], device=device, dtype=dtype)
+        points = torch.tensor([[[3.0, 1.0], [4.0, 1.0], [3.5, 1.0]]], device=device, dtype=dtype)
         actual = _elastic_transform_points2d(points, noise, (1, 1), (1.0, 1.0), (1.0, 1.0), False)
         # p = 3 has the preimages 7/3 (keeps orientation), 11/3 (folded over) and 13/3.
         # p = 4 has 8/3, 10/3 (folded over) and 14/3.
-        self.assert_close(actual[0, :, 0], torch.tensor([7 / 3, 14 / 3], device=device, dtype=dtype), rtol=0, atol=1e-4)
+        self.assert_close(
+            actual[0, :2, 0], torch.tensor([7 / 3, 14 / 3], device=device, dtype=dtype), rtol=0, atol=1e-4
+        )
         assert (actual[0, 0, 0] - 11 / 3).abs() > 1
         assert (actual[0, 1, 0] - 10 / 3).abs() > 1
+        # The documented exception: p = 3.5 already solves q + D(q) = p at q = p, on the folded-over sheet.
+        self.assert_close(actual[0, 2, 0], torch.tensor(3.5, device=device, dtype=dtype), rtol=0, atol=1e-6)
         self.assert_close(actual[..., 1], points[..., 1])
 
     def test_steps_stay_within_the_largest_displacement_4420(self, device, dtype):
