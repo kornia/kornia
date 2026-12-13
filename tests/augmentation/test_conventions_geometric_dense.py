@@ -146,6 +146,39 @@ class TestDenseGeometricConventions(BaseTester):
         self.assert_close(replay[0], moved)
         self.assert_close(replay[1], enclosed)
 
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("override", ["src", "dst", "both"])
+    def test_tps_annotations_use_image_control_point_overrides(self, device, dtype, nested, override):
+        image = torch.zeros(1, 1, 17, 21, device=device, dtype=dtype)
+        image[0, 0, 8, 10] = 1
+        keypoints = image.new_tensor([[[10, 8]]])
+        boxes = image.new_tensor([[[7, 6, 6, 4]]])
+        child = K.RandomThinPlateSpline(scale=0, p=1)
+        control = child.forward_parameters(image.shape)["src"]
+        # Moving dst relative to src by (6/21, -4/17) moves the feature by (+3, -2) pixels.
+        shift = control.new_tensor([6 / 21, -4 / 17])
+        options = {}
+        if override in ("src", "both"):
+            options["src"] = control - shift / (2 if override == "both" else 1)
+        if override in ("dst", "both"):
+            options["dst"] = control + shift / (2 if override == "both" else 1)
+        seq = K.AugmentationSequential(
+            K.ImageSequential(child) if nested else child,
+            data_keys=["input", "keypoints", "bbox_xywh"],
+            extra_args={DataKey.INPUT: options},
+        )
+        params = seq.forward_parameters(image.shape)
+        output, moved, enclosed = seq(image, keypoints, boxes, params=params)
+        assert output.flatten().argmax().item() == 6 * 21 + 13
+        self.assert_close(moved, image.new_tensor([[[13, 6]]]), atol=2e-3, rtol=0)
+        self.assert_close(enclosed, image.new_tensor([[[10, 4, 6, 4]]]), atol=2e-3, rtol=0)
+        replay = seq(keypoints, boxes, data_keys=["keypoints", "bbox_xywh"], params=params)
+        self.assert_close(replay[0], moved)
+        self.assert_close(replay[1], enclosed)
+        sampled = params[0].data[0].data if nested else params[0].data
+        self.assert_close(sampled["src"], control, atol=0, rtol=0)
+        self.assert_close(sampled["dst"], control, atol=0, rtol=0)
+
     def test_tps_box_encloses_bent_edge(self, device, dtype):
         image = torch.zeros(1, 1, 33, 41, device=device, dtype=dtype)
         image[0, 0, 21, 20] = 1
@@ -183,16 +216,17 @@ class TestDenseGeometricConventions(BaseTester):
         image = torch.zeros(2, 1, 9, 11, device=device, dtype=dtype)
         keypoints = image.new_tensor([[[5, 4]], [[4, 3]]])
         boxes = image.new_tensor([[[3, 2, 5, 4]], [[2, 1, 4, 4]]])
+        child = K.RandomThinPlateSpline(scale=0, p=0.5)
+        dst = child.forward_parameters(image.shape)["src"] + torch.tensor([0.25, -0.1])
         seq = K.AugmentationSequential(
-            K.RandomThinPlateSpline(p=0.5),
+            K.ImageSequential(child),
             data_keys=["input", "keypoints", "bbox_xywh"],
-            extra_args={DataKey.INPUT: {"align_corners": True}},
+            extra_args={DataKey.INPUT: {"align_corners": True, "dst": dst}},
         )
         params = seq.forward_parameters(image.shape)
-        params[0].data["dst"] = params[0].data["src"] + torch.tensor([0.25, -0.1])
         compiled = torch_optimizer(seq, fullgraph=True)
         for gate in ([1.0, 0.0], [0.0, 1.0]):
-            params[0].data["batch_prob"] = torch.tensor(gate)
+            params[0].data[0].data["batch_prob"] = torch.tensor(gate)
             expected = seq(image, keypoints, boxes, params=params)
             actual = compiled(image, keypoints, boxes, params=params)
             for result, reference in zip(actual, expected):

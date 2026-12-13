@@ -142,10 +142,11 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         extra_args: a dict keyed by ``kornia.constants.DataKey`` that **replaces** the default
                     ``{DataKey.MASK: {'resample': Resample.NEAREST, 'align_corners': None}}`` rather than
                     merging into it, so an override that omits a key drops that key's default. An empty dict
-                    is falsy and restores the default. ``DataKey.IMAGE`` honours both entries and
-                    ``DataKey.KEYPOINTS`` honours neither. For ``DataKey.MASK`` on a 2D geometric augmentation
-                    that uses the base mask path the ``resample`` entry is honoured in both directions, and a
-                    dict without one resamples masks with nearest neighbour. ``align_corners`` is
+                    is falsy and restores the default. ``DataKey.IMAGE`` honours both entries.
+                    :class:`~kornia.augmentation.RandomThinPlateSpline` uses the image's ``align_corners``, ``src``
+                    and ``dst`` overrides for its boxes and keypoints. For ``DataKey.MASK`` on a 2D geometric
+                    augmentation that uses the base mask path the ``resample`` entry is honoured in both directions,
+                    and a dict without one resamples masks with nearest neighbour. ``align_corners`` is
                     handler-dependent: some warps honor it, but resize mask paths replace it.
                     :class:`~kornia.augmentation.RandomResizedCrop` in the default ``cropping_mode='slice'``
                     ignores it for nearest resampling.

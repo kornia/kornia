@@ -41,6 +41,7 @@ T = TypeVar("T")
 
 
 _ALWAYS_SUPPORTED_OPTIONS = frozenset({"resample", "align_corners", "antialias"})
+_TPS_IMAGE_OPTIONS = "_tps_image_options"
 
 
 def _parameter_keys(params: Optional[Union[Dict[str, Any], List[ParamItem], List[PatchParamItem]]]) -> set[str]:
@@ -62,6 +63,8 @@ def _supported_options(
         # Rebind with ``|``: Dynamo on torch 2.5 cannot trace set.update() or set.add() with a module's flag keys.
         if isinstance(child, _BasicAugmentationBase):
             keys = keys | set(child.flags)
+            if isinstance(child, K.RandomThinPlateSpline):
+                keys = keys | {_TPS_IMAGE_OPTIONS}
     return keys
 
 
@@ -92,7 +95,12 @@ def _filter_child_options(module: nn.Module, extra_args: Optional[Dict[str, Any]
     if not extra_args:
         return {}
     supported = _supported_options(module, param.data)
-    return {key: value for key, value in extra_args.items() if key in supported}
+    filtered = {key: value for key, value in extra_args.items() if key in supported}
+    if isinstance(module, K.RandomThinPlateSpline):
+        # Unpack only at the TPS child. Other children may also use a parameter named src or dst.
+        image_options = filtered.pop(_TPS_IMAGE_OPTIONS, {})
+        filtered = {**filtered, **image_options}
+    return filtered
 
 
 class SequentialOpsInterface(Generic[T], metaclass=ABCMeta):
@@ -318,17 +326,17 @@ class AugmentationSequentialOps:
             order.insert(0, order.pop(image_index))
 
         input_options = extra_args.get(DataKey.INPUT, {})
-        tps_alignment = "align_corners" in input_options and any(
-            isinstance(child, K.RandomThinPlateSpline) for child in module.modules()
-        )
+        tps_options = {key: input_options[key] for key in ("align_corners", "src", "dst") if key in input_options}
+        if tps_options and not any(isinstance(child, K.RandomThinPlateSpline) for child in module.modules()):
+            tps_options = {}
         outputs = list(arg)
         for index in order:
             inp, dcate = arg[index], _data_keys[index]
             op = self._get_op(dcate)
             extra_arg = extra_args.get(dcate, {})
-            if tps_alignment and op in (BoxSequentialOps, KeypointSequentialOps):
-                # TPS annotations use the same normalized coordinate frame as the image, including in nested calls.
-                extra_arg = {**extra_arg, "align_corners": input_options["align_corners"]}
+            if tps_options and op in (BoxSequentialOps, KeypointSequentialOps):
+                # Carry the image options through nested containers without applying them to sibling transforms.
+                extra_arg = {**extra_arg, _TPS_IMAGE_OPTIONS: tps_options}
             if dcate.name == "MASK" and isinstance(inp, list):
                 outputs[index] = MaskSequentialOps.transform_list(inp, module, param=param, extra_args=extra_arg)
             else:
