@@ -123,7 +123,7 @@ def _hf_cache_file_name(repo: str, filename: str) -> str:
         >>> _hf_cache_file_name("hardnet", "HardNetPP.pth")
         'kornia--hardnet--HardNetPP.pth'
     """
-    return f"{_hf_repo_id(repo).replace('/', '--')}--{filename}"
+    return f"{_hf_repo_id(repo).replace('/', '--')}--{filename.replace('/', '--')}"
 
 
 _TRANSIENT_HTTP_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
