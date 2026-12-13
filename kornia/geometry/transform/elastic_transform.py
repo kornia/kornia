@@ -36,6 +36,7 @@ from kornia.core.utils import (
     _autocast_disabled,
     _convolution_outside_autocast,
     _samples_half_in_float32,
+    _to_device_nonblocking,
     _torch_grid_sample,
 )
 from kornia.filters import filter2d_separable
@@ -211,3 +212,59 @@ def elastic_transform2d(
     return _torch_grid_sample(image, grid + disp, align_corners=align_corners, mode=mode, padding_mode=padding_mode).to(
         out_dtype
     )
+
+
+# Averaged fixed-point steps of the keypoint solver: each one shrinks the error by (1 + L) / 2 where |grad D| <= L < 1.
+_POINT_SOLVER_STEPS = 40
+
+
+def _elastic_transform_points2d(
+    points: torch.Tensor,
+    noise: torch.Tensor,
+    kernel_size: Tuple[int, int],
+    sigma: Union[Tuple[float, float], torch.Tensor],
+    alpha: Union[Tuple[float, float], torch.Tensor],
+    align_corners: bool,
+) -> torch.Tensor:
+    """Move ``(B, N, 2)`` pixel-centre points to where :func:`elastic_transform2d` moves their content.
+
+    Output pixel ``q`` samples the input at ``q + D(q)``, so a point ``p`` moves to the ``q`` that solves
+    ``q + D(q) = p``. The Convention block of :class:`~kornia.augmentation.RandomElasticTransform` says how the solver
+    converges and which preimage it returns where the field folds.
+    """
+    if points.numel() == 0:
+        return points.clone()
+    out_dtype = points.dtype
+    work_dtype = torch.promote_types(torch.promote_types(points.dtype, noise.dtype), torch.float32)
+    target = points.to(work_dtype)
+    noise = _to_device_nonblocking(noise, target.device, work_dtype)
+    if isinstance(sigma, torch.Tensor):
+        sigma = sigma.to(device=target.device, dtype=work_dtype)
+    if isinstance(alpha, torch.Tensor):
+        alpha = alpha.to(device=target.device, dtype=work_dtype)
+    _, _, height, width = noise.shape
+    disp = _elastic_displacement(noise, kernel_size, sigma, alpha, target.device, work_dtype)
+    # Pixels per normalized unit and the pixel-centre offset of grid_sample, for either align_corners.
+    scale_x, scale_y = ((width - 1) / 2, (height - 1) / 2) if align_corners else (width / 2, height / 2)
+    shift = 0.0 if align_corners else 0.5
+    field = torch.stack([disp[..., 0] * scale_x, disp[..., 1] * scale_y], dim=1)
+
+    def displacement(q: torch.Tensor) -> torch.Tensor:
+        # A one-pixel axis with align_corners has a zero field, so any finite grid value samples it.
+        grid_x = (q[..., 0] + shift) / max(scale_x, 0.5) - 1
+        grid_y = (q[..., 1] + shift) / max(scale_y, 0.5) - 1
+        grid = torch.stack([grid_x, grid_y], dim=-1)[:, :, None]
+        sampled = _torch_grid_sample(field, grid, padding_mode="border", align_corners=align_corners)
+        return sampled[..., 0].transpose(1, 2)
+
+    best = target
+    best_error = torch.full_like(target[..., 0], float("inf"))
+    q = target
+    for _ in range(_POINT_SOLVER_STEPS):
+        residual = q + displacement(q) - target
+        error = residual.square().sum(dim=-1)
+        better = error < best_error
+        best = torch.where(better[..., None], q, best)
+        best_error = torch.where(better, error, best_error)
+        q = q - 0.5 * residual
+    return best.to(out_dtype)
