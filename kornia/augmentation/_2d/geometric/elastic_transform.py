@@ -63,9 +63,25 @@ class RandomElasticTransform(AugmentationBase2D):
         ``p=1.0`` to warp every sample.
 
     Convention:
-        This is a dense backward sampling field with no ``transform_matrix`` or ``inverse``. A ``mask`` data key
-        is resampled through the same field; keypoint and box data keys raise ``NotImplementedError``, even at
-        ``p=0`` (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
+        This is a dense backward sampling field with no ``transform_matrix`` or ``inverse``: output pixel ``q``
+        samples the input at ``q + D(q)``, with ``D`` the displacement in pixels, bilinear between pixel centres and
+        held at its border value outside them. A ``mask`` data key is resampled through the same field, and keypoints
+        and boxes move with it (`#4420 <https://github.com/kornia/kornia/issues/4420>`_):
+
+        - a keypoint ``p`` moves to the ``q`` that solves ``q + D(q) = p``. The solver takes 40 averaged fixed-point
+          steps ``q <- (q + p - D(q)) / 2`` from ``q = p`` and returns the step with the smallest residual
+          ``|q + D(q) - p|``. Where the Jacobian of ``D`` has norm ``L < 1`` the warp is one to one and each step
+          shrinks the error by at least ``(1 + L) / 2``. No step is further from ``p`` than the largest displacement.
+        - where the field folds, a keypoint can have several preimages. The one on the folded-over part, where the
+          warp mirrors the image, repels the solver, so it is never the answer. The solver settles on a preimage
+          that keeps orientation and where the sampling map stretches less than four times, the one whose basin
+          holds ``p``, which is not always the nearest. If none attracts it within 40 steps it returns its closest
+          step, which is not an exact preimage. It never raises.
+        - keypoints outside the image move with the border displacement and are not clipped.
+        - a box moves 32 points on each edge with the same solver and becomes the axis-aligned box around them,
+          clipped to the image. Over a fold it bounds the moved edges, not every moved interior point.
+        - ``.inverse()`` is not available, and a container's ``.inverse()`` leaves this warp applied to every key.
+
         Noise has shape ``(B, 2, H, W)`` with channels ``(x, y)``; ``alpha`` scales displacement in
         normalized sampling coordinates, whereas ``kernel_size`` and ``sigma`` use ``(y, x)`` order.
         Coordinates displaced outside the image are filled by ``padding_mode`` as in ``grid_sample``. Zero

@@ -1,0 +1,1 @@
+`RandomElasticTransform` now moves keypoints and boxes along with the image, so `AugmentationSequential` accepts those data keys in a pipeline that contains it. `RandomThinPlateSpline` and `RandomFisheye` still refuse them.

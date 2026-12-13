@@ -212,8 +212,9 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           the image, after a newer draw or after an edit follows ``params``. Inference tensors have no version
           counter, so an in-place edit made inside ``torch.inference_mode`` is not seen; replace the value instead.
           The mask limitations above apply; a handler the subclass does not implement raises
-          ``NotImplementedError``. A non-rigid warp child has no matrix, so the coordinate keys are refused; see
-          the note below.
+          ``NotImplementedError``. A non-rigid warp child has no matrix:
+          :class:`~kornia.augmentation.RandomElasticTransform` moves the coordinate keys through its own field and
+          the other two refuse them; see the note below.
         - ``.inverse()`` undoes the 2D geometric steps and leaves intensity, custom rigid and non-rigid steps
           applied. 3D geometric children raise ``NotImplementedError``, mix children ``RuntimeError``. Tensor
           boxes come back as axis-aligned enclosures; pass :class:`~kornia.geometry.boxes.Boxes` to keep rotated
@@ -227,13 +228,12 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           mode still rejects a plain image sequence, and ``skip`` records no matrix.
 
     .. note::
-        :class:`~kornia.augmentation.RandomElasticTransform`, :class:`~kornia.augmentation.RandomThinPlateSpline`
-        and :class:`~kornia.augmentation.RandomFisheye` warp the image without a transformation matrix, so a
-        keypoint or box data key raises ``NotImplementedError`` when any of them is in the pipeline, nested
-        containers included. The check reads the pipeline, not the sampled gates: it raises at ``p=0`` and when
-        ``random_apply`` does not draw the warp. A ``mask`` key follows the image through
-        :class:`~kornia.augmentation.RandomElasticTransform` and raises on the other two
-        (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
+        :class:`~kornia.augmentation.RandomThinPlateSpline` and :class:`~kornia.augmentation.RandomFisheye` warp the
+        image without a transformation matrix, so a keypoint or box data key raises ``NotImplementedError`` when
+        either is in the pipeline, nested containers included. The check reads the pipeline, not the sampled gates:
+        it raises at ``p=0`` and when ``random_apply`` does not draw the warp. Both raise on a ``mask`` key too.
+        :class:`~kornia.augmentation.RandomElasticTransform` has no matrix either, but it moves masks, keypoints and
+        boxes through its own displacement field (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
 
     .. note::
         A mix child (e.g. RandomMixUpV2, RandomCutMixV2, RandomMosaic) receives ``mask``, box and ``keypoints``
