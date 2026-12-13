@@ -331,9 +331,17 @@ class TestAugmentationAudit(BaseTester):
     def test_nonrigid_keypoints_are_refused(self, device, dtype):
         # The sequence refuses keypoints through a non-rigid warp (#4420); they used to come back unchanged.
         image = torch.rand(1, 1, 8, 10, device=device, dtype=dtype)
-        aug = K.AugmentationSequential(K.RandomElasticTransform(p=1), data_keys=["input", "keypoints"])
-        with pytest.raises(NotImplementedError, match="RandomElasticTransform does not support keypoints"):
+        aug = K.AugmentationSequential(K.RandomThinPlateSpline(p=1), data_keys=["input", "keypoints"])
+        with pytest.raises(NotImplementedError, match="RandomThinPlateSpline does not support keypoints"):
             audit(aug, image, image.new_tensor([[[1, 2]]]))
+
+    def test_elastic_keypoints_run_and_report_unsupported_geometry_4420(self, device, dtype):
+        image = torch.rand(1, 1, 8, 10, device=device, dtype=dtype)
+        aug = K.AugmentationSequential(K.RandomElasticTransform(p=1), data_keys=["input", "keypoints"])
+        outputs, report = audit(aug, image, image.new_tensor([[[1, 2]]]))
+        assert outputs[1].shape == (1, 1, 2)
+        assert report.geometry_status == "unsupported"
+        assert report.matrix is None
 
     def test_singular_and_nonfinite_matrices(self, device, dtype):
         class SingularFlip(K.RandomHorizontalFlip):

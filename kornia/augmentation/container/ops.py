@@ -23,6 +23,7 @@ import torch
 from torch import nn
 
 import kornia.augmentation as K
+from kornia.augmentation._2d.geometric.elastic_transform import RandomElasticTransform
 from kornia.augmentation.base import _AugmentationBase, _BasicAugmentationBase
 from kornia.augmentation.utils.helpers import deepcopy_dict, override_parameters
 from kornia.constants import DataKey
@@ -41,6 +42,9 @@ T = TypeVar("T")
 
 
 _ALWAYS_SUPPORTED_OPTIONS = frozenset({"resample", "align_corners", "antialias"})
+
+# Matrix-free warps that move keypoints and boxes through their own handlers (#4420).
+_POINT_WARPS = (RandomElasticTransform,)
 
 
 def _parameter_keys(params: Optional[Union[Dict[str, Any], List[ParamItem], List[PatchParamItem]]]) -> set[str]:
@@ -785,7 +789,7 @@ class BoxSequentialOps(SequentialOpsInterface[Boxes]):
             # apply_transform_boxes, matching a direct call.
             _input = module.transform_boxes(_input, cls.get_instance_module_param(param), module.flags)
 
-        elif isinstance(module, K.IntensityAugmentationBase2D):
+        elif isinstance(module, (*_POINT_WARPS, K.IntensityAugmentationBase2D)):
             _input = module.transform_boxes(_input, cls.get_instance_module_param(param), module.flags, **extra_args)
 
         elif isinstance(module, K.container.ImageSequentialBase):
@@ -883,7 +887,7 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
             out = module.transform_keypoint(_input.data, cls.get_instance_module_param(param), module.flags)
             _input = Keypoints(out, raise_if_not_floating_point=False)
 
-        elif isinstance(module, K.IntensityAugmentationBase2D):
+        elif isinstance(module, (*_POINT_WARPS, K.IntensityAugmentationBase2D)):
             _input = module.transform_keypoints(
                 _input, cls.get_instance_module_param(param), module.flags, **extra_args
             )

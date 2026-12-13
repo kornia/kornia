@@ -23,7 +23,6 @@ import torch
 from torch import nn
 
 from kornia.augmentation._2d.base import RigidAffineAugmentationBase2D, _InputMetadata
-from kornia.augmentation._2d.geometric.elastic_transform import RandomElasticTransform
 from kornia.augmentation._2d.geometric.fisheye import RandomFisheye
 from kornia.augmentation._2d.geometric.thin_plate_spline import RandomThinPlateSpline
 from kornia.augmentation._3d.base import AugmentationBase3D, RigidAffineAugmentationBase3D
@@ -56,8 +55,8 @@ _KEYPOINTS_OPTIONS = (DataKey.KEYPOINTS,)
 _IMG_OPTIONS = (DataKey.INPUT, DataKey.IMAGE)
 _MSK_OPTIONS = (DataKey.MASK,)
 _CLS_OPTIONS = (DataKey.CLASS, DataKey.LABEL)
-# Warps without a transformation matrix: they move the image but not keypoints or boxes (#4420).
-_NON_RIGID_WARPS = (RandomElasticTransform, RandomFisheye, RandomThinPlateSpline)
+# Warps without a transformation matrix that cannot move keypoints or boxes yet (#4420).
+_NON_RIGID_WARPS = (RandomFisheye, RandomThinPlateSpline)
 
 MaskDataType = Union[torch.Tensor, List[torch.Tensor]]
 

@@ -23,7 +23,13 @@ from kornia.augmentation._2d.base import AugmentationBase2D
 from kornia.constants import Resample
 from kornia.core.utils import _to_device_nonblocking
 from kornia.geometry.boxes import Boxes
+from kornia.geometry.keypoints import Keypoints
 from kornia.geometry.transform import elastic_transform2d
+from kornia.geometry.transform.elastic_transform import _elastic_transform_points2d
+
+# Points per box edge, fixed so shapes stay static under torch.compile. They sit at most 1/32 of an edge apart, closer
+# than sigma on edges up to 32 sigma (1024 px at the default), so a bent edge cannot slip between them.
+_BOX_EDGE_POINTS = 32
 
 
 class RandomElasticTransform(AugmentationBase2D):
@@ -153,6 +159,27 @@ class RandomElasticTransform(AugmentationBase2D):
         """Process masks corresponding to the inputs that are transformed."""
         return self.apply_transform(input, params=params, flags=flags, transform=transform)
 
+    def _move_points(
+        self, points: torch.Tensor, params: Dict[str, torch.Tensor], flags: Dict[str, Any]
+    ) -> torch.Tensor:
+        return _elastic_transform_points2d(
+            points, params["noise"], flags["kernel_size"], flags["sigma"], flags["alpha"], flags["align_corners"]
+        )
+
+    def apply_transform_keypoint(
+        self,
+        input: Keypoints,
+        params: Dict[str, torch.Tensor],
+        flags: Dict[str, Any],
+        transform: Optional[torch.Tensor] = None,
+    ) -> Keypoints:
+        """Move keypoints to where the displacement field moves their content."""
+        batched = input.data.ndim == 3
+        moved = self._move_points(input.data if batched else input.data[None], params, flags)
+        output = input.clone()
+        output._data = moved if batched else moved[0]
+        return output
+
     def apply_transform_box(
         self,
         input: Boxes,
@@ -160,10 +187,25 @@ class RandomElasticTransform(AugmentationBase2D):
         flags: Dict[str, Any],
         transform: Optional[torch.Tensor] = None,
     ) -> Boxes:
-        """Reject box inputs, which this augmentation does not move."""
-        raise NotImplementedError(
-            f"{type(self).__name__} does not support box inputs. See https://github.com/kornia/kornia/issues/4420."
-        )
+        """Move points along each box edge and return the clipped axis-aligned box around them."""
+        batched = input.data.ndim == 4
+        corners = input.data if batched else input.data[None]
+        batch, count = corners.shape[:2]
+        steps = torch.arange(_BOX_EDGE_POINTS, device=corners.device, dtype=corners.dtype) / _BOX_EDGE_POINTS
+        samples = corners[..., None, :] + steps[:, None] * (corners.roll(-1, dims=-2) - corners)[..., None, :]
+        # Exclusive vertices are pixel edges, half a pixel off the pixel centres the field maps.
+        offset = 0.0 if input._inclusive else 0.5
+        moved = self._move_points(samples.reshape(batch, -1, 2) - offset, params, flags) + offset
+        moved = moved.reshape(batch, count, 4 * _BOX_EDGE_POINTS, 2)
+        height, width = params["noise"].shape[-2:]
+        far = 1.0 if input._inclusive else 0.0
+        low, high = moved.amin(dim=-2), moved.amax(dim=-2)
+        x0, x1 = (t.clamp(0.0, width - far) for t in (low[..., 0], high[..., 0]))
+        y0, y1 = (t.clamp(0.0, height - far) for t in (low[..., 1], high[..., 1]))
+        boxes = torch.stack([x0, y0, x1, y0, x1, y1, x0, y1], dim=-1).reshape(batch, count, 4, 2)
+        output = input.clone()
+        output._rebind_data(boxes if batched else boxes[0])
+        return output
 
     def apply_transform_class(
         self,
