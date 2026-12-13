@@ -317,11 +317,18 @@ class AugmentationSequentialOps:
             image_index = _data_keys.index(DataKey.INPUT)
             order.insert(0, order.pop(image_index))
 
+        input_options = extra_args.get(DataKey.INPUT, {})
+        tps_alignment = "align_corners" in input_options and any(
+            isinstance(child, K.RandomThinPlateSpline) for child in module.modules()
+        )
         outputs = list(arg)
         for index in order:
             inp, dcate = arg[index], _data_keys[index]
             op = self._get_op(dcate)
             extra_arg = extra_args.get(dcate, {})
+            if tps_alignment and op in (BoxSequentialOps, KeypointSequentialOps):
+                # TPS annotations use the same normalized coordinate frame as the image, including in nested calls.
+                extra_arg = {**extra_arg, "align_corners": input_options["align_corners"]}
             if dcate.name == "MASK" and isinstance(inp, list):
                 outputs[index] = MaskSequentialOps.transform_list(inp, module, param=param, extra_args=extra_arg)
             else:
@@ -785,7 +792,7 @@ class BoxSequentialOps(SequentialOpsInterface[Boxes]):
             # apply_transform_boxes, matching a direct call.
             _input = module.transform_boxes(_input, cls.get_instance_module_param(param), module.flags)
 
-        elif isinstance(module, K.IntensityAugmentationBase2D):
+        elif isinstance(module, (K.IntensityAugmentationBase2D, K.RandomThinPlateSpline)):
             _input = module.transform_boxes(_input, cls.get_instance_module_param(param), module.flags, **extra_args)
 
         elif isinstance(module, K.container.ImageSequentialBase):
@@ -883,7 +890,7 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
             out = module.transform_keypoint(_input.data, cls.get_instance_module_param(param), module.flags)
             _input = Keypoints(out, raise_if_not_floating_point=False)
 
-        elif isinstance(module, K.IntensityAugmentationBase2D):
+        elif isinstance(module, (K.IntensityAugmentationBase2D, K.RandomThinPlateSpline)):
             _input = module.transform_keypoints(
                 _input, cls.get_instance_module_param(param), module.flags, **extra_args
             )

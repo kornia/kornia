@@ -22,9 +22,73 @@ import torch
 from kornia.augmentation._2d.base import AugmentationBase2D
 from kornia.augmentation.utils.helpers import _constant_tensor
 from kornia.constants import SamplePadding
-from kornia.core.utils import _to_device_nonblocking
-from kornia.geometry.transform import warp_image_tps
+from kornia.core.utils import _normalize_to_float32_or_float64, _to_device_nonblocking
+from kornia.geometry.boxes import Boxes
+from kornia.geometry.keypoints import Keypoints
+from kornia.geometry.transform import warp_image_tps, warp_points_tps
 from kornia.geometry.transform.thin_plate_spline import get_tps_transform
+
+
+def _tps_pullback(
+    params: Dict[str, torch.Tensor], reference: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    dtype = _normalize_to_float32_or_float64(reference.dtype)
+    src = _to_device_nonblocking(params["src"], reference.device, dtype)
+    dst = _to_device_nonblocking(params["dst"], reference.device, dtype)
+    kernel, affine = get_tps_transform(dst, src)
+    return dst, kernel, affine
+
+
+def _invert_tps(
+    target: torch.Tensor, centres: torch.Tensor, kernel: torch.Tensor, affine: torch.Tensor
+) -> torch.Tensor:
+    # Follow the local inverse from the identity estimate. Keep the smallest-residual iterate when a fold
+    # or a nearly singular Jacobian prevents a Newton step from improving the estimate.
+    points = best = target
+    residual = warp_points_tps(points, centres, kernel, affine) - target
+    best_error = residual.square().sum(dim=-1, keepdim=True)
+    for _ in range(8):
+        # d(0.5 * r^2 * log(r^2))/d(point) = (point - centre) * (log(r^2) + 1).
+        delta = points.unsqueeze(-2) - centres.unsqueeze(-3)
+        r2 = delta.square().sum(dim=-1, keepdim=True)
+        radial_gradient = delta * (torch.where(r2 > 0, r2, 1.0).log() + 1.0)
+        jacobian = (radial_gradient.unsqueeze(-1) * kernel[:, None, :, None, :]).sum(dim=-3)
+        jacobian = jacobian + affine[:, None, 1:]
+        # The Jacobian stores input axes as rows, like the affine TPS weights.
+        dx, dy = jacobian.unbind(-2)
+        a, c = dx.unbind(-1)
+        b, d = dy.unbind(-1)
+        rx, ry = residual.unbind(-1)
+        determinant = a * d - b * c
+        regular = determinant.abs() > torch.finfo(target.dtype).eps
+        safe_det = torch.where(regular, determinant, 1.0)
+        update = torch.stack((d * rx - b * ry, a * ry - c * rx), dim=-1) / safe_det.unsqueeze(-1)
+        update = torch.where(regular.unsqueeze(-1), update, residual)
+        # Limit steps near folds so an ill-conditioned derivative cannot send points far off the image.
+        points = points - update / (2 * update.abs().amax(dim=-1, keepdim=True)).clamp_min(1.0)
+        residual = warp_points_tps(points, centres, kernel, affine) - target
+        error = residual.square().sum(dim=-1, keepdim=True)
+        # Prefer the latest iterate on a tie so an exact initial guess still gets the inverse derivative.
+        best = torch.where(error <= best_error, points, best)
+        best_error = torch.where(error <= best_error, error, best_error)
+    return best
+
+
+def _warp_annotations(
+    points: torch.Tensor, params: Dict[str, torch.Tensor], align_corners: bool, size: torch.Tensor
+) -> torch.Tensor:
+    centres, kernel, affine = _tps_pullback(params, points)
+    # The size comes from replay parameters. Keeping it a tensor avoids scalar extraction under fullgraph.
+    # A singleton axis has its centre at zero in either convention. Keep its unit extent for exclusive boxes.
+    offset: Union[float, torch.Tensor]
+    if align_corners:
+        span = (size - 1).clamp_min(1)
+        offset = torch.where(size > 1, 0.0, 0.5)
+    else:
+        span, offset = size.clamp_min(1), 0.5
+    target = 2 * (points + offset) / span - 1
+    warped = _invert_tps(target, centres, kernel, affine)
+    return (warped + 1) * span / 2 - offset
 
 
 # NOTE: This NEEDS to be updated. It is out of the random generator controller.
@@ -54,8 +118,12 @@ class RandomThinPlateSpline(AugmentationBase2D):
         noise between ``-scale`` and ``scale``; zero scale leaves these points unchanged.
         Sampling is bilinear, with no interpolation-mode argument. Zero scale is an identity warp up to
         interpolation roundoff for either ``align_corners``. There is no ``transform_matrix`` or ``inverse``.
-        A ``mask``, keypoint or box data key raises ``NotImplementedError`` identifying this augmentation, even at
-        ``p=0`` (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
+        Keypoints and boxes follow the image in :class:`~kornia.augmentation.AugmentationSequential`.
+        Keypoints use eight bounded Newton steps from the original position to invert the image sampling map,
+        returning the iterate with the smallest residual. At folds, this tracks a local preimage when one is found.
+        Boxes enclose samples along all four warped edges and are clipped to the image.
+        A ``mask`` data key raises ``NotImplementedError``, even at ``p=0``.
+        Half-precision images and coordinates use float32 for the spline and keep their original dtype.
         Its defaults and the ``align_corners`` split across classes
         (`#4412 <https://github.com/kornia/kornia/issues/4412>`_) are listed on
         :class:`~kornia.augmentation.GeometricAugmentationBase2D`.
@@ -125,11 +193,59 @@ class RandomThinPlateSpline(AugmentationBase2D):
         flags: Dict[str, Any],
         transform: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        src = _to_device_nonblocking(params["src"], input.device, input.dtype)
-        dst = _to_device_nonblocking(params["dst"], input.device, input.dtype)
-        # NOTE: warp_image_tps need to use inverse parameters; the kernels sit on the first argument of the fit.
-        kernel, affine = get_tps_transform(dst, src)
-        return warp_image_tps(input, dst, kernel, affine, flags["align_corners"], flags["padding_mode"].name.lower())
+        centres, kernel, affine = _tps_pullback(params, input)
+        warped = warp_image_tps(
+            input.to(centres.dtype), centres, kernel, affine, flags["align_corners"], flags["padding_mode"].name.lower()
+        )
+        return warped.to(input.dtype)
+
+    def apply_transform_keypoint(
+        self,
+        input: Keypoints,
+        params: Dict[str, torch.Tensor],
+        flags: Dict[str, Any],
+        transform: Optional[torch.Tensor] = None,
+    ) -> Keypoints:
+        """Move keypoints to the corresponding positions in the warped image."""
+        data = input.data
+        points = data.to(_normalize_to_float32_or_float64(data.dtype))
+        size = _to_device_nonblocking(params["forward_input_shape"][-2:].flip(0), points.device, points.dtype)
+        points = points if points.ndim == 3 else points.unsqueeze(0)
+        warped = _warp_annotations(points, params, flags["align_corners"], size)
+        output = input.clone()
+        output._data = warped.reshape(data.shape).to(data.dtype)
+        return output
+
+    def apply_transform_box(
+        self,
+        input: Boxes,
+        params: Dict[str, torch.Tensor],
+        flags: Dict[str, Any],
+        transform: Optional[torch.Tensor] = None,
+    ) -> Boxes:
+        """Enclose the warped box perimeter within the output image."""
+        data = input.data
+        points = data.to(_normalize_to_float32_or_float64(data.dtype))
+        size = _to_device_nonblocking(params["forward_input_shape"][-2:].flip(0), points.device, points.dtype)
+        # Exclusive vertices are in the pixel-edge frame; the spline acts in pixel-centre coordinates.
+        edge_shift = 0.0 if input._inclusive else 0.5
+        points = points.reshape(params["src"].shape[0], data.shape[-3], 4, 2) - edge_shift
+        # Include each corner and seven interior points per edge for a fixed-size approximation to curved edges.
+        t = torch.arange(8, device=data.device, dtype=points.dtype).view(8, 1) / 8
+        perimeter = torch.lerp(points.unsqueeze(-2), points.roll(-1, dims=-2).unsqueeze(-2), t)
+        warped = _warp_annotations(perimeter.flatten(1, 3), params, flags["align_corners"], size)
+        warped = warped.reshape(*points.shape[:2], 32, 2) + edge_shift
+        limit = size - 1 if input._inclusive else size
+        lower = warped.amin(dim=-2).clamp_min(0).minimum(limit)
+        upper = warped.amax(dim=-2).clamp_min(0).minimum(limit)
+        xmin, ymin = lower.unbind(-1)
+        xmax, ymax = upper.unbind(-1)
+        corners = torch.stack((xmin, ymin, xmax, ymin, xmax, ymax, xmin, ymax), dim=-1).reshape(data.shape)
+        output = input.clone()
+        output._data = torch.where(input._valid_without_padding()[..., None, None], corners, 0.0).to(data.dtype)
+        if not output._inclusive:
+            output._drop_empty()
+        return output
 
     def apply_transform_mask(
         self,

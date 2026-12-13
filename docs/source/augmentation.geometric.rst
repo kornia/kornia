@@ -4,8 +4,9 @@
 .. currentmodule:: kornia.augmentation
 
 Spatial transforms, plus ``RandomErasing``, which changes image and mask values without moving coordinates. The
-non-rigid ``RandomElasticTransform``, ``RandomThinPlateSpline`` and ``RandomFisheye`` cannot move boxes or
-keypoints, so a container call that passes them raises; the last two raise for masks too. ``.inverse()`` leaves
+non-rigid ``RandomThinPlateSpline`` moves boxes and keypoints with the image. A container call raises for
+boxes or keypoints with ``RandomElasticTransform`` or ``RandomFisheye``, and for masks with
+``RandomThinPlateSpline`` or ``RandomFisheye``. ``.inverse()`` leaves
 these steps applied (`#4420 <https://github.com/kornia/kornia/issues/4420>`_). See
 :class:`~kornia.augmentation.AugmentationSequential` for the supported data-key paths.
 

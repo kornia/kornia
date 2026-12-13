@@ -23,7 +23,8 @@ import pytest
 import torch
 
 import kornia.augmentation as K
-from kornia.constants import Resample, SamplePadding
+from kornia.constants import DataKey, Resample, SamplePadding
+from kornia.geometry.boxes import Boxes
 
 from testing.base import BaseTester, supports_bilinear_2d_grid_sample
 
@@ -112,6 +113,100 @@ class TestDenseGeometricConventions(BaseTester):
         image = torch.arange(9, device=device, dtype=dtype).reshape(1, 1, 3, 3) / 9
         aug = K.RandomThinPlateSpline(scale=0, align_corners=align_corners, p=1)
         self.assert_close(aug(image), image)
+
+    @pytest.mark.parametrize("align_corners", [False, True])
+    @pytest.mark.parametrize("probability", [0.0, 0.5, 1.0])
+    def test_tps_annotations_follow_translated_image(self, device, dtype, align_corners, probability):
+        image = torch.zeros(2, 1, 17, 21, device=device, dtype=dtype)
+        image[:, :, 8, 10] = 1
+        keypoints = image.new_tensor([[[10, 8]], [[10, 8]]])
+        boxes = image.new_tensor([[[7, 6, 6, 4]], [[7, 6, 6, 4]]])
+        child = K.RandomThinPlateSpline(p=probability)
+        seq = K.AugmentationSequential(
+            K.ImageSequential(child),
+            data_keys=["input", "keypoints", "bbox_xywh"],
+            extra_args={DataKey.INPUT: {"align_corners": align_corners}},
+        )
+        params = seq.forward_parameters(image.shape)
+        child_params = params[0].data[0].data
+        # A normalized control-point translation of (6 / x_span, -4 / y_span)
+        # makes the image feature and coordinates move by exactly (+3, -2) pixels.
+        x_span, y_span = (20, 16) if align_corners else (21, 17)
+        child_params["dst"] = child_params["src"] + torch.tensor([6 / x_span, -4 / y_span])
+        gates = torch.tensor([float(probability > 0), float(probability == 1)])
+        child_params["batch_prob"] = gates
+        output, moved, enclosed = seq(image, keypoints, boxes, params=params)
+        shift = gates.to(image).reshape(2, 1, 1) * image.new_tensor([3, -2])
+        self.assert_close(moved, keypoints + shift, atol=2e-3, rtol=0)
+        self.assert_close(enclosed[..., :2], boxes[..., :2] + shift, atol=2e-3, rtol=0)
+        self.assert_close(enclosed[..., 2:], boxes[..., 2:], atol=2e-3, rtol=0)
+        peak = output.flatten(1).argmax(-1)
+        assert torch.equal(torch.stack((peak % 21, peak // 21), dim=-1), moved[:, 0].round().long())
+        replay = seq(keypoints, boxes, data_keys=["keypoints", "bbox_xywh"], params=params)
+        self.assert_close(replay[0], moved)
+        self.assert_close(replay[1], enclosed)
+
+    def test_tps_box_encloses_bent_edge(self, device, dtype):
+        image = torch.zeros(1, 1, 33, 41, device=device, dtype=dtype)
+        image[0, 0, 21, 20] = 1
+        seq = K.AugmentationSequential(K.RandomThinPlateSpline(p=1), data_keys=["input", "keypoints", "bbox_xyxy"])
+        params = seq.forward_parameters(image.shape)
+        child_params = params[0].data
+        child_params["dst"] = child_params["src"].clone()
+        child_params["dst"][:, 4, 1] = 0.35
+        # The centre control point pulls the lower edge away from the four warped corners.
+        keypoints = image.new_tensor([[[6, 10], [34, 10], [34, 21], [6, 21], [20, 21]]])
+        boxes = image.new_tensor([[[6, 10, 34, 21]]])
+        output, points, enclosed = seq(image, keypoints, boxes, params=params)
+        assert points[0, 4, 1] - points[0, :4, 1].max() > 1.5
+        self.assert_close(enclosed[0, 0, 3], points[0, 4, 1])
+        peak_y = output.flatten().argmax() // image.shape[-1]
+        assert (peak_y - points[0, 4, 1]).abs() <= 1
+
+    def test_tps_box_clipping_keeps_padding_and_empty_annotations(self, device, dtype):
+        image = torch.zeros(2, 1, 17, 21, device=device, dtype=dtype)
+        keypoints = image.new_empty(2, 0, 2)
+        boxes = Boxes.from_tensor(
+            [image.new_tensor([[1, 2, 3, 4], [16, 1, 4, 4]]), image.new_tensor([[1, 2, 3, 4]])], mode="xywh"
+        )
+        seq = K.AugmentationSequential(K.RandomThinPlateSpline(p=1), data_keys=["input", "keypoints", "bbox_xywh"])
+        params = seq.forward_parameters(image.shape)
+        params[0].data["dst"] = params[0].data["src"] + torch.tensor([8 / 21, 0])
+        _, moved, output = seq(image, keypoints, boxes, params=params)
+        assert moved.shape == keypoints.shape
+        padded = output.to_tensor(mode="xywh", as_padded_sequence=True)
+        expected = image.new_tensor([[[5, 2, 3, 4], [20, 1, 1, 4]], [[5, 2, 3, 4], [0, 0, 0, 0]]])
+        self.assert_close(padded, expected, atol=2e-3, rtol=0)
+        assert len(output.to_tensor(mode="xywh")[1]) == 1
+
+    def test_tps_annotations_dynamo(self, device, dtype, torch_optimizer):
+        image = torch.zeros(2, 1, 9, 11, device=device, dtype=dtype)
+        keypoints = image.new_tensor([[[5, 4]], [[4, 3]]])
+        boxes = image.new_tensor([[[3, 2, 5, 4]], [[2, 1, 4, 4]]])
+        seq = K.AugmentationSequential(
+            K.RandomThinPlateSpline(p=0.5),
+            data_keys=["input", "keypoints", "bbox_xywh"],
+            extra_args={DataKey.INPUT: {"align_corners": True}},
+        )
+        params = seq.forward_parameters(image.shape)
+        params[0].data["dst"] = params[0].data["src"] + torch.tensor([0.25, -0.1])
+        compiled = torch_optimizer(seq, fullgraph=True)
+        for gate in ([1.0, 0.0], [0.0, 1.0]):
+            params[0].data["batch_prob"] = torch.tensor(gate)
+            expected = seq(image, keypoints, boxes, params=params)
+            actual = compiled(image, keypoints, boxes, params=params)
+            for result, reference in zip(actual, expected):
+                self.assert_close(result, reference)
+
+    def test_tps_identity_keeps_box_extent_on_singleton_axis(self, device, dtype):
+        image = torch.ones(1, 1, 1, 9, device=device, dtype=dtype)
+        box = image.new_tensor([[[2, 0, 4, 1]]])
+        seq = K.AugmentationSequential(
+            K.RandomThinPlateSpline(scale=0, align_corners=True, p=1), data_keys=["input", "bbox_xywh"]
+        )
+        output, moved = seq(image, box)
+        self.assert_close(output, image)
+        self.assert_close(moved, box)
 
     @pytest.mark.parametrize("kind", ["elastic", "fisheye", "tps"])
     def test_convention_dense_shape_and_matrix_interface(self, device, dtype, kind):

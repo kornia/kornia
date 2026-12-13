@@ -3166,7 +3166,7 @@ class TestConventionAugmentationSequential(BaseTester):
             p=p,
         )
 
-    @pytest.mark.parametrize("augmentation", ["RandomElasticTransform", "RandomThinPlateSpline", "RandomFisheye"])
+    @pytest.mark.parametrize("augmentation", ["RandomElasticTransform", "RandomFisheye"])
     @pytest.mark.parametrize("data_key", ["keypoints", "bbox", "bbox_xyxy", "bbox_xywh"])
     @pytest.mark.parametrize("p", [0.0, 1.0])
     def test_non_rigid_augmentation_refuses_keypoints_and_boxes_4420(self, augmentation, data_key, p, device, dtype):
@@ -3209,9 +3209,14 @@ class TestConventionAugmentationSequential(BaseTester):
             aug(image, keypoints)
 
     def test_non_rigid_refusal_lists_every_unhandled_augmentation_4420(self):
-        # The container moves keypoints and boxes through rigid, intensity and mix children only; a shipped 2D
+        # A shipped 2D augmentation without an annotation dispatch
         # augmentation outside them would return the coordinates unchanged, so it must be refused.
-        handled = (K.RigidAffineAugmentationBase2D, K.IntensityAugmentationBase2D, K.MixAugmentationBaseV2)
+        handled = (
+            K.RigidAffineAugmentationBase2D,
+            K.IntensityAugmentationBase2D,
+            K.MixAugmentationBaseV2,
+            K.RandomThinPlateSpline,
+        )
         unhandled = {
             cls
             for cls in vars(K).values()
