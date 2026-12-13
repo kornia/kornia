@@ -5245,7 +5245,7 @@ class TestRandomElasticTransform(BaseTester):
     def test_keypoint_lands_on_its_bright_pixel_4420(self, device, dtype):
         # The round trip: a bump drawn on the keypoint is warped with the image, and the moved keypoint lands on it.
         size = 48
-        torch.manual_seed(9)
+        torch.manual_seed(9)  # a draw that moves every point at least 1.5 px, so the identity cannot pass
         aug = RandomElasticTransform(
             kernel_size=(31, 31), sigma=(6.0, 6.0), alpha=(2.0, 2.0), same_on_batch=True, p=1.0
         )

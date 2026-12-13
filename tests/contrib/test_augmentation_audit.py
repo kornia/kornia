@@ -331,8 +331,14 @@ class TestAugmentationAudit(BaseTester):
     def test_nonrigid_keypoints_are_refused(self, device, dtype):
         # The sequence refuses keypoints through a non-rigid warp (#4420); they used to come back unchanged.
         image = torch.rand(1, 1, 8, 10, device=device, dtype=dtype)
-        aug = K.AugmentationSequential(K.RandomThinPlateSpline(p=1), data_keys=["input", "keypoints"])
-        with pytest.raises(NotImplementedError, match="RandomThinPlateSpline does not support keypoints"):
+        fisheye = K.RandomFisheye(
+            torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
+            torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
+            torch.tensor([0.9, 1.0], device=device, dtype=dtype),
+            p=1,
+        )
+        aug = K.AugmentationSequential(fisheye, data_keys=["input", "keypoints"])
+        with pytest.raises(NotImplementedError, match="RandomFisheye does not support keypoints"):
             audit(aug, image, image.new_tensor([[[1, 2]]]))
 
     def test_elastic_keypoints_run_and_report_unsupported_geometry_4420(self, device, dtype):

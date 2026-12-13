@@ -3190,7 +3190,7 @@ class TestConventionAugmentationSequential(BaseTester):
         # the warp, yet the call raises, so a pipeline cannot pass on some batches and fail on others. A warp one
         # container down, or applied frame by frame, is refused too.
         flip = K.RandomHorizontalFlip(p=1.0)
-        warp = K.RandomThinPlateSpline(p=1.0)
+        warp = self._non_rigid_warp("RandomFisheye", 1.0, device, dtype)
         image = torch.rand(2, 3, 6, 8, device=device, dtype=dtype)
         keypoints = torch.tensor([[[1.0, 2.0]], [[3.0, 4.0]]], device=device, dtype=dtype)
         if arrangement == "random_apply":
@@ -3203,7 +3203,7 @@ class TestConventionAugmentationSequential(BaseTester):
             aug = K.AugmentationSequential(K.VideoSequential(flip, warp), data_keys=["input", "keypoints"])
             image = torch.rand(2, 3, 3, 6, 8, device=device, dtype=dtype)
             keypoints = keypoints.unsqueeze(1).expand(2, 3, 1, 2).clone()
-        with pytest.raises(NotImplementedError, match=r"RandomThinPlateSpline does not support keypoints.*4420"):
+        with pytest.raises(NotImplementedError, match=r"RandomFisheye does not support keypoints.*4420"):
             aug(image, keypoints)
 
     def test_non_rigid_refusal_lists_every_unhandled_augmentation_4420(self):
