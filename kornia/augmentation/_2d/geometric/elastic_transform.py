@@ -22,7 +22,7 @@ import torch
 from kornia.augmentation._2d.base import AugmentationBase2D
 from kornia.constants import Resample
 from kornia.core.utils import _to_device_nonblocking
-from kornia.geometry.boxes import Boxes
+from kornia.geometry.boxes import Boxes, _corners_to_polygons
 from kornia.geometry.keypoints import Keypoints
 from kornia.geometry.transform import elastic_transform2d
 from kornia.geometry.transform.elastic_transform import _elastic_transform_points2d
@@ -208,7 +208,7 @@ class RandomElasticTransform(AugmentationBase2D):
         corners = input.data if batched else input.data[None]
         batch, count = corners.shape[:2]
         steps = torch.arange(_BOX_EDGE_POINTS, device=corners.device, dtype=corners.dtype) / _BOX_EDGE_POINTS
-        samples = corners[..., None, :] + steps[:, None] * (corners.roll(-1, dims=-2) - corners)[..., None, :]
+        samples = corners[..., None, :] + steps[:, None] * (corners[..., [1, 2, 3, 0], :] - corners)[..., None, :]
         # Exclusive vertices are pixel edges, half a pixel off the pixel centres the field maps.
         offset = 0.0 if input._inclusive else 0.5
         moved = self._move_points(samples.reshape(batch, -1, 2) - offset, params, flags) + offset
@@ -218,7 +218,7 @@ class RandomElasticTransform(AugmentationBase2D):
         low, high = moved.amin(dim=-2), moved.amax(dim=-2)
         x0, x1 = (t.clamp(0.0, width - far) for t in (low[..., 0], high[..., 0]))
         y0, y1 = (t.clamp(0.0, height - far) for t in (low[..., 1], high[..., 1]))
-        boxes = torch.stack([x0, y0, x1, y0, x1, y1, x0, y1], dim=-1).reshape(batch, count, 4, 2)
+        boxes = _corners_to_polygons(x0, y0, x1, y1)
         output = input.clone()
         output._rebind_data(boxes if batched else boxes[0])
         if not output._inclusive:

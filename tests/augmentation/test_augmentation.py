@@ -5395,6 +5395,18 @@ class TestRandomElasticTransform(BaseTester):
         _, kept = inclusive(image, box, params=inclusive_params)
         self.assert_close(kept, torch.tensor([[[0.0, 4.0, 0.0, 8.0]]], device=device, dtype=dtype), rtol=0, atol=1e-4)
 
+    def test_float16_boxes_in_a_bfloat16_autocast_region_4420(self, device):
+        skip_unsupported_autocast(device, "bfloat16")
+        torch.manual_seed(3)
+        aug = RandomElasticTransform(kernel_size=(15, 15), sigma=(3.0, 3.0), alpha=(3.0, 3.0), p=1.0)
+        params = aug.forward_parameters((2, 1, 32, 32))
+        xyxy = torch.tensor([[[4.0, 5.0, 20.0, 18.0]], [[10.0, 8.0, 28.0, 26.0]]], device=device)
+        expected = aug.transform_boxes(Boxes.from_tensor(xyxy), params, aug.flags)
+        with torch.autocast(device.type, dtype=torch.bfloat16):
+            actual = aug.transform_boxes(Boxes.from_tensor(xyxy.half()), params, aug.flags)
+        assert actual.data.dtype == torch.float16
+        self.assert_close(actual.data.float(), expected.data.half().float(), rtol=0, atol=0.05)
+
     def test_p0_keeps_the_coordinates_4420(self, device, dtype):
         aug = AugmentationSequential(RandomElasticTransform(p=0.0), data_keys=["input", "keypoints", "bbox_xyxy"])
         image = torch.rand(2, 3, 24, 24, dtype=dtype, device=device)
