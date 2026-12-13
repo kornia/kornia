@@ -543,14 +543,16 @@ class TestContainerCompile(BaseTester):
             pytest.skip("the container does not script")
         aug = K.AugmentationSequential(
             K.RandomElasticTransform(kernel_size=(3, 3), alpha=(0.5, 0.5), p=p),
-            data_keys=["input", "keypoints", "bbox_xyxy"],
+            data_keys=["input", "keypoints", "bbox_xyxy", "bbox_xywh"],
         )
         image = torch.rand(2, 3, 16, 16, device=device, dtype=dtype)
         keypoints = torch.tensor([[[1.0, 2.0], [5.0, 6.0]]], device=device, dtype=dtype).expand(2, -1, -1).clone()
         boxes = torch.tensor([[[2.0, 3.0, 10.0, 12.0]]], device=device, dtype=dtype).expand(2, -1, -1).clone()
+        # The exclusive xywh key takes the path that removes boxes the image clips away.
+        xywh = torch.tensor([[[2.0, 3.0, 8.0, 9.0]]], device=device, dtype=dtype).expand(2, -1, -1).clone()
         params = aug.forward_parameters(image.shape)
-        expected = aug(image, keypoints, boxes, params=params)
-        actual = torch_optimizer(aug, fullgraph=True)(image, keypoints, boxes, params=params)
+        expected = aug(image, keypoints, boxes, xywh, params=params)
+        actual = torch_optimizer(aug, fullgraph=True)(image, keypoints, boxes, xywh, params=params)
         for out, ref in zip(actual, expected, strict=True):
             self.assert_close(out, ref)
 

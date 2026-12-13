@@ -5364,6 +5364,37 @@ class TestRandomElasticTransform(BaseTester):
             self.assert_close(out_keypoints, keypoints, rtol=0, atol=0)
             self.assert_close(out_boxes, boxes, rtol=0, atol=0)
 
+    def test_box_moved_outside_the_image_is_removed_4420(self, device, dtype):
+        if dtype in (torch.float16, torch.bfloat16):
+            pytest.skip("pins a value tighter than the resolution of a half dtype")
+        aug = RandomElasticTransform(kernel_size=(1, 1), sigma=(1.0, 1.0), alpha=(1.0, 1.0), p=1.0)
+        noise = torch.zeros(1, 2, 16, 16, device=device, dtype=dtype)
+        noise[:, 0] = 6 / 8  # D_x = +6 px: content moves 6 px to the left
+        params = {"noise": noise, "batch_prob": torch.ones(1, device=device, dtype=dtype)}
+        boxes = Boxes.from_tensor(
+            torch.tensor([[[1.0, 4.0, 4.0, 8.0], [8.0, 4.0, 12.0, 8.0]]], device=device, dtype=dtype)
+        )
+        moved = aug.transform_boxes(boxes, params, aug.flags)
+        expected = torch.tensor([[[0.0, 0.0, 0.0, 0.0], [2.0, 4.0, 6.0, 8.0]]], device=device, dtype=dtype)
+        self.assert_close(moved.to_tensor("xyxy"), expected, rtol=0, atol=1e-4)
+        assert moved._valid.tolist() == [[False, True]]
+        # A later rotation cannot give the removed box an area.
+        seq = AugmentationSequential(aug, RandomRotation((45.0, 45.0), p=1.0), data_keys=["input", "bbox_xywh"])
+        image = torch.rand(1, 1, 16, 16, device=device, dtype=dtype)
+        seq_params = seq.forward_parameters(image.shape)
+        seq_params[0].data["noise"] = noise
+        xywh = torch.tensor([[[1.0, 4.0, 3.0, 4.0], [8.0, 4.0, 4.0, 4.0]]], device=device, dtype=dtype)
+        _, rotated = seq(image, xywh, params=seq_params)
+        self.assert_close(rotated[0, 0], torch.zeros(4, device=device, dtype=dtype), rtol=0, atol=0)
+        assert rotated[0, 1].abs().max() > 0
+        # The bare bbox_xyxy key stores inclusive corners: the box stays on the border and stays valid.
+        inclusive = AugmentationSequential(aug, data_keys=["input", "bbox_xyxy"])
+        inclusive_params = inclusive.forward_parameters(image.shape)
+        inclusive_params[0].data["noise"] = noise
+        box = torch.tensor([[[1.0, 4.0, 4.0, 8.0]]], device=device, dtype=dtype)
+        _, kept = inclusive(image, box, params=inclusive_params)
+        self.assert_close(kept, torch.tensor([[[0.0, 4.0, 0.0, 8.0]]], device=device, dtype=dtype), rtol=0, atol=1e-4)
+
     def test_p0_keeps_the_coordinates_4420(self, device, dtype):
         aug = AugmentationSequential(RandomElasticTransform(p=0.0), data_keys=["input", "keypoints", "bbox_xyxy"])
         image = torch.rand(2, 3, 24, 24, dtype=dtype, device=device)

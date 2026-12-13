@@ -221,6 +221,9 @@ class RandomElasticTransform(AugmentationBase2D):
         boxes = torch.stack([x0, y0, x1, y0, x1, y1, x0, y1], dim=-1).reshape(batch, count, 4, 2)
         output = input.clone()
         output._rebind_data(boxes if batched else boxes[0])
+        if not output._inclusive:
+            # A box the image clips away has zero width or height: remove it, as RandomMosaic does (#6710).
+            output._drop_empty()
         return output
 
     def apply_transform_class(
