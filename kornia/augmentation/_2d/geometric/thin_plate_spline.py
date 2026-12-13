@@ -118,7 +118,7 @@ class RandomThinPlateSpline(AugmentationBase2D):
         noise between ``-scale`` and ``scale``; zero scale leaves these points unchanged.
         Sampling is bilinear, with no interpolation-mode argument. Zero scale is an identity warp up to
         interpolation roundoff for either ``align_corners``. There is no ``transform_matrix`` or ``inverse``.
-        Keypoints and boxes follow the image in :class:`~kornia.augmentation.AugmentationSequential`.
+        Keypoints and boxes follow the image in :class:`~kornia.augmentation.container.AugmentationSequential`.
         Keypoints use eight bounded Newton steps from the original position to invert the image sampling map,
         returning the iterate with the smallest residual. At folds, this tracks a local preimage when one is found.
         Boxes enclose samples along all four warped edges and are clipped to the image.
