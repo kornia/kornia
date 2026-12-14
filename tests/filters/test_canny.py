@@ -402,7 +402,7 @@ class TestCanny(BaseTester):
         self.assert_close(actual_magnitude, expected_magnitude)
 
     def test_dynamo_hysteresis_adds_no_graph(self, device, dtype, torch_optimizer):
-        # The eager hysteresis loop stays inline in canny. Its condition breaks the graph, and a break inside a called
+        # The compiled loop stays inline in canny. Its condition breaks the graph, and a break inside a called
         # helper splits canny's frame once more: a fourth graph, ~15% slower compiled on a 256 x 256 CPU image.
         from torch._dynamo.testing import CompileCounter
 
@@ -599,6 +599,37 @@ class TestCanny(BaseTester):
         img[..., 7] = 0.6 * height
         img[..., 8:] = height[:, None]
         return img
+
+    def test_long_weak_chains_in_a_batch(self, device, dtype):
+        self._require_padding(device, dtype)
+        # A seed at either end keeps the entire ridge. Repeating the last (weak) row gives the same
+        # ridge without a seed, so the middle image must stay empty.
+        chain = self._long_weak_chain(dtype).to(device)
+        unseeded = chain[..., -1:, :].expand_as(chain)
+        batch = torch.cat([chain, unseeded, chain.flip((-2, -1))])
+        expected = torch.zeros_like(batch)
+        expected[0, 0, :, 7] = 1
+        expected[2, 0, :, 8] = 1
+        _, edges = canny(batch, 0.2, 1.0, kernel_size=1)
+        self.assert_close(edges, expected, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("dense", [False, True])
+    def test_hysteresis_connects_diagonals_without_wrapping(self, device, dense):
+        # The diagonals meet in the centre. Neither the next image's top row nor the opposite
+        # border of the last image is adjacent, even though their flattened indices touch.
+        low = torch.zeros(3, 1, 65, 65, device=device, dtype=torch.uint8)
+        diagonal = torch.eye(65, dtype=torch.uint8).to(device)
+        low[0, 0] = diagonal | diagonal.flip(1)
+        # A dense unseeded image exercises the longer local propagation budget.
+        low[1, 0, : (65 if dense else 1)] = 1
+        low[2, 0, :, 0] = low[2, 0, :, -1] = 1
+        seeds = torch.zeros_like(low)
+        seeds[0, 0, 0, 0] = seeds[2, 0, -1, 0] = 1
+        expected = torch.zeros_like(low)
+        expected[0] = low[0]
+        expected[2, 0, :, 0] = 1
+        module = importlib.import_module("kornia.filters.canny")
+        self.assert_close(module._hysteresis_components(seeds, low), expected)
 
     @pytest.mark.applies_to(dtypes=("float32",), reason="the exported graph is checked once, in float32")
     @pytest.mark.device_agnostic
