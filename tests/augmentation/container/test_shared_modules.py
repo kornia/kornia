@@ -19,6 +19,7 @@ import pytest
 import torch
 
 import kornia.augmentation as K
+from kornia.constants import DataKey
 from kornia.core._compat import torch_version_lt
 from kornia.enhance import Normalize
 
@@ -121,6 +122,19 @@ class TestSharedSequentialModules(BaseTester):
         self.assert_close(moved, points.new_tensor([[[4, 4]]]))
         self.assert_close(bounds, boxes.new_tensor([[[3, 3, 5, 5]]]))
         self.assert_close(seq.transform_matrix, image.new_tensor([[[1, 0, 2], [0, 1, 0], [0, 0, 1]]]))
+
+    def test_repeated_resize_keypoint_uses_the_image_draw(self, device, dtype):
+        # The image override maps x=1 to (1 + 0.5) * 3 - 0.5 = 4. Reconstructing the first
+        # matrix with the child's default align_corners=True would give 1 * 26 / 8 = 3.25.
+        nested = K.ImageSequential(K.Resize((27, 27)), random_apply=2)
+        seq = K.AugmentationSequential(
+            nested, data_keys=["input", "keypoints"], extra_args={DataKey.INPUT: {"align_corners": False}}
+        )
+        image = torch.zeros(1, 1, 9, 9, device=device, dtype=dtype)
+        image[..., 1, 1] = 1
+        result, point = seq(image, image.new_tensor([[[1.0, 1.0]]]))
+        assert result.argmax().item() == 4 * 27 + 4
+        self.assert_close(point, point.new_tensor([[[4.0, 4.0]]]))
 
     def test_repeated_affine_mask_uses_the_image_draw(self, device, dtype):
         # The first displacement rounds to 0.5 in half precision. The integer mask is sampled in at
