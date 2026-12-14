@@ -580,9 +580,9 @@ class TestBoxes2D(BaseTester):
         self.assert_close(heights, expected_heights, atol=0.0, rtol=0.0)
         self.assert_close(widths, expected_widths, atol=0.0, rtol=0.0)
 
-    def test_wart_vertices_export_is_exclusive_for_inclusive_bbox_consumers_4009(self, device, dtype):
-        # Wart pin for kornia#4009: vertices is an exclusive export, while
-        # infer_bbox_shape reads vertices as inclusive and therefore adds one per axis.
+    def test_convention_vertices_export_is_exclusive_for_inclusive_bbox_consumers_4009(self, device, dtype):
+        # Convention pin (kornia#4009, by design in kornia#6710): vertices is an exclusive export, while
+        # infer_bbox_shape reads pixel-index corners and therefore adds one per axis.
         boxes = Boxes.from_tensor(torch.tensor([[1.0, 2.0, 5.0, 4.0]], device=device, dtype=dtype), mode="xyxy")
         heights, widths = infer_bbox_shape(boxes.to_tensor("vertices"))
         self.assert_close(heights, torch.tensor([3.0], device=device, dtype=dtype), atol=0.0, rtol=0.0)
@@ -3209,9 +3209,9 @@ class TestBbox3D(BaseTester):
         with pytest.raises(ValueError, match="shape"):
             Boxes3D.from_tensor(expected_data, mode="vertices")
 
-    def test_wart_vertices_export_is_exclusive_for_inclusive_bbox3d_consumers_4009(self, device, dtype):
-        # Wart pin for kornia#4009 (its 3D form): 'vertices' is an exclusive export, while
-        # infer_bbox_shape3d reads vertices as inclusive and therefore adds one per axis.
+    def test_convention_vertices_export_is_exclusive_for_inclusive_bbox3d_consumers_4009(self, device, dtype):
+        # Convention pin (kornia#4009 in 3D, by design in kornia#6710): 'vertices' is an exclusive export, while
+        # infer_bbox_shape3d reads pixel-index corners and therefore adds one per axis.
         boxes = Boxes3D.from_tensor(self._asymmetric_xyzxyz(device, dtype), mode="xyzxyz")
         for extent, expected in zip(infer_bbox_shape3d(boxes.to_tensor("vertices")), (6.0, 4.0, 5.0)):
             self.assert_close(extent, torch.tensor([expected], device=device, dtype=dtype), atol=0.0, rtol=0.0)

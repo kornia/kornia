@@ -1303,9 +1303,7 @@ class LightGlueMatcher(GeometryAwareDescriptorMatcher):
           - ``"disk"``, ``"raco-aliked"``, ``"superpoint"``, ``"xfeat"``: use descriptors from the named feature and
             no additional LAF attributes. For ``"xfeat"``, pass the 64-D
             descriptors of :meth:`~kornia.feature.XFeat.detectAndCompute` and LAFs centred on its keypoints, such as
-            ``laf_from_center_scale_ori(keypoints[None])``, and call the matcher under ``torch.no_grad()`` or
-            ``torch.inference_mode()``: it raises on XFeat's inference tensors with gradients enabled
-            (`#6533 <https://github.com/kornia/kornia/issues/6533>`_).
+            ``laf_from_center_scale_ori(keypoints[None])``.
           - ``"sift"``: use :class:`SIFTFeatureScaleSpace` with ``descriptor_layout="opencv"``. The weights expect
             the scale and orientation of the COLMAP keypoints they were trained on: the negated
             LAF orientation in :math:`(-\pi, \pi]`, and a sixth of the LAF scale, which is the detection sigma for

@@ -540,8 +540,8 @@ class Boxes:
         ``"bbox_xyxy"`` key as corners in the pixel-centre frame and keeps the numbers it gave before
         `#6710 <https://github.com/kornia/kornia/issues/6710>`_, while a :class:`Boxes` object under any key, and a
         tensor under ``"bbox_xywh"``, takes the conversion above: the same boxes give different numbers on the two
-        paths under scaling. Passing the ``'vertices'`` export to the bbox helpers reads one pixel larger:
-        `#4009 <https://github.com/kornia/kornia/issues/4009>`_. :meth:`to_mask` and
+        paths under scaling. The vertex helpers of :mod:`kornia.geometry.bbox` take inclusive pixel-index corners,
+        the ``'vertices_plus'`` export; the ``'vertices'`` export reads one pixel larger there. :meth:`to_mask` and
         :func:`~kornia.geometry.bbox.bbox_to_mask` agree on ``(height, width)`` once that function is called with
         ``size``; its deprecated ``width, height`` form takes the opposite order:
         `#4014 <https://github.com/kornia/kornia/issues/4014>`_. ``trim`` was never implemented and is deprecated:
@@ -1782,8 +1782,8 @@ class Boxes3D:
           unbatched input. Scalar integer tensors follow the same rule.
 
     .. warning::
-        The ``'vertices'`` export read by the inclusive bbox helpers is
-        `#4009 <https://github.com/kornia/kornia/issues/4009>`_. The validator split with
+        The inclusive vertex helpers of :mod:`kornia.geometry.bbox` take the ``'vertices_plus'`` export; the
+        ``'vertices'`` export reads one larger per axis there. The validator split with
         :func:`~kornia.geometry.bbox.validate_bbox` is `#4013 <https://github.com/kornia/kornia/issues/4013>`_.
         The :meth:`to_tensor` default differs from :meth:`Boxes.to_tensor`, which defaults to the stored mode:
         `#4251 <https://github.com/kornia/kornia/issues/4251>`_.
