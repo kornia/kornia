@@ -56,6 +56,7 @@ from kornia.core.utils import (
     _at_least_float32,
     _autocast_disabled,
     _extract_device_dtype,
+    _safe_lu_solve,
     _symmetric_eigenvector,
     _torch_svd_in_work_dtype,
     safe_inverse_with_mask,
@@ -627,7 +628,7 @@ def find_homography_dlt(
         - ``weights`` multiply each correspondence's squared algebraic residual: a weight of 0 removes the
           correspondence from the equations, and only relative weights matter.
         - ``solver="lu"`` and ``"svd"`` give the same homography on exact data, to roundoff scaled by the
-          conditioning of the system; on noisy data they solve different least-squares problems and differ.
+          conditioning of the system; on noisy data LU approximates the least-squares solution that SVD computes.
         - A caller's autocast region does not change the fit.
 
     .. note::
@@ -812,21 +813,17 @@ def _homography_from_dlt_system(
         H = _svd_null_vector(A).view(-1, 3, 3)
     elif solver == "lu":
         if not minimal_lu:
-            # Inverse iteration with an all-ones seed misses a null vector whose entries sum to
-            # zero. Solve for the coordinate vectors too: at least one overlaps the null space.
-            # Each seed has max abs 1, so greater amplification means a smaller homogeneous
-            # residual after scaling the solution to max abs 1. Require an n-fold reduction
-            # to keep the existing fit when the seed responses are comparable.
-            n = A.shape[-1]
-            seeds = torch.cat(
-                (torch.ones(n, 1, device=device, dtype=dtype), torch.eye(n, device=device, dtype=dtype)), dim=-1
-            )
-            solutions, _, valid = safe_solve_with_mask(seeds.expand(A.shape[0], -1, -1), A)
-            strength = solutions.abs().amax(dim=-2, keepdim=True)
-            strength = torch.cat((n * strength[..., :1], strength[..., 1:]), dim=-1)
-            sol = solutions.gather(-1, strength.argmax(dim=-1, keepdim=True).expand(-1, n, -1))
+            # A second inverse-iteration step suppresses the other eigendirections again when the
+            # all-ones seed has little overlap with the homography. Reuse the differentiable LU factors.
+            seed = torch.ones(A.shape[0], A.shape[-1], 1, device=device, dtype=dtype)
+            first, lu, pivots, valid = _safe_lu_solve(seed, A)
+            first = first.to(lu.dtype)
+            scale = first.abs().amax(dim=-2, keepdim=True)
+            rhs = first / torch.where(scale > 0, scale, torch.ones_like(scale))
+            sol = torch.linalg.lu_solve(lu, pivots, rhs).to(dtype)
+            valid = valid & sol.isfinite().flatten(1).all(-1)
             # Exact correspondences leave the normal matrix singular, and its null vector is the homography.
-            # Roundoff usually keeps the LU pivots non-zero and the strongest solve lands on that vector, but an
+            # Roundoff usually keeps the LU pivots non-zero and inverse iteration approaches that vector, but an
             # exactly zero last pivot (identical point sets after Hartley normalization, an integer shift)
             # makes the solve fail. With only that pivot zero the rank is 8, so the homography is unique and
             # the leading 8x8 block determines it with h[8] = 1. Any other singular system (an earlier zero
