@@ -814,7 +814,7 @@ def _homography_from_dlt_system(
     elif solver == "lu":
         if not minimal_lu:
             B = torch.ones(A.shape[0], A.shape[1], device=device, dtype=dtype)
-            sol, _, valid = safe_solve_with_mask(B, A)
+            sol, LU, valid = safe_solve_with_mask(B, A)
             # Exact correspondences leave the normal matrix singular, and its null vector is the homography.
             # Roundoff usually keeps the LU pivots non-zero and the solve above lands on that vector, but an
             # exactly zero last pivot (identical point sets after Hartley normalization, an integer shift)
@@ -823,6 +823,24 @@ def _homography_from_dlt_system(
             # pivot, as for coincident points) has no unique homography: report it as NaN rather than the
             # identity system's solution that ``safe_solve_with_mask`` leaves in its place.
             sol = torch.where(valid[:, None, None], sol, _rank8_null_vector(A).to(sol.dtype)[..., None])
+            # A non-zero LU pivot (``valid == True``) does not guarantee a correct solve: for exact
+            # Hartley-normalized similarity transforms at rotation angle ±120°, ``1^T v_9 = 0`` so the
+            # right-hand side ``1`` is orthogonal to the null vector. The normal matrix is numerically
+            # full rank (no exactly zero pivot, so ``valid == True``) but extremely ill-conditioned, and
+            # the LU solve lands on an orthogonal component rather than the null vector. Detect rank-8
+            # systems with a tiny last pivot and fall back to the SVD null vector, which correctly
+            # identifies the null space regardless of conditioning.
+            # Reuse the LU factor already computed by ``safe_solve_with_mask`` (which also handles
+            # half-precision upcasting cleanly without calling ``lu_factor_ex`` on float16/bfloat16).
+            diag = LU.detach().diagonal(dim1=-2, dim2=-1).abs()
+            tiny = torch.finfo(dtype).tiny
+            max_diag = diag.amax(-1).clamp_min(tiny)
+            eps_sqrt = torch.finfo(dtype).eps ** 0.5
+            rank8 = diag[:, :8].amin(-1) > max_diag * eps_sqrt
+            last_tiny = diag[:, -1] < max_diag * eps_sqrt
+            use_svd_null = valid & rank8 & last_tiny
+            svd_null_vec = _svd_null_vector(A).to(sol.dtype)[..., None]
+            sol = torch.where(use_svd_null[:, None, None], svd_null_vec, sol)
         else:
             # A four-point sample gives eight equations for nine unknowns, so the normal matrix
             # is singular and LU-factoring it is what produced all-NaN homographies. Work from

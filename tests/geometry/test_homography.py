@@ -759,6 +759,39 @@ class TestFindHomographyDLT(BaseTester):
 
     @pytest.mark.applies_to(
         dtypes=("float32", "float64"),
+        reason="pins the ±120° rotation pivot bound; a half-precision normal matrix is not exact here",
+    )
+    @pytest.mark.parametrize("theta_deg", [120.0, -120.0])
+    def test_rank8_ill_conditioned_lu_uses_svd_null_vector_7041(self, theta_deg, device, dtype):
+        # A Hartley-normalized similarity transform at ±120° has ``1^T v_9 = 0``, so the right-hand side ``1``
+        # of the normal-equation solve is orthogonal to the null vector. The normal matrix is numerically full
+        # rank (``safe_solve_with_mask`` reports ``valid == True``) but extremely ill-conditioned, so the LU
+        # solve lands on an orthogonal component instead of the null vector and returns a wrong homography.
+        # The fix falls back to the SVD null vector for rank-8 systems with a tiny last pivot.
+        import math
+
+        theta = math.radians(theta_deg)
+        c, s = math.cos(theta), math.sin(theta)
+        scale = 1.7
+        H_gt = torch.tensor(
+            [[[scale * c, -scale * s, 120.0], [scale * s, scale * c, -80.0], [0.0, 0.0, 1.0]]],
+            device=device,
+            dtype=dtype,
+        )
+        torch.manual_seed(0)
+        pts1 = torch.rand(1, 16, 2, device=device, dtype=dtype) * 500.0
+        pts2 = kornia.geometry.transform_points(H_gt, pts1)
+
+        H_lu = find_homography_dlt(pts1, pts2, solver="lu")
+        H_svd = find_homography_dlt(pts1, pts2, solver="svd")
+
+        self.assert_close(H_lu, H_svd, rtol=1e-4, atol=1e-3)
+        self.assert_close(
+            kornia.geometry.transform_points(H_lu, pts1), pts2, rtol=1e-4, atol=1e-3
+        )
+
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"),
         reason="pins the float32 and float64 pivot bound; a half-precision normal matrix is not exact here",
     )
     def test_rank8_fallback_needs_leading_pivots_above_sqrt_eps_5644(self, device, dtype):
