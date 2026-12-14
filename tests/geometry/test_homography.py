@@ -786,9 +786,7 @@ class TestFindHomographyDLT(BaseTester):
         H_svd = find_homography_dlt(pts1, pts2, solver="svd")
 
         self.assert_close(H_lu, H_svd, rtol=1e-4, atol=1e-3)
-        self.assert_close(
-            kornia.geometry.transform_points(H_lu, pts1), pts2, rtol=1e-4, atol=1e-3
-        )
+        self.assert_close(kornia.geometry.transform_points(H_lu, pts1), pts2, rtol=1e-4, atol=1e-3)
 
     @pytest.mark.applies_to(
         dtypes=("float32", "float64"),
