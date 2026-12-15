@@ -235,8 +235,12 @@ class AdaptiveDiscriminatorAugmentation(AugmentationSequential):
         return {"p": self.p, "real_acc_ema": self.real_acc_ema, "num_calls": self._num_calls}
 
     def set_extra_state(self, state: Dict[str, Any]) -> None:
-        """Restore the adapted state saved by :meth:`get_extra_state`."""
-        self.p = state["p"]
+        """Restore the adapted state saved by :meth:`get_extra_state`.
+
+        The restored ``p`` is clamped to this instance's ``max_p``, which stays authoritative, as it does for
+        ``initial_p`` in the constructor.
+        """
+        self.p = min(state["p"], self.max_p)
         self.real_acc_ema = state["real_acc_ema"]
         self._num_calls = state["num_calls"]
 

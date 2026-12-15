@@ -191,6 +191,15 @@ class TestAdaptiveDiscriminatorAugmentation(PresetTests):
         resumed.update(real_acc=resumed.target_real_acc + 0.1)
         assert resumed.p == ada.p
 
+    def test_state_dict_restored_p_is_clamped_to_max_p(self):
+        # The destination's ``max_p`` stays authoritative: a checkpoint saved under a higher limit must not push the
+        # restored ``p`` past it, as ``initial_p`` is clamped in the constructor.
+        original = AdaptiveDiscriminatorAugmentation(initial_p=0.8, max_p=0.8)
+        restored = AdaptiveDiscriminatorAugmentation(initial_p=0.1, max_p=0.3, adjustment_speed=0.01, update_every=1)
+        restored.load_state_dict(original.state_dict())
+        assert restored.p == 0.3
+        assert restored.max_p == 0.3
+
     def test_state_dict_without_adapted_state_still_loads(self):
         # Checkpoints written before the adapted state was saved have no ``_extra_state``: keep the initial values.
         state_dict = AdaptiveDiscriminatorAugmentation().state_dict()

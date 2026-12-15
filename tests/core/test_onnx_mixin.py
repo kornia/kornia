@@ -140,6 +140,10 @@ _NOT_CALL_STATE = {
         ("p", "_num_calls", "real_acc_ema"),
         "updated only from an explicit real_acc, which the export does not pass",
     ),
+    "AdaptiveDiscriminatorAugmentation.set_extra_state": (
+        ("p", "_num_calls", "real_acc_ema"),
+        "restored by load_state_dict from a checkpoint; no call writes it, and the export never loads one",
+    ),
 }
 
 _SCANNED = ("augmentation", "core/module.py", "core/mixin/image_module.py")
