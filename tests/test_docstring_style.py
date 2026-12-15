@@ -15,13 +15,14 @@
 # limitations under the License.
 #
 
-"""Converted kornia modules keep the docstring style the rollout set out to give them.
+"""In-scope kornia packages keep the choose-then-use docstring style that a reader, an IDE or a coding agent relies on.
 
-``testing/docstring_rollout.py`` lists the modules that are converted. For those, this file enforces what a reader,
-an IDE or a coding agent relies on and what a refactor silently breaks; the shape rule applies everywhere:
+``testing/docstring_rollout.py`` names the packages in scope and the exceptions. For every public object of those
+packages, this file enforces what a refactor silently breaks; the shape rule applies everywhere:
 
-* every public function and class has a docstring, so none escapes the checks below;
-* every public function and class has a ``See Also:`` section whose entries name a sibling and say how it differs,
+* every public function and class, exported by an ``__all__`` or documented on a docs page, has a docstring, so none
+  escapes the checks below;
+* every such function and class has a ``See Also:`` section whose entries name a sibling and say how it differs,
   unless its title line is a status title, ``Alias of :func:`target`.`` or ``Deprecated: use :func:`target`.``,
   which points to another public kornia object and needs none (``Deprecated: use`` only on an object that
   ``kornia.core._compat.deprecated`` wraps, ``Alias of`` only on one that forwards to its target unchanged, as
@@ -29,13 +30,14 @@ an IDE or a coding agent relies on and what a refactor silently breaks; the shap
 * every Python-domain object role (``:func:``, ``:class:``, ``:meth:``, ``:attr:``, ``:data:``, ``:const:``,
   ``:exc:``, ``:obj:``) resolves to a name that Sphinx registers from ``docs/source``, or to a torch, Python or NumPy
   object of a type that role links in the cached intersphinx inventories, so it renders as a link and not as plain
-  text (a short import alias is importable but is not a target); See Also entries name kornia objects only;
+  text (a short import alias is importable but is not a target), also in the docstrings of the methods, properties
+  and attributes autodoc documents under a converted class; See Also entries name kornia objects only;
 * every ``kornia/**/*.py`` file and every page Sphinx builds from ``docs/source`` writes a tensor shape as a literal
   such as ``(B, 1, H, W)``, not as ``:math:``, except for the values listed in ``MATH_NON_SHAPES``;
-* the module docstring of a namespace names every export of its ``__all__`` in a role or a double-backtick literal.
+* the module docstring of a namespace names every export of its ``__all__`` in a role or a double-backtick literal,
+  when the namespace needs a catalog of its own or its docstring has one (``catalog_namespaces`` selects them).
 
-The test ids are qualified names, or repository paths for the shape check, so a failure names what to fix. Run with
-``-s`` to see the progress table.
+The test ids are qualified names, or repository paths for the shape check, so a failure names what to fix.
 """
 
 from __future__ import annotations
@@ -49,8 +51,7 @@ import pytest
 import kornia
 
 from testing.docstring_rollout import (
-    CATALOG_NAMESPACES,
-    DOCSTRING_MODULES,
+    CATALOG_EXCEPTIONS,
     EXCLUDED_PACKAGES,
     IN_SCOPE_PACKAGES,
     MATH_NON_SHAPES,
@@ -58,26 +59,26 @@ from testing.docstring_rollout import (
 )
 from testing.docstring_style import (
     catalog_missing,
+    catalog_namespaces,
     catalog_required,
     catalog_unimportable,
+    checked_objects,
     covered,
     docstring_roles,
+    documented_members,
     forwards_to,
     intersphinx_names,
     is_deprecated_wrapper,
     is_documented,
     is_private_target,
     math_shape_roles,
-    modules_declaring_all,
     own_docstring,
-    public_objects,
     reference_resolves,
     resolve_reference,
     rst_pages,
     see_also_entries,
     sphinx_registry,
     status_target,
-    undocumented_public_objects,
 )
 
 KORNIA_ROOT = Path(kornia.__file__).resolve().parent
@@ -85,19 +86,22 @@ REPO_ROOT = KORNIA_ROOT.parent
 DOCS = REPO_ROOT / "docs" / "source"
 REGISTRY = sphinx_registry(DOCS)
 INTERSPHINX = intersphinx_names(DOCS)
+PACKAGES = tuple(f"kornia.{package}" for package in IN_SCOPE_PACKAGES)
 
 CONVERTED = sorted(
-    ((qualified, obj) for obj, qualified in public_objects().values() if covered(obj.__module__, DOCSTRING_MODULES)),
+    ((qualified, obj) for obj, qualified in checked_objects(REGISTRY).values() if covered(obj.__module__, PACKAGES)),
     key=lambda pair: pair[0],
 )
 UNDOCUMENTED = sorted(
-    (
-        qualified
-        for obj, qualified in undocumented_public_objects().values()
-        if covered(obj.__module__, DOCSTRING_MODULES)
-    ),
+    qualified
+    for obj, qualified in checked_objects(REGISTRY, with_docstring=False).values()
+    if covered(obj.__module__, PACKAGES)
 )
-
+CATALOGS = catalog_namespaces(PACKAGES, CATALOG_EXCEPTIONS)
+MEMBERS = sorted(
+    (qualified, member, doc)
+    for qualified, (member, doc) in documented_members(REGISTRY, [obj for _, obj in CONVERTED]).items()
+)
 
 SHAPE_CHECK_FILES = sorted([*KORNIA_ROOT.rglob("*.py"), *rst_pages(DOCS)])
 
@@ -115,16 +119,15 @@ def _wrong_role(role: str, target: str) -> str:
     return f" (an intersphinx {', '.join(sorted(types))}, which :{role}: does not link)" if types else ""
 
 
-def test_rollout_selects_something() -> None:
-    """The parametrized checks below are not vacuous: the rollout lists select objects and files."""
-    assert CONVERTED, f"DOCSTRING_MODULES {DOCSTRING_MODULES} select no public object"
+def test_checks_select_something() -> None:
+    """The parametrized checks below are not vacuous: every in-scope package selects objects, and catalogs exist."""
     assert SHAPE_CHECK_FILES, f"no source file or docs page found under {KORNIA_ROOT} and {DOCS}"
-    assert CATALOG_NAMESPACES, "CATALOG_NAMESPACES is empty, so no module catalog is checked"
+    assert CATALOGS, f"catalog_namespaces({PACKAGES}) selects no namespace, so no module catalog is checked"
     assert REGISTRY, f"sphinx_registry({DOCS}) registered nothing"
     assert INTERSPHINX, f"intersphinx_names({DOCS}) found no inventory names"
-    for prefix in DOCSTRING_MODULES:
+    for prefix in PACKAGES:
         assert any(covered(obj.__module__, [prefix]) for _, obj in CONVERTED), (
-            f"DOCSTRING_MODULES entry {prefix!r} selects no public object with a docstring"
+            f"IN_SCOPE_PACKAGES entry {prefix!r} selects no public object with a docstring"
         )
 
 
@@ -138,21 +141,12 @@ def test_every_package_is_assigned() -> None:
     )
 
 
-def test_rollout_lists_are_real() -> None:
-    lists = {
-        "DOCSTRING_MODULES": DOCSTRING_MODULES,
-        "CATALOG_NAMESPACES": CATALOG_NAMESPACES,
-    }
-    for list_name, entries in lists.items():
-        for entry in entries:
-            parts = entry.split(".")
-            package = parts[1] if parts[0] == "kornia" and len(parts) > 1 else None
-            assert package in IN_SCOPE_PACKAGES, (
-                f"{list_name} entry {entry!r} is not under kornia.<pkg> for an in-scope package"
-            )
-            importlib.import_module(entry)
-    for entry in CATALOG_NAMESPACES:
-        assert hasattr(importlib.import_module(entry), "__all__"), f"CATALOG_NAMESPACES entry {entry!r} has no __all__"
+def test_exceptions_are_real() -> None:
+    for entry, reason in CATALOG_EXCEPTIONS.items():
+        assert covered(entry, PACKAGES), f"CATALOG_EXCEPTIONS entry {entry!r} is not under an in-scope package"
+        assert hasattr(importlib.import_module(entry), "__all__"), f"CATALOG_EXCEPTIONS entry {entry!r} has no __all__"
+        assert reason.strip(), f"CATALOG_EXCEPTIONS entry {entry!r} needs a reason"
+        assert catalog_required(entry, CATALOGS), f"{entry!r} no longer needs a catalog exception"
     converted = {qualified for qualified, _ in CONVERTED}
     for key, reason in SEE_ALSO_EXCEPTIONS.items():
         assert key in converted, f"SEE_ALSO_EXCEPTIONS key {key!r} is not a converted object"
@@ -168,10 +162,11 @@ def test_converted_object_has_docstring(qualified: str) -> None:
     )
 
 
+@pytest.mark.applies_to(
+    when=lambda p: p["qualified"] not in SEE_ALSO_EXCEPTIONS, reason="excepted: listed in SEE_ALSO_EXCEPTIONS"
+)
 @pytest.mark.parametrize(("qualified", "obj"), CONVERTED, ids=[qualified for qualified, _ in CONVERTED])
 def test_converted_object_has_see_also(qualified: str, obj: object) -> None:
-    if qualified in SEE_ALSO_EXCEPTIONS:
-        pytest.skip(f"excepted: {SEE_ALSO_EXCEPTIONS[qualified]}")
     doc = own_docstring(obj)
     entries = see_also_entries(doc)
     target = status_target(doc)
@@ -218,17 +213,38 @@ def test_converted_object_has_see_also(qualified: str, obj: object) -> None:
     assert not problems, f"{qualified} See Also: " + "; ".join(problems)
 
 
-@pytest.mark.parametrize(("qualified", "obj"), CONVERTED, ids=[qualified for qualified, _ in CONVERTED])
-def test_converted_object_references_resolve(qualified: str, obj: object) -> None:
+def _unresolved_references(qualified: str, obj: object, doc: str | None, registered_as: str | None = None) -> str:
+    """Describe the roles in ``doc``, the docstring of ``obj`` shown as ``qualified``, that Sphinx cannot link.
+
+    With ``registered_as``, the roles resolve in the scopes of that registered entry only, as Sphinx resolves each
+    rendered entry; without it, in those of every name the registry gives ``obj``.
+    """
     unresolved = [
         f":{role}:`{target}`{_suggest(target)}{_wrong_role(role, target)}"
-        for role, target in docstring_roles(own_docstring(obj))
-        if not reference_resolves(obj, target, REGISTRY, INTERSPHINX, role)
+        for role, target in docstring_roles(doc)
+        if not reference_resolves(obj, target, REGISTRY, INTERSPHINX, role, registered_as)
     ]
+    if not unresolved:
+        return ""
     hint = "write the full name the docs register"
     if not is_documented(obj, REGISTRY):
         hint = f"{qualified} is not documented on any docs/source page, so short names have no scope; {hint}"
-    assert not unresolved, f"{qualified} has references Sphinx cannot link ({hint}): " + ", ".join(unresolved)
+    return f"{qualified} has references Sphinx cannot link ({hint}): " + ", ".join(unresolved)
+
+
+@pytest.mark.parametrize(("qualified", "obj"), CONVERTED, ids=[qualified for qualified, _ in CONVERTED])
+def test_converted_object_references_resolve(qualified: str, obj: object) -> None:
+    assert not (message := _unresolved_references(qualified, obj, own_docstring(obj))), message
+
+
+@pytest.mark.parametrize(("qualified", "member", "doc"), MEMBERS, ids=[qualified for qualified, _, _ in MEMBERS])
+def test_converted_class_member_references_resolve(qualified: str, member: object, doc: str) -> None:
+    """The methods, properties and attributes autodoc renders under a converted class link their references too.
+
+    Each is checked under its own registered name, so a method inherited by several documented classes has to link
+    its references on every class page that renders it.
+    """
+    assert not (message := _unresolved_references(qualified, member, doc, registered_as=qualified)), message
 
 
 @pytest.mark.parametrize(
@@ -255,7 +271,7 @@ def test_math_non_shapes_are_current() -> None:
             assert reason.strip(), f"MATH_NON_SHAPES entry {content!r} in {relative} needs a reason"
 
 
-@pytest.mark.parametrize("namespace", CATALOG_NAMESPACES)
+@pytest.mark.parametrize("namespace", CATALOGS)
 def test_catalog_names_every_export(namespace: str) -> None:
     module = importlib.import_module(namespace)
     doc = inspect.getdoc(module) or ""
@@ -266,17 +282,3 @@ def test_catalog_names_every_export(namespace: str) -> None:
     )
     broken = catalog_unimportable(module, doc)
     assert not broken, f"the module docstring of {namespace} has references that do not import: {broken}"
-
-
-def test_rollout_progress() -> None:
-    """Print, per in-scope package, the converted objects and catalogued namespaces (read it with ``-s``)."""
-    objects = [obj for obj, _ in public_objects().values()]
-    namespaces = modules_declaring_all()
-    print("\npackage        converted objects   catalogued namespaces")
-    for package in IN_SCOPE_PACKAGES:
-        prefix = f"kornia.{package}"
-        in_package = [obj for obj in objects if covered(obj.__module__, [prefix])]
-        done = [obj for obj in in_package if covered(obj.__module__, DOCSTRING_MODULES)]
-        required = [ns for ns in namespaces if covered(ns, [prefix]) and catalog_required(ns, CATALOG_NAMESPACES)]
-        catalogued = [ns for ns in required if ns in CATALOG_NAMESPACES]
-        print(f"{package:<14} {len(done):>4} / {len(in_package):<12} {len(catalogued):>4} / {len(required)}")

@@ -232,7 +232,7 @@ class ConvLayer(nn.Module):
             The output may be a token tensor when downsampling is configured.
         """
         for blk in self.blocks:
-            x = checkpoint.checkpoint(blk, x) if self.use_checkpoint else blk(x)
+            x = checkpoint.checkpoint(blk, x, use_reentrant=False) if self.use_checkpoint else blk(x)
         if self.downsample is not None:
             x = self.downsample(x)
         return x
@@ -328,10 +328,9 @@ class Attention(nn.Module):
         dr = (rr[:, None] - rr[None, :]).abs()
         dc = (cc[:, None] - cc[None, :]).abs()
         keys = dr * W + dc
-        unique_keys, inverse = torch.unique(keys, return_inverse=True)
-        indices = inverse.view(H * W, H * W)
-        attn_offset_size = unique_keys.numel()
-        return indices, attn_offset_size
+        # Each absolute displacement (dr, dc) appears, and dr * W + dc already enumerates the sorted,
+        # contiguous range [0, H * W). A unique/sort pass and its inverse would return the same indices.
+        return keys, H * W
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Apply relative-position self-attention to token features.
@@ -500,7 +499,7 @@ class BasicLayer(nn.Module):
             configured.
         """
         for blk in self.blocks:
-            x = checkpoint.checkpoint(blk, x) if self.use_checkpoint else blk(x)
+            x = checkpoint.checkpoint(blk, x, use_reentrant=False) if self.use_checkpoint else blk(x)
         if self.downsample is not None:
             x = self.downsample(x)
         return x
@@ -525,7 +524,10 @@ class TinyViT(nn.Module):
         mlp_ratio: Ratio of MLP dimension to embedding dimension in self-attention.
         drop_rate: Dropout rate.
         drop_path_rate: Stochastic depth rate.
-        use_checkpoint: Whether to use activation checkpointing to trade compute for memory.
+        use_checkpoint: Whether to use activation checkpointing to trade compute for memory. Parameter gradients
+            remain enabled when preceding layers are frozen, and ``torch.autograd.grad`` is supported. On MPS, torch's
+            checkpoint does not restore the random state, so in training with ``drop_rate`` or ``drop_path_rate``
+            above 0 the recomputed blocks draw other dropout masks and the gradients do not match the forward pass.
         mbconv_expand_ratio: Expansion ratio used in MBConv block.
         local_conv_size: Kernel size of convolution used in TinyViTBlock
         activation: activation function.

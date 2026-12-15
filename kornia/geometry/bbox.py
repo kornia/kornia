@@ -15,6 +15,44 @@
 # limitations under the License.
 #
 
+"""Box functions on plain corner tensors: build, measure, validate, mask, transform and NMS.
+
+A 2D box is four ``(x, y)`` corners in clockwise order, top-left, top-right, bottom-right, bottom-left, so one box per
+image is ``(B, 4, 2)``. A 3D box is those four corners at the front followed by the same four at the back, ``(B, 8, 3)``
+with ``(x, y, z)`` corners. Corners are inclusive pixel centres: a box covering pixels ``0..9`` has corners at ``0`` and
+``9`` and width ``x_max - x_min + 1 = 10``. These are pixel-index windows, first to last pixel, the model of the crop
+functions and of a homography between pixel grids, not annotation boxes: the exclusive boxes of torchvision, COCO,
+albumentations and :class:`~kornia.geometry.boxes.Boxes` are regions, ``x_max - x_min`` wide
+(`#6710 <https://github.com/kornia/kornia/issues/6710>`_). The generators, shape helpers and mask helpers use inclusive
+pixel-index corners. For the 2D shape and mask helpers, pass ``to_tensor('vertices_plus')`` from an unbatched
+:class:`~kornia.geometry.boxes.Boxes`. Passing its ``'vertices'`` export to :func:`infer_bbox_shape` gives an extent one
+pixel larger per axis.
+
+For annotation boxes, :func:`nms` takes exclusive ``(N, 4)`` ``xyxy`` boxes, such as ``to_tensor('xyxy')`` from an
+unbatched :class:`~kornia.geometry.boxes.Boxes`. :func:`transform_bbox` takes ``xyxy`` or ``xywh`` boxes, or corners,
+adds no ``+1`` and applies the matrix to the coordinates as given. The image matrices of kornia act on pixel centres;
+for exclusive boxes under such a matrix use :meth:`~kornia.geometry.boxes.Boxes.transform_boxes`, which converts the
+frame: the matrix of a ``2x`` resize with ``align_corners=False`` maps ``[0, 0, 2, 2]`` to ``[0, 0, 4, 4]`` there and
+to ``[0.5, 0.5, 4.5, 4.5]`` in :func:`transform_bbox`. See :doc:`Conventions & Pitfalls </get-started/conventions>`
+for other box formats in Kornia.
+
+Which function to use:
+
+- Corners from a start corner and a size: :func:`bbox_generator` in 2D, :func:`bbox_generator3d` in 3D.
+- The size of axis-aligned corners: :func:`infer_bbox_shape` returns heights and widths, :func:`infer_bbox_shape3d`
+  depths, heights and widths.
+- Whether corners are laid out as a box: :func:`validate_bbox` returns ``False`` when they are not,
+  :func:`validate_bbox3d` raises ``AssertionError``.
+- A filled mask per box: :func:`bbox_to_mask` returns ``(B, H, W)``, :func:`bbox_to_mask3d` ``(B, 1, D, H, W)``.
+- Boxes moved by ``3 x 3`` matrices: :func:`transform_bbox` for ``xyxy`` or ``xywh`` tensors and corners;
+  :meth:`~kornia.geometry.boxes.Boxes.transform_boxes` moves all four corners of a box container.
+- The highest-scored of overlapping boxes: :func:`nms`, by IoU. The local maxima of a response map are
+  :func:`~kornia.geometry.subpix.nms2d` instead.
+- Boxes as objects with format conversions, several boxes per image, padding and filtering:
+  :class:`~kornia.geometry.boxes.Boxes` and :class:`~kornia.geometry.boxes.Boxes3D`. The image patch inside each box:
+  :func:`~kornia.geometry.transform.crop_and_resize`.
+"""
+
 from __future__ import annotations
 
 import math
@@ -55,13 +93,18 @@ _VALIDATE_BBOX3D_FALSE_MESSAGE = (
 
 
 def validate_bbox(boxes: torch.Tensor) -> bool:
-    """Validate whether a 2D box has matching top and bottom edge vectors.
+    """Check that 2D box corners have equal top and bottom edge vectors, returning a bool.
+
+    ``ok = validate_bbox(boxes)`` takes corners ``(B, 4, 2)`` or ``(B, N, 4, 2)`` and returns ``True`` when every
+    coordinate is finite and, in every box, the top edge (top-left to top-right) equals the bottom edge (bottom-left
+    to bottom-right) within ``1e-4`` on each axis. Otherwise it returns ``False``, without raising, and an eager call
+    warns with a ``FutureWarning``. It is a check of the corner layout only; for 3D corners, use
+    :func:`validate_bbox3d`, which raises instead.
 
     Convention:
         Vertices are inclusive, in clockwise top-left, top-right, bottom-right, bottom-left order (see
-        :func:`infer_bbox_shape`). Accepts ``(B, 4, 2)`` and ``(B, N, 4, 2)``. Returns ``False``, without
-        raising, for an invalid shape or when the top and bottom edge vectors differ by more than ``1e-4``. Right
-        angles, positive area and direction are not checked, so any parallelogram in cyclic vertex order passes.
+        :func:`infer_bbox_shape`). Returns ``False`` for any other shape too. Right angles, positive area and
+        direction are not checked, so any parallelogram in cyclic vertex order passes. An empty batch passes.
 
     .. warning::
         Returning ``False`` is deprecated; a future release raises ``AssertionError``
@@ -72,6 +115,16 @@ def validate_bbox(boxes: torch.Tensor) -> bool:
             of ``(B, 4, 2)`` or ``(B, N, 4, 2)``, where each box is defined in the
             following ``clockwise`` order: top-left, top-right, bottom-right, bottom-left. The coordinates must be in
             the x, y order.
+
+    Returns:
+        ``True`` for valid boxes, ``False`` otherwise.
+
+    See Also:
+        - :func:`validate_bbox3d`: the check for ``(B, 8, 3)`` corners, which raises ``AssertionError`` instead of
+          returning ``False``.
+        - :func:`infer_bbox_shape`: the inclusive height and width of corners that pass.
+        - :meth:`~kornia.geometry.boxes.Boxes.from_tensor`: imports boxes into a container, rejecting non-finite
+          coordinates, and non-positive extents in the ``'xy*'`` modes, but not checking the corner layout.
 
     """
     if not (len(boxes.shape) in [3, 4] and boxes.shape[-2:] == torch.Size([4, 2])):
@@ -108,14 +161,21 @@ def validate_bbox(boxes: torch.Tensor) -> bool:
 
 
 def validate_bbox3d(boxes: torch.Tensor) -> bool:
-    r"""Validate that a 3D box has equal inclusive edge extents along each axis, raising when it does not.
+    r"""Check that 3D box corners measure one extent per axis, raising if not.
+
+    ``ok = validate_bbox3d(boxes)`` takes corners ``(B, 8, 3)`` or ``(B, N, 8, 3)`` and returns ``True`` when, in every
+    box, the ``x`` extents of the four left-to-right edges agree, the ``y`` extents of the two diagonals of the front
+    face and of the back face agree, and the ``z`` extents of the four front-to-back edges agree, to the default
+    tolerances of :func:`torch.isclose`; for a box with right angles these are its edge extents. Another shape or a
+    disagreement raises ``AssertionError``; a non-finite coordinate returns ``False``, with a ``FutureWarning`` on an
+    eager call. For 2D corners, use :func:`validate_bbox`, which returns ``False`` instead of raising.
 
     Convention:
         Vertices are inclusive, front-top-left, front-top-right, front-bottom-right, front-bottom-left, then the
-        same four back vertices. Accepts ``(B, 8, 3)`` and ``(B, N, 8, 3)``; another shape, or unequal
-        extents of the four edges parallel to an axis, raises ``AssertionError``. Right angles and positive
-        extent are not checked. A non-finite coordinate returns ``False``. Under graph capture only the shape is
-        checked.
+        same four back vertices. Right angles and positive extent are not checked as such: a box whose right face is
+        shifted in ``y`` raises, because its face diagonals then differ in ``y``, while one whose bottom face is
+        shifted in ``x`` or ``z``, whose back face is shifted in ``x`` or ``y``, or whose right face is shifted in
+        ``z`` passes. Under graph capture only the shape is checked.
 
     .. warning::
         Returning ``False`` is deprecated; a future release raises ``AssertionError``
@@ -130,6 +190,12 @@ def validate_bbox3d(boxes: torch.Tensor) -> bool:
     Returns:
         ``True``, or ``False`` when any coordinate is non-finite. Invalid input otherwise raises instead of
         returning ``False``.
+
+    See Also:
+        - :func:`validate_bbox`: the check for ``(B, 4, 2)`` corners, which returns ``False`` instead of raising.
+        - :func:`infer_bbox_shape3d`: runs this check, then returns the depths, heights and widths of the corners.
+        - :meth:`~kornia.geometry.boxes.Boxes3D.from_tensor`: imports ``(N, 6)`` boxes into a container, rejecting
+          non-finite coordinates and non-positive extents.
 
     """
     if _validate_bbox3d(boxes):
@@ -184,7 +250,14 @@ def _validate_bbox3d(boxes: torch.Tensor) -> bool:
 
 
 def infer_bbox_shape(boxes: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    r"""Auto-infer the output sizes for the given 2D bounding boxes.
+    r"""Read the inclusive heights and widths of (N, 4, 2) box corners from fixed vertices.
+
+    ``heights, widths = infer_bbox_shape(boxes)`` takes ``(N, 4, 2)`` corners and returns two ``(N,)`` tensors in the
+    dtype of ``boxes``, the inclusive heights ``y_br - y_tl + 1`` and widths ``x_tr - x_tl + 1`` read from the
+    top-left, top-right and bottom-right vertices. It does not validate the corners. For ``(B, N, 4, 2)`` corners,
+    flatten them to ``(B * N, 4, 2)`` first; for corners in any order, such as a rotated box, use
+    :meth:`~kornia.geometry.boxes.Boxes.get_boxes_shape`, which measures the axis-aligned bounds; for 3D corners,
+    :func:`infer_bbox_shape3d`.
 
     Convention:
         Vertices are **inclusive**: a box covering pixels ``0..9`` has corners at ``0`` and ``9`` and width
@@ -197,8 +270,9 @@ def infer_bbox_shape(boxes: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         :meth:`kornia.geometry.boxes.Boxes.get_boxes_shape` is reduction based.
 
     .. warning::
-        The inclusive ``+1`` arithmetic differs from torchvision, COCO and albumentations, which are exclusive:
-        `#3934 <https://github.com/kornia/kornia/issues/3934>`_.
+        The ``+1`` counts pixels, first to last, and differs from the exclusive ``xmax - xmin`` of torchvision, COCO,
+        albumentations and :class:`~kornia.geometry.boxes.Boxes` by one per axis. For the size of an annotation box
+        use :meth:`~kornia.geometry.boxes.Boxes.get_boxes_shape`.
 
     Args:
         boxes: a tensor containing the coordinates of the bounding boxes to be extracted. The tensor must have shape
@@ -211,6 +285,12 @@ def infer_bbox_shape(boxes: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     Returns:
         - Bounding box heights, shape of ``(N,)``.
         - Bounding box widths, shape of ``(N,)``.
+
+    See Also:
+        - :func:`infer_bbox_shape3d`: the depths, heights and widths of ``(B, 8, 3)`` corners, which it validates first.
+        - :meth:`~kornia.geometry.boxes.Boxes.get_boxes_shape`: the exclusive size of the axis-aligned bounds of the
+          boxes in a container, for corners in any order.
+        - :func:`bbox_generator`: the inverse, corners from a start corner and this height and width.
 
     Example:
         >>> boxes = torch.tensor([[
@@ -236,7 +316,15 @@ def infer_bbox_shape(boxes: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def infer_bbox_shape3d(boxes: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    r"""Auto-infer the output sizes for the given 3D bounding boxes.
+    r"""Read the inclusive depths, heights and widths of (B, 8, 3) box corners, validating them.
+
+    ``depths, heights, widths = infer_bbox_shape3d(boxes)`` takes ``(B, 8, 3)`` corners, four at the front and then
+    four at the back, and returns three ``(B,)`` tensors in the dtype of ``boxes``, the inclusive extent of each box
+    along ``z``, ``y`` and ``x``. It first checks the corners as :func:`validate_bbox3d` does and raises
+    ``AssertionError`` where that check finds extents that disagree, such as for a box whose right face is shifted in
+    ``y``, or a non-finite coordinate; another shape than ``(B, 8, 3)`` raises
+    :class:`~kornia.core.exceptions.ShapeError`. For ``(N, 4, 2)`` corners, use :func:`infer_bbox_shape`, which does
+    not validate.
 
     Convention:
         Vertices are inclusive (see :func:`infer_bbox_shape`), in :func:`validate_bbox3d` order. The result is
@@ -247,9 +335,7 @@ def infer_bbox_shape3d(boxes: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor,
         ``(B, N, 8, 3)`` input raises :class:`~kornia.core.exceptions.ShapeError`; flatten it first.
 
     .. warning::
-        The ``+1`` is `#3934 <https://github.com/kornia/kornia/issues/3934>`_ and the exclusive-export trap
-        `#4009 <https://github.com/kornia/kornia/issues/4009>`_. An invalid box, including a non-finite
-        coordinate, raises ``AssertionError`` rather than being reported:
+        An invalid box, including a non-finite coordinate, raises ``AssertionError`` rather than being reported:
         `#4013 <https://github.com/kornia/kornia/issues/4013>`_.
 
     Args:
@@ -262,6 +348,12 @@ def infer_bbox_shape3d(boxes: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor,
         - Bounding box depths, shape of ``(B,)``.
         - Bounding box heights, shape of ``(B,)``.
         - Bounding box widths, shape of ``(B,)``.
+
+    See Also:
+        - :func:`infer_bbox_shape`: the heights and widths of ``(N, 4, 2)`` corners, without validation.
+        - :meth:`~kornia.geometry.boxes.Boxes3D.get_boxes_shape`: the same three sizes for the boxes of a container,
+          from the axis-aligned bounds of the corners.
+        - :func:`bbox_generator3d`: the inverse, corners from a start corner and these sizes.
 
     Example:
         >>> boxes = torch.tensor([[[ 0,  1,  2],
@@ -312,15 +404,21 @@ def bbox_to_mask(
     height: Optional[int] = None,
     size: Optional[tuple[int, int]] = None,
 ) -> torch.Tensor:
-    """Convert 2D bounding boxes to masks. Covered area is 1. and the remaining is 0.
+    """Draw (B, 4, 2) inclusive box corners as filled (B, H, W) masks.
+
+    ``mask = bbox_to_mask(boxes, size=(H, W))`` takes one box per image, ``(B, 4, 2)`` corners, and returns
+    ``(B, H, W)`` masks in the dtype of ``boxes``: ``1`` on each pixel ``(x, y)`` with ``xmin <= x <= xmax`` and
+    ``ymin <= y <= ymax``, read from the top-left and bottom-right corners, and ``0`` elsewhere, with no gradient path.
+    The bounds are compared inclusively and unrounded, and a box partly outside the image fills only its part inside.
+    For several boxes per image, use :meth:`~kornia.geometry.boxes.Boxes.to_mask`, which returns ``(N, H, W)`` for
+    unbatched boxes and ``(B, N, H, W)`` for batched ones; for volumes, :func:`bbox_to_mask3d`.
 
     Convention:
         The size is ``size=(height, width)``, as for :func:`bbox_to_mask3d` and
         :meth:`~kornia.geometry.boxes.Boxes.to_mask`; the deprecated ``width, height`` arguments come in the
-        opposite order. The mask is :math:`(B, height, width)`. Only vertices 0 (top-left) and 2
-        (bottom-right) are read. A pixel is covered when ``xmin <= x <= xmax`` and ``ymin <= y <= ymax`` on the
-        unrounded values, i.e. inclusively: pass the ``'vertices_plus'`` export of
-        :class:`~kornia.geometry.boxes.Boxes`. The mask has the input dtype and no gradient path.
+        opposite order. Only vertices 0 (top-left) and 2 (bottom-right) are read. Pass the ``'vertices_plus'`` export
+        of :class:`~kornia.geometry.boxes.Boxes`. Its ``'vertices'`` export can fill an extra row and column where
+        those pixels fall within the output.
         ``(B, N, 4, 2)`` raises :class:`~kornia.core.exceptions.ShapeError`.
 
     .. warning::
@@ -328,7 +426,6 @@ def bbox_to_mask(
         `#4014 <https://github.com/kornia/kornia/issues/4014>`_. For fractional
         coordinates the raw comparison differs from the rounding of :meth:`~kornia.geometry.boxes.Boxes.to_mask`
         and the truncation of :func:`bbox_to_mask3d`: `#4015 <https://github.com/kornia/kornia/issues/4015>`_.
-        The exclusive-export trap is `#4009 <https://github.com/kornia/kornia/issues/4009>`_.
 
     Args:
         boxes: a tensor containing the coordinates of the bounding boxes to be extracted. The tensor must have the shape
@@ -339,15 +436,19 @@ def bbox_to_mask(
         size: (height, width) of the masked image.
 
     Returns:
-        the output mask tensor, shape of :math:`(B, height, width)` and dtype of ``boxes``.
+        the output mask tensor, shape of ``(B, height, width)`` and dtype of ``boxes``.
 
     Raises:
         ShapeError: if ``boxes`` does not have shape ``(B, 4, 2)``.
         ValueError: if ``size`` is passed together with ``width`` or ``height``.
         TypeError: if neither ``size`` nor both ``width`` and ``height`` are given.
 
-    Note:
-        It is currently non-differentiable.
+    See Also:
+        - :func:`bbox_to_mask3d`: the 3D form, ``(B, 1, D, H, W)`` masks of ``(B, 8, 3)`` corners, whose bounds are
+          truncated toward zero.
+        - :meth:`~kornia.geometry.boxes.Boxes.to_mask`: masks of several boxes per image, ``(N, H, W)`` for unbatched
+          boxes and ``(B, N, H, W)`` for batched ones, filled over the rounded exclusive bounds.
+        - :func:`infer_bbox_shape`: the inclusive height and width of the same corners.
 
     Note:
         The pixel-position grid is built in ``float32`` regardless of ``boxes.dtype``, so
@@ -421,14 +522,26 @@ def bbox_to_mask(
 
 
 def bbox_to_mask3d(boxes: torch.Tensor, size: tuple[int, int, int]) -> torch.Tensor:
-    r"""Convert 3D bounding boxes to masks. Covered area is 1. and the remaining is 0.
+    r"""Draw (B, 8, 3) inclusive 3D box corners as filled (B, 1, D, H, W) masks.
+
+    ``mask = bbox_to_mask3d(boxes, (D, H, W))`` takes one box per volume, ``(B, 8, 3)`` corners, and returns
+    ``(B, 1, D, H, W)`` masks in the dtype of ``boxes``: ``1`` on the voxels inside each box and ``0`` elsewhere, with
+    no gradient path. It first checks the corners as :func:`validate_bbox3d` does and raises ``AssertionError`` where
+    that check finds extents that disagree, or for a non-finite coordinate. For several boxes per volume, use
+    :meth:`~kornia.geometry.boxes.Boxes3D.to_mask`; for images, :func:`bbox_to_mask`.
 
     Convention:
-        ``size`` is ``(depth, height, width)`` and the mask :math:`(B, 1, depth, height, width)` in the input
+        ``size`` is ``(depth, height, width)`` and the mask ``(B, 1, depth, height, width)`` in the input
         dtype, with a channel axis that :func:`bbox_to_mask` does not have
-        (:meth:`kornia.geometry.boxes.Boxes3D.to_mask` returns :math:`(N, depth, height, width)`). The bounds are
-        truncated toward zero and compared inclusively: pass the ``'vertices_plus'`` export. There is no
-        gradient path. ``(B, N, 8, 3)`` input raises :class:`~kornia.core.exceptions.ShapeError`.
+        (:meth:`kornia.geometry.boxes.Boxes3D.to_mask` returns ``(N, depth, height, width)`` for unbatched boxes and
+        ``(B, N, depth, height, width)`` for batched ones). The bounds are truncated toward zero and compared
+        inclusively: pass the ``'vertices_plus'`` export. ``(B, N, 8, 3)`` input raises
+        :class:`~kornia.core.exceptions.ShapeError`.
+
+        The bounds come from fixed vertices, ``x`` from the first two, ``y`` from the second and third and ``z``
+        from the first and fifth, and fill axis-aligned ranges. A sheared box that :func:`validate_bbox3d` accepts,
+        such as one whose back face is shifted in ``x``, is masked as the axis-aligned box of those vertices, not
+        rasterized.
 
     .. warning::
         For fractional coordinates the truncation differs from :func:`bbox_to_mask` and
@@ -444,7 +557,14 @@ def bbox_to_mask3d(boxes: torch.Tensor, size: tuple[int, int, int]) -> torch.Ten
         size: depth, height and width of the masked image.
 
     Returns:
-            the output mask tensor, shape of :math:`(B, 1, depth, height, width)` and dtype of ``boxes``.
+            the output mask tensor, shape of ``(B, 1, depth, height, width)`` and dtype of ``boxes``.
+
+    See Also:
+        - :func:`bbox_to_mask`: the 2D form, ``(B, H, W)`` masks of ``(B, 4, 2)`` corners with no channel axis, whose
+          bounds are compared unrounded.
+        - :meth:`~kornia.geometry.boxes.Boxes3D.to_mask`: masks of several boxes per volume, ``(N, D, H, W)`` for
+          unbatched boxes and ``(B, N, D, H, W)`` for batched ones, filled over the rounded exclusive bounds.
+        - :func:`infer_bbox_shape3d`: the inclusive depth, height and width of the same corners.
 
     Examples:
         >>> boxes = torch.tensor([[
@@ -518,13 +638,22 @@ def bbox_to_mask3d(boxes: torch.Tensor, size: tuple[int, int, int]) -> torch.Ten
 def bbox_generator(
     x_start: torch.Tensor, y_start: torch.Tensor, width: torch.Tensor, height: torch.Tensor
 ) -> torch.Tensor:
-    """Generate 2D bounding boxes according to the provided start coords, width and height.
+    """Build (B, 4, 2) inclusive box corners from top-left starts, widths and heights.
+
+    ``boxes = bbox_generator(x_start, y_start, width, height)`` takes ``(B,)`` or scalar tensors and returns
+    ``(B, 4, 2)`` corners in clockwise order from the top-left one, with the far corner at ``start + size - 1``, in
+    the dtype of the inputs and with a gradient path to them. These are the inclusive corners that
+    :class:`~kornia.geometry.boxes.Boxes` exports as ``to_tensor('vertices_plus')`` for the same boxes imported in
+    ``'xywh'`` mode; it stores them exclusive, one pixel further at the far corner. To crop the boxes from images,
+    pass the result to
+    :func:`~kornia.geometry.transform.crop_and_resize`. For 3D boxes, use :func:`bbox_generator3d`.
 
     Convention:
         The far corner is at ``start + size - 1`` (inclusive, see :func:`infer_bbox_shape`), so
         :func:`infer_bbox_shape` reads back ``width`` and ``height``; a zero size puts the far corner one before
-        the start. A scalar input gives a batch of one. The four tensors must share dtype and device, otherwise
-        ``AssertionError``; the output keeps a gradient path.
+        the start. Scalar inputs give a batch of one, and scalar sizes broadcast against ``(B,)`` starts; scalar
+        starts with ``(B,)`` sizes, ``B > 1``, raise ``RuntimeError``. The four tensors must share dtype and device,
+        otherwise ``AssertionError``.
 
     Args:
         x_start: a tensor containing the x coordinates of the bounding boxes to be extracted. Shape must be a scalar
@@ -536,6 +665,13 @@ def bbox_generator(
 
     Returns:
         the bounding box tensor, shape of ``(B, 4, 2)``.
+
+    See Also:
+        - :func:`bbox_generator3d`: the 3D form, ``(B, 8, 3)`` corners from a start corner and three sizes.
+        - :func:`infer_bbox_shape`: the inverse, the height and width of the corners.
+        - :meth:`~kornia.geometry.boxes.Boxes.from_tensor`: the same boxes from ``'xywh'`` input, validated and kept
+          in a container with format conversions; its ``'vertices_plus'`` export is these corners.
+        - :func:`~kornia.geometry.transform.crop_and_resize`: crops one such box per image and resizes it.
 
     Examples:
         >>> x_start = torch.tensor([0, 1])
@@ -596,11 +732,19 @@ def bbox_generator3d(
     height: torch.Tensor,
     depth: torch.Tensor,
 ) -> torch.Tensor:
-    """Generate 3D bounding boxes according to the provided start coords, width, height and depth.
+    """Build (B, 8, 3) inclusive 3D box corners from start corners and sizes.
+
+    ``boxes = bbox_generator3d(x_start, y_start, z_start, width, height, depth)`` takes ``(B,)`` or scalar tensors
+    and returns ``(B, 8, 3)`` corners: four at the front, at ``z_start``, in clockwise order from the top-left one,
+    then the same four at the back, at ``z_start + depth - 1``. They are in the dtype of the inputs, with a gradient
+    path to them. These are the inclusive corners that :class:`~kornia.geometry.boxes.Boxes3D` exports as
+    ``to_tensor('vertices_plus')`` for the same boxes imported in ``'xyzwhd'`` mode. For 2D boxes, use
+    :func:`bbox_generator`.
 
     Convention:
-        The four front vertices precede the four back vertices. A scalar input gives a batch of one. The six
-        tensors must share dtype and device, otherwise ``AssertionError``; the output keeps a gradient path.
+        The four front vertices precede the four back vertices. Scalar inputs give a batch of one, and scalar sizes
+        broadcast against ``(B,)`` starts; scalar starts with ``(B,)`` sizes, ``B > 1``, raise ``RuntimeError``. The
+        six tensors must share dtype and device, otherwise ``AssertionError``.
 
         The far corner is at ``start + size - 1`` (inclusive, see :func:`infer_bbox_shape3d`), so
         :func:`infer_bbox_shape3d` reads back ``size`` on every axis, matching :func:`bbox_generator`.
@@ -618,6 +762,14 @@ def bbox_generator3d(
 
     Returns:
         the 3d bounding box tensor ``(B, 8, 3)``.
+
+    See Also:
+        - :func:`bbox_generator`: the 2D form, ``(B, 4, 2)`` corners from a start corner, a width and a height.
+        - :func:`infer_bbox_shape3d`: the inverse, the depth, height and width of the corners.
+        - :meth:`~kornia.geometry.boxes.Boxes3D.from_tensor`: the same boxes from ``'xyzwhd'`` input, validated and
+          kept in a container with format conversions; its ``'vertices_plus'`` export is these corners.
+        - :func:`~kornia.geometry.transform.crop_and_resize3d`: crops one such box per volume and resizes it; pass
+          ``align_corners=True`` there.
 
     Examples:
         >>> x_start = torch.tensor([0, 3])
@@ -685,12 +837,23 @@ def bbox_generator3d(
 def transform_bbox(
     trans_mat: torch.Tensor, boxes: torch.Tensor, mode: str = "xyxy", restore_coordinates: Optional[bool] = None
 ) -> torch.Tensor:
-    r"""Apply a transformation matrix to a box or batch of boxes.
+    r"""Transform xyxy or xywh box tensors by 3x3 matrices through their two endpoints.
+
+    ``out = transform_bbox(trans_mat, boxes)`` takes ``(B, 3, 3)`` matrices and ``(N, 4)`` or ``(B, N, 4)`` boxes in
+    ``mode`` ``'xyxy'`` (the default) or ``'xywh'``, and returns the transformed boxes in the same mode and shape.
+    Only the two endpoints ``(xmin, ymin)`` and ``(xmax, ymax)`` are transformed, and by default sorted again so that
+    ``xmin <= xmax`` and ``ymin <= ymax``, so under a rotation or a shear the result is not the bounding box of the
+    transformed box. ``(B, N, 4, 2)`` corners are transformed vertex by vertex instead. For the bounding box of a
+    rotated box, use :meth:`~kornia.geometry.boxes.Boxes.transform_boxes`, which transforms all four corners, and
+    export it with :meth:`~kornia.geometry.boxes.Boxes.to_tensor`.
 
     Convention:
         ``xyxy`` and ``xywh`` inputs are transformed through endpoint pairs. Coordinate
         restoration sorts their endpoints after a flip; polygon vertices retain their
-        transformed cyclic order.
+        transformed cyclic order. ``'xywh'`` boxes are converted with ``xmax = xmin + width``, without the
+        inclusive ``+1`` of the corner functions of this module. ``boxes`` is not modified.
+        The matrix is applied to the coordinates as given, with no frame conversion. For exclusive boxes under an
+        image matrix of kornia, which acts on pixel centres, use :meth:`~kornia.geometry.boxes.Boxes.transform_boxes`.
 
     Args:
         trans_mat: The transformation matrix to be applied, with supported shape ``(B, 3, 3)``.
@@ -707,6 +870,13 @@ def transform_bbox(
 
     Returns:
         The transformed boxes in the specified mode.
+
+    See Also:
+        - :meth:`~kornia.geometry.boxes.Boxes.transform_boxes`: transforms all four corners of the boxes in a
+          container, whose ``to_tensor`` export is the bounding box of a rotated box.
+        - :func:`~kornia.geometry.linalg.transform_points`: the point transform applied to the endpoints and corners.
+        - :func:`~kornia.geometry.transform.warp_perspective`: warps the images by the same source-to-destination
+          matrix.
 
     """
     if not isinstance(mode, str):
@@ -744,12 +914,19 @@ def transform_bbox(
 
 
 def nms(boxes: torch.Tensor, scores: torch.Tensor, iou_threshold: float) -> torch.Tensor:
-    """Perform non-maxima suppression (NMS) on tensor of bounding boxes according to the intersection-over-union (IoU).
+    """Suppress overlapping (N, 4) xyxy boxes by IoU, keeping the highest-scored ones.
+
+    ``keep = nms(boxes, scores, iou_threshold)`` takes ``N`` exclusive ``xyxy`` boxes ``(N, 4)`` and their scores
+    ``(N,)``, and returns the ``int64`` indices of the boxes it keeps, highest score first: it keeps the
+    highest-scored remaining box, drops every remaining box whose IoU with it exceeds ``iou_threshold``, and repeats
+    until no box remains. It takes one set of boxes per call; see the notes for how it compares with
+    ``torchvision.ops.nms``. To keep the local maxima of a response map rather than boxes, use
+    :func:`~kornia.geometry.subpix.nms2d`.
 
     Convention:
-        Boxes use exclusive ``xyxy`` coordinates. IoU area is
-        ``(x_2 - x_1) * (y_2 - y_1)`` and the result contains kept indices rather
-        than a boolean mask.
+        Boxes use exclusive ``xyxy`` coordinates, as :class:`~kornia.geometry.boxes.Boxes` does, not the inclusive
+        corners of the vertex helpers of this module. IoU area is ``(x_2 - x_1) * (y_2 - y_1)`` and the result contains
+        kept indices rather than a boolean mask.
 
     Args:
         boxes: tensor containing exclusive ``xyxy`` bounding boxes with shape
@@ -772,14 +949,22 @@ def nms(boxes: torch.Tensor, scores: torch.Tensor, iou_threshold: float) -> torc
         runs it eagerly, so it is outside the :ref:`torch.compile promise <export-support-promise>`.
 
     Note:
-        Two boxes whose union is empty, such as two zero-width boxes, have an IoU of ``0``, so neither suppresses the
-        other, as in ``torchvision.ops.nms``. A box with a NaN coordinate has a NaN IoU with every other box, which
-        is not above ``iou_threshold``: it neither suppresses nor is suppressed, as in ``torchvision.ops.nms``.
+        For ``float32`` or ``float64`` boxes with finite coordinates, distinct scores and ``iou_threshold >= 0`` it
+        keeps the same boxes, in the same order, as ``torchvision.ops.nms``. Equal scores are ordered by
+        :func:`torch.sort`, which is not stable, so with ties the order, and which of two overlapping tied boxes is
+        kept, can differ from torchvision. A box with a NaN coordinate has a NaN IoU with every other box, which is
+        not above ``iou_threshold``: it neither suppresses nor is suppressed, as in ``torchvision.ops.nms``.
 
-    .. warning::
-        This differs from the inclusive coordinate arithmetic used by several other
-        :mod:`kornia.geometry.bbox` operations and is documented in
-        `#4008 <https://github.com/kornia/kornia/issues/4008>`_.
+    Note:
+        Two boxes whose union is empty, such as two zero-width boxes, have an IoU of ``0``, so at an ``iou_threshold``
+        of at least ``0`` neither suppresses the other, as in ``torchvision.ops.nms``. With a negative threshold the
+        lower-scored one is dropped, where torchvision, whose IoU for them is NaN, keeps both.
+
+    See Also:
+        - :func:`~kornia.geometry.subpix.nms2d`: keeps the strict local maxima of a ``(B, C, H, W)`` response map, not
+          boxes.
+        - :meth:`~kornia.geometry.boxes.Boxes.to_tensor`: exports the boxes of a container as the exclusive
+          ``'xyxy'`` boxes this function takes.
 
     Example:
         >>> boxes = torch.tensor([

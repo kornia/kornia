@@ -20,9 +20,9 @@
 Points and vectors sit in the last dimension, and matrices act on column vectors from the left. 2D pixel coordinates
 are ``(x, y)``, with ``x`` the column and pixel centres at integers, while size arguments are ``(height, width)`` or
 ``(depth, height, width)``. The :math:`[-1, 1]` normalizations are corner-aligned, mapping the first and last pixel
-centre of an axis to ``-1`` and ``1``; only :func:`normal_transform_pixel`, :func:`normalize_homography` and
-:func:`denormalize_homography` also offer the half-pixel convention of ``align_corners=False``, and their 3D forms
-do not (`#4503 <https://github.com/kornia/kornia/issues/4503>`_). Quaternions are ``(w, x, y, z)``, real part first,
+centre of an axis to ``-1`` and ``1``; :func:`normal_transform_pixel`, :func:`normalize_homography` and
+:func:`denormalize_homography` also offer the half-pixel convention of ``align_corners=False``, and so do their 3D
+forms. Quaternions are ``(w, x, y, z)``, real part first,
 in the Hamilton convention. 3D rotations are active and right-handed: a positive angle about ``+z`` turns ``+x``
 towards ``+y``. Axis-angle vectors and Euler angles are in radians, while :func:`angle_to_rotation_matrix` takes
 degrees and turns ``+x`` towards ``-y``, counter-clockwise as displayed with ``y`` down. The pose functions take
@@ -63,7 +63,8 @@ Which function to use:
   :func:`ARKitQTVecs_to_ColmapQTVecs` and :func:`ColmapQTVecs_to_ARKitQTVecs`.
 - Angles and polar coordinates: :func:`deg2rad`, :func:`rad2deg`, :func:`cart2pol`, :func:`pol2cart`.
 - Rotations and poses as objects that compose and invert: :class:`~kornia.geometry.quaternion.Quaternion`,
-  :class:`~kornia.geometry.liegroup.So3` and :class:`~kornia.geometry.liegroup.Se3`.
+  :class:`~kornia.geometry.liegroup.So2`, :class:`~kornia.geometry.liegroup.So3`,
+  :class:`~kornia.geometry.liegroup.Se2` and :class:`~kornia.geometry.liegroup.Se3`.
 """
 
 from __future__ import annotations
@@ -79,7 +80,7 @@ from kornia.core._compat import deprecated
 from kornia.core.check import KORNIA_CHECK, KORNIA_CHECK_SHAPE, ShapeError, are_checks_enabled
 from kornia.core.exceptions import TypeCheckError
 from kornia.core.ops import _constant_tensor
-from kornia.core.utils import _inverse_3x3_closed_form, _torch_inverse_cast, is_compiling
+from kornia.core.utils import _autocast_disabled, _inverse_3x3_closed_form, _torch_inverse_cast, is_compiling
 
 __all__ = [
     "ARKitQTVecs_to_ColmapQTVecs",
@@ -534,6 +535,7 @@ def axis_angle_to_rotation_matrix(axis_angle: torch.Tensor) -> torch.Tensor:
           gradient is the analytic limit of the surrounding map rather than
           ``nan``. The guard is elementwise, and away from the identity it
           moves no forward bit
+        - ``float16`` and ``bfloat16`` are computed in ``float32`` and rounded once to the input dtype
 
     Args:
         axis_angle: tensor of 3d vector of axis-angle rotations in radians with shape ``(*, 3)``.
@@ -546,6 +548,8 @@ def axis_angle_to_rotation_matrix(axis_angle: torch.Tensor) -> torch.Tensor:
         - :func:`axis_angle_to_quaternion`: the ``(w, x, y, z)`` quaternion of the same rotation.
         - :func:`quaternion_to_rotation_matrix`: the same matrix from a quaternion.
         - :func:`angle_to_rotation_matrix`: a 2D ``(*, 2, 2)`` rotation from an angle in degrees.
+        - :class:`~kornia.geometry.liegroup.So3`: the same rotation as an object that composes, inverts and maps back
+          with ``log``; ``So3.exp(v).matrix()`` is this matrix.
 
     Example:
         >>> input = torch.tensor([[0., 0., 0.]])
@@ -566,6 +570,13 @@ def axis_angle_to_rotation_matrix(axis_angle: torch.Tensor) -> torch.Tensor:
 
     if not axis_angle.shape[-1] == 3:
         raise ValueError(f"Input size must be a (*, 3) tensor. Got {axis_angle.shape}")
+
+    # float16 and bfloat16 are computed in float32 and rounded once, which keeps every entry within rounding of the
+    # exact value for the given input; the half-precision arithmetic was up to 4 eps off. Other dtypes run unchanged.
+    orig_dtype = axis_angle.dtype
+    half = orig_dtype in (torch.float16, torch.bfloat16)
+    if half:
+        axis_angle = axis_angle.float()
 
     def _compute_rotation_matrix(axis_angle: torch.Tensor, theta2: torch.Tensor) -> torch.Tensor:
         theta = torch.sqrt(theta2)
@@ -641,7 +652,8 @@ def axis_angle_to_rotation_matrix(axis_angle: torch.Tensor) -> torch.Tensor:
     rot_normal = _compute_rotation_matrix(axis_angle, safe_theta2)  # (*,3,3)
     rot_taylor = _compute_rotation_matrix_taylor(axis_angle, theta2)  # (*,3,3)
 
-    return torch.where(mask[..., None, None], rot_normal, rot_taylor)
+    rotation = torch.where(mask[..., None, None], rot_normal, rot_taylor)
+    return rotation.to(orig_dtype) if half else rotation
 
 
 @deprecated(replace_with="axis_angle_to_rotation_matrix", version="0.7.0")
@@ -681,6 +693,8 @@ def rotation_matrix_to_axis_angle(rotation_matrix: torch.Tensor, check_rotation:
           such an input instead
         - ``rotation_matrix_to_angle_axis`` is the deprecated alias of this
           function since 0.7.0
+        - ``float16`` and ``bfloat16`` are computed in ``float32`` and rounded once to the input dtype, the
+          intermediate quaternion included
 
     .. warning::
         By default a reflection (``det = -1``) is returned as a rotation:
@@ -725,8 +739,11 @@ def rotation_matrix_to_axis_angle(rotation_matrix: torch.Tensor, check_rotation:
     if check_rotation:
         _check_is_rotation(rotation_matrix, "rotation_matrix_to_axis_angle")
 
-    quaternion: torch.Tensor = rotation_matrix_to_quaternion(rotation_matrix)
-    return quaternion_to_axis_angle(quaternion)
+    # float16 and bfloat16 are computed in float32, the intermediate quaternion included, and rounded once
+    half = rotation_matrix.dtype in (torch.float16, torch.bfloat16)
+    quaternion: torch.Tensor = rotation_matrix_to_quaternion(rotation_matrix.float() if half else rotation_matrix)
+    axis_angle = quaternion_to_axis_angle(quaternion)
+    return axis_angle.to(rotation_matrix.dtype) if half else axis_angle
 
 
 @deprecated(replace_with="rotation_matrix_to_axis_angle", version="0.7.0")
@@ -763,6 +780,7 @@ def rotation_matrix_to_quaternion(
           see the degenerate inputs listed on
           :func:`~kornia.geometry.conversions.rotation_matrix_to_axis_angle`.
           Pass ``check_rotation=True`` to reject such an input instead
+        - ``float16`` and ``bfloat16`` are computed in ``float32`` and rounded once to the input dtype
 
     Args:
         rotation_matrix: the rotation matrix to convert with shape ``(*, 3, 3)``.
@@ -804,6 +822,14 @@ def rotation_matrix_to_quaternion(
 
     if check_rotation:
         _check_is_rotation(rotation_matrix, "rotation_matrix_to_quaternion")
+
+    # float16 and bfloat16 are computed in float32 and rounded once, which keeps every entry within rounding of the
+    # exact value for the given input; the half-precision arithmetic was up to 177 eps off in bfloat16. Other dtypes
+    # run unchanged.
+    orig_dtype = rotation_matrix.dtype
+    half = orig_dtype in (torch.float16, torch.bfloat16)
+    if half:
+        rotation_matrix = rotation_matrix.float()
 
     def safe_zero_division(numerator: torch.Tensor, denominator: torch.Tensor) -> torch.Tensor:
         eps: float = torch.finfo(numerator.dtype).tiny
@@ -864,7 +890,7 @@ def rotation_matrix_to_quaternion(
     where_1 = torch.where((m00 > m11) & (m00 > m22), cond_1(), where_2)
 
     quaternion: torch.Tensor = torch.where(trace > 0.0, trace_positive_cond(), where_1)
-    return quaternion
+    return quaternion.to(orig_dtype) if half else quaternion
 
 
 def normalize_quaternion(quaternion: torch.Tensor, eps: float = 1.0e-12) -> torch.Tensor:
@@ -986,6 +1012,7 @@ def quaternion_to_rotation_matrix(quaternion: torch.Tensor) -> torch.Tensor:
         - the zero quaternion, which is not a rotation, returns the identity
           matrix rather than raising: it stays zero through the normalisation,
           and the matrix formula gives the identity for it
+        - ``float16`` and ``bfloat16`` are computed in ``float32`` and rounded once to the input dtype
 
     Args:
         quaternion: a tensor containing a quaternion to be converted.
@@ -1015,6 +1042,13 @@ def quaternion_to_rotation_matrix(quaternion: torch.Tensor) -> torch.Tensor:
 
     if not quaternion.shape[-1] == 4:
         raise ValueError(f"Input must be a tensor of shape (*, 4). Got {quaternion.shape}")
+
+    # float16 and bfloat16 are computed in float32 and rounded once, which keeps every entry within rounding of the
+    # exact value for the given input; the half-precision arithmetic was up to 2.6 eps off. Other dtypes run unchanged.
+    orig_dtype = quaternion.dtype
+    half = orig_dtype in (torch.float16, torch.bfloat16)
+    if half:
+        quaternion = quaternion.float()
 
     # normalize the input quaternion
     quaternion_norm: torch.Tensor = normalize_quaternion(quaternion)
@@ -1057,7 +1091,8 @@ def quaternion_to_rotation_matrix(quaternion: torch.Tensor) -> torch.Tensor:
 
     # this slightly awkward construction of the output shape is to satisfy torchscript
     output_shape = [*list(quaternion.shape[:-1]), 3, 3]
-    return matrix_flat.reshape(output_shape)
+    matrix = matrix_flat.reshape(output_shape)
+    return matrix.to(orig_dtype) if half else matrix
 
 
 def quaternion_to_axis_angle(quaternion: torch.Tensor) -> torch.Tensor:
@@ -1092,6 +1127,7 @@ def quaternion_to_axis_angle(quaternion: torch.Tensor) -> torch.Tensor:
           gradient is the analytic limit of the surrounding map rather than
           ``nan``. The guard is elementwise, and away from the identity it
           moves no forward bit
+        - ``float16`` and ``bfloat16`` are computed in ``float32`` and rounded once to the input dtype
 
     Args:
         quaternion: tensor with quaternions.
@@ -1109,6 +1145,8 @@ def quaternion_to_axis_angle(quaternion: torch.Tensor) -> torch.Tensor:
         - :func:`quaternion_exp_to_log`: the logarithm map, half this vector for ``w >= 0``; it tells ``q`` from
           ``-q``.
         - :func:`rotation_matrix_to_axis_angle`: the same vector from a rotation matrix.
+        - :meth:`~kornia.geometry.quaternion.Quaternion.to_axis_angle`: the same vector of a
+          :class:`~kornia.geometry.quaternion.Quaternion` object.
 
     Example:
         >>> quaternion = torch.tensor((1., 0., 0., 0.))
@@ -1121,6 +1159,13 @@ def quaternion_to_axis_angle(quaternion: torch.Tensor) -> torch.Tensor:
 
     if not quaternion.shape[-1] == 4:
         raise ValueError(f"Input must be a tensor of shape Nx4 or 4. Got {quaternion.shape}")
+
+    # float16 and bfloat16 are computed in float32 and rounded once, which keeps every entry within rounding of the
+    # exact value for the given input; the half-precision arithmetic was up to 3.4 eps off. Other dtypes run unchanged.
+    orig_dtype = quaternion.dtype
+    half = orig_dtype in (torch.float16, torch.bfloat16)
+    if half:
+        quaternion = quaternion.float()
 
     # unpack input and compute conversion
     cos_theta = quaternion[..., 0]
@@ -1186,7 +1231,7 @@ def quaternion_to_axis_angle(quaternion: torch.Tensor) -> torch.Tensor:
     axis_angle[..., 0] += q1 * k
     axis_angle[..., 1] += q2 * k
     axis_angle[..., 2] += q3 * k
-    return axis_angle
+    return axis_angle.to(orig_dtype) if half else axis_angle
 
 
 @deprecated(replace_with="quaternion_to_axis_angle", version="0.7.0")
@@ -1280,10 +1325,11 @@ def quaternion_exp_to_log(quaternion: torch.Tensor, eps: float = 1.0e-8) -> torc
     r"""Map ``(w, x, y, z)`` quaternions ``(*, 4)`` to log 3-vectors ``(*, 3)``, the logarithm map.
 
     ``v = quaternion_exp_to_log(q)`` takes quaternions ``(*, 4)`` with the real part first and returns the 3-vectors
-    ``atan2(||u||, w) u / max(||u||, eps)`` of shape ``(*, 3)``, with ``u`` the vector part. While ``||u||`` is at
-    least ``eps``, the input need not be unit and :func:`quaternion_log_to_exp` maps the result back to the unit
-    quaternion of ``q``; below ``eps`` the log shrinks by ``||u|| / eps``, so ``(-1, 0, 0, 0)`` comes back as
-    ``(1, 0, 0, 0)``. For ``w >= 0`` the result is half the
+    of shape ``(*, 3)``: ``atan2(||u||, w) u / ||u||`` for ``w > 0``, which is ``u / w`` at ``u = 0``, and
+    ``atan2(||u||, w) u / max(||u||, eps)`` for ``w <= 0``, with ``u`` the vector part. For ``w > 0``, and for
+    ``w <= 0`` while ``||u||`` is at least ``eps``, the input need not be unit and :func:`quaternion_log_to_exp` maps
+    the result back to the unit quaternion of ``q``; for ``w <= 0`` below ``eps`` the log shrinks by
+    ``||u|| / eps``, so ``(-1, 0, 0, 0)`` comes back as ``(1, 0, 0, 0)``. For ``w >= 0`` the result is half the
     axis-angle vector; for ``w < 0`` it is not, because this map tells ``q`` from ``-q``. For the axis-angle vector,
     use :func:`quaternion_to_axis_angle`.
 
@@ -1304,15 +1350,17 @@ def quaternion_exp_to_log(quaternion: torch.Tensor, eps: float = 1.0e-8) -> torc
           rounds to ``-1`` and the vector part falls under the ``eps`` clamp.
           Both are properties of the map, not defects
         - ``float16``/``bfloat16`` are computed in ``float32``, so the identity
-          returns ``[0., 0., 0.]`` at every dtype, and the gradient is finite
-          at ``w = +-1``, the identity included
-        - the map is invariant to a positive scale while ``||u||`` stays at least ``eps``: a non-unit quaternion
-          produces the same log as its normalisation, and ``-q`` another one
+          returns ``[0., 0., 0.]`` at every dtype. At a zero vector part with
+          ``w > 0``, the identity included, the gradient is the limit of the
+          map, ``I / w`` with respect to ``(x, y, z)`` and 0 with respect to
+          ``w``; at ``w = -1`` it is finite
+        - the map is invariant to a positive scale for ``w > 0``, and for ``w <= 0`` while ``||u||`` stays at least
+          ``eps``: a non-unit quaternion produces the same log as its normalisation, and ``-q`` another one
 
     Args:
         quaternion: a tensor containing a quaternion to be converted.
           The tensor can be of shape ``(*, 4)``.
-        eps: a small number for clamping.
+        eps: a small number for clamping ``||u||``, applied only for ``w <= 0``.
 
     Return:
         the quaternion log map of shape ``(*, 3)``.
@@ -1351,7 +1399,16 @@ def quaternion_exp_to_log(quaternion: torch.Tensor, eps: float = 1.0e-8) -> torc
     safe_scalar = torch.where(at_origin, torch.ones_like(quaternion_scalar), quaternion_scalar)
     theta = torch.atan2(norm_v, safe_scalar)
 
-    quaternion_log: torch.Tensor = (quaternion_vector * theta / norm_q).to(orig_dtype)
+    # For w > 0, theta / ||v|| tends to 1 / w as v -> 0 (#6207), so the eps clamp only distorts it: below eps it
+    # shrank the log by ||v|| / eps, and at v = 0 it left the derivative 0 instead of I / w. Divide by ||v|| itself
+    # there, and use the limit v / w at v = 0. The clamp stays for w <= 0, where (-1, 0, 0, 0) relies on it.
+    exact = (quaternion_scalar > 0) & (norm_v > 0)
+    on_axis = (quaternion_scalar > 0) & (norm_v == 0)
+    denom = torch.where(exact, norm_v, norm_q)
+    safe_w = torch.where(on_axis, quaternion_scalar, torch.ones_like(quaternion_scalar))
+    quaternion_log: torch.Tensor = torch.where(
+        on_axis, quaternion_vector / safe_w, quaternion_vector * theta / denom
+    ).to(orig_dtype)
 
     return quaternion_log
 
@@ -1392,6 +1449,7 @@ def axis_angle_to_quaternion(axis_angle: torch.Tensor) -> torch.Tensor:
           unbounded there never sees its zero radicand, so the gradient is the
           analytic limit of the surrounding map rather than ``nan``. The guard
           is elementwise, and away from zero it moves no forward bit
+        - ``float16`` and ``bfloat16`` are computed in ``float32`` and rounded once to the input dtype
 
     Args:
         axis_angle: tensor with axis angle in radians.
@@ -1423,6 +1481,13 @@ def axis_angle_to_quaternion(axis_angle: torch.Tensor) -> torch.Tensor:
     if not axis_angle.shape[-1] == 3:
         raise ValueError(f"Input must be a tensor of shape Nx3 or 3. Got {axis_angle.shape}")
 
+    # float16 and bfloat16 are computed in float32 and rounded once, which keeps every entry within rounding of the
+    # exact value for the given input; the half-precision arithmetic was up to 1.1 eps off. Other dtypes run unchanged.
+    orig_dtype = axis_angle.dtype
+    half = orig_dtype in (torch.float16, torch.bfloat16)
+    if half:
+        axis_angle = axis_angle.float()
+
     # unpack input and compute conversion
     a0: torch.Tensor = axis_angle[..., 0:1]
     a1: torch.Tensor = axis_angle[..., 1:2]
@@ -1452,7 +1517,7 @@ def axis_angle_to_quaternion(axis_angle: torch.Tensor) -> torch.Tensor:
     quaternion[..., 2:3] = a1 * k
     quaternion[..., 3:4] = a2 * k
     quaternion[..., 0:1] = w
-    return quaternion
+    return quaternion.to(orig_dtype) if half else quaternion
 
 
 @deprecated(replace_with="axis_angle_to_quaternion", version="0.7.0")
@@ -1508,6 +1573,8 @@ def euler_from_quaternion(
         - the input is normalised with
           :func:`~kornia.geometry.conversions.normalize_quaternion` first, so a
           rescaled quaternion returns the same triple
+        - ``float16`` and ``bfloat16`` are computed in ``float32`` and rounded once to the input dtype;
+          the gimbal-lock threshold stays that of the input dtype
 
     .. note::
         The gradient is finite everywhere, including exactly at gimbal lock. There ``roll`` and ``pitch``
@@ -1531,11 +1598,23 @@ def euler_from_quaternion(
           :class:`~kornia.geometry.quaternion.Quaternion` object.
 
     """
-    KORNIA_CHECK(w.shape == x.shape)
-    KORNIA_CHECK(x.shape == y.shape)
-    KORNIA_CHECK(y.shape == z.shape)
+    # The message is a string built on failure only, as in quaternion_from_euler. This function does not compile with
+    # TorchScript (torch.finfo below), so a lambda message would work here too.
+    if not w.shape == x.shape == y.shape == z.shape:
+        KORNIA_CHECK(
+            False,
+            f"w, x, y and z must have the same shape, got {list(w.shape)}, {list(x.shape)}, "
+            f"{list(y.shape)} and {list(z.shape)}.",
+        )
 
     quaternion = torch.stack((w, x, y, z), dim=-1)
+    # float16 and bfloat16 are computed in float32 and rounded once; the half-precision arithmetic was up to 5 eps
+    # off away from the poles. The gimbal-lock threshold below stays that of the input dtype, whose rounding of the
+    # quaternion is what makes roll and yaw indeterminate near a pole. Other dtypes run unchanged.
+    out_dtype = quaternion.dtype
+    half = out_dtype in (torch.float16, torch.bfloat16)
+    if half:
+        quaternion = quaternion.float()
     quaternion = normalize_quaternion(quaternion)
     w, x, y, z = quaternion.unbind(-1)
 
@@ -1568,7 +1647,7 @@ def euler_from_quaternion(
     # formulas still resolve better than the snap does (float32 pitch = pi/2 - 1e-3 is 3x worse at 4.0), and
     # smaller ones leave pitches near the pole unsnapped.
     cos_pitch_sq = sinr_cosp * sinr_cosp + cosr_cosp * cosr_cosp
-    gimbal = cos_pitch_sq < 4.0 * torch.finfo(w.dtype).eps
+    gimbal = cos_pitch_sq < 4.0 * torch.finfo(out_dtype).eps
     up = sinp > 0.0
     zero = torch.zeros_like(w)
     one = torch.ones_like(w)
@@ -1600,6 +1679,8 @@ def euler_from_quaternion(
     half_pi = torch.full_like(pitch, math.pi / 2)
     pitch = torch.where(gimbal, torch.where(up, half_pi, -half_pi), pitch)
 
+    if half:
+        return roll.to(out_dtype), pitch.to(out_dtype), yaw.to(out_dtype)
     return roll, pitch, yaw
 
 
@@ -1626,6 +1707,7 @@ def quaternion_from_euler(
         - the return is a tuple of **four separate tensors** ``(w, x, y, z)``,
           not a ``(*, 4)`` tensor: ``(0.3, 0.7, 1.1)`` gives
           ``[0.8186, -0.0575, 0.3624, 0.4418]``
+        - ``float16`` and ``bfloat16`` are computed in ``float32`` and rounded once to the input dtype
 
     Args:
         roll: the roll euler angle.
@@ -1641,8 +1723,22 @@ def quaternion_from_euler(
           :class:`~kornia.geometry.quaternion.Quaternion` object.
 
     """
-    KORNIA_CHECK(roll.shape == pitch.shape)
-    KORNIA_CHECK(pitch.shape == yaw.shape)
+    # The message is a string built on failure only, not a function: TorchScript compiles this function and takes only
+    # a string, and building it on every call would specialize the sizes under a dynamic-shape torch.compile.
+    if not roll.shape == pitch.shape == yaw.shape:
+        KORNIA_CHECK(
+            False,
+            f"roll, pitch and yaw must have the same shape, got {list(roll.shape)}, {list(pitch.shape)} and "
+            f"{list(yaw.shape)}.",
+        )
+
+    # float16 and bfloat16 are computed in float32 and rounded once, which keeps every coefficient within rounding of
+    # the exact value for the given angles; the half-precision arithmetic was up to 1.1 eps off. Other dtypes run
+    # unchanged.
+    out_dtype = roll.dtype
+    half = out_dtype in (torch.float16, torch.bfloat16) and pitch.dtype == out_dtype and yaw.dtype == out_dtype
+    if half:
+        roll, pitch, yaw = roll.float(), pitch.float(), yaw.float()
 
     roll_half = roll * 0.5
     pitch_half = pitch * 0.5
@@ -1660,6 +1756,8 @@ def quaternion_from_euler(
     qy = sy * cp * sr + cy * sp * cr
     qz = sy * cp * cr - cy * sp * sr
 
+    if half:
+        return qw.to(out_dtype), qx.to(out_dtype), qy.to(out_dtype), qz.to(out_dtype)
     return qw, qx, qy, qz
 
 
@@ -1668,20 +1766,21 @@ def quaternion_from_euler(
 
 
 def normalize_pixel_coordinates(
-    pixel_coordinates: torch.Tensor, height: int, width: int, eps: float = 1e-8
+    pixel_coordinates: torch.Tensor,
+    height: int,
+    width: int,
+    eps: float = 1e-8,
+    align_corners: bool = True,
 ) -> torch.Tensor:
-    r"""Map 2D ``(x, y)`` pixel coordinates to ``[-1, 1]``, corner-aligned.
+    r"""Map 2D ``(x, y)`` pixel coordinates to ``[-1, 1]``, corner-aligned by default.
 
     ``coords_norm = normalize_pixel_coordinates(coords, height, width)`` takes pixel coordinates ``(*, 2)`` in
     ``(x, y)`` order and the image size in ``(height, width)`` order, and returns them as normalized
-    :math:`[-1, 1]` coordinates, corner-aligned: the centres of the first and last pixel of each axis map to ``-1``
-    and ``1``. This is the ``align_corners=True`` convention, and there is no other choice here: for the half-pixel
-    convention of ``align_corners=False``, apply
-    ``normal_transform_pixel(height, width, device=..., dtype=..., align_corners=False)``, on the device and in the
-    floating dtype of the coordinates (cast integer ones first), with
-    :func:`~kornia.geometry.linalg.transform_points`, which needs a point axis, ``(*, N, 2)`` (write a single ``(2,)``
-    coordinate as ``coords[None]``). For the reverse, use
-    :func:`denormalize_pixel_coordinates`; for ``(*, 3)`` voxel coordinates, :func:`normalize_pixel_coordinates3d`.
+    :math:`[-1, 1]` coordinates. With the default ``align_corners=True`` the centres of the first and last pixel of
+    each axis map to ``-1`` and ``1``; with ``align_corners=False``, the half-pixel convention, the outer edges of
+    those pixels do. Pass the ``align_corners`` of the :func:`torch.nn.functional.grid_sample` call that reads the
+    result. :func:`denormalize_pixel_coordinates` reverses the corner-aligned map; for ``(*, 3)`` voxel coordinates,
+    use :func:`normalize_pixel_coordinates3d`.
 
     Convention:
         See :doc:`Conventions & Pitfalls </get-started/conventions>` for the library-wide pixel-centre,
@@ -1691,20 +1790,19 @@ def normalize_pixel_coordinates(
           indexes columns and is scaled by ``width``, ``y`` indexes rows and is
           scaled by ``height``. The positional argument order is the other way
           round — ``(pixel_coordinates, height, width)``
-        - the mapping is ``x_norm = 2 * x / (width - 1) - 1``: for
-          ``width = 4`` the columns ``0``, ``1``, ``3`` map to ``-1``,
-          ``-1/3``, ``+1``. :func:`torch.nn.functional.grid_sample` at its
-          default ``align_corners=False`` would instead place the first and
-          last of those values at pixels ``-0.5`` and ``3.5`` — half a pixel
-          outside the image on each side — so ``align_corners=True`` must be
-          passed explicitly when feeding this output to it. kornia's own
-          :func:`~kornia.geometry.transform.remap` normalizes pixel maps with
-          this function but resolves ``align_corners=None`` to ``False``
-          (`#4504 <https://github.com/kornia/kornia/issues/4504>`_)
-        - a singleton axis uses scale ``1`` and offset ``0``: its only valid
-          pixel coordinate maps to the normalized centre, and the unit-scale
-          extension keeps this function exactly invertible outside that lone
-          valid coordinate. Zero and negative sizes raise ``ValueError``
+        - the mapping is ``x_norm = 2 * x / (width - 1) - 1`` for
+          ``align_corners=True`` and ``x_norm = (2 * x + 1) / width - 1`` for
+          ``align_corners=False``: for ``width = 4`` the columns ``0``, ``1``,
+          ``3`` map to ``-1``, ``-1/3``, ``+1`` and to ``-0.75``, ``-0.25``,
+          ``+0.75``. :func:`torch.nn.functional.grid_sample` reads either output
+          back at the same pixels only with the same ``align_corners``; its own
+          default is ``False``
+        - a singleton axis maps its only valid pixel coordinate to the
+          normalized centre. With ``align_corners=True`` it uses scale ``1`` and
+          offset ``0``, and the unit-scale extension keeps this function exactly
+          invertible outside that lone valid coordinate; with
+          ``align_corners=False`` the half-pixel map gives scale ``2`` and offset
+          ``0``. Zero and negative sizes raise ``ValueError``
         - the output is **not** clamped: coordinates outside the image
           extrapolate linearly past ``[-1, 1]``, as the example below shows
 
@@ -1723,14 +1821,17 @@ def normalize_pixel_coordinates(
         height: the image height, the number of rows, which scales ``y``.
         width: the image width, the number of columns, which scales ``x``.
         eps: deprecated compatibility parameter. It is ignored.
+        align_corners: ``True`` (default) maps the first and last pixel centres of each axis to ``-1`` and ``1``;
+            ``False`` maps the outer pixel edges there, the half-pixel convention.
 
     Return:
         the normalized pixel coordinates with shape ``(*, 2)``.
 
     See Also:
-        - :func:`denormalize_pixel_coordinates`: the reverse map, :math:`[-1, 1]` back to pixels.
+        - :func:`denormalize_pixel_coordinates`: the reverse of the corner-aligned map, :math:`[-1, 1]` back to pixels.
         - :func:`normalize_pixel_coordinates3d`: the 3D form, for ``(*, 3)`` coordinates in ``(d, x, y)`` order.
-        - :func:`normal_transform_pixel`: the same map as a ``(1, 3, 3)`` matrix, with an ``align_corners`` choice.
+        - :func:`normal_transform_pixel`: the same map as a ``(1, 3, 3)`` matrix, with the same ``align_corners``
+          choice.
         - :func:`~kornia.geometry.grid.create_meshgrid`: the whole ``(1, H, W, 2)`` pixel grid, normalized the same
           way by default.
 
@@ -1748,10 +1849,16 @@ def normalize_pixel_coordinates(
         warnings.warn("`eps` is deprecated and ignored by `normalize_pixel_coordinates`.", FutureWarning, stacklevel=2)
 
     if torch.jit.is_scripting() or (not torch.jit.is_tracing() and not is_compiling()):
-        sx = 1.0 if width == 1 else 2.0 / (width - 1.0)
-        sy = 1.0 if height == 1 else 2.0 / (height - 1.0)
-        tx = 0.0 if width == 1 else -1.0
-        ty = 0.0 if height == 1 else -1.0
+        if align_corners:
+            sx = 1.0 if width == 1 else 2.0 / (width - 1.0)
+            sy = 1.0 if height == 1 else 2.0 / (height - 1.0)
+            tx = 0.0 if width == 1 else -1.0
+            ty = 0.0 if height == 1 else -1.0
+        else:
+            sx = 2.0 / width
+            sy = 2.0 / height
+            tx = -1.0 + 1.0 / width
+            ty = -1.0 + 1.0 / height
         if torch.jit.is_scripting():
             anchor = torch.ones((), device=pixel_coordinates.device, dtype=pixel_coordinates.dtype)
             factor = torch.stack([anchor * sx, anchor * sy])
@@ -1770,13 +1877,17 @@ def normalize_pixel_coordinates(
         height_t = torch.scalar_tensor(height, device=pixel_coordinates.device, dtype=work_dtype)
         one = torch.ones((), device=pixel_coordinates.device, dtype=work_dtype)
         zero = torch.zeros((), device=pixel_coordinates.device, dtype=work_dtype)
-        factor = torch.stack(
-            [
-                torch.where(width_t == 1, one, 2.0 / (width_t - 1.0)),
-                torch.where(height_t == 1, one, 2.0 / (height_t - 1.0)),
-            ]
-        )
-        offset = torch.stack([torch.where(width_t == 1, zero, -one), torch.where(height_t == 1, zero, -one)])
+        if align_corners:
+            factor = torch.stack(
+                [
+                    torch.where(width_t == 1, one, 2.0 / (width_t - 1.0)),
+                    torch.where(height_t == 1, one, 2.0 / (height_t - 1.0)),
+                ]
+            )
+            offset = torch.stack([torch.where(width_t == 1, zero, -one), torch.where(height_t == 1, zero, -one)])
+        else:
+            factor = torch.stack([2.0 / width_t, 2.0 / height_t])
+            offset = torch.stack([-one + 1.0 / width_t, -one + 1.0 / height_t])
         factor = factor.to(out_dtype)
         offset = offset.to(out_dtype)
 
@@ -1789,11 +1900,11 @@ def denormalize_pixel_coordinates(
     r"""Map 2D ``(x, y)`` coordinates from ``[-1, 1]`` back to pixels, corner-aligned.
 
     ``coords = denormalize_pixel_coordinates(coords_norm, height, width)`` is the inverse of
-    :func:`normalize_pixel_coordinates`: it takes corner-aligned coordinates ``(*, 2)`` in ``(x, y)`` order, with
-    ``-1`` and ``1`` at the centres of the first and last pixel of each axis, and the image size in
-    ``(height, width)`` order, and returns the pixel coordinates ``(*, 2)``, ``x = (width - 1) * (x_norm + 1) / 2``,
-    so that ``1`` maps to ``x = width - 1``. For ``(*, 3)`` voxel coordinates, use
-    :func:`denormalize_pixel_coordinates3d`.
+    :func:`normalize_pixel_coordinates` at its default ``align_corners=True``: it takes corner-aligned coordinates
+    ``(*, 2)`` in ``(x, y)`` order, with ``-1`` and ``1`` at the centres of the first and last pixel of each axis, and
+    the image size in ``(height, width)`` order, and returns the pixel coordinates ``(*, 2)``,
+    ``x = (width - 1) * (x_norm + 1) / 2``, so that ``1`` maps to ``x = width - 1``. For ``(*, 3)`` voxel coordinates,
+    use :func:`denormalize_pixel_coordinates3d`.
 
     Convention:
         See :doc:`Conventions & Pitfalls </get-started/conventions>` for the library-wide pixel-centre,
@@ -1903,6 +2014,8 @@ def normalize_pixel_coordinates3d(
         - :func:`denormalize_pixel_coordinates3d`: the reverse map, :math:`[-1, 1]` back to voxels.
         - :func:`normalize_pixel_coordinates`: the 2D form, for ``(*, 2)`` coordinates in ``(x, y)`` order.
         - :func:`normal_transform_pixel3d`: the same scaling as a ``(1, 4, 4)`` matrix on ``(x, y, z, 1)``.
+        - :func:`~kornia.geometry.grid.create_meshgrid3d`: the whole ``(1, D, H, W, 3)`` voxel grid, normalized the
+          same way by default.
 
     """
     if pixel_coordinates.shape[-1] != 3:
@@ -2067,6 +2180,8 @@ def angle_to_rotation_matrix(angle: torch.Tensor) -> torch.Tensor:
           plane this is the opposite sense to
           :func:`~kornia.geometry.conversions.cart2pol`, whose Convention block
           spells out the modulo-:math:`2\pi` relation between the two ops
+        - ``float16`` and ``bfloat16`` are computed in ``float32`` and rounded once to the input dtype,
+          so a multiple of 90 degrees gives exact zeros and ones
 
     Args:
         angle: tensor of angles in degrees, any shape ``(*)``.
@@ -2079,16 +2194,37 @@ def angle_to_rotation_matrix(angle: torch.Tensor) -> torch.Tensor:
           turns about a centre, in the same sense.
         - :func:`axis_angle_to_rotation_matrix`: a 3D ``(*, 3, 3)`` rotation from an axis-angle vector in radians.
         - :func:`cart2pol`: the polar angle of a point, which this rotation decreases.
+        - :class:`~kornia.geometry.liegroup.So2`: a 2D rotation object built from radians, turning the other way:
+          its :meth:`~kornia.geometry.liegroup.So2.matrix` is the transpose of this matrix for the same angle.
 
     Example:
         >>> input = torch.rand(1, 3)  # Nx3
         >>> output = angle_to_rotation_matrix(input)  # Nx3x2x2
 
     """
-    ang_rad = deg2rad(angle)
+    # A half-precision angle in radians carries the rounding of pi: deg2rad(90.) is 1.5703125 in float16, whose cosine
+    # is 4.8e-4 rather than 0, and 45 degrees gives 0.7075 rather than 0.7071. Converting and evaluating in float32
+    # rounds each entry once; float32 and float64 run unchanged.
+    half = angle.dtype in (torch.float16, torch.bfloat16)
+    ang_rad = deg2rad(angle.float() if half else angle)
     cos_a: torch.Tensor = torch.cos(ang_rad)
     sin_a: torch.Tensor = torch.sin(ang_rad)
-    return torch.stack([cos_a, sin_a, -sin_a, cos_a], dim=-1).view(*angle.shape, 2, 2)
+    rotation = torch.stack([cos_a, sin_a, -sin_a, cos_a], dim=-1)
+    if half:
+        rotation = rotation.to(angle.dtype)
+    return rotation.view(*angle.shape, 2, 2)
+
+
+def _chain_outside_autocast(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+    """Return ``a @ (b @ c)`` outside a caller's autocast region, for the (de)normalization chains of one dtype.
+
+    Autocast would run the products in half precision and return that dtype, up to 0.63 off for a float32 homography
+    in bfloat16 (#6601). TorchScript has no context managers; a scripted call keeps the caller's precision.
+    """
+    if torch.jit.is_scripting():
+        return a @ (b @ c)
+    with _autocast_disabled(a.device.type):
+        return a @ (b @ c)
 
 
 def normalize_homography(
@@ -2106,7 +2242,9 @@ def normalize_homography(
     ``(B, 3, 3)`` ``H`` and ``H_norm = normalize_homography(H, img.shape[-2:], dsize, align_corners=a)``,
     ``homography_warp(img, torch.linalg.inv(H_norm), dsize, align_corners=a)`` samples what
     ``warp_perspective(img, H, dsize, align_corners=a)`` samples, since
-    :func:`~kornia.geometry.transform.warp_perspective` normalizes a pixel homography itself. For the reverse, use
+    :func:`~kornia.geometry.transform.warp_perspective` normalizes a pixel homography itself, except along a one-pixel
+    source axis with ``a=True``: there ``grid_sample`` lands every normalized position on that pixel, and only
+    ``warp_perspective`` pads (`#6433 <https://github.com/kornia/kornia/issues/6433>`_). For the reverse, use
     :func:`denormalize_homography`; for ``(B, 4, 4)`` voxel homographies, :func:`normalize_homography3d`.
 
     Convention:
@@ -2115,6 +2253,8 @@ def normalize_homography(
           (``+0.8`` with ``align_corners=False``).
           :func:`~kornia.geometry.conversions.denormalize_homography` computes
           the reverse ``inv(N_dst) @ H @ N_src``
+        - a caller's autocast region does not change the product or the returned dtype, outside TorchScript. Under
+          ``torch.compile`` on MPS it still does (torch ignores the nested guard there)
         - both ``dsize`` arguments are ``(height, width)``, while the matrix acts
           on ``(x, y, 1)`` column vectors
         - a ``(3, 3)`` or ``(B, 3, 3)`` matrix is accepted and batching is
@@ -2127,6 +2267,7 @@ def normalize_homography(
           subnormal or zero, and some backends lack a ``bfloat16`` ``cross`` kernel
           (MPS on torch 2.5.1). For any other dtype, a backend without a ``cross``
           kernel for it raises here
+        - ``float16`` and ``bfloat16`` are computed in ``float32`` and rounded once to the input dtype
 
     .. warning::
         An integer matrix is outside the contract and is not rejected: the
@@ -2145,11 +2286,10 @@ def normalize_homography(
         :func:`~kornia.geometry.transform.homography_warp` forward their own
         flag, so they are consistent under both settings; see
         `#3904 <https://github.com/kornia/kornia/issues/3904>`_.
-        :func:`~kornia.geometry.conversions.normalize_homography3d` still has
-        no ``align_corners`` parameter and is corner-aligned unconditionally, so
-        :func:`~kornia.geometry.transform.warp_affine3d` keeps this mismatch at
-        ``align_corners=False``. Tracked in
-        `#4503 <https://github.com/kornia/kornia/issues/4503>`_.
+        :func:`~kornia.geometry.conversions.normalize_homography3d` takes the
+        same ``align_corners`` with the same default, and
+        :func:`~kornia.geometry.transform.warp_affine3d` and
+        :func:`~kornia.geometry.transform.warp_perspective3d` forward theirs.
 
     Args:
         dst_pix_trans_src_pix: homography/ies from source to destination to be
@@ -2168,7 +2308,7 @@ def normalize_homography(
 
     See Also:
         - :func:`denormalize_homography`: the reverse, a normalized homography back to pixels.
-        - :func:`normalize_homography3d`: the 3D form for ``(B, 4, 4)`` voxel homographies, always corner-aligned.
+        - :func:`normalize_homography3d`: the 3D form for ``(B, 4, 4)`` voxel homographies, with ``align_corners``.
         - :func:`normal_transform_pixel`: the ``(1, 3, 3)`` normalization matrix ``N`` composed here.
         - :func:`~kornia.geometry.transform.warp_perspective`: warps by the pixel homography, normalizing it with
           this function.
@@ -2181,6 +2321,13 @@ def normalize_homography(
 
     if not (dst_pix_trans_src_pix.ndim in (2, 3) and dst_pix_trans_src_pix.shape[-2:] == (3, 3)):
         raise ValueError(f"Input dst_pix_trans_src_pix must be a Bx3x3 tensor. Got {dst_pix_trans_src_pix.shape}")
+
+    # float16 and bfloat16 are normalized in float32 and rounded once: in the half dtype the scales 2 / (size - 1),
+    # their inverse and the products each round, and moved the identity's entries by up to 2 ULP. Other dtypes run
+    # unchanged.
+    out_dtype = dst_pix_trans_src_pix.dtype
+    if out_dtype in (torch.float16, torch.bfloat16):
+        dst_pix_trans_src_pix = dst_pix_trans_src_pix.float()
 
     # source and destination sizes
     src_h, src_w = dsize_src
@@ -2212,8 +2359,8 @@ def normalize_homography(
     ).to(dst_pix_trans_src_pix)
 
     # compute chain transformations
-    dst_norm_trans_src_norm: torch.Tensor = dst_norm_trans_dst_pix @ (dst_pix_trans_src_pix @ src_pix_trans_src_norm)
-    return dst_norm_trans_src_norm
+    homography = _chain_outside_autocast(dst_norm_trans_dst_pix, dst_pix_trans_src_pix, src_pix_trans_src_norm)
+    return homography.to(out_dtype)
 
 
 def normal_transform_pixel(
@@ -2256,9 +2403,9 @@ def normal_transform_pixel(
           and offset ``1 / size - 1``, so that :math:`\pm 1` fall on the outer
           pixel *edges*. :func:`~kornia.geometry.conversions.normalize_homography`
           and :func:`~kornia.geometry.conversions.denormalize_homography` forward
-          their own ``align_corners`` here, while
-          :func:`~kornia.geometry.conversions.normal_transform_pixel3d` is still
-          corner-aligned unconditionally; see the convention warning there
+          their own ``align_corners`` here, and
+          :func:`~kornia.geometry.conversions.normal_transform_pixel3d` takes the
+          same parameter with the same default
         - a singleton axis maps its only pixel to the centre of the normalized
           range: under ``align_corners=True`` with scale ``1`` and offset ``0``,
           which keeps the matrix invertible for homography composition. Zero
@@ -2295,7 +2442,7 @@ def normal_transform_pixel(
         normalized transform with shape ``(1, 3, 3)``.
 
     See Also:
-        - :func:`normal_transform_pixel3d`: the 3D ``(1, 4, 4)`` matrix, always corner-aligned.
+        - :func:`normal_transform_pixel3d`: the 3D ``(1, 4, 4)`` matrix, with ``align_corners``.
         - :func:`normalize_pixel_coordinates`: the same corner-aligned map applied to ``(*, 2)`` points.
         - :func:`normalize_homography`: conjugates a pixel homography with this matrix.
 
@@ -2422,23 +2569,26 @@ def normal_transform_pixel3d(
     eps: float = 1e-14,
     device: Optional[torch.device] = None,
     dtype: Optional[torch.dtype] = None,
+    align_corners: bool = True,
 ) -> torch.Tensor:
     r"""Compute the ``(1, 4, 4)`` matrix that maps 3D voxel coordinates ``(x, y, z)`` to ``[-1, 1]``.
 
     ``N = normal_transform_pixel3d(depth, height, width)`` returns a single matrix ``(1, 4, 4)`` that maps the
     homogeneous voxel coordinates ``(x, y, z, 1)`` of a ``depth`` by ``height`` by ``width`` volume to
-    :math:`[-1, 1]`, corner-aligned, as :func:`normalize_homography3d` composes it. It has no ``align_corners``
-    parameter, so a homography normalized with it suits only ``align_corners=True`` sampling, a restriction the 3D
-    warps that use it inherit (`#4503 <https://github.com/kornia/kornia/issues/4503>`_). Its ``(x, y, z)`` order
-    differs from the ``(d, x, y)`` of :func:`normalize_pixel_coordinates3d`.
+    :math:`[-1, 1]`, corner-aligned by default, as :func:`normalize_homography3d` composes it; ``align_corners=False``
+    selects the half-voxel mapping. Its ``(x, y, z)`` order differs from the ``(d, x, y)`` of
+    :func:`normalize_pixel_coordinates3d`.
 
     Convention:
         - the 3-D counterpart of
           :func:`~kornia.geometry.conversions.normal_transform_pixel`: same
-          corner-aligned ``2 / (size - 1)`` scaling with offset ``-1``, same
+          ``align_corners`` selection (``True`` by default: corner-aligned
+          ``2 / (size - 1)`` scaling with offset ``-1``; ``False``: the half-pixel
+          mapping with scale ``2 / size`` and offset ``1 / size - 1``), same
           ``dtype=None`` / ``torch.get_default_dtype()`` rule, and likewise
-          **never batched**. Singleton axes use the same invertible centre mapping, and zero or
-          negative sizes raise ``ValueError``. Only the lines below differ
+          **never batched**. Singleton axes use the same invertible centre mapping under ``True`` and land there
+          without a special case under ``False``, and zero or negative sizes raise ``ValueError``. Only the lines
+          below differ
         - the result has shape ``(1, 4, 4)`` and acts on homogeneous
           ``(x, y, z, 1)`` column vectors with ``x`` scaled by ``width``, ``y``
           by ``height`` and ``z`` by ``depth``, while the positional argument
@@ -2470,6 +2620,12 @@ def normal_transform_pixel3d(
         eps: deprecated compatibility parameter. It is ignored.
         device: device to place the result on.
         dtype: dtype of the result. ``None`` means ``torch.get_default_dtype()``.
+        align_corners: which :py:func:`torch.nn.functional.grid_sample` convention to
+          normalize to. ``True`` maps voxel centers :math:`[0, size-1]` to
+          :math:`[-1, 1]`; ``False`` uses the half-pixel mapping
+          :math:`x_{norm} = (2x + 1) / W - 1`, where :math:`\pm 1` are the outer voxel
+          *edges*. Must match the ``align_corners`` of the ``grid_sample`` call that
+          consumes the result.
 
     Returns:
         normalized transform with shape ``(1, 4, 4)``.
@@ -2513,12 +2669,23 @@ def normal_transform_pixel3d(
 
     if torch.jit.is_scripting() or (not torch.jit.is_tracing() and not is_compiling()):
         # As in 2-D, graph capture uses the tensor form below for symbolic sizes.
-        sx = 1.0 if width == 1 else 2.0 / (width - 1.0)
-        sy = 1.0 if height == 1 else 2.0 / (height - 1.0)
-        sz = 1.0 if depth == 1 else 2.0 / (depth - 1.0)
-        tx = 0.0 if width == 1 else -1.0
-        ty = 0.0 if height == 1 else -1.0
-        tz = 0.0 if depth == 1 else -1.0
+        if align_corners:
+            sx = 1.0 if width == 1 else 2.0 / (width - 1.0)
+            sy = 1.0 if height == 1 else 2.0 / (height - 1.0)
+            sz = 1.0 if depth == 1 else 2.0 / (depth - 1.0)
+            tx = 0.0 if width == 1 else -1.0
+            ty = 0.0 if height == 1 else -1.0
+            tz = 0.0 if depth == 1 else -1.0
+        else:
+            # As in 2-D: the half-pixel mapping is finite for a size of 1 and lands that voxel on
+            # the centre (scale 2, offset 0). The offset is one division so that the capture
+            # branch below, which evaluates it in float32, rounds once and stays bit-identical.
+            sx = 2.0 / width
+            sy = 2.0 / height
+            sz = 2.0 / depth
+            tx = (1.0 - width) / width
+            ty = (1.0 - height) / height
+            tz = (1.0 - depth) / depth
         if torch.jit.is_scripting():
             # As in 2-D: a typed anchor keeps float64 constants exact under TorchScript.
             anchor = torch.ones((), device=device, dtype=dtype)
@@ -2556,14 +2723,23 @@ def normal_transform_pixel3d(
         one = torch.ones((), device=device, dtype=work_dtype)
         zero = torch.zeros((), device=device, dtype=work_dtype)
 
-        # As in 2-D, a singleton axis maps its only pixel to the normalized centre,
-        # with unit scale so that homography composition can still invert the matrix.
-        sx_t = torch.where(width_t == 1, one, 2.0 / (width_t - 1.0))
-        sy_t = torch.where(height_t == 1, one, 2.0 / (height_t - 1.0))
-        sz_t = torch.where(depth_t == 1, one, 2.0 / (depth_t - 1.0))
-        tx_t = torch.where(width_t == 1, zero, -one)
-        ty_t = torch.where(height_t == 1, zero, -one)
-        tz_t = torch.where(depth_t == 1, zero, -one)
+        if align_corners:
+            # As in 2-D, a singleton axis maps its only pixel to the normalized centre,
+            # with unit scale so that homography composition can still invert the matrix.
+            sx_t = torch.where(width_t == 1, one, 2.0 / (width_t - 1.0))
+            sy_t = torch.where(height_t == 1, one, 2.0 / (height_t - 1.0))
+            sz_t = torch.where(depth_t == 1, one, 2.0 / (depth_t - 1.0))
+            tx_t = torch.where(width_t == 1, zero, -one)
+            ty_t = torch.where(height_t == 1, zero, -one)
+            tz_t = torch.where(depth_t == 1, zero, -one)
+        else:
+            # Single division, matching the scalar branch above bit for bit.
+            sx_t = 2.0 / width_t
+            sy_t = 2.0 / height_t
+            sz_t = 2.0 / depth_t
+            tx_t = (one - width_t) / width_t
+            ty_t = (one - height_t) / height_t
+            tz_t = (one - depth_t) / depth_t
 
         tr_mat = torch.stack(
             [
@@ -2604,9 +2780,12 @@ def denormalize_homography(
           documented there, including its integer-input warning
         - ``inv(N_dst)`` goes through ``torch.linalg.inv`` in eager mode (so
           ``cusolver`` on ``cuda``), not through the ``cross``-based adjugate
+        - a caller's autocast region does not change the product or the returned dtype, outside TorchScript. Under
+          ``torch.compile`` on MPS it still does (torch ignores the nested guard there)
         - the two functions invert each other to a small multiple of the
           working dtype's ``eps`` times the largest entry, not bitwise in
           general
+        - ``float16`` and ``bfloat16`` are computed in ``float32`` and rounded once to the input dtype
 
     Args:
         dst_pix_trans_src_pix: homography/ies from source to destination to be
@@ -2623,7 +2802,7 @@ def denormalize_homography(
 
     See Also:
         - :func:`normalize_homography`: the forward conversion, pixels to normalized coordinates.
-        - :func:`denormalize_homography3d`: the 3D form for ``(B, 4, 4)`` homographies, always corner-aligned.
+        - :func:`denormalize_homography3d`: the 3D form for ``(B, 4, 4)`` homographies, with ``align_corners``.
         - :func:`normal_transform_pixel`: the ``(1, 3, 3)`` normalization matrix ``N`` composed here.
 
     """
@@ -2632,6 +2811,13 @@ def denormalize_homography(
 
     if not (dst_pix_trans_src_pix.ndim in (2, 3) and dst_pix_trans_src_pix.shape[-2:] == (3, 3)):
         raise ValueError(f"Input dst_pix_trans_src_pix must be a Bx3x3 tensor. Got {dst_pix_trans_src_pix.shape}")
+
+    # float16 and bfloat16 are normalized in float32 and rounded once: in the half dtype the scales 2 / (size - 1),
+    # their inverse and the products each round, and moved the identity's entries by up to 2 ULP. Other dtypes run
+    # unchanged.
+    out_dtype = dst_pix_trans_src_pix.dtype
+    if out_dtype in (torch.float16, torch.bfloat16):
+        dst_pix_trans_src_pix = dst_pix_trans_src_pix.float()
 
     # source and destination sizes
     src_h, src_w = dsize_src
@@ -2665,28 +2851,32 @@ def denormalize_homography(
         dst_norm_trans_dst_pix, check_errors=not _is_floating_or_complex(dst_norm_trans_dst_pix)
     )
     # compute chain transformations
-    dst_norm_trans_src_norm: torch.Tensor = dst_denorm_trans_dst_pix @ (dst_pix_trans_src_pix @ src_norm_trans_src_pix)
-    return dst_norm_trans_src_norm
+    homography = _chain_outside_autocast(dst_denorm_trans_dst_pix, dst_pix_trans_src_pix, src_norm_trans_src_pix)
+    return homography.to(out_dtype)
 
 
 def normalize_homography3d(
-    dst_pix_trans_src_pix: torch.Tensor, dsize_src: tuple[int, int, int], dsize_dst: tuple[int, int, int]
+    dst_pix_trans_src_pix: torch.Tensor,
+    dsize_src: tuple[int, int, int],
+    dsize_dst: tuple[int, int, int],
+    align_corners: bool = True,
 ) -> torch.Tensor:
     r"""Express a source→destination voxel homography ``(B, 4, 4)`` in ``[-1, 1]`` coordinates.
 
     ``H_norm = normalize_homography3d(H, dsize_src, dsize_dst)`` takes homographies ``(B, 4, 4)``, or one ``(4, 4)``,
     that map **source voxels to destination voxels**, and the ``(depth, height, width)`` of both volumes, and returns
-    ``N_dst @ H @ inv(N_src)`` ``(B, 4, 4)`` with ``N`` from :func:`normal_transform_pixel3d`. It has no
-    ``align_corners`` parameter: the result suits only ``align_corners=True`` sampling
-    (`#4503 <https://github.com/kornia/kornia/issues/4503>`_). For the reverse, use :func:`denormalize_homography3d`;
-    for ``(B, 3, 3)`` pixel homographies, :func:`normalize_homography`.
+    ``N_dst @ H @ inv(N_src)`` ``(B, 4, 4)`` with ``N`` from :func:`normal_transform_pixel3d`. ``align_corners``
+    (``True`` by default) selects that normalization and must match the ``grid_sample`` call that uses the result.
+    For the reverse, use :func:`denormalize_homography3d` with the same ``align_corners``; for ``(B, 3, 3)`` pixel
+    homographies, :func:`normalize_homography`.
 
     Convention:
         - the 3-D counterpart of
           :func:`~kornia.geometry.conversions.normalize_homography`: same
           composition ``N_dst @ H @ inv(N_src)``, same source-to-destination
           direction re-expressed in normalized frames, same ``dsize_src`` on the
-          right and ``dsize_dst`` on the left, and corner-aligned frames — with
+          right and ``dsize_dst`` on the left, and the same ``align_corners``
+          selection of the :math:`[-1, 1]` frames (``True`` by default) — with
           :func:`~kornia.geometry.conversions.normal_transform_pixel3d` in place
           of the 2-D helper. It is
           **not** the 2-D function with wider matrices, though: the shapes and
@@ -2700,10 +2890,13 @@ def normalize_homography3d(
           vectors, while both ``dsize`` arguments are
           ``(depth, height, width)`` triples
         - :func:`~kornia.geometry.conversions.denormalize_homography3d`
-          computes the reverse ``inv(N_dst) @ H @ N_src``
+          computes the reverse ``inv(N_dst) @ H @ N_src`` under the same ``align_corners``
+        - a caller's autocast region does not change the product or the returned dtype, outside TorchScript. Under
+          ``torch.compile`` on MPS it still does (torch ignores the nested guard there)
         - the shape guard is the 2-D function's for 4x4 matrices: ``(4, 4)``
           (returned as ``(1, 4, 4)``) or ``(B, 4, 4)``, anything else raises
           ``ValueError``
+        - ``float16`` and ``bfloat16`` are computed in ``float32`` and rounded once to the input dtype
 
     Args:
         dst_pix_trans_src_pix: homography/ies from source to destination to be
@@ -2711,6 +2904,10 @@ def normalize_homography3d(
           is promoted to ``(1, 4, 4)``
         dsize_src: size of the source image (depth, height, width).
         dsize_dst: size of the destination image (depth, height, width).
+        align_corners: which :py:func:`torch.nn.functional.grid_sample` convention the
+          normalized :math:`[-1, 1]` coordinates follow, forwarded to
+          :func:`normal_transform_pixel3d`. Must match the ``align_corners`` of the
+          ``grid_sample`` call that ultimately consumes the result.
 
     Returns:
         the normalized homography.
@@ -2730,6 +2927,13 @@ def normalize_homography3d(
     if not (dst_pix_trans_src_pix.ndim in (2, 3) and dst_pix_trans_src_pix.shape[-2:] == (4, 4)):
         raise ValueError(f"Input dst_pix_trans_src_pix must be a Bx4x4 tensor. Got {dst_pix_trans_src_pix.shape}")
 
+    # float16 and bfloat16 are normalized in float32 and rounded once: in the half dtype the scales 2 / (size - 1),
+    # their inverse and the products each round, and moved the identity's entries by up to 2 ULP. Other dtypes run
+    # unchanged.
+    out_dtype = dst_pix_trans_src_pix.dtype
+    if out_dtype in (torch.float16, torch.bfloat16):
+        dst_pix_trans_src_pix = dst_pix_trans_src_pix.float()
+
     # source and destination sizes
     src_d, src_h, src_w = dsize_src
     dst_d, dst_h, dst_w = dsize_dst
@@ -2740,7 +2944,7 @@ def normalize_homography3d(
         else None
     )
     src_norm_trans_src_pix: torch.Tensor = normal_transform_pixel3d(
-        src_d, src_h, src_w, device=dst_pix_trans_src_pix.device, dtype=normalization_dtype
+        src_d, src_h, src_w, device=dst_pix_trans_src_pix.device, dtype=normalization_dtype, align_corners=align_corners
     ).to(dst_pix_trans_src_pix)
 
     # A floating pixel normalization is invertible unless a scale underflows (see `denormalize_homography`); an
@@ -2749,35 +2953,40 @@ def normalize_homography3d(
         src_norm_trans_src_pix, check_errors=not _is_floating_or_complex(src_norm_trans_src_pix)
     )
     dst_norm_trans_dst_pix: torch.Tensor = normal_transform_pixel3d(
-        dst_d, dst_h, dst_w, device=dst_pix_trans_src_pix.device, dtype=normalization_dtype
+        dst_d, dst_h, dst_w, device=dst_pix_trans_src_pix.device, dtype=normalization_dtype, align_corners=align_corners
     ).to(dst_pix_trans_src_pix)
     # compute chain transformations
-    dst_norm_trans_src_norm: torch.Tensor = dst_norm_trans_dst_pix @ (dst_pix_trans_src_pix @ src_pix_trans_src_norm)
-    return dst_norm_trans_src_norm
+    homography = _chain_outside_autocast(dst_norm_trans_dst_pix, dst_pix_trans_src_pix, src_pix_trans_src_norm)
+    return homography.to(out_dtype)
 
 
 def denormalize_homography3d(
-    dst_pix_trans_src_pix: torch.Tensor, dsize_src: tuple[int, int, int], dsize_dst: tuple[int, int, int]
+    dst_pix_trans_src_pix: torch.Tensor,
+    dsize_src: tuple[int, int, int],
+    dsize_dst: tuple[int, int, int],
+    align_corners: bool = True,
 ) -> torch.Tensor:
     r"""Express a ``[-1, 1]`` homography ``(B, 4, 4)`` as a source→destination voxel homography.
 
     ``H = denormalize_homography3d(H_norm, dsize_src, dsize_dst)`` is the inverse of :func:`normalize_homography3d`: it
     takes real floating homographies ``(B, 4, 4)``, or one ``(4, 4)``, from normalized :math:`[-1, 1]` source
     coordinates to normalized destination coordinates, and the ``(depth, height, width)`` of both volumes, and returns
-    the source→destination voxel homographies ``inv(N_dst) @ H_norm @ N_src`` ``(B, 4, 4)``, always corner-aligned
-    (`#4503 <https://github.com/kornia/kornia/issues/4503>`_). For ``(B, 3, 3)`` pixel homographies, use
+    the source→destination voxel homographies ``inv(N_dst) @ H_norm @ N_src`` ``(B, 4, 4)``. Pass the
+    ``align_corners`` that produced ``H_norm``. For ``(B, 3, 3)`` pixel homographies, use
     :func:`denormalize_homography`.
 
     Convention:
         - the mirror of
           :func:`~kornia.geometry.conversions.normalize_homography3d`. The ``(depth, height, width)``
           ``dsize`` roles, the ``(x, y, z, 1)`` column vectors, per-sample
-          batching, the corner-aligned frames and the shape guard are as
+          batching, the ``align_corners``-selected frames and the shape guard are as
           documented there
         - ``inv(N_dst)`` goes through ``torch.linalg.inv`` (so ``cusolver`` on
           ``cuda``, and a ``float32`` upcast for ``float16``/``bfloat16``), the
           same routine :func:`~kornia.geometry.conversions.normalize_homography3d`
           uses for ``inv(N_src)``
+        - a caller's autocast region does not change the product or the returned dtype, outside TorchScript. Under
+          ``torch.compile`` on MPS it still does (torch ignores the nested guard there)
         - the two functions invert each other to a small multiple of the
           working dtype's ``eps`` times the largest entry, not bitwise in
           general
@@ -2789,6 +2998,7 @@ def denormalize_homography3d(
           does), and
           complex dtypes would be inverted in ``float32``
           (``_torch_inverse_cast``), losing ``complex128`` precision
+        - ``float16`` and ``bfloat16`` are computed in ``float32`` and rounded once to the input dtype
 
     Args:
         dst_pix_trans_src_pix: homography/ies from source to destination to be
@@ -2796,6 +3006,9 @@ def denormalize_homography3d(
           is promoted to ``(1, 4, 4)``
         dsize_src: size of the source image (depth, height, width).
         dsize_dst: size of the destination image (depth, height, width).
+        align_corners: which :py:func:`torch.nn.functional.grid_sample` convention the
+          incoming normalized coordinates follow. Must match the value used to produce
+          them, so that this function inverts :func:`normalize_homography3d`.
 
     Returns:
         the denormalized homography.
@@ -2827,17 +3040,24 @@ def denormalize_homography3d(
     if not (dst_pix_trans_src_pix.ndim in (2, 3) and dst_pix_trans_src_pix.shape[-2:] == (4, 4)):
         raise ValueError(f"Input dst_pix_trans_src_pix must be a Bx4x4 tensor. Got {dst_pix_trans_src_pix.shape}")
 
+    # float16 and bfloat16 are normalized in float32 and rounded once: in the half dtype the scales 2 / (size - 1),
+    # their inverse and the products each round, and moved the identity's entries by up to 2 ULP. Other dtypes run
+    # unchanged.
+    out_dtype = dst_pix_trans_src_pix.dtype
+    if out_dtype in (torch.float16, torch.bfloat16):
+        dst_pix_trans_src_pix = dst_pix_trans_src_pix.float()
+
     # source and destination sizes
     src_d, src_h, src_w = dsize_src
     dst_d, dst_h, dst_w = dsize_dst
     # compute the transformation pixel/norm for src/dst
     normalization_dtype = dst_pix_trans_src_pix.dtype
     src_norm_trans_src_pix: torch.Tensor = normal_transform_pixel3d(
-        src_d, src_h, src_w, device=dst_pix_trans_src_pix.device, dtype=normalization_dtype
+        src_d, src_h, src_w, device=dst_pix_trans_src_pix.device, dtype=normalization_dtype, align_corners=align_corners
     ).to(dst_pix_trans_src_pix)
 
     dst_norm_trans_dst_pix: torch.Tensor = normal_transform_pixel3d(
-        dst_d, dst_h, dst_w, device=dst_pix_trans_src_pix.device, dtype=normalization_dtype
+        dst_d, dst_h, dst_w, device=dst_pix_trans_src_pix.device, dtype=normalization_dtype, align_corners=align_corners
     ).to(dst_pix_trans_src_pix)
     # A floating pixel normalization is invertible unless a scale underflows (see `denormalize_homography`); an
     # integer one keeps the error check (kornia#3959).
@@ -2845,7 +3065,8 @@ def denormalize_homography3d(
         dst_norm_trans_dst_pix, check_errors=not _is_floating_or_complex(dst_norm_trans_dst_pix)
     )
     # compute chain transformations
-    return dst_pix_trans_dst_norm @ (dst_pix_trans_src_pix @ src_norm_trans_src_pix)
+    homography = _chain_outside_autocast(dst_pix_trans_dst_norm, dst_pix_trans_src_pix, src_norm_trans_src_pix)
+    return homography.to(out_dtype)
 
 
 def normalize_points_with_intrinsics(point_2d: torch.Tensor, camera_matrix: torch.Tensor) -> torch.Tensor:

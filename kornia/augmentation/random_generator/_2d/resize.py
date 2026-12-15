@@ -83,8 +83,7 @@ class ResizeGenerator(RandomGeneratorBase):
         ).repeat(batch_size, 1, 1)
 
         if isinstance(self.output_size, int):
-            aspect_ratio = w / h
-            output_size = _side_to_image_size(self.output_size, aspect_ratio, self.side)
+            output_size = _side_to_image_size(self.output_size, h, w, self.side)
         else:
             output_size = self.output_size
 

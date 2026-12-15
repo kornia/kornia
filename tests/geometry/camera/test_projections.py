@@ -208,11 +208,10 @@ class TestProjectionZ1(BaseTester):
         )
         assert not bool(torch.isfinite(project_points_z1(points)).any())
 
+    @pytest.mark.applies_to(dtypes=("bfloat16", "float32", "float64"), reason="1e-9 underflows to zero in float16")
     def test_wart_project_points_z1_differs_below_perspective_epsilon_4267(self, device, dtype):
         # kornia#4267: project_points_z1 divides plainly ([[1e9, 2e9]]) while project_points skips the divide when
         # abs(z) <= 1e-8 ([[1., 2.]]); the decided rule makes both skip it.
-        if dtype == torch.float16:
-            pytest.skip("1e-9 underflows to zero in float16")
         points = torch.tensor([[1.0, 2.0, 1e-9]], device=device, dtype=dtype)
         camera_matrix = torch.eye(3, device=device, dtype=dtype).unsqueeze(0)
         expected_z1 = torch.tensor([[1e9, 2e9]], device=device, dtype=dtype)
@@ -220,14 +219,31 @@ class TestProjectionZ1(BaseTester):
         self.assert_close(project_points_z1(points), expected_z1)
         self.assert_close(project_points(points, camera_matrix), expected_perspective)
 
-    def test_convention_dx_project_points_z1_matches_autograd(self, device, dtype):
+    @pytest.mark.parametrize(
+        "point", [(1.0, 2.0, 3.0), (0.0, 0.0, 0.001), (0.0001, 0.0002, 0.001), (1000.0, 2000.0, 10000.0)]
+    )
+    def test_convention_dx_project_points_z1_matches_autograd(self, device, dtype, point):
         # The (..., 2, 3) Jacobian d(u, v) / d(x, y, z), rows indexed by the output; checked against autograd at
-        # an off-axis point where all six entries differ.
-        points = torch.tensor([1.0, 2.0, 3.0], device=device, dtype=dtype)
+        # ordinary camera coordinates, including metre and millimetre scales whose inverse-depth square
+        # overflows or underflows float16 even though the Jacobian itself is representable.
+        points = torch.tensor(point, device=device, dtype=dtype)
         analytic = dx_project_points_z1(points)
         numeric = torch.autograd.functional.jacobian(project_points_z1, points)
         assert analytic.shape == (2, 3)
-        self.assert_close(analytic, numeric)
+        self.assert_close(analytic, numeric, rtol=4 * torch.finfo(dtype).eps, atol=0)
+
+    def test_dx_project_gradcheck(self, device):
+        points = torch.tensor([[0.5, -0.25, 2.0], [1.0, 2.0, 3.0]], device=device, dtype=torch.float64)
+        self.gradcheck(dx_project_points_z1, (points,))
+
+    @pytest.mark.applies_to(
+        when=lambda p: p.get("optimizer_backend") not in (None, "", "jit"), reason="fullgraph requires torch.compile"
+    )
+    def test_dynamo_dx_project_scaled_points(self, device, dtype, torch_optimizer):
+        points = torch.tensor([[0.0, 0.0, 0.001], [1000.0, 2000.0, 10000.0]], device=device, dtype=dtype)
+        expected = torch.stack([torch.autograd.functional.jacobian(project_points_z1, point) for point in points])
+        actual = torch_optimizer(dx_project_points_z1, fullgraph=True)(points)
+        self.assert_close(actual, expected, rtol=4 * torch.finfo(dtype).eps, atol=0)
 
 
 class TestProjectionOrthographic(BaseTester):

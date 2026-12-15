@@ -15,6 +15,21 @@
 # limitations under the License.
 #
 
+"""Keypoint containers: 2D ``(x, y)`` and 3D ``(x, y, z)`` points that transform by matrices.
+
+A container wraps one floating-point tensor of points, ``(N, 2)`` or ``(B, N, 2)`` in 2D and ``(N, 3)`` or
+``(B, N, 3)`` in 3D, without copying it, and transforms it by homogeneous matrices with
+:func:`~kornia.geometry.linalg.transform_points`. 2D points are ``(x, y)`` pixel coordinates, ``x`` the column and ``y``
+the row, with pixel ``(0, 0)`` centred at ``(0, 0)``; see :ref:`Coordinates and sizes <coordinate-conventions>`.
+
+Which class to use:
+
+- 2D keypoints that follow an image through ``3 x 3`` transforms and padding, as
+  :class:`~kornia.augmentation.container.AugmentationSequential` does with its ``'keypoints'`` data: :class:`Keypoints`.
+- 3D points transformed by ``4 x 4`` matrices: :class:`Keypoints3D`.
+- Boxes rather than points: :class:`~kornia.geometry.boxes.Boxes`.
+"""
+
 from typing import List, Optional, Tuple, Union, cast
 
 import torch
@@ -35,7 +50,18 @@ def _merge_keypoint_list(keypoints: List[torch.torch.Tensor]) -> torch.torch.Ten
 
 
 class Keypoints:
-    r"""2D keypoints, stored as an ``(N, 2)`` or ``(B, N, 2)`` tensor of ``(x, y)`` points.
+    r"""Store (x, y) pixel keypoints, (N, 2) or (B, N, 2), to transform and pad with images.
+
+    ``kp = Keypoints(points)`` wraps a floating-point ``(N, 2)`` or ``(B, N, 2)`` tensor of ``(x, y)`` pixel
+    coordinates without copying it, and ``kp.transform_keypoints(M)`` maps the points by ``(3, 3)`` or ``(B, 3, 3)``
+    matrices and returns a new :class:`Keypoints`; ``kp.to_tensor()`` returns the stored tensor. A ``(B, 3, 3)``
+    batch of ``B > 1`` matrices pairs matrix ``b`` with ``points[b]`` and needs ``(B, N, 2)`` points. :meth:`pad` and
+    :meth:`unpad` shift the points by image padding.
+    :class:`~kornia.augmentation.container.AugmentationSequential` accepts a :class:`Keypoints` under its
+    ``'keypoints'`` data key and transforms it with the images, unless the pipeline contains a
+    :class:`~kornia.augmentation.container.VideoSequential`: such a pipeline raises ``TypeError`` for a
+    :class:`Keypoints` and takes ``VideoKeypoints`` or a ``(B, T, N, 2)`` tensor. To transform a plain tensor once, use
+    :func:`~kornia.geometry.linalg.transform_points`; for 3D points, :class:`Keypoints3D`.
 
     Args:
         keypoints: tensor of ``(N, 2)`` or ``(B, N, 2)`` coordinates. A list of tensors is not implemented
@@ -57,6 +83,12 @@ class Keypoints:
           input. Scalar integer tensors follow the same rule.
         - Known defects: list input and ``to_tensor(as_padded_sequence=True)`` raise ``NotImplementedError``
           (`#5023 <https://github.com/kornia/kornia/issues/5023>`_).
+
+    See Also:
+        - :class:`Keypoints3D`: ``(x, y, z)`` points, transformed by ``4 x 4`` matrices, with no padding.
+        - :func:`~kornia.geometry.linalg.transform_points`: the point transform this class applies, on a plain tensor.
+        - :class:`~kornia.geometry.boxes.Boxes`: boxes in the same pixel frame, with matching pad, unpad and transform
+          methods.
 
     """
 
@@ -151,18 +183,11 @@ class Keypoints:
         Returns:
             :class:`Keypoints` object containing the updated coordinates.
         """
-        _data = self._data if inplace else self._data.clone()
-
+        obj = self if inplace else self.clone()
         if isinstance(values, Keypoints):
-            _data.index_put_(indices, values.data)
+            obj._data.index_put_(indices, values.data)
         else:
-            _data.index_put_(indices, values)
-
-        if inplace:
-            return self
-
-        obj = self.clone()
-        obj._data = _data
+            obj._data.index_put_(indices, values)
         return obj
 
     def _broadcast_over_points(self, values: torch.torch.Tensor) -> torch.torch.Tensor:
@@ -313,10 +338,31 @@ class VideoKeypoints(Keypoints):
 
     @classmethod
     def from_tensor(
-        cls, boxes: Union[torch.torch.Tensor, List[torch.torch.Tensor]], validate_boxes: bool = True
+        cls, boxes: Union[torch.torch.Tensor, List[torch.torch.Tensor]], validate_boxes: Optional[bool] = None
     ) -> "VideoKeypoints":
+        """Build video keypoints from a ``(B, T, N, 2)`` tensor of ``(x, y)`` points.
+
+        The ``B`` videos of ``T`` frames are stored as ``B * T`` frames of ``N`` keypoints, and
+        :attr:`temporal_channel_size` records ``T``. A list, or a tensor of any other shape, raises ``ValueError``.
+
+        Args:
+            boxes: the keypoints, with shape ``(B, T, N, 2)``. The name is kept for callers that pass it by keyword.
+            validate_boxes: deprecated since kornia 0.9.1 and ignored; passing ``True`` or ``False`` emits a
+              :class:`DeprecationWarning`, and the default ``None`` does not. Keypoints have no validity rule to check.
+
+        Returns:
+            the video keypoints.
+
+        """
+        if validate_boxes is not None:
+            _emit_deprecation_warning(
+                "VideoKeypoints.from_tensor(validate_boxes=...)",
+                None,
+                "0.9.1",
+                "The argument has no effect: keypoints are not validated, whatever its value; stop passing it.",
+            )
         if isinstance(boxes, (list,)) or (boxes.dim() != 4 or boxes.shape[-1] != 2):
-            raise ValueError("Input box type is not yet supported. Please input an `BxTxNx2` tensor directly.")
+            raise ValueError("Input keypoints type is not yet supported. Please input a `BxTxNx2` tensor directly.")
 
         temporal_channel_size = boxes.size(1)
 
@@ -377,9 +423,14 @@ class VideoKeypoints(Keypoints):
 
 
 class Keypoints3D:
-    """3D keypoints, stored as an ``(N, 3)`` or ``(B, N, 3)`` tensor of ``(x, y, z)`` points.
+    """Store (N, 3) or (B, N, 3) keypoints in (x, y, z), to transform by 4x4 matrices.
 
-    The constructor validates the tensor as :class:`Keypoints` does and wraps a floating-point one without copying it.
+    ``kp = Keypoints3D(points)`` wraps a floating-point ``(N, 3)`` or ``(B, N, 3)`` tensor of ``(x, y, z)`` points
+    without copying it, and ``kp.transform_keypoints(M)`` maps them by ``(4, 4)`` or ``(B, 4, 4)`` matrices and returns
+    a new :class:`Keypoints3D`; ``kp.to_tensor()`` returns the stored tensor. Unlike :class:`Keypoints` it has no
+    padding, ``index_put``, ``type``, ``device`` or ``dtype``. To transform a plain tensor once, use
+    :func:`~kornia.geometry.linalg.transform_points`; for 2D image points, :class:`Keypoints`. The constructor validates
+    the tensor as :class:`Keypoints` does.
 
     Args:
         keypoints: tensor of ``(N, 3)`` or ``(B, N, 3)`` coordinates. A list of tensors is not implemented
@@ -393,6 +444,11 @@ class Keypoints3D:
         - Known defects: list input and ``to_tensor(as_padded_sequence=True)`` raise ``NotImplementedError``;
           :meth:`pad` and :meth:`unpad` are deprecated and also raise it
           (`#5023 <https://github.com/kornia/kornia/issues/5023>`_).
+
+    See Also:
+        - :class:`Keypoints`: 2D ``(x, y)`` image points, transformed by ``3 x 3`` matrices and padded with the image.
+        - :func:`~kornia.geometry.linalg.transform_points`: the point transform this class applies, on a plain tensor.
+        - :class:`~kornia.geometry.boxes.Boxes3D`: 3D boxes, transformed by the same ``4 x 4`` matrices.
 
     """
 
@@ -509,8 +565,8 @@ class Keypoints3D:
         """Validate and wrap a tensor of 3D keypoint coordinates.
 
         Args:
-            keypoints: Tensor in ``(N, 3)`` or ``(B, N, 3)`` format,
-                where the last dimension stores ``(x, y, z)``.
+            keypoints: Floating-point tensor in ``(N, 3)`` or ``(B, N, 3)`` format; an integer tensor raises
+                ``ValueError``. The last dimension stores ``(x, y, z)``.
 
         Returns:
             New :class:`Keypoints3D` instance containing the input coordinates.

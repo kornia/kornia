@@ -356,14 +356,17 @@ add(
     [torch.rand(8, 3, 4, 5), torch.eye(60) * 0.5 + 0.01, torch.rand(1, 60)],
     note="transform matrix/mean live",
 )
-add("enhance.zca_mean", g, KE.zca_mean, [torch.rand(16, 3, 4, 5)], note="returns (mean, T, None)")
+# More samples than features (64 > 15). With fewer, the covariance is rank deficient and T is dominated by
+# 1 / sqrt(eps) times eigenvectors of roundoff-level eigenvalues, which eager and compiled runs do not agree on.
+# The shape keeps the 960 random draws of the previous (16, 3, 4, 5) input, so later cases keep their inputs.
+add("enhance.zca_mean", g, KE.zca_mean, [torch.rand(64, 3, 1, 5)], note="returns (T, mean, None)")
 add(
     "enhance.zca_mean[inverse]",
     g,
     KE.zca_mean,
-    [torch.rand(16, 3, 4, 5)],
+    [torch.rand(64, 3, 1, 5)],
     {"return_inverse": True},
-    note="returns (mean, T, T_inv)",
+    note="returns (T, mean, T_inv)",
 )
 add("enhance.zca_whiten", g, KE.zca_whiten, [torch.rand(16, 3, 4, 5)])
 _zca_data = torch.rand(16, 3, 4, 5)
