@@ -36,6 +36,22 @@ class TestDiamondSquare(BaseTester):
         assert out.device == device
         assert out.dtype == dtype
 
+    def test_multichannel_and_batch(self, device, dtype):
+        from kornia.contrib.diamond_square import _one_diamond_one_square
+
+        torch.manual_seed(0)
+        output_size = (2, 3, 9, 13)
+        out = kornia.contrib.diamond_square(output_size, roughness=0.5, random_scale=1.0, device=device, dtype=dtype)
+        assert out.shape == output_size
+        assert out.device == device
+        assert out.dtype == dtype
+        assert not torch.equal(out[0, 0], out[0, 1])
+        assert not torch.equal(out[0, 0], out[1, 0])
+
+        seed = torch.rand(2, 3, 5, 5, device=device, dtype=dtype)
+        doubled = _one_diamond_one_square(seed, random_scale=0.5)
+        assert doubled.shape == (2, 3, 9, 9)
+
     def test_normalize(self, device, dtype):
         torch.manual_seed(0)
         output_size = (1, 1, 3, 4)
