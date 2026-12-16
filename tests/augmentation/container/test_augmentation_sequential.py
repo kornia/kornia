@@ -3120,38 +3120,81 @@ class TestConventionAugmentationSequential(BaseTester):
         assert bool(((out == 0) | (out == 1)).all())
         assert aug.flags["resample"] == Resample.BILINEAR
 
-    @pytest.mark.parametrize("augmentation", ["RandomThinPlateSpline", "RandomFisheye"])
     @pytest.mark.parametrize("p", [0.0, 1.0])
-    def test_unsupported_non_rigid_mask_reports_augmentation_4420(self, augmentation, p, device, dtype):
-        if augmentation == "RandomThinPlateSpline":
-            aug = K.RandomThinPlateSpline(p=p)
-        else:
-            aug = K.RandomFisheye(
-                torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
-                torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
-                torch.tensor([0.9, 1.0], device=device, dtype=dtype),
-                p=p,
-            )
+    def test_unsupported_non_rigid_mask_reports_augmentation_4420(self, p, device, dtype):
         image = torch.rand(2, 3, 6, 8, device=device, dtype=dtype)
         mask = torch.zeros(2, 1, 6, 8, device=device, dtype=dtype)
-        with pytest.raises(NotImplementedError, match=rf"{augmentation}.*mask.*4420"):
-            K.AugmentationSequential(aug, data_keys=["input", "mask"])(image, mask)
+        with pytest.raises(NotImplementedError, match=r"RandomThinPlateSpline.*mask.*4420"):
+            K.AugmentationSequential(K.RandomThinPlateSpline(p=p), data_keys=["input", "mask"])(image, mask)
 
-    @pytest.mark.parametrize("augmentation", ["RandomThinPlateSpline", "RandomFisheye"])
     @pytest.mark.parametrize("method", ["apply_transform_mask", "apply_non_transform_mask"])
-    def test_unsupported_non_rigid_mask_hooks_report_augmentation_4420(self, augmentation, method, device, dtype):
+    def test_unsupported_non_rigid_mask_hooks_report_augmentation_4420(self, method, device, dtype):
         # The container calls the transform hook first even at p=0, so exercise the skipped-input hook directly.
-        if augmentation == "RandomThinPlateSpline":
-            aug = K.RandomThinPlateSpline()
-        else:
-            aug = K.RandomFisheye(
-                torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
-                torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
-                torch.tensor([0.9, 1.0], device=device, dtype=dtype),
-            )
+        aug = K.RandomThinPlateSpline()
         mask = torch.zeros(2, 1, 6, 8, device=device, dtype=dtype)
-        with pytest.raises(NotImplementedError, match=rf"{augmentation}.*mask.*4420"):
+        with pytest.raises(NotImplementedError, match=r"RandomThinPlateSpline.*mask.*4420"):
             getattr(aug, method)(mask, {}, aug.flags)
+
+    @pytest.mark.parametrize("mask_dtype", [torch.int64, torch.uint8, torch.bool, torch.float32])
+    def test_convention_fisheye_mask_nearest(self, device, dtype, mask_dtype):
+        # Pixel (j, i) has normalized coordinates (x, y) = ((j-2)/2, (i-2)/2).
+        # For center (.25, 0) and gamma 2 the source label is given by:
+        #   scale = 1 + (x - .25)**2 + y**2
+        #   u, v = round(2 + 2*x*scale), round(2 + 2*y*scale)
+        #   label = 5*v + u + 1 if 0 <= u < 5 and 0 <= v < 5 else 0
+        # No sample lands on a half-pixel tie.
+        labels = torch.arange(1, 26, device=device).reshape(1, 1, 5, 5)
+        expected = labels.new_tensor(
+            [[0, 0, 0, 0, 0], [0, 1, 8, 9, 0], [0, 11, 13, 14, 0], [0, 21, 18, 19, 0], [0, 0, 0, 0, 0]]
+        ).reshape_as(labels)
+        if mask_dtype == torch.bool:
+            labels, expected = labels > 12, expected > 12
+        mask = labels.to(mask_dtype)
+        image = torch.ones(1, 3, 5, 5, device=device, dtype=dtype)
+        warp = K.RandomFisheye(torch.tensor([0.25, 0.25]), torch.zeros(2), torch.full((2,), 2.0), p=1.0)
+        seq = K.AugmentationSequential(warp, data_keys=["input", "mask"])
+        _, actual = seq(image, mask)
+        assert actual.dtype == mask_dtype
+        self.assert_close(actual, expected.to(mask_dtype), atol=0, rtol=0)
+
+    def test_fisheye_image_and_mask_share_each_samples_center(self, device, dtype):
+        # The two samples have the same horizontal ramp and labels, but opposite optical centers.
+        # At (row=2, col=1), x=-.5 and y=0. The source column 2 - (1 + (x-center_x)**2)
+        # is .4375 or .9375. The image interpolates the ramp while the mask chooses column 0 or 1.
+        image = (torch.arange(5, device=device, dtype=dtype) / 4).expand(2, 1, 5, 5)
+        mask = torch.arange(1, 6, device=device).expand(2, 1, 5, 5)
+        warp = K.RandomFisheye(torch.tensor([-0.25, 0.25]), torch.zeros(2), torch.full((2,), 2.0), p=1.0)
+        seq = K.AugmentationSequential(warp, data_keys=["input", "mask"])
+        params = seq.forward_parameters(image.shape)
+        params[0].data["center_x"] = torch.tensor([0.25, -0.25], device=device, dtype=dtype)
+        warped, labels = seq(image, mask, params=params)
+        self.assert_close(warped[:, 0, 2, 1], image.new_tensor([0.109375, 0.234375]))
+        self.assert_close(labels[:, 0, 2, 1], mask.new_tensor([1, 2]), atol=0, rtol=0)
+
+    @pytest.mark.parametrize("p", [0.0, 0.5, 1.0])
+    def test_fisheye_mask_replay(self, device, dtype, p):
+        bounds = torch.tensor([-0.25, 0.25])
+        warp = K.RandomFisheye(bounds, bounds, torch.tensor([1.0, 2.0]), p=p)
+        seq = K.AugmentationSequential(warp, data_keys=["input", "mask"])
+        image = torch.rand(2, 3, 7, 11, device=device, dtype=dtype)
+        # Labels above 2048 catch accidental casts through a half-precision image dtype.
+        mask = torch.arange(4097, 4097 + 154, device=device).reshape(2, 1, 7, 11)
+        params = seq.forward_parameters(image.shape)
+        if p == 0.5:
+            params[0].data["batch_prob"] = torch.tensor([1.0, 0.0], device=device)
+        warped, labels = seq(image, mask, params=params)
+        replay_image, replay_mask = seq(image, mask, params=seq._params)
+        self.assert_close(replay_image, warped)
+        self.assert_close(replay_mask, labels, atol=0, rtol=0)
+        assert labels.dtype == mask.dtype
+        self.assert_close(labels[..., 3, 5], mask[..., 3, 5], atol=0, rtol=0)
+        if p < 1.0:
+            start = 0 if p == 0.0 else 1
+            self.assert_close(warped[start:], image[start:])
+            self.assert_close(labels[start:], mask[start:], atol=0, rtol=0)
+        if p > 0.0:
+            assert (labels[0] != mask[0]).any()
+            assert (warped[0] != image[0]).any()
 
     @staticmethod
     def _non_rigid_warp(augmentation, p, device, dtype):
@@ -3230,8 +3273,6 @@ class TestConventionAugmentationSequential(BaseTester):
             aug.apply_transform_box(boxes, {}, aug.flags)
 
     def test_convention_non_rigid_augmentation_masks_4420(self, device, dtype):
-        # Masks are untouched by the keypoint and box refusal: `RandomElasticTransform` resamples a mask through
-        # the image's displacement field (nearest), and `RandomThinPlateSpline` / `RandomFisheye` raise on one.
         # Seed zero and a checkerboard with a stronger displacement expose both the image and mask warp.
         torch.manual_seed(0)
         aug = K.AugmentationSequential(
@@ -3243,17 +3284,6 @@ class TestConventionAugmentationSequential(BaseTester):
         out_img, out_mask = aug(img, mask)
         assert (out_img - img).abs().max().item() > 0.1  # the image really moved
         assert (out_mask != mask).sum().item() > 0  # and so did the mask, through the same displacement field
-        for factory in (
-            lambda: K.RandomThinPlateSpline(p=1.0),
-            lambda: K.RandomFisheye(
-                torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
-                torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
-                torch.tensor([0.9, 1.0], device=device, dtype=dtype),
-                p=1.0,
-            ),
-        ):
-            with pytest.raises(NotImplementedError):
-                K.AugmentationSequential(factory(), data_keys=["input", "mask"])(img, mask)
 
     @pytest.mark.parametrize("data_style", ["image", "list", "dict", "dict_mask_first"])
     def test_show_and_save_render_a_detached_image_4835(self, data_style, tmp_path, device, dtype):

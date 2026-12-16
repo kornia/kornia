@@ -233,7 +233,9 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         keypoint or box data key raises ``NotImplementedError`` when any of them is in the pipeline, nested
         containers included. The check reads the pipeline, not the sampled gates: it raises at ``p=0`` and when
         ``random_apply`` does not draw the warp. A ``mask`` key follows the image through
-        :class:`~kornia.augmentation.RandomElasticTransform` and raises on the other two
+        :class:`~kornia.augmentation.RandomElasticTransform` and :class:`~kornia.augmentation.RandomFisheye`.
+        The latter always samples masks with nearest neighbours. :class:`~kornia.augmentation.RandomThinPlateSpline`
+        raises on masks
         (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
 
     .. note::
