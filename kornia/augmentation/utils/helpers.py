@@ -151,6 +151,7 @@ def _frame_keypoints(keypoints: VideoKeypoints) -> Keypoints:
     """
     frames = Keypoints(keypoints._data, False)
     frames._is_batched = keypoints._is_batched
+    frames._edge_frame = keypoints._edge_frame
     return frames
 
 
@@ -158,6 +159,7 @@ def _video_keypoints(frames: Keypoints, temporal_channel_size: int) -> VideoKeyp
     """Wrap frame-level :class:`Keypoints` back into :class:`VideoKeypoints` with ``temporal_channel_size`` frames."""
     keypoints = VideoKeypoints(frames._data, False)
     keypoints._is_batched = frames._is_batched
+    keypoints._edge_frame = frames._edge_frame
     keypoints.temporal_channel_size = temporal_channel_size
     return keypoints
 

@@ -610,10 +610,19 @@ Augmentations
   ``RandomMosaic`` window     ``[0, W]``               ``[-0.5, W - 0.5]``
   ==========================  =======================  ====================
 
+  Edge keypoints use the same matrix conversion as boxes. Integer keypoints
+  under ``"keypoints_edge"`` return floating-point coordinates. For precise
+  large-image transforms, use float32 images and annotations. A bfloat16
+  image of width 640 already rounds the flip matrix's translation from 639
+  to 640 before the container applies it to annotations.
+
   For padded tensors, use a frame-named key. A zero width or height marks a
   missing annotation and every transform returns zeros for that row. This also
-  applies to ``"bbox_xywh"`` in the container. A bare key still reads an incoming
-  zero row as coordinates at the origin.
+  applies to non-video ``"bbox_xywh"`` tensors in the container. Standalone
+  Mosaic keeps the older ``"bbox_xywh"`` import and can return a skipped
+  zero-width row unchanged. For padded video corners, use ``"bbox_edge"`` or
+  ``"bbox_index"``. Video ``"bbox_xywh"`` reads inclusive corners, so an all-zero
+  row denotes a pixel at the origin. Bare keys also read zeros as coordinates.
 - Migrating bare box keys in ``AugmentationSequential`` and ``RandomMosaic``
 
   - In the container, ``"bbox_xyxy"`` and ``"bbox"`` use the frame and region
@@ -622,7 +631,9 @@ Augmentations
     keep those shifts with the index keys or remove both shifts with the edge keys.
   - Standalone ``RandomMosaic`` keeps the historical edge frame for bare keys.
     Use ``"bbox_xyxy_edge"`` or ``"bbox_edge"`` to keep that frame when moving the
-    operation into a container. Both entry points agree on all explicit keys.
+    operation into a container. Both entry points agree on the four frame-named
+    box keys. Selected tensor boxes with zero width or height after clipping
+    export as zeros, even if they already had zero extent inside the window.
   - :class:`~kornia.augmentation.BoxFrameWarning` warns once per bare key and
     separately about mixed frames. Keep mixed keys when the inputs really do
     use different coordinates. If your points share the edge frame of your

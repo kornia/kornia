@@ -32,6 +32,8 @@ import kornia.augmentation as K
 from kornia.augmentation import BoxFrameWarning
 from kornia.augmentation.utils import box_frames
 from kornia.constants import DataKey
+from kornia.geometry.boxes import Boxes
+from kornia.geometry.keypoints import Keypoints
 
 from testing.base import BaseTester
 
@@ -101,6 +103,53 @@ class TestConventionFrameNamedKeys(BaseTester):
                 out = seq(image, points)[1]
                 assert out.dtype == dtype
                 self.assert_close(out, torch.tensor([expected[name][key]], device=device, dtype=dtype))
+
+    @pytest.mark.parametrize("autocast", [False, True])
+    def test_convention_integer_edge_keypoints_keep_fractional_resize_6710(self, device, autocast):
+        # Pixel edges scale by 6 / 4. Integer input must not truncate the half pixels on export.
+        image = torch.zeros(1, 1, 4, 4, device=device)
+        points = torch.tensor([[[1, 1], [3, 2]]], device=device)
+        seq = K.AugmentationSequential(K.Resize((6, 6), align_corners=False), data_keys=["input", "keypoints_edge"])
+        with torch.autocast(device.type, enabled=autocast):
+            out = seq(image, points)
+            restored = seq.inverse(*out)[1]
+        assert out[1].dtype == torch.float32
+        self.assert_close(out[1], image.new_tensor([[[1.5, 1.5], [4.5, 3.0]]]))
+        self.assert_close(restored, points.float())
+
+    def test_convention_edge_keypoints_keep_half_pixel_6710(self, device, dtype):
+        # W - x is exact here. In the image dtype the intermediate x - 0.5 may round to x or x - 1.
+        width, x, flipped = (256, 130, 126) if dtype == torch.bfloat16 else (2048, 1025, 1023)
+        image = torch.zeros(1, 1, 4, width, device=device, dtype=dtype)
+        for label_dtype in (dtype, torch.float32):
+            points = torch.tensor([[[x, 2], [flipped, 2]]], device=device, dtype=label_dtype)
+            expected = points.new_tensor([[[flipped, 2], [x, 2]]])
+            seq = K.AugmentationSequential(K.RandomHorizontalFlip(p=1.0), data_keys=["input", "keypoints_edge"])
+            out = seq(image, points)
+            assert out[1].dtype == label_dtype
+            self.assert_close(out[1], expected, atol=0, rtol=0)
+            self.assert_close(seq.inverse(*out)[1], points, atol=0, rtol=0)
+
+    def test_convention_keypoints_object_keeps_pixel_centres_under_edge_key_6710(self, device, dtype):
+        image = torch.zeros(1, 1, 4, 8, device=device, dtype=dtype)
+        points = Keypoints(image.new_tensor([[[1, 2]]]))
+        seq = K.AugmentationSequential(K.RandomHorizontalFlip(p=1.0), data_keys=["input", "keypoints_edge"])
+        out = seq(image, points)
+        assert isinstance(out[1], Keypoints)
+        self.assert_close(out[1].data, image.new_tensor([[[6, 2]]]))  # W - 1 - x
+        self.assert_close(seq.inverse(*out)[1].data, points.data)
+
+    def test_convention_video_edge_keypoints_follow_nested_transforms_6710(self, device, dtype):
+        video = torch.zeros(1, 2, 1, 4, 8, device=device, dtype=dtype)
+        points = video.new_tensor([[[[1, 2]], [[3, 1]]]])
+        seq = K.AugmentationSequential(
+            K.VideoSequential(K.RandomHorizontalFlip(p=1.0)),
+            K.VideoSequential(K.RandomVerticalFlip(p=1.0)),
+            data_keys=["input", "keypoints_edge"],
+        )
+        out = seq(video, points)
+        self.assert_close(out[1], video.new_tensor([[[[7, 2]], [[5, 3]]]]))
+        self.assert_close(seq.inverse(*out)[1], points)
 
     def test_convention_edge_keypoints_land_on_edge_box_corners_6710(self, device, dtype):
         # One annotation file in the edge frame: the box corners and the same points move together.
@@ -215,6 +264,22 @@ class TestConventionFrameNamedKeys(BaseTester):
         else:
             self.assert_close(direct, expected)
 
+    def test_convention_mosaic_legacy_inclusive_pickle_and_bare_line_6710(self, device, dtype):
+        image = torch.zeros(1, 1, 8, 8, device=device, dtype=dtype)
+        mosaic = K.RandomMosaic(mosaic_grid=(1, 1), start_ratio_range=(0.0, 0.0), min_bbox_size=0, p=1.0)
+        seq = K.AugmentationSequential(mosaic, data_keys=["input", "bbox_xyxy"])
+        # An old pickle stores inclusive corners and predates both storage and frame tags.
+        corners = image.new_tensor([[[[3, 2], [3, 2], [3, 5], [3, 5]]]])
+        state = vars(Boxes(corners)).copy()
+        del state["_inclusive"], state["_index_frame"]
+        legacy = Boxes.__new__(Boxes)
+        legacy.__setstate__(state)
+        out = seq(image, legacy)[1]
+        self.assert_close(out.to_tensor("xyxy"), image.new_tensor([[[3, 2, 4, 6]]]))
+        # The same endpoints as a bare tensor instead describe zero continuous width, even without clipping.
+        line = image.new_tensor([[[3, 2, 3, 5]]])
+        self.assert_close(seq(image, line, params=seq._params)[1], torch.zeros_like(line))
+
     @pytest.mark.parametrize("key", ["bbox_xyxy_edge", "bbox_xyxy_index"])
     def test_convention_standalone_mosaic_import_6710(self, key, device, dtype):
         image = torch.zeros(1, 1, 4, 4, device=device, dtype=dtype)
@@ -228,9 +293,9 @@ class TestConventionFrameNamedKeys(BaseTester):
     def test_convention_masks_use_pixel_centres_in_the_key_frame_6710(self, key, device, dtype):
         # A custom child reading the internal Boxes should see the same two pixels in either frame.
         seq = K.AugmentationSequential(K.RandomHorizontalFlip(p=1.0), data_keys=["input", key])
-        box = torch.tensor([[[0.0, 0.0, 2.0, 1.0]]], device=device, dtype=dtype)
+        box = torch.tensor([[[0.25, 0.0, 2.25, 1.0]]], device=device, dtype=dtype)
         boxes = seq._preproc_boxes(box + (0.5 if key.endswith("_edge") else 0.0), DataKey.get(key))
-        self.assert_close(boxes.clone()[0].to_mask(1, 3), box.new_tensor([[[1, 1, 0]]]))
+        self.assert_close(boxes.clone()[0].to_mask(1, 3), box.new_tensor([[[0, 1, 1]]]))
 
     @pytest.mark.parametrize("key", ["bbox_xyxy", "bbox_xyxy_edge", "bbox_xyxy_index"])
     def test_convention_mosaic_clipped_row_stays_empty_during_rotation_6710(self, key, device, dtype):
@@ -254,8 +319,9 @@ class TestConventionFrameNamedKeys(BaseTester):
         # Video xyxy keys must accept their own (B, T, N, 4) output as well as four-corner input.
         xyxy = video.new_tensor([[[[10, 12, 30, 40]]] * 2])
         self.assert_close(seq.inverse(flipped, out)[1], xyxy)
-        padded = torch.cat([xyxy, torch.zeros_like(xyxy)], dim=2)
-        self.assert_close(seq(video, padded)[1], torch.cat([out, torch.zeros_like(out)], dim=2))
+        for layout in (corners, xyxy):
+            padded = torch.cat([layout, torch.zeros_like(layout)], dim=2)
+            self.assert_close(seq(video, padded)[1], torch.cat([out, torch.zeros_like(out)], dim=2))
 
 
 class TestFrameWarnings:
@@ -302,6 +368,7 @@ class TestFrameWarnings:
             mosaic(image, boxes)
             mosaic(image, boxes)
         assert len(record) == 1
+        assert record[0].filename == __file__
         assert "standalone RandomMosaic" in str(record[0].message)
         with pytest.warns(BoxFrameWarning, match="keypoints_edge") as record:
             K.AugmentationSequential(K.RandomHorizontalFlip(), data_keys=["input", "bbox_xywh", "keypoints"])
@@ -316,5 +383,12 @@ class TestFrameWarnings:
             out = seq({"image": image, "bbox_xyxy_edge": box, "keypoints_edge": box.reshape(1, 2, 2)})
         assert out["bbox_xyxy_edge"].tolist() == [[[34.0, 12.0, 54.0, 40.0]]]
         assert out["keypoints_edge"].tolist() == [[[54.0, 12.0], [34.0, 40.0]]]
-        with pytest.warns(BoxFrameWarning, match="bbox_xyxy_index"):
+        with pytest.warns(BoxFrameWarning, match="bbox_xyxy_index") as record:
             seq({"image": image, "bbox_xyxy": box})
+        assert record[0].filename == __file__
+
+    def test_forward_override_warns_at_caller(self, fresh_warnings):
+        seq = K.AugmentationSequential(K.RandomHorizontalFlip(p=1.0))
+        with pytest.warns(BoxFrameWarning) as record:
+            seq(torch.rand(1, 3, 64, 64), torch.tensor(_BOX), data_keys=["input", "bbox_xyxy"])
+        assert record[0].filename == __file__

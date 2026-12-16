@@ -883,6 +883,7 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
             # (matching a direct call) instead of silently returning keypoints.
             out = module.transform_keypoint(_input.data, cls.get_instance_module_param(param), module.flags)
             _input = Keypoints(out, raise_if_not_floating_point=False)
+            _input._edge_frame = input._edge_frame
 
         elif isinstance(module, K.IntensityAugmentationBase2D):
             _input = module.transform_keypoints(
@@ -920,7 +921,11 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
         _input = input.clone()
 
         if isinstance(module, (K.GeometricAugmentationBase2D,)):
-            transform = module.compute_inverse_transformation(cls.get_transform_matrix(module, param, _input))
+            matrix = cls.get_transform_matrix(module, param, _input)
+            if _input._edge_frame:
+                # The inverse helper returns the matrix dtype. Keep the inverse in working precision too.
+                matrix = matrix.to(torch.promote_types(matrix.dtype, _input.dtype))
+            transform = module.compute_inverse_transformation(matrix)
             _input = module.inverse_keypoints(
                 _input, cls.get_instance_module_param(param), module.flags, transform=transform, **extra_args
             )

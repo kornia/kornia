@@ -63,16 +63,6 @@ _NON_RIGID_WARPS = (RandomElasticTransform, RandomFisheye, RandomThinPlateSpline
 MaskDataType = Union[torch.Tensor, List[torch.Tensor]]
 
 
-def _shift_points(
-    points: Union[torch.Tensor, List[torch.Tensor]], shift: float
-) -> Union[torch.Tensor, List[torch.Tensor]]:
-    """Shift points between coordinate frames in float32 or wider."""
-    if isinstance(points, list):
-        return [cast(torch.Tensor, _shift_points(p, shift)) for p in points]
-    working = torch.promote_types(points.dtype, torch.float32) if points.is_floating_point() else torch.float32
-    return points.to(working) + shift
-
-
 def _is_numpy_array(arg: Any) -> bool:
     # Look NumPy up instead of importing it through the lazy loader: an array can exist only once NumPy is
     # imported, and an import inside a compiled ``forward`` is a graph break (``importlib.import_module``).
@@ -210,6 +200,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           ``xywh`` inputs. Corner tensors describe quadrilaterals and can have any vertex order. A
           :class:`~kornia.geometry.boxes.Boxes` object under any key is in the edge frame, and a
           :class:`~kornia.geometry.keypoints.Keypoints` object under any key in the pixel-centre frame.
+          Integer ``keypoints_edge`` tensors return floating-point coordinates so subpixel positions survive.
         - with a :class:`VideoSequential` child, box tensors can hold ``(B, T, N, 4, 2)`` corners under
           every key. The explicit ``bbox_xyxy_edge`` and ``bbox_xyxy_index`` keys also accept their
           ``(B, T, N, 4)`` output layout as input. The older ``bbox_xywh`` video path takes inclusive corners.
@@ -290,7 +281,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         >>> aug_list = AugmentationSequential(
         ...     kornia.augmentation.ColorJiggle(0.1, 0.1, 0.1, 0.1, p=1.0),
         ...     kornia.augmentation.RandomAffine(360, p=1.0),
-        ...     data_keys=["input", "mask", "bbox", "keypoints"],
+        ...     data_keys=["input", "mask", "bbox_index", "keypoints"],
         ...     same_on_batch=False,
         ...     random_apply=10,
         ... )
@@ -323,7 +314,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         ...         kornia.augmentation.ColorJiggle(0.1, 0.1, 0.1, 0.1, p=1.0),
         ...         kornia.augmentation.RandomAffine(360, p=1.0),
         ...     ),
-        ...     data_keys=["input", "mask", "bbox", "keypoints"]
+        ...     data_keys=["input", "mask", "bbox_index", "keypoints"]
         ... )
         >>> out = aug_list(input, mask, bbox, points)
         >>> [o.shape for o in out]  # doctest: +ELLIPSIS
@@ -349,7 +340,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         ...     VideoSequential(
         ...         kornia.augmentation.ColorJiggle(0.1, 0.1, 0.1, 0.1, p=1.0),
         ...     ),
-        ...     data_keys=["input", "mask", "bbox", "keypoints"],
+        ...     data_keys=["input", "mask", "bbox_index", "keypoints"],
         ...     random_apply=1,
         ...     random_apply_weights=[0.5, 0.3]
         ... )
@@ -386,7 +377,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         ...    torch.tensor([[28.0, 53.0, 143.0, 164.0], [254.0, 158.0, 364.0, 290.0], [307.0, 204.0, 413.0, 350.0]]),
         ...    torch.tensor([[254.0, 158.0, 364.0, 290.0], [307.0, 204.0, 413.0, 350.0]])
         ... ]
-        >>> bbox = [Boxes.from_tensor(i).to_tensor("vertices_plus") for i in bbox]
+        >>> bbox = [Boxes.from_tensor(i).to_tensor("vertices") for i in bbox]
         >>> aug_dict = K.AugmentationSequential(
         ...    K.ColorJiggle(0.1, 0.1, 0.1, 0.1, p=1.0),
         ...    K.RandomHorizontalFlip(p=1.0),
@@ -396,10 +387,10 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         ...    same_on_batch=False,
         ...    random_apply=10,
         ... )
-        >>> data = {'image': img, 'mask': mask[0], 'mask-b': mask[1], 'bbox': bbox[0], 'bbox-other':bbox[1]}
+        >>> data = {'image': img, 'mask': mask[0], 'mask-b': mask[1], 'bbox_edge': bbox[0], 'bbox_edge-other': bbox[1]}
         >>> out = aug_dict(data)
         >>> out.keys()
-        dict_keys(['image', 'mask', 'mask-b', 'bbox', 'bbox-other'])
+        dict_keys(['image', 'mask', 'mask-b', 'bbox_edge', 'bbox_edge-other'])
 
     """
 
@@ -826,7 +817,11 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
 
             elif DataKey.get(dcate) in _KEYPOINTS_OPTIONS:
                 _out_k = self._postproc_keypoint(in_arg, cast(Keypoints, out_arg), dcate)
-                if is_autocast_enabled() and isinstance(in_arg, (torch.Tensor, Keypoints)):
+                if (
+                    is_autocast_enabled()
+                    and dcate != DataKey.KEYPOINTS_EDGE
+                    and isinstance(in_arg, (torch.Tensor, Keypoints))
+                ):
                     if isinstance(_out_k, list):
                         _out_k = [i.type(in_arg.dtype) for i in _out_k]
                     else:
@@ -1333,11 +1328,10 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
 
     def _preproc_keypoints(self, arg: DataType, dcate: DataKey) -> Keypoints:
         dtype = None
-        if DataKey.get(dcate) == DataKey.KEYPOINTS_EDGE and not isinstance(arg, Keypoints):
-            # Edge-frame points move to the pixel-centre frame of the image matrices and back in
-            # ``_postproc_keypoint``. The shift runs in float32 or wider, so a half-precision point rounds once, on the
-            # way out. A ``Keypoints`` object is in the pixel-centre frame under every key.
-            arg = _shift_points(cast(Union[torch.Tensor, List[torch.Tensor]], arg), -0.5)
+        edge = DataKey.get(dcate) == DataKey.KEYPOINTS_EDGE
+        if edge and isinstance(arg, torch.Tensor):
+            # Keep continuous edge coordinates through the pipeline. Cast once at export for floating inputs.
+            arg = arg.to(torch.promote_types(arg.dtype, torch.float32))
 
         if self.contains_video_sequential:
             if isinstance(arg, VideoKeypoints):
@@ -1356,6 +1350,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 dtype = arg.dtype
                 arg = arg.float()
             video_result = VideoKeypoints.from_tensor(arg)
+            video_result._edge_frame = edge
             return video_result.type(dtype) if dtype else video_result
         if self.contains_3d_augmentation:
             raise NotImplementedError("3D keypoint handlers are not yet supported.")
@@ -1367,6 +1362,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             arg = arg.float()
         # TODO: Add List[torch.Tensor] in the future.
         result = Keypoints.from_tensor(arg)
+        result._edge_frame = edge
         return result.type(dtype) if dtype else result
 
     def _postproc_keypoint(
@@ -1376,7 +1372,10 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             return out_arg
 
         out = out_arg.to_tensor()
-        if DataKey.get(dcate) == DataKey.KEYPOINTS_EDGE:
-            like = in_arg[0] if isinstance(in_arg, list) else cast(torch.Tensor, in_arg)
-            return cast(torch.Tensor, _shift_points(cast(torch.Tensor, out), 0.5)).to(like.dtype)
+        if (
+            DataKey.get(dcate) == DataKey.KEYPOINTS_EDGE
+            and isinstance(in_arg, torch.Tensor)
+            and in_arg.is_floating_point()
+        ):
+            return cast(torch.Tensor, out).to(in_arg.dtype)
         return out

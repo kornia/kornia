@@ -77,8 +77,9 @@ class RandomMosaic(MixAugmentationBaseV2):
           unselected sample is zero-padded or cropped to that size rather than returned unchanged. The boxes of a
           selected sample are translated with their tiles and clipped to the output window in their frame.
           Edge coordinates span ``[0, W_out] x [0, H_out]``. Pixel-centre coordinates span
-          ``[-0.5, W_out - 0.5] x [-0.5, H_out - 0.5]``. Boxes clipped to zero width or height export
-          as all-zero rows, including after later transforms in the same pipeline.
+          ``[-0.5, W_out - 0.5] x [-0.5, H_out - 0.5]``. Selected tensor boxes with zero width or height
+          after clipping export as all-zero rows, even when they already had zero extent inside the window.
+          They stay empty through later transforms in the same pipeline.
         - Use ``"bbox_xyxy_edge"`` or ``"bbox_edge"`` for edge coordinates and ``"bbox_xyxy_index"`` or
           ``"bbox_index"`` for pixel-centre coordinates. The bare ``"bbox_xyxy"`` and ``"bbox"`` tensor keys
           retain their historical difference and warn. They use edges here when called directly and
@@ -194,9 +195,10 @@ class RandomMosaic(MixAugmentationBaseV2):
                     KORNIA_UNWRAP(maybe_out_boxes, Boxes).merge(_box, inplace=True)
         out_boxes: Boxes = KORNIA_UNWRAP(maybe_out_boxes, Boxes)
         out_boxes.clamp(offset + window_start, offset_end, inplace=True)
-        # A box the window clips away has zero width or height: it is removed, as ``min_bbox_size`` removes boxes, so
-        # a later rotation cannot give its line segment an area (#6710).
-        out_boxes._drop_empty()
+        # Coincident endpoints span one pixel only in legacy pickles. For continuous regions, remove
+        # zero extents even if already present before clipping, so a later rotation cannot give them area.
+        if not out_boxes._inclusive or out_boxes._index_frame:
+            out_boxes._drop_empty()
         out_boxes.filter_boxes_by_area(flags["min_bbox_size"], inplace=True)
 
         if not bool(to_apply.all()):

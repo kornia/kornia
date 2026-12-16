@@ -23,13 +23,12 @@ In the **pixel-centre** frame of kornia's image matrices and of :class:`~kornia.
 in the edge frame.
 """
 
-import warnings
 from typing import Iterable, NamedTuple, Set
 
 import torch
 
 from kornia.constants import DataKey
-from kornia.core.utils import is_compiling
+from kornia.core.utils import _warn_at_caller, is_compiling
 from kornia.geometry.boxes import Boxes
 
 
@@ -91,7 +90,7 @@ def _box_key(key: DataKey) -> _BoxKey:
 def _warn_once(tag: str, message: str) -> None:
     if tag in _warned:
         return
-    warnings.warn(message, BoxFrameWarning, stacklevel=4)
+    _warn_at_caller(message, BoxFrameWarning)
     _warned.add(tag)
 
 

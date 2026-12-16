@@ -29,6 +29,7 @@ import torch
 from kornia.core._compat import torch_version_lt
 from kornia.core.check import are_checks_enabled, disable_checks, enable_checks
 from kornia.geometry import boxes as boxes_module
+from kornia.geometry._coordinate import _pixel_centre_matrix_to_edge_frame
 from kornia.geometry.bbox import bbox_to_mask, bbox_to_mask3d, infer_bbox_shape, infer_bbox_shape3d
 from kornia.geometry.boxes import Boxes, Boxes3D, VideoBoxes
 from kornia.geometry.linalg import transform_points
@@ -2239,6 +2240,11 @@ class TestBoxes2D(BaseTester):
         expected[..., 128] = 1
         self.assert_close(Boxes.from_tensor(box).to_mask(1, 130), expected)
 
+    def test_convention_mask_bounds_preserve_float32_integer_edges_4015(self, device):
+        # At 2**23, float32 still represents consecutive integer columns but no longer half steps.
+        bounds = torch.tensor([8388608.0, 8388609.0], device=device, dtype=torch.float32)
+        self.assert_close(boxes_module._mask_bounds(bounds), bounds, atol=0, rtol=0)
+
     def test_convention_mask_half_pixel_ties_4015(self, device, dtype):
         # Adjacent half-open intervals each contain exactly one centre, including the left endpoint.
         edges = torch.tensor([[0.5, 0.5, 1.5, 1.5], [1.5, 0.5, 2.5, 1.5]], device=device, dtype=dtype)
@@ -2368,17 +2374,17 @@ class TestExclusiveStorage6710(BaseTester):
             to_centres = torch.eye(size, device=device, dtype=working)
             to_edges[:-1, -1] = 0.5
             to_centres[:-1, -1] = -0.5
-            converted = boxes_module._pixel_centre_matrix_to_edge_frame(matrix, dtype)
+            converted = _pixel_centre_matrix_to_edge_frame(matrix, dtype)
             assert converted.dtype == working
             self.assert_close(converted, to_edges @ matrix.to(working) @ to_centres)
-            self.assert_close(boxes_module._pixel_centre_matrix_to_edge_frame(matrix[0], dtype), converted[0])
+            self.assert_close(_pixel_centre_matrix_to_edge_frame(matrix[0], dtype), converted[0])
 
     def test_frame_conversion_keeps_a_translation_far_below_one_half(self, device):
         # The frame correction of an identity is zero, and it is formed before it meets the translation: subtracting
         # one half from 2**-27 first, then adding it back, rounded the translation away in float32.
         matrix = torch.eye(3, device=device)
         matrix[0, 2] = 2.0**-27
-        converted = boxes_module._pixel_centre_matrix_to_edge_frame(matrix, torch.float32)
+        converted = _pixel_centre_matrix_to_edge_frame(matrix, torch.float32)
         self.assert_close(converted, matrix, atol=0.0, rtol=0.0)
 
     def test_convention_perspective_moves_the_vertices_as_their_centre_frame_points(self, device, dtype):
@@ -2421,6 +2427,7 @@ class TestExclusiveStorage6710(BaseTester):
             expected_moved = [[2.0, 4.0, 6.0, 9.0, 9.0, 15.0]]
         state = dict(current.__dict__)
         del state["_inclusive"]
+        state.pop("_index_frame", None)
         legacy = type(current).__new__(type(current))
         legacy.__setstate__(state)
         assert legacy._inclusive

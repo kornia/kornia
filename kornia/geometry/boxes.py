@@ -49,7 +49,7 @@ from kornia.core._compat import _emit_deprecation_warning
 from kornia.core.check import _check_async
 from kornia.core.ops import _constant_tensor, eye_like
 from kornia.core.utils import _to_device_nonblocking, is_compiling, is_exporting
-from kornia.geometry._coordinate import _cast_to_floating_point
+from kornia.geometry._coordinate import _cast_to_floating_point, _pixel_centre_matrix_to_edge_frame
 from kornia.geometry.linalg import transform_points
 
 __all__ = ["Boxes", "Boxes3D", "VideoBoxes"]
@@ -116,35 +116,6 @@ def _transform_boxes(boxes: torch.Tensor, M: torch.Tensor) -> torch.Tensor:
 
     transformed_boxes: torch.Tensor = transform_points(M, points)
     return transformed_boxes.view_as(boxes)
-
-
-def _pixel_centre_matrix_to_edge_frame(M: torch.Tensor, boxes_dtype: torch.dtype) -> torch.Tensor:
-    r"""Express a matrix of the pixel-centre frame in the edge frame of exclusive box vertices.
-
-    kornia's image matrices map pixel centres, with pixel ``i`` centred at ``i``. Exclusive box vertices are edges,
-    with pixel ``i`` spanning ``[i, i + 1)``, so a vertex ``e`` is the point ``e - 1/2`` of the pixel-centre frame. The
-    same image transform on the vertices is :math:`T(+\tfrac{1}{2})\, M\, T(-\tfrac{1}{2})`. It works for any
-    ``(..., D + 1, D + 1)`` homogeneous matrix: affine and perspective alike. It is exact for flips, quarter turns and
-    integer translations, which keep the same numbers in both frames.
-
-    The result is float64 when ``M`` or ``boxes_dtype`` is, and float32 otherwise: in half precision the half-pixel
-    terms round, and the translation ``257`` of a bfloat16 flip of a 257-pixel image becomes ``256``.
-    :func:`~kornia.geometry.linalg.transform_points` then applies it in that dtype and returns ``boxes_dtype``.
-    """
-    M = _cast_to_floating_point(M)
-    M = M.to(torch.promote_types(torch.promote_types(M.dtype, boxes_dtype), torch.float32))
-    # The product in closed form, with elementwise operations only: autocast would run a matmul in reduced precision
-    # and round the matrix itself. With M = [[A, b], [c, s]] and h = (1/2, ..., 1/2), the conjugate is
-    # [[A + h c, b - A h + h (s - c h)], [c, s - c h]]. Its operands are float32 or float64, which the ``torch.cat``
-    # below accepts in every autocast region.
-    linear, translation = M[..., :-1, :-1], M[..., :-1, -1:]
-    projective, scale = M[..., -1:, :-1], M[..., -1:, -1:]
-    scale_out = scale - 0.5 * projective.sum(dim=-1, keepdim=True)
-    # The frame correction is formed before it meets the translation: it is zero for an identity, and adding it last
-    # keeps a translation far below one half intact.
-    translation_out = translation + (0.5 * scale_out - 0.5 * linear.sum(dim=-1, keepdim=True))
-    top = torch.cat([linear + 0.5 * projective, translation_out], dim=-1)
-    return torch.cat([top, torch.cat([projective, scale_out], dim=-1)], dim=-2)
 
 
 def _corners_to_polygons(
@@ -440,11 +411,15 @@ def _corners3d_to_hexahedrons(lower: torch.Tensor, upper: torch.Tensor) -> torch
 
 def _mask_bounds(bounds: torch.Tensor, index_frame: bool = False) -> torch.Tensor:
     """Return half-open integer slice bounds that select exactly the centres inside a box."""
-    # Pixel i has centre i + 0.5 in edge coordinates and i in index coordinates. Promote before subtracting:
-    # in bfloat16, 129 - 0.5 rounds down to 128, losing a whole column.
+    # Keep the slice bounds in at least float32 through clipping to the image size.
     if bounds.dtype in (torch.float16, torch.bfloat16):
         bounds = bounds.float()
-    return torch.ceil(bounds if index_frame else bounds - 0.5)
+    if index_frame:
+        return torch.ceil(bounds)
+    # ceil(bound - 0.5), without losing an integer column when the half step is not representable
+    # (e.g. 8388609 - 0.5 rounds down to 8388608 in float32). A tie belongs to the lower column.
+    lower = bounds.floor()
+    return lower + (bounds - lower > 0.5)
 
 
 class Boxes:
@@ -1550,10 +1525,11 @@ class VideoBoxes(Boxes):
           or ``float64`` when that is the default dtype. Another shape or a list raises ``ValueError``.
           ``validate_boxes=True`` rejects a non-finite coordinate as
           :meth:`Boxes.from_tensor` does for ``'vertices'``.
-        - A ``(B, T, N, 4, 2)`` tensor passed to :class:`~kornia.augmentation.container.AugmentationSequential`
-          is read as inclusive corners instead, under every box key: a tensor under the bare ``"bbox"`` or
-          ``"bbox_xyxy"`` key keeps the numbers it gave before `#6710 <https://github.com/kornia/kornia/issues/6710>`_,
-          and one under ``"bbox_xywh"`` is converted to exclusive vertices, as a :class:`VideoBoxes` object is.
+        - :class:`~kornia.augmentation.container.AugmentationSequential` reads ``(B, T, N, 4, 2)`` corners
+          as given under the four frame-named box keys. Use ``"bbox_edge"`` or ``"bbox_index"`` for padded
+          corners. The bare ``"bbox"`` and ``"bbox_xyxy"`` keys retain their inclusive import, and
+          ``"bbox_xywh"`` converts inclusive corners to exclusive vertices. Under those older keys an
+          all-zero corner row describes a pixel at the origin.
         - :meth:`to_tensor` accepts every :class:`Boxes` mode and restores the temporal axis
           (``to_tensor('xyxy')`` is ``(B, T, N, 4)``).
         - :meth:`compute_area` returns ``(B, T, N)`` areas, and :meth:`to_mask` returns

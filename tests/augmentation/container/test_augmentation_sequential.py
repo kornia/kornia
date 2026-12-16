@@ -1962,9 +1962,8 @@ class TestConventionAugmentationSequential(BaseTester):
 
     def test_mix_children_dispatch_annotation_keys_4493(self, device, dtype):
         # #4493: the container dispatches a mix child's annotation keys to the child's own handlers: RandomMosaic
-        # transforms boxes (container xyxy_plus path, in the legacy inclusive storage of the bare key, kornia#6710),
-        # and unsupported keys raise NotImplementedError as a direct call does. A class key raises from the container.
-        from kornia.geometry.boxes import Boxes
+        # transforms boxes, and unsupported keys raise NotImplementedError as a direct call does.
+        # A class key raises from the container.
 
         image = torch.rand(2, 3, 16, 16, device=device, dtype=dtype)
         boxes = torch.tensor([[[0.0, 0.0, 2.0, 2.0]], [[1.0, 1.0, 3.0, 3.0]]], device=device, dtype=dtype)
@@ -1978,9 +1977,10 @@ class TestConventionAugmentationSequential(BaseTester):
         assert not torch.equal(out_image, image)
         assert not torch.equal(out_boxes, boxes)
         params = seq._params[0].data
-        mosaic = K.RandomMosaic(p=1.0)
-        legacy = Boxes._from_tensor(boxes, mode="xyxy_plus", inclusive=True)
-        expected = mosaic.transform_boxes(legacy, params, mosaic.flags).to_tensor(mode="xyxy_plus")
+        # Replay the same draw in the frame used by the bare container key. Standalone bare keys
+        # use image edges, and inclusive pickles use a different clipping rule altogether.
+        mosaic = K.RandomMosaic(p=1.0, data_keys=["input", "bbox_xyxy_index"])
+        expected = mosaic(image, boxes, params=params)[1]
         self.assert_close(out_boxes, expected, rtol=0, atol=0)
 
         # Unsupported annotation keys raise, matching a direct call (no silent passthrough).

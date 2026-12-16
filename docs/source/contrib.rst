@@ -84,7 +84,9 @@ Interpreting the report
 * A box is outside when any corner falls beyond the image edges. Along x,
   ``Boxes`` objects and edge-frame tensors span ``[0, width]``. Pixel-centre box
   tensors, including the bare keys, span ``[-0.5, width - 0.5]``. Keypoints span
-  ``[0, width - 1]`` under ``"keypoints"`` and ``[0, width]`` under ``"keypoints_edge"``.
+  the first through last pixel centres, ``[0, width - 1]`` under ``"keypoints"``
+  and ``[0.5, width - 0.5]`` under ``"keypoints_edge"``. A ``Keypoints`` object
+  uses the former interval under either key.
   The same rules apply along y with ``height``. The round trip uses pixel-centre
   coordinates. Nonfinite labels are counted separately.
 * Box rows that the pipeline returns without a box are left out of every count

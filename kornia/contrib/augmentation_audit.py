@@ -314,17 +314,6 @@ def _coordinates(value: DataType, key: DataKey) -> tuple[Tensor, float, Tensor |
     return value, 0.5 if key == DataKey.KEYPOINTS_EDGE else 0.0, None
 
 
-def _region_margin(value: DataType, key: DataKey) -> float:
-    """Return how far a box region reaches past the pixel centres of the border: ``1/2`` for pixel-centre box tensors.
-
-    Edge-frame boxes lie in ``[0, W] x [0, H]`` and keypoints on ``[0, W - 1] x [0, H - 1]`` in their frame; the
-    corners of pixel-centre boxes lie in ``[-1/2, W - 1/2] x [-1/2, H - 1/2]``.
-    """
-    if isinstance(value, Tensor) and key in _BOX_KEYS and _BOX_KEYS[key].pixel_centre:
-        return 0.5
-    return 0.0
-
-
 def _spatial_audits(
     sources: dict[int, Tensor],
     values: list[Any],
@@ -337,7 +326,11 @@ def _spatial_audits(
     for index, source in sources.items():
         # A row the pipeline returns without a box has no round trip to measure; the pipeline removes the rows that
         # hold no box in its input as well.
-        result, offset, present = _coordinates(values[index], keys[index])
+        value = values[index]
+        result, offset, present = _coordinates(value, keys[index])
+        # Only continuous box bounds reach half a pixel beyond the first and last pixel centres.
+        # Legacy pickled Boxes still store inclusive endpoints.
+        region = keys[index] in _BOX_KEYS and not (isinstance(value, Boxes) and value._inclusive)
         audits.append(
             _spatial_audit(
                 source,
@@ -349,7 +342,7 @@ def _spatial_audits(
                 dtype,
                 offset=offset,
                 present=present,
-                margin=_region_margin(values[index], keys[index]),
+                margin=0.5 if region else 0.0,
             )
         )
     return audits
@@ -445,10 +438,10 @@ def _spatial_audit(
     returned = result.to(torch.promote_types(result.dtype, torch.float32))
     finite = returned.isfinite().flatten(2).all(-1)
     outside = (
-        (returned[..., 0] < -margin)
-        | (returned[..., 0] > shape[-1] - 1 + 2 * offset + margin)
-        | (returned[..., 1] < -margin)
-        | (returned[..., 1] > shape[-2] - 1 + 2 * offset + margin)
+        (returned[..., 0] < offset - margin)
+        | (returned[..., 0] > shape[-1] - 1 + offset + margin)
+        | (returned[..., 1] < offset - margin)
+        | (returned[..., 1] > shape[-2] - 1 + offset + margin)
     )
     if key in _BOX_KEYS:
         outside = outside.any(-1)
