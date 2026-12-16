@@ -540,8 +540,8 @@ class Boxes:
           ``ValueError``, and ``Boxes.from_tensor(old.to_tensor('xyxy'))`` converts it.
 
     .. warning::
-        Passing the ``'vertices'`` export to the bbox helpers reads one pixel larger:
-        `#4009 <https://github.com/kornia/kornia/issues/4009>`_. :meth:`to_mask` and
+        The vertex helpers of :mod:`kornia.geometry.bbox` take inclusive pixel-index corners,
+        the ``'vertices_plus'`` export; the ``'vertices'`` export reads one pixel larger there. :meth:`to_mask` and
         :func:`~kornia.geometry.bbox.bbox_to_mask` agree on ``(height, width)`` once that function is called with
         ``size``; its deprecated ``width, height`` form takes the opposite order:
         `#4014 <https://github.com/kornia/kornia/issues/4014>`_. ``trim`` was never implemented and is deprecated:
@@ -1780,8 +1780,8 @@ class Boxes3D:
           unbatched input. Scalar integer tensors follow the same rule.
 
     .. warning::
-        The ``'vertices'`` export read by the inclusive bbox helpers is
-        `#4009 <https://github.com/kornia/kornia/issues/4009>`_. The validator split with
+        The inclusive vertex helpers of :mod:`kornia.geometry.bbox` take the ``'vertices_plus'`` export; the
+        ``'vertices'`` export reads one larger per axis there. The validator split with
         :func:`~kornia.geometry.bbox.validate_bbox` is `#4013 <https://github.com/kornia/kornia/issues/4013>`_.
         The :meth:`to_tensor` default differs from :meth:`Boxes.to_tensor`, which defaults to the stored mode:
         `#4251 <https://github.com/kornia/kornia/issues/4251>`_.

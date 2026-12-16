@@ -4916,6 +4916,15 @@ class TestNormalize(BaseTester):
         self.assert_close(Normalize(1e39, 1.0)(img), torch.full_like(img, -1e39), rtol=0.0, atol=0.0)
         self.assert_close(Denormalize(float("inf"), 1.0)(img), torch.full_like(img, float("inf")), rtol=0.0, atol=0.0)
 
+    def test_float64_cpu_image_under_another_default_device(self, device):
+        # The numbers are built on the CPU, not on the default device: under ``torch.device("mps")`` a float64 CPU
+        # image would otherwise ask MPS for a float64 tensor. The expected value is the NumPy reference's above.
+        img = ((torch.arange(18, dtype=torch.float64) * 0.37 + 0.11) % 1.0).reshape(1, 3, 2, 3)
+        with torch.device(device):
+            out = Normalize([0.485, 0.456, 0.406], (0.229, 0.224, 0.225))(img)
+        expected = torch.tensor(-0.026666666666665208, dtype=torch.float64)
+        self.assert_close(out[0, 2, 1, 2], expected, rtol=1e-12, atol=0.0)
+
 
 class TestDenormalize(BaseTester):
     # TODO: improve and implement more meaningful smoke tests e.g check for a consistent

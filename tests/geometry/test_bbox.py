@@ -55,9 +55,9 @@ def _coordinate_tolerances(dtype, scale):
 
 
 class TestBbox2D(BaseTester):
-    def test_wart_infer_bbox_shape_is_inclusive_3934(self, device, dtype):
-        # Wart pin for kornia#3934: a raw box spanning x=1..4 and y=1..2 reports
-        # (height, width) = (2, 4) because infer_bbox_shape adds one on both axes.
+    def test_convention_infer_bbox_shape_is_inclusive_3934(self, device, dtype):
+        # Convention pin (kornia#3934, kept by design in kornia#6710): a raw box spanning x=1..4 and y=1..2
+        # reports (height, width) = (2, 4) because infer_bbox_shape counts pixels, first to last.
         # The non-square extents also pin the (heights, widths) return order.
         boxes = torch.tensor([[[1.0, 1.0], [4.0, 1.0], [4.0, 2.0], [1.0, 2.0]]], device=device, dtype=dtype)
         height, width = infer_bbox_shape(boxes)
@@ -68,7 +68,7 @@ class TestBbox2D(BaseTester):
         # Convention pin: the extents come from fixed vertex indices, not from a
         # maximum - minimum reduction. Swapping the top-left and top-right vertices in
         # x therefore yields a negative width, where max - min + 1 would give 5.
-        # The -3 is 1 - 5 + 1; the inclusive offset is tracked in kornia#3934.
+        # The -3 is 1 - 5 + 1, with the +1 of the inclusive pixel-index corners.
         boxes = torch.tensor([[[5.0, 2.0], [1.0, 2.0], [1.0, 3.0], [5.0, 3.0]]], device=device, dtype=dtype)
         height, width = infer_bbox_shape(boxes)
         self.assert_close(height, torch.tensor([2.0], device=device, dtype=dtype), atol=0.0, rtol=0.0)
@@ -78,7 +78,7 @@ class TestBbox2D(BaseTester):
         # bbox_generator represents a zero width by placing the top-right vertex one
         # unit left of the top-left vertex. RandomCutMixV2 relies on the fixed-index
         # reading recovering width 0; a maximum - minimum reduction would return 2.
-        # The recovered zero depends on the inclusive +1 tracked in kornia#3934.
+        # The recovered zero depends on the +1 of the inclusive pixel-index corners.
         x_start = torch.tensor([3.0], device=device, dtype=dtype)
         y_start = torch.tensor([4.0], device=device, dtype=dtype)
         boxes = bbox_generator(x_start, y_start, torch.zeros_like(x_start), torch.full_like(y_start, 5.0))
@@ -400,7 +400,7 @@ class TestBbox2D(BaseTester):
         assert torch.equal(mask_half.bool(), mask32.bool())
 
     def test_convention_bbox_generator_far_corner_is_start_plus_size_minus_one_3934(self, device, dtype):
-        # Convention pin (kornia#3934 tracks the inclusive arithmetic): width 3 from x=1 places
+        # Convention pin (inclusive pixel-index corners, kornia#6710): width 3 from x=1 places
         # the right edge at x=3, which infer_bbox_shape reads back as width 3. A scalar input is a
         # batch of one, dtype and device are preserved, mixed dtypes raise, and the output keeps a
         # gradient path to its inputs.
@@ -877,7 +877,7 @@ class TestBbox3D(BaseTester):
             scripted(unequal)
 
     def test_convention_infer_bbox_shape3d_returns_depth_height_width_inclusive_3934(self, device, dtype):
-        # Convention pin (kornia#3934 tracks the inclusive arithmetic): the tuple order is
+        # Convention pin (inclusive pixel-index corners, kornia#6710): the tuple order is
         # (depths, heights, widths) and each extent is one larger than its coordinate span.
         boxes = torch.tensor(
             [

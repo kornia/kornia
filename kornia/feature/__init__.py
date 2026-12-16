@@ -79,8 +79,8 @@ Which function to use:
 
 :class:`LocalFeatureMatcher` accepts descriptor-only matchers. To use :class:`LightGlueMatcher`, extract features
 first and pass their descriptors and LAFs to it directly. For learned keypoints, construct LAFs with
-:func:`laf_from_center_scale_ori`; subtract 0.5 from DeDoDe coordinates first and match XFeat outputs with gradients
-disabled. See the model and matcher docstrings for complete recipes.
+:func:`laf_from_center_scale_ori`, subtracting 0.5 from DeDoDe coordinates first. See the model and matcher docstrings
+for complete recipes.
 
 Choosing an implementation by device. Kornia's local-feature pipelines run at their authors' speed or faster on
 CUDA, x86 and Apple M1 CPUs and Apple MPS, and are as accurate on the cohorts measured. Choose differently here:
