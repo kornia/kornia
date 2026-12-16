@@ -179,6 +179,54 @@ class TestDenseGeometricConventions(BaseTester):
         self.assert_close(sampled["src"], control, atol=0, rtol=0)
         self.assert_close(sampled["dst"], control, atol=0, rtol=0)
 
+    @pytest.mark.parametrize("num_boxes", [0, 1])
+    def test_tps_boxes_with_shared_controls(self, device, dtype, num_boxes):
+        image = torch.arange(162, device=device, dtype=dtype).reshape(2, 1, 9, 9) / 162
+        boxes = image.new_tensor([[[2, 1, 3, 2]], [[3, 2, 2, 3]]])[:, :num_boxes]
+        child = K.RandomThinPlateSpline(scale=0, p=1)
+        controls = child.forward_parameters(image.shape)["src"][:1]
+        dst = controls + controls.new_tensor([2 / 9, 0])
+
+        def warp(src, dst):
+            seq = K.AugmentationSequential(
+                child, data_keys=["input", "bbox_xywh"], extra_args={DataKey.INPUT: {"src": src, "dst": dst}}
+            )
+            return seq(image, boxes)
+
+        shared_image, shared_boxes = warp(controls, dst)
+        repeated_image, repeated_boxes = warp(controls.repeat(2, 1, 1), dst.repeat(2, 1, 1))
+        self.assert_close(shared_image, repeated_image)
+        self.assert_close(shared_boxes, repeated_boxes)
+        self.assert_close(shared_boxes, boxes + boxes.new_tensor([1, 0, 0, 0]), atol=2e-3, rtol=0)
+
+    @pytest.mark.parametrize("axis", [0, 1])
+    @pytest.mark.parametrize("align_corners", [False, True])
+    def test_tps_annotations_follow_image_on_singleton_axis(self, device, dtype, axis, align_corners):
+        height, width = (1, 9) if axis == 0 else (9, 1)
+        image = torch.zeros(1, 1, height, width, device=device, dtype=dtype)
+        image.flatten()[4] = 1
+        keypoints = image.new_tensor([[[4, 0] if axis == 0 else [0, 4]]])
+        boxes = image.new_tensor([[[2, 0, 4, 1] if axis == 0 else [0, 2, 1, 4]]])
+        seq = K.AugmentationSequential(
+            K.RandomThinPlateSpline(scale=0, align_corners=align_corners, p=1),
+            data_keys=["input", "keypoints", "bbox_xywh"],
+        )
+        params = seq.forward_parameters(image.shape)
+        child_params = params[0].data
+        dst = child_params["dst"]
+        src = dst.clone()
+        # On the sampled line the long axis moves by one pixel; solving off the
+        # line would incorrectly couple the short-axis translation into it.
+        src[..., axis] += dst[..., 1 - axis] + 2 / (8 if align_corners else 9)
+        src[..., 1 - axis] += 0.5
+        child_params["src"] = src
+        output, moved, enclosed = seq(image, keypoints, boxes, params=params)
+        shift = image.new_tensor([-1, 0] if axis == 0 else [0, -1])
+        assert output.flatten().argmax().item() == 3
+        self.assert_close(moved, keypoints + shift, atol=2e-3, rtol=0)
+        self.assert_close(enclosed[..., :2], boxes[..., :2] + shift, atol=2e-3, rtol=0)
+        self.assert_close(enclosed[..., 2:], boxes[..., 2:], atol=2e-3, rtol=0)
+
     def test_tps_box_encloses_bent_edge(self, device, dtype):
         image = torch.zeros(1, 1, 33, 41, device=device, dtype=dtype)
         image[0, 0, 21, 20] = 1

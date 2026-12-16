@@ -40,12 +40,16 @@ def _tps_pullback(
 
 
 def _invert_tps(
-    target: torch.Tensor, centres: torch.Tensor, kernel: torch.Tensor, affine: torch.Tensor
+    target: torch.Tensor, centres: torch.Tensor, kernel: torch.Tensor, affine: torch.Tensor, active_axes: torch.Tensor
 ) -> torch.Tensor:
     # Follow the local inverse from the identity estimate. Keep the smallest-residual iterate when a fold
     # or a nearly singular Jacobian prevents a Newton step from improving the estimate.
-    points = best = target
-    residual = warp_points_tps(points, centres, kernel, affine) - target
+    # Freeze singleton axes at the image grid centre. On those axes, replace the TPS
+    # equation with the identity constraint so the same solve handles 2D, 1D and 1x1 inputs.
+    points = best = torch.where(active_axes, target, 0.0)
+    active_jacobian = active_axes[:, None] & active_axes[None, :]
+    fixed_jacobian = torch.diag((~active_axes).to(target.dtype))
+    residual = torch.where(active_axes, warp_points_tps(points, centres, kernel, affine) - target, 0.0)
     best_error = residual.square().sum(dim=-1, keepdim=True)
     for _ in range(8):
         # d(0.5 * r^2 * log(r^2))/d(point) = (point - centre) * (log(r^2) + 1).
@@ -53,7 +57,7 @@ def _invert_tps(
         r2 = delta.square().sum(dim=-1, keepdim=True)
         radial_gradient = delta * (torch.where(r2 > 0, r2, 1.0).log() + 1.0)
         jacobian = (radial_gradient.unsqueeze(-1) * kernel[:, None, :, None, :]).sum(dim=-3)
-        jacobian = jacobian + affine[:, None, 1:]
+        jacobian = torch.where(active_jacobian, jacobian + affine[:, None, 1:], fixed_jacobian)
         # The Jacobian stores input axes as rows, like the affine TPS weights.
         dx, dy = jacobian.unbind(-2)
         a, c = dx.unbind(-1)
@@ -66,7 +70,7 @@ def _invert_tps(
         update = torch.where(regular.unsqueeze(-1), update, residual)
         # Limit steps near folds so an ill-conditioned derivative cannot send points far off the image.
         points = points - update / (2 * update.abs().amax(dim=-1, keepdim=True)).clamp_min(1.0)
-        residual = warp_points_tps(points, centres, kernel, affine) - target
+        residual = torch.where(active_axes, warp_points_tps(points, centres, kernel, affine) - target, 0.0)
         error = residual.square().sum(dim=-1, keepdim=True)
         # Prefer the latest iterate on a tie so an exact initial guess still gets the inverse derivative.
         best = torch.where(error <= best_error, points, best)
@@ -87,8 +91,10 @@ def _warp_annotations(
     else:
         span, offset = size.clamp_min(1), 0.5
     target = 2 * (points + offset) / span - 1
-    warped = _invert_tps(target, centres, kernel, affine)
-    return (warped + 1) * span / 2 - offset
+    active_axes = size > 1
+    warped = _invert_tps(target, centres, kernel, affine, active_axes)
+    # Restore the original extent on a singleton axis, including exclusive box edges.
+    return torch.where(active_axes, (warped + 1) * span / 2 - offset, points)
 
 
 # NOTE: This NEEDS to be updated. It is out of the random generator controller.
@@ -122,6 +128,8 @@ class RandomThinPlateSpline(AugmentationBase2D):
         Keypoints use eight bounded Newton steps from the original position to invert the image sampling map,
         returning the iterate with the smallest residual. At folds, this tracks a local preimage when one is found.
         Boxes enclose samples along all four warped edges and are clipped to the image.
+        On a singleton spatial axis, annotations keep their coordinate along that axis and follow the
+        image sampling grid along the other axis.
         A ``mask`` data key raises ``NotImplementedError``, even at ``p=0``.
         Half-precision images and coordinates use float32 for the spline and keep their original dtype.
         Its defaults and the ``align_corners`` split across classes
@@ -229,7 +237,7 @@ class RandomThinPlateSpline(AugmentationBase2D):
         size = _to_device_nonblocking(params["forward_input_shape"][-2:].flip(0), points.device, points.dtype)
         # Exclusive vertices are in the pixel-edge frame; the spline acts in pixel-centre coordinates.
         edge_shift = 0.0 if input._inclusive else 0.5
-        points = points.reshape(params["src"].shape[0], data.shape[-3], 4, 2) - edge_shift
+        points = (points.unsqueeze(0) if points.ndim == 3 else points) - edge_shift
         # Include each corner and seven interior points per edge for a fixed-size approximation to curved edges.
         t = torch.arange(8, device=data.device, dtype=points.dtype).view(8, 1) / 8
         perimeter = torch.lerp(points.unsqueeze(-2), points.roll(-1, dims=-2).unsqueeze(-2), t)
