@@ -183,23 +183,79 @@ class TestConventionFrameNamedKeys(BaseTester):
         restored = seq.inverse(*out)[1]
         self.assert_close(restored, data, low_tolerance=True)
 
-    @pytest.mark.parametrize("key, far", [("bbox_xyxy_edge", 20.0), ("bbox_xyxy_index", 19.5)])
-    def test_convention_standalone_mosaic_window_follows_the_key_frame_6710(self, key, far, device, dtype):
-        image = torch.rand(2, 3, 20, 20, device=device, dtype=dtype)
-        full = torch.tensor([[[0.0, 0.0, 20.0, 20.0]]], device=device, dtype=dtype).repeat(2, 1, 1)
-        mosaic = K.RandomMosaic((20, 20), p=1.0)
-        out = mosaic(image, full, data_keys=[DataKey.INPUT, DataKey.get(key)])[1]
-        assert out.amax().item() == far
-        assert out.amin().item() == (0.0 if key.endswith("edge") else -0.5)
+    @pytest.mark.parametrize(
+        "key", ["bbox_xyxy", "bbox", "bbox_index", "bbox_xyxy_index", "bbox_edge", "bbox_xyxy_edge"]
+    )
+    def test_convention_mosaic_replay_and_bare_key_migration_6710(self, key, device, dtype):
+        # A single tile covers the entire 64 x 32 window. Both bounds clip, with no crop offset.
+        image = torch.zeros(1, 1, 32, 64, device=device, dtype=dtype)
+        box = image.new_tensor([[[-2, -2, 66, 34]]])
+        bounds = [0, 0, 64, 32] if key.endswith("_edge") else [-0.5, -0.5, 63.5, 31.5]
+        expected = image.new_tensor([[bounds]])
+        if "xyxy" not in key:
+            box = image.new_tensor([[[[-2, -2], [66, -2], [66, 34], [-2, 34]]]])
+            x, y, right, bottom = bounds
+            expected = image.new_tensor([[[[x, y], [right, y], [right, bottom], [x, bottom]]]])
+        keys = [DataKey.INPUT, DataKey.get(key)]
+        mosaic = K.RandomMosaic(mosaic_grid=(1, 1), start_ratio_range=(0.0, 0.0), p=1.0)
+        seq = K.AugmentationSequential(mosaic, data_keys=keys)
+        piped = seq(image, box)[1]
+        direct = mosaic(image, box, params=seq._params[0].data, data_keys=keys)[1]
+        self.assert_close(piped, expected)
+        if key in ("bbox", "bbox_xyxy"):
+            # The documented standalone window was [0, W]. Naming the edge frame preserves it in either API.
+            edge = (
+                image.new_tensor([[[0, 0, 64, 32]]])
+                if key == "bbox_xyxy"
+                else image.new_tensor([[[[0, 0], [64, 0], [64, 32], [0, 32]]]])
+            )
+            self.assert_close(direct, edge)
+            migrated = seq(image, box, params=seq._params, data_keys=["input", key + "_edge"])[1]
+            self.assert_close(migrated, edge)
+        else:
+            self.assert_close(direct, expected)
+
+    @pytest.mark.parametrize("key", ["bbox_xyxy_edge", "bbox_xyxy_index"])
+    def test_convention_standalone_mosaic_import_6710(self, key, device, dtype):
+        image = torch.zeros(1, 1, 4, 4, device=device, dtype=dtype)
+        mosaic = K.RandomMosaic(data_keys=["input", key], p=0.0)
+        line = image.new_tensor([[[2, 1, 2, 3]]])
+        self.assert_close(mosaic(image, line)[1], torch.zeros_like(line))
+        with pytest.raises(ValueError, match="negative widths"):
+            mosaic(image, image.new_tensor([[[2, 1, 1, 3]]]))
+
+    @pytest.mark.parametrize("key", ["bbox_xyxy", "bbox_xyxy_index", "bbox_xyxy_edge"])
+    def test_convention_masks_use_pixel_centres_in_the_key_frame_6710(self, key, device, dtype):
+        # A custom child reading the internal Boxes should see the same two pixels in either frame.
+        seq = K.AugmentationSequential(K.RandomHorizontalFlip(p=1.0), data_keys=["input", key])
+        box = torch.tensor([[[0.0, 0.0, 2.0, 1.0]]], device=device, dtype=dtype)
+        boxes = seq._preproc_boxes(box + (0.5 if key.endswith("_edge") else 0.0), DataKey.get(key))
+        self.assert_close(boxes.clone()[0].to_mask(1, 3), box.new_tensor([[[1, 1, 0]]]))
+
+    @pytest.mark.parametrize("key", ["bbox_xyxy", "bbox_xyxy_edge", "bbox_xyxy_index"])
+    def test_convention_mosaic_clipped_row_stays_empty_during_rotation_6710(self, key, device, dtype):
+        image = torch.zeros(1, 1, 8, 8, device=device, dtype=dtype)
+        box = image.new_tensor([[[10, 1, 12, 4]]])
+        seq = K.AugmentationSequential(
+            K.RandomMosaic(mosaic_grid=(1, 1), start_ratio_range=(0.0, 0.0), p=1.0),
+            K.RandomRotation((45.0, 45.0), p=1.0),
+            data_keys=["input", key],
+        )
+        self.assert_close(seq(image, box)[1], torch.zeros_like(box))
 
     @pytest.mark.parametrize("key, hflip_x", [("bbox_xyxy_edge", (34.0, 54.0)), ("bbox_xyxy_index", (33.0, 53.0))])
     def test_convention_video_keys_move_corners_in_their_frame_6710(self, key, hflip_x, device, dtype):
         video = torch.rand(1, 2, 3, 64, 64, device=device, dtype=dtype)
         corners = torch.tensor(_CORNERS, device=device, dtype=dtype)[:, None].repeat(1, 2, 1, 1, 1)
         seq = K.AugmentationSequential(K.VideoSequential(K.RandomHorizontalFlip(p=1.0)), data_keys=["input", key])
-        out = seq(video, corners)[1]
+        flipped, out = seq(video, corners)
         x0, x1 = hflip_x
         self.assert_close(out, torch.tensor([[[[x0, 12.0, x1, 40.0]]] * 2], device=device, dtype=dtype))
+        # Video xyxy keys must accept their own (B, T, N, 4) output as well as four-corner input.
+        xyxy = video.new_tensor([[[[10, 12, 30, 40]]] * 2])
+        self.assert_close(seq.inverse(flipped, out)[1], xyxy)
+        padded = torch.cat([xyxy, torch.zeros_like(xyxy)], dim=2)
+        self.assert_close(seq(video, padded)[1], torch.cat([out, torch.zeros_like(out)], dim=2))
 
 
 class TestFrameWarnings:
@@ -237,6 +293,19 @@ class TestFrameWarnings:
     def test_mixed_frames_warn(self, keys, fresh_warnings):
         with pytest.warns(BoxFrameWarning, match="different frames"):
             K.AugmentationSequential(K.RandomHorizontalFlip(), data_keys=keys)
+
+    def test_standalone_warns_once_and_mixed_warning_is_independent(self, fresh_warnings):
+        mosaic = K.RandomMosaic(p=0.0, data_keys=["input", "bbox_xyxy"])
+        image = torch.zeros(1, 1, 4, 4)
+        boxes = torch.tensor([[[0.0, 0.0, 4.0, 4.0]]])
+        with pytest.warns(BoxFrameWarning, match="bbox_xyxy_edge") as record:
+            mosaic(image, boxes)
+            mosaic(image, boxes)
+        assert len(record) == 1
+        assert "standalone RandomMosaic" in str(record[0].message)
+        with pytest.warns(BoxFrameWarning, match="keypoints_edge") as record:
+            K.AugmentationSequential(K.RandomHorizontalFlip(), data_keys=["input", "bbox_xywh", "keypoints"])
+        assert "keep" in str(record[0].message).lower()
 
     def test_dict_keys_resolve_to_frame_named_keys(self, fresh_warnings):
         image = torch.rand(1, 3, 64, 64)

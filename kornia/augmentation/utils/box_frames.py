@@ -26,12 +26,15 @@ in the edge frame.
 import warnings
 from typing import Iterable, NamedTuple, Set
 
+import torch
+
 from kornia.constants import DataKey
 from kornia.core.utils import is_compiling
+from kornia.geometry.boxes import Boxes
 
 
 class BoxFrameWarning(UserWarning):
-    """Warn that an augmentation container reads boxes or keypoints in a frame the data key does not name.
+    """Warn about ambiguous box keys or mixed box and keypoint coordinate frames.
 
     It is raised once per process for each bare ``"bbox"`` and ``"bbox_xyxy"`` key, and once when one call mixes the
     edge and pixel-centre frames. A library that has checked its frames can silence it with
@@ -45,28 +48,29 @@ class BoxFrameWarning(UserWarning):
 class _BoxKey(NamedTuple):
     """How :class:`~kornia.augmentation.container.AugmentationSequential` reads and writes one box key.
 
-    ``pixel_centre`` selects the pixel-centre storage (``Boxes._inclusive``), which applies image matrices to the
-    corners as they are, over the exclusive storage, which applies them in the edge frame. A ``bare`` key imports a
-    tensor as it did before #6710, in ``mode_out`` with the legacy validation, and reads an all-zero row as a real box
-    at the origin. Every other key imports in the exclusive ``mode_in``, rejects negative extents and reads a zero
-    width or height as a missing annotation. Both write their result in ``mode_out``.
+    The bare keys keep the old import and export arithmetic. Explicit keys store continuous corners directly.
     """
 
-    mode_in: str
-    mode_out: str
+    mode: str
     pixel_centre: bool
     bare: bool
 
+    def import_boxes(self, data: torch.Tensor | list) -> Boxes:
+        """Read a tensor or list, preserving legacy validation for bare container keys."""
+        boxes = Boxes._from_tensor(data, mode=self.mode, inclusive=self.bare, allow_empty=not self.bare)
+        boxes._index_frame = self.pixel_centre
+        return boxes
+
 
 _BOX_KEYS = {
-    # The bare keys are aliases of the pixel-centre keys: the same stored corners, matrices and region rules.
-    DataKey.BBOX: _BoxKey("vertices_plus", "vertices_plus", pixel_centre=True, bare=True),
-    DataKey.BBOX_XYXY: _BoxKey("xyxy_plus", "xyxy_plus", pixel_centre=True, bare=True),
-    DataKey.BBOX_INDEX: _BoxKey("vertices", "vertices_plus", pixel_centre=True, bare=False),
-    DataKey.BBOX_XYXY_INDEX: _BoxKey("xyxy", "xyxy_plus", pixel_centre=True, bare=False),
-    DataKey.BBOX_EDGE: _BoxKey("vertices", "vertices", pixel_centre=False, bare=False),
-    DataKey.BBOX_XYXY_EDGE: _BoxKey("xyxy", "xyxy", pixel_centre=False, bare=False),
-    DataKey.BBOX_XYWH: _BoxKey("xywh", "xywh", pixel_centre=False, bare=False),
+    # The bare keys are aliases of the pixel-centre keys: the same frame and region rules.
+    DataKey.BBOX: _BoxKey("vertices_plus", pixel_centre=True, bare=True),
+    DataKey.BBOX_XYXY: _BoxKey("xyxy_plus", pixel_centre=True, bare=True),
+    DataKey.BBOX_INDEX: _BoxKey("vertices", pixel_centre=True, bare=False),
+    DataKey.BBOX_XYXY_INDEX: _BoxKey("xyxy", pixel_centre=True, bare=False),
+    DataKey.BBOX_EDGE: _BoxKey("vertices", pixel_centre=False, bare=False),
+    DataKey.BBOX_XYXY_EDGE: _BoxKey("xyxy", pixel_centre=False, bare=False),
+    DataKey.BBOX_XYWH: _BoxKey("xywh", pixel_centre=False, bare=False),
 }
 _KEYPOINT_KEYS = (DataKey.KEYPOINTS, DataKey.KEYPOINTS_EDGE)
 _EDGE_KEYS = frozenset({DataKey.BBOX_EDGE, DataKey.BBOX_XYXY_EDGE, DataKey.BBOX_XYWH, DataKey.KEYPOINTS_EDGE})
@@ -87,8 +91,8 @@ def _box_key(key: DataKey) -> _BoxKey:
 def _warn_once(tag: str, message: str) -> None:
     if tag in _warned:
         return
-    _warned.add(tag)
     warnings.warn(message, BoxFrameWarning, stacklevel=4)
+    _warned.add(tag)
 
 
 def _warn_about_frames(keys: Iterable[DataKey]) -> None:
@@ -105,18 +109,18 @@ def _warn_about_frames(keys: Iterable[DataKey]) -> None:
             bare = key.name.lower()
             _warn_once(
                 bare,
-                f'"{bare}" reads boxes as corners in the pixel-centre frame, where pixel i is centred at i, as'
-                f' keypoints are. Name the frame: "{index_key}" keeps these numbers, and "{edge_key}" reads boxes in'
-                f" the edge frame of COCO and torchvision, where pixel i spans [i, i + 1). A -0.5 / +0.5 conversion"
-                f' around this key keeps working with "{index_key}"; without it, use "{edge_key}". See kornia#6710.',
+                f'"{bare}" reads tensors in the pixel-centre frame in AugmentationSequential but in the edge'
+                f' frame in standalone RandomMosaic. Use "{index_key}" for pixel centres at integer coordinates'
+                f' or "{edge_key}" for COCO and torchvision boxes. If you already apply -0.5 / +0.5 around the'
+                f' container, keep it with "{index_key}" or remove it with "{edge_key}". See kornia#6710.',
             )
     box_frames = {key in _EDGE_KEYS for key in keys if key in _BOX_KEYS}
     point_frames = {key in _EDGE_KEYS for key in keys if key in _KEYPOINT_KEYS}
     if box_frames and point_frames and box_frames != point_frames:
         _warn_once(
             "mixed",
-            "This call reads boxes and keypoints in different frames: the edge frame (pixel i spans [i, i + 1)) for"
-            ' "bbox_xywh", "bbox_edge", "bbox_xyxy_edge" and "keypoints_edge", and the pixel-centre frame (pixel i'
-            ' centred at i) for the other box keys and "keypoints". One annotation file is in one frame: pick the'
-            " keys of that frame. See kornia#6710.",
+            'These tensor keys use different frames for boxes and keypoints. "bbox_xywh", "bbox_edge" and'
+            ' "bbox_xyxy_edge" use image edges. "keypoints" places pixel centres at integer coordinates and'
+            ' "keypoints_edge" uses image edges. If each key matches its own coordinates, keep both keys.'
+            " Otherwise choose the key that matches the points. See kornia#6710.",
         )

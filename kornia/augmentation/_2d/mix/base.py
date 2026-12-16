@@ -26,12 +26,16 @@ from kornia.augmentation.utils import (
     _transform_output_shape,
     _validate_input_dtype,
 )
-from kornia.augmentation.utils.box_frames import _BOX_KEYS, _KEYPOINT_KEYS
+from kornia.augmentation.utils.box_frames import _BOX_KEYS, _KEYPOINT_KEYS, _warn_about_frames
 from kornia.augmentation.utils.helpers import _boxes_to_padded_tensor
 from kornia.constants import DataKey, DType
 from kornia.core.check import KORNIA_UNWRAP
 from kornia.core.utils import _to_device_nonblocking
 from kornia.geometry.boxes import Boxes
+
+# Standalone Mosaic documented [0, W] clipping before the frame-named keys. Preserve that reading for
+# existing callers. The explicit keys have identical meanings inside and outside a container.
+_STANDALONE_MODES = {DataKey.BBOX: "vertices", DataKey.BBOX_XYXY: "xyxy", DataKey.BBOX_XYWH: "xywh"}
 
 
 def _export_boxes(box: Boxes, mode: str, box_input: Any) -> torch.Tensor:
@@ -57,8 +61,8 @@ class MixAugmentationBaseV2(_BasicAugmentationBase):
         same_on_batch: apply the same transformation across the batch.
         keepdim: whether to keep the output shape the same as input ``True`` or broadcast it
           to the batch form ``False``.
-        data_keys: the input type sequential for applying augmentations.
-            Accepts "input", "image", "mask", "bbox", "bbox_xyxy", "bbox_xywh", "keypoints", "class", "label".
+        data_keys: input kinds in positional order, from :class:`~kornia.constants.DataKey`.
+            The concrete class determines which keys it supports.
 
     Convention:
         - Sampling, replay, and serialization follow the augmentation-wide contracts in
@@ -287,6 +291,7 @@ class MixAugmentationBaseV2(_BasicAugmentationBase):
 
         for key in keys:
             self._validate_data_key(key)
+        _warn_about_frames(keys)
 
         if params is None:
             in_tensor_idx: int = keys.index(DataKey.INPUT)
@@ -314,26 +319,16 @@ class MixAugmentationBaseV2(_BasicAugmentationBase):
                 output = self.transform_input(_input, self._params, self.flags)
             elif dcate == DataKey.MASK:
                 output = self.transform_mask(_input, self._params, self.flags)
-            elif dcate in (DataKey.BBOX, DataKey.BBOX_EDGE):
-                box = Boxes.from_tensor(_input, mode="vertices", validate_boxes=False)
+            elif dcate in _BOX_KEYS:
+                if dcate in _STANDALONE_MODES:
+                    mode = _STANDALONE_MODES[dcate]
+                    box = Boxes.from_tensor(_input, mode=mode, validate_boxes=False)
+                else:
+                    spec = _BOX_KEYS[dcate]
+                    mode = spec.mode
+                    box = spec.import_boxes(_input)
                 box = self.transform_boxes(box, self._params, self.flags)
-                output = _export_boxes(box, "vertices", _input)
-            elif dcate in (DataKey.BBOX_XYXY, DataKey.BBOX_XYXY_EDGE):
-                box = Boxes.from_tensor(_input, mode="xyxy", validate_boxes=False)
-                box = self.transform_boxes(box, self._params, self.flags)
-                output = _export_boxes(box, "xyxy", _input)
-            elif dcate == DataKey.BBOX_XYWH:
-                box = Boxes.from_tensor(_input, mode="xywh", validate_boxes=False)
-                box = self.transform_boxes(box, self._params, self.flags)
-                output = _export_boxes(box, "xywh", _input)
-            elif dcate in (DataKey.BBOX_INDEX, DataKey.BBOX_XYXY_INDEX):
-                # Pixel-centre corners keep their numbers in the pixel-centre storage, whose region rules (the Mosaic
-                # window) follow that frame (#6710).
-                spec = _BOX_KEYS[dcate]
-                box = Boxes.from_tensor(_input, mode=spec.mode_in, validate_boxes=False)
-                box._inclusive = True
-                box = self.transform_boxes(box, self._params, self.flags)
-                output = _export_boxes(box, spec.mode_out, _input)
+                output = _export_boxes(box, mode, _input)
             elif dcate in _KEYPOINT_KEYS:
                 output = self.transform_keypoint(_input, self._params, self.flags)
             elif dcate == DataKey.CLASS:

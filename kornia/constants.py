@@ -276,10 +276,11 @@ class DataKey(Enum, metaclass=_KORNIA_EnumMeta):
         are regions with ``width = xmax - xmin`` in both frames. Under the frame-named box keys an all-zero row, and any
         zero width or height, is a missing annotation, which every output writes as zeros.
 
-        The bare ``BBOX_XYXY`` and ``BBOX`` keys are aliases of the pixel-centre keys, with two differences that keep
+        In the container, bare ``BBOX_XYXY`` and ``BBOX`` use pixel centres, with two differences that keep
         their earlier inputs working: an all-zero row is a box at the origin, and an extent above ``-1`` passes. They
-        warn once per process with :class:`~kornia.augmentation.BoxFrameWarning`. Bare ``KEYPOINTS`` is in the
-        pixel-centre frame and does not warn.
+        warn once per process with :class:`~kornia.augmentation.BoxFrameWarning`. Standalone
+        :class:`~kornia.augmentation.RandomMosaic` retains edge coordinates for both bare keys.
+        Bare ``KEYPOINTS`` uses pixel centres and does not warn on its own.
 
     See Also:
         - :class:`~kornia.augmentation.container.AugmentationSequential`: the container whose ``data_keys`` these name.

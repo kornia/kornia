@@ -383,11 +383,6 @@ class TestVideoSequential:
         return _boxes_to_padded_tensor(boxes, "vertices_plus")
 
     @staticmethod
-    def _legacy_boxes(boxes):
-        # A tensor under the bare "bbox" key keeps the legacy inclusive storage in the container (kornia#6710).
-        return kornia.geometry.boxes.Boxes._from_tensor(boxes, mode="vertices_plus", inclusive=True)
-
-    @staticmethod
     def _exclusive_video_boxes(boxes):
         # The VideoBoxes of the same regions as the inclusive (B, T, N, 4, 2) corners ``boxes``.
         from kornia.geometry.boxes import Boxes, VideoBoxes
@@ -413,9 +408,10 @@ class TestVideoSequential:
             applied = params["batch_prob"] > 0.5
             partial |= bool(applied.any()) and not bool(applied.all())
             for frame in range(frame_num):
-                assert_close(out[:, frame], mosaic(video[:, frame], params=params))
-                frame_boxes = self._legacy_boxes(boxes[:, frame])
-                expected = self._dense_boxes(mosaic.transform_boxes(frame_boxes, params, mosaic.flags))
+                image, expected = mosaic(
+                    video[:, frame], boxes[:, frame], params=params, data_keys=["input", "bbox_index"]
+                )
+                assert_close(out[:, frame], image)
                 assert out_boxes.shape == (batch_size, frame_num, *expected.shape[1:])
                 assert_close(out_boxes[:, frame], expected)
         assert partial == (p < 1.0)
@@ -429,7 +425,7 @@ class TestVideoSequential:
         video = torch.rand(batch_size, frame_num, 3, 8, 8, device=device, dtype=dtype)
         boxes = self._tagged_boxes(batch_size, frame_num, device, dtype)
         frames = video.reshape(-1, 3, 8, 8)
-        frame_boxes = self._legacy_boxes(boxes.flatten(0, 1))
+        frame_boxes = boxes.flatten(0, 1)
         partial = False
         for seed in range(6):
             torch.manual_seed(seed)
@@ -438,8 +434,8 @@ class TestVideoSequential:
             params = mosaic.forward_parameters(torch.Size((batch_size * frame_num, 3, 8, 8)))
             applied = params["batch_prob"] > 0.5
             partial |= bool(applied.any()) and not bool(applied.all())
-            assert_close(out, mosaic(frames, params=params).reshape(video.shape))
-            expected = self._dense_boxes(mosaic.transform_boxes(frame_boxes.clone(), params, mosaic.flags))
+            image, expected = mosaic(frames, frame_boxes, params=params, data_keys=["input", "bbox_index"])
+            assert_close(out, image.reshape(video.shape))
             assert_close(out_boxes, expected.reshape(batch_size, frame_num, *expected.shape[1:]))
         assert partial == (p < 1.0)
 
@@ -447,7 +443,7 @@ class TestVideoSequential:
         # A VideoBoxes input comes back as VideoBoxes. After a partial gate its frames hold 4 or 1 boxes, and
         # to_tensor() returns them as one padded (B, T, N, 4, 2) tensor, of the shape of the dense tensor input's
         # output and equal to the mosaic of each frame's exclusive Boxes. It differs from the dense output where a
-        # box lies beyond the far border: exclusive vertices clamp at the far edge W, the legacy storage at W - 1.
+        # box lies beyond the far border: edge coordinates clamp at W, pixel-centre coordinates at W - 0.5.
         from kornia.geometry.boxes import VideoBoxes
 
         batch_size, frame_num = 3, 2

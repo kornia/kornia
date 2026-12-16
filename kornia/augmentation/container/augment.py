@@ -29,7 +29,7 @@ from kornia.augmentation._2d.geometric.thin_plate_spline import RandomThinPlateS
 from kornia.augmentation._3d.base import AugmentationBase3D, RigidAffineAugmentationBase3D
 from kornia.augmentation.base import _AugmentationBase
 from kornia.augmentation.utils.box_frames import _BOX_KEYS, _KEYPOINT_KEYS, _box_key, _warn_about_frames
-from kornia.augmentation.utils.helpers import _boxes_to_padded_tensor, _raise_input_rank_error
+from kornia.augmentation.utils.helpers import _boxes_to_padded_tensor, _raise_input_rank_error, _video_boxes
 from kornia.constants import DataKey, Resample
 from kornia.core.check import _check_async
 from kornia.core.external import PILImage as Image
@@ -66,7 +66,7 @@ MaskDataType = Union[torch.Tensor, List[torch.Tensor]]
 def _shift_points(
     points: Union[torch.Tensor, List[torch.Tensor]], shift: float
 ) -> Union[torch.Tensor, List[torch.Tensor]]:
-    """Add ``shift`` to every coordinate in float32 or wider; the edge-frame ``x`` is the pixel-centre ``x - 1/2``."""
+    """Shift points between coordinate frames in float32 or wider."""
     if isinstance(points, list):
         return [cast(torch.Tensor, _shift_points(p, shift)) for p in points]
     working = torch.promote_types(points.dtype, torch.float32) if points.is_floating_point() else torch.float32
@@ -198,16 +198,21 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           (`#6710 <https://github.com/kornia/kornia/issues/6710>`_). A tensor under ``bbox_xyxy_edge``,
           ``bbox_edge``, ``bbox_xywh`` or ``keypoints_edge`` is in the edge frame of COCO and torchvision, pixel
           ``i`` spanning ``[i, i + 1)``: the pixel-centre matrices of the children apply as
-          ``e' = M (e - 1/2) + 1/2``, so a flip maps ``x' = W - x`` and a 2x resize ``x' = 2 x``. A tensor under
+          ``e' = M (e - 1/2) + 1/2``, so a flip maps ``x' = W - x`` and a 2x resize with
+          ``align_corners=False`` maps ``x' = 2 x``. A tensor under
           ``bbox_xyxy_index``, ``bbox_index`` or ``keypoints`` is in the pixel-centre frame, pixel ``i`` centred at
           ``i``: the matrices move it as they are, as :func:`~kornia.geometry.transform.hflip` moves pixels, so a
-          flip maps ``x' = W - 1 - x`` and a 2x resize ``x' = 2 x + 1/2``. Boxes are regions in both frames:
+          flip maps ``x' = W - 1 - x`` and the same resize maps ``x' = 2 x + 1/2``. Boxes are regions in both frames:
           ``RandomMosaic`` clips them to ``[0, W]`` in the edge frame and to ``[-1/2, W - 1/2]`` in the pixel-centre
           frame, and ``min_bbox_size`` compares ``(xmax - xmin) * (ymax - ymin)``. Under the frame-named box keys a
           row with zero width or height is no box: it is accepted, so one container's output is another's input,
-          and every output gives an all-zero row for it; negative extents raise. A
+          and every output gives an all-zero row for it. Negative coordinate extents raise for ``xyxy`` and
+          ``xywh`` inputs. Corner tensors describe quadrilaterals and can have any vertex order. A
           :class:`~kornia.geometry.boxes.Boxes` object under any key is in the edge frame, and a
           :class:`~kornia.geometry.keypoints.Keypoints` object under any key in the pixel-centre frame.
+        - with a :class:`VideoSequential` child, box tensors can hold ``(B, T, N, 4, 2)`` corners under
+          every key. The explicit ``bbox_xyxy_edge`` and ``bbox_xyxy_index`` keys also accept their
+          ``(B, T, N, 4)`` output layout as input. The older ``bbox_xywh`` video path takes inclusive corners.
         - the bare ``bbox_xyxy`` and ``bbox`` keys are aliases of ``bbox_xyxy_index`` and ``bbox_index`` and keep the
           numbers of the releases before `#6710 <https://github.com/kornia/kornia/issues/6710>`_ for every
           transformed coordinate. Two differences keep their earlier inputs working: an all-zero row is a box at the
@@ -609,6 +614,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         self.transform_op.data_keys = self.transform_op.preproc_datakeys(data_keys)
 
         try:
+            _warn_about_frames(self.transform_op.data_keys)
             if params is None:
                 params = self._params
             self._validate_args_datakeys(*args, data_keys=self.transform_op.data_keys, params=params)
@@ -878,8 +884,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             original_keys, data_keys, args, invalid_data = self._preproc_dict_data(cast(Dict[str, DataType], args[0]))
 
         original_data_keys = self.transform_op.preproc_datakeys(data_keys)
-        self.transform_op.data_keys = original_data_keys
         _warn_about_frames(original_data_keys)
+        self.transform_op.data_keys = original_data_keys
 
         try:
             self._validate_args_datakeys(*args, data_keys=original_data_keys, params=params)
@@ -1296,37 +1302,25 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         spec = _box_key(DataKey.get(dcate))
         if isinstance(arg, Boxes):
             return arg
-        # A tensor under a pixel-centre key (``"bbox_xyxy_index"``, ``"bbox_index"`` and the bare ``"bbox_xyxy"`` and
-        # ``"bbox"``) is held in the pixel-centre storage, to whose corners image matrices apply as they are. A tensor
-        # under an edge-frame key is stored exclusive and transformed in the edge frame, as a ``Boxes`` object is
-        # (#6710). The bare keys import as they did before; the other keys read a zero extent as no box, such as the
-        # all-zero row ``RandomMosaic`` gives for a box outside its window, so one container's output is another's
-        # input.
         if self.contains_video_sequential:
-            arg = cast(torch.Tensor, arg)
-            # Video boxes are (B, T, N, 4, 2) corners under every key: inclusive under the bare keys and
-            # ``"bbox_xywh"``, and in the frame the key names under the other keys.
-            if spec.bare:
-                return VideoBoxes._from_corners(arg, mode="vertices_plus", inclusive=True)
-            # ``"bbox_xywh"`` reads inclusive corners, as before #6710; frame-named keys read corners in their frame.
-            corner_mode = "vertices_plus" if DataKey.get(dcate) == DataKey.BBOX_XYWH else "vertices"
-            video = VideoBoxes._from_corners(arg, mode=corner_mode)
-            video._drop_empty()
-            video._inclusive = spec.pixel_centre
+            # Explicit xyxy keys also accept their own (B, T, N, 4) output on replay and inverse.
+            if spec.mode == "xyxy" and isinstance(arg, torch.Tensor) and arg.ndim == 4:
+                return _video_boxes(spec.import_boxes(arg.flatten(0, 1)), arg.shape[1])
+            # All keys accept four corners per frame. The bare keys and xywh retain their legacy imports.
+            corner_mode = "vertices_plus" if spec.bare or dcate == DataKey.BBOX_XYWH else "vertices"
+            video = VideoBoxes._from_corners(cast(torch.Tensor, arg), mode=corner_mode, inclusive=spec.bare)
+            if not spec.bare:
+                video._drop_empty()
+            video._index_frame = spec.pixel_centre
             return video
         if self.contains_3d_augmentation:
             raise NotImplementedError("3D box handlers are not yet supported.")
-        arg = cast(torch.Tensor, arg)
-        if spec.bare:
-            return Boxes._from_tensor(arg, mode=spec.mode_out, inclusive=True)
-        boxes = Boxes._from_tensor(arg, mode=spec.mode_in, allow_empty=True)
-        boxes._inclusive = spec.pixel_centre
-        return boxes
+        return spec.import_boxes(cast(torch.Tensor, arg))
 
     def _postproc_boxes(
         self, in_arg: DataType, out_arg: Boxes, dcate: DataKey
     ) -> Union[torch.Tensor, List[torch.Tensor], Boxes]:
-        mode = _box_key(DataKey.get(dcate)).mode_out
+        mode = _box_key(DataKey.get(dcate)).mode
 
         # TODO: handle 3d scenarios
         if isinstance(in_arg, Boxes):

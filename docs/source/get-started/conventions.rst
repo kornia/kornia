@@ -420,6 +420,12 @@ Bounding boxes
   ``to_tensor('vertices_plus')`` to the shape and mask helpers of
   ``kornia.geometry.bbox``, and ``to_tensor('xyxy')`` to its
   :func:`~kornia.geometry.bbox.nms`.
+- Annotation masks use the centres of pixels or voxels. ``Boxes.to_mask``,
+  ``VideoBoxes.to_mask`` and ``Boxes3D.to_mask`` include a centre when it lies
+  inside the half-open axis-aligned bounds. For example, ``[0.5, 1.5)`` includes
+  pixel 0 and excludes pixel 1. The slice endpoints are ``ceil(bound - 0.5)``.
+  The inclusive crop helpers keep their own rules. ``bbox_to_mask`` compares
+  pixel indices directly and ``bbox_to_mask3d`` truncates the bounds.
 - :meth:`kornia.geometry.boxes.Boxes.transform_boxes` reads its matrix on pixel
   centres, as kornia's image matrices are, and applies it to the exclusive corners
   as ``e' = M (e - 1/2) + 1/2``: a flip of a ``W``-wide image maps ``x' = W - x``
@@ -588,11 +594,13 @@ Augmentations
   (`#6710 <https://github.com/kornia/kornia/issues/6710>`_). The edge-frame keys
   ``"bbox_xyxy_edge"``, ``"bbox_edge"``, ``"bbox_xywh"`` and ``"keypoints_edge"``
   read COCO and torchvision coordinates, pixel ``i`` spanning ``[i, i + 1)``,
-  transformed as in *Bounding boxes* above: a flip maps ``x' = W - x`` and a 2x
-  resize ``x' = 2 x``. The pixel-centre keys ``"bbox_xyxy_index"``,
-  ``"bbox_index"`` and ``"keypoints"`` read coordinates on pixel centres, as the
-  image matrices are: ``x' = W - 1 - x`` and ``x' = 2 x + 1/2``. A
-  :class:`kornia.geometry.boxes.Boxes` object under any key is in the edge frame.
+  so ``(0, 0, W, H)`` under ``"bbox_xywh"`` covers the whole image. In the
+  pixel-centre frame of ``"bbox_xyxy_index"``, ``"bbox_index"`` and ``"keypoints"``,
+  pixel centres are at integer coordinates. Fractional coordinates are valid in
+  both frames. A :class:`kornia.geometry.boxes.Boxes` object always uses edges
+  and a :class:`kornia.geometry.keypoints.Keypoints` object uses pixel centres.
+
+  The following examples use a 64-pixel image and ``align_corners=False`` for resize.
 
   ==========================  =======================  ====================
   Box ``[10, 30)``, 64 px     ``"bbox_xyxy_edge"``     ``"bbox_xyxy_index"``
@@ -602,16 +610,38 @@ Augmentations
   ``RandomMosaic`` window     ``[0, W]``               ``[-0.5, W - 0.5]``
   ==========================  =======================  ====================
 
-  Under the frame-named box keys a row with zero width or height is no box: it
-  is accepted and every output gives an all-zero row for it, as for a box that
-  ``RandomMosaic`` clips away.
-- The bare ``"bbox_xyxy"`` and ``"bbox"`` keys are aliases of
-  ``"bbox_xyxy_index"`` and ``"bbox_index"``, with the transformed coordinates of
-  the releases before #6710; an all-zero row stays a box at the origin. They warn
-  once with :class:`~kornia.augmentation.BoxFrameWarning`. Code that converts
-  COCO boxes with ``- 0.5`` before the container and ``+ 0.5`` after keeps its
-  numbers under ``"bbox_xyxy_index"``; without the conversion, use
-  ``"bbox_xyxy_edge"``.
+  For padded tensors, use a frame-named key. A zero width or height marks a
+  missing annotation and every transform returns zeros for that row. This also
+  applies to ``"bbox_xywh"`` in the container. A bare key still reads an incoming
+  zero row as coordinates at the origin.
+- Migrating bare box keys in ``AugmentationSequential`` and ``RandomMosaic``
+
+  - In the container, ``"bbox_xyxy"`` and ``"bbox"`` use the frame and region
+    rules of ``"bbox_xyxy_index"`` and ``"bbox_index"``. If you already subtract
+    0.5 from edge coordinates before the container and add it back afterwards,
+    keep those shifts with the index keys or remove both shifts with the edge keys.
+  - Standalone ``RandomMosaic`` keeps the historical edge frame for bare keys.
+    Use ``"bbox_xyxy_edge"`` or ``"bbox_edge"`` to keep that frame when moving the
+    operation into a container. Both entry points agree on all explicit keys.
+  - :class:`~kornia.augmentation.BoxFrameWarning` warns once per bare key and
+    separately about mixed frames. Keep mixed keys when the inputs really do
+    use different coordinates. If your points share the edge frame of your
+    boxes, use ``"keypoints_edge"``.
+  - A four-corner tensor keeps its shape, but its output is the axis-aligned
+    enclosure. Pass a ``Boxes`` object to preserve a rotated quadrilateral.
+
+  .. code-block:: python
+
+     import torch
+     import kornia.augmentation as K
+
+     image = torch.zeros(1, 3, 64, 64)
+     box = torch.tensor([[[10., 12., 30., 40.]]])
+     flip = K.RandomHorizontalFlip(p=1.)
+     index = K.AugmentationSequential(flip, data_keys=["input", "bbox_xyxy_index"])
+     edge = K.AugmentationSequential(flip, data_keys=["input", "bbox_xyxy_edge"])
+     torch.testing.assert_close(index(image, box - 0.5)[1] + 0.5, edge(image, box)[1])
+
 - Nested ``AugmentationSequential`` children contribute matrices from the
   current call under their own matrix mode. Plain ``ImageSequential`` children
   contribute their geometric operations in ``silent`` mode, including repeated

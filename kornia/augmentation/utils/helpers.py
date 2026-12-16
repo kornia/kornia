@@ -120,7 +120,7 @@ def _frame_boxes(boxes: VideoBoxes) -> Boxes:
     ``permutation``, a gate) index frames. ``VideoBoxes`` indexes whole videos, so a child given one would select
     videos with frame indices (#6173). The view shares the storage and the validity mask.
     """
-    frames = Boxes._wrap(boxes._data, boxes._mode, boxes._inclusive)
+    frames = Boxes._wrap(boxes._data, boxes._mode, boxes._inclusive, boxes._index_frame)
     frames._valid = boxes._valid
     if frames._data is not boxes._data:  # the constructor cast integer coordinates, into a copy
         frames._detach_masks()
@@ -135,7 +135,7 @@ def _video_boxes(frames: Boxes, temporal_channel_size: int) -> VideoBoxes:
     ``RandomMosaic`` gate pads a skipped frame with, is marked invalid instead; every export zeroes invalid rows and
     every indexed read or write carries them.
     """
-    boxes = VideoBoxes._wrap(frames._data, frames._mode, frames._inclusive)
+    boxes = VideoBoxes._wrap(frames._data, frames._mode, frames._inclusive, frames._index_frame)
     boxes._valid = frames._valid
     boxes._set_padding(frames._padding)
     boxes._is_batched = frames._is_batched

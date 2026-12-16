@@ -44,8 +44,8 @@ class RandomMosaic(MixAugmentationBaseV2):
         mosaic_grid: the number of images and image arrangement. e.g. (2, 2) means
             each output will mix 4 images in a 2x2 grid.
         min_bbox_size: minimum area of bounding boxes. Default to 0.
-        data_keys: the input type sequential for applying augmentations. Only "input", "image", "bbox",
-            "bbox_xyxy" and "bbox_xywh" are implemented; see the Convention block.
+        data_keys: input kinds in positional order. Supports images and all box keys in
+            :class:`~kornia.constants.DataKey`.
         p: probability of applying the transformation to each sample.
         keepdim: whether to keep the output shape the same as input ``True`` or broadcast it
             to the batch form ``False``.
@@ -75,13 +75,14 @@ class RandomMosaic(MixAugmentationBaseV2):
         - Both ``cropping_mode`` values take an ``output_size`` window of the composed canvas at the drawn corner,
           without rescaling; where the window passes the canvas edge it is zero. With an explicit ``output_size`` an
           unselected sample is zero-padded or cropped to that size rather than returned unchanged. The boxes of a
-          selected sample are translated with its tiles, not rescaled, and clipped to the output window
-          ``[0, W_out] x [0, H_out]``. A box the window clips to zero width or height is removed, as
-          ``min_bbox_size`` removes boxes: every export gives an all-zero row for it, also after a later transform.
-          That window is in the frame of the key (`#6710 <https://github.com/kornia/kornia/issues/6710>`_): a
-          tensor under a pixel-centre key of :class:`~kornia.augmentation.container.AugmentationSequential`
-          (``"bbox_xyxy_index"``, ``"bbox_index"`` and the bare ``"bbox_xyxy"`` and ``"bbox"``) is clipped to
-          ``[-1/2, W_out - 1/2] x [-1/2, H_out - 1/2]``.
+          selected sample are translated with their tiles and clipped to the output window in their frame.
+          Edge coordinates span ``[0, W_out] x [0, H_out]``. Pixel-centre coordinates span
+          ``[-0.5, W_out - 0.5] x [-0.5, H_out - 0.5]``. Boxes clipped to zero width or height export
+          as all-zero rows, including after later transforms in the same pipeline.
+        - Use ``"bbox_xyxy_edge"`` or ``"bbox_edge"`` for edge coordinates and ``"bbox_xyxy_index"`` or
+          ``"bbox_index"`` for pixel-centre coordinates. The bare ``"bbox_xyxy"`` and ``"bbox"`` tensor keys
+          retain their historical difference and warn. They use edges here when called directly and
+          pixel centres inside :class:`~kornia.augmentation.container.AugmentationSequential`.
         - A tensor box input comes back as one dense tensor. When the gate selects any sample, every row holds
           ``N * mosaic_grid[0] * mosaic_grid[1]`` boxes for ``N`` input boxes per sample: a selected row holds its
           mosaic boxes, and an unselected row holds its own ``N`` boxes unchanged followed by all-zero padding rows
@@ -99,7 +100,7 @@ class RandomMosaic(MixAugmentationBaseV2):
         - :class:`RandomJigsaw`: shuffles tiles within each individual image.
 
     Examples:
-        >>> mosaic = RandomMosaic((300, 300), data_keys=["input", "bbox_xyxy"])
+        >>> mosaic = RandomMosaic((300, 300), data_keys=["input", "bbox_xyxy_edge"])
         >>> boxes = torch.tensor([[
         ...     [70, 5, 150, 100],
         ...     [60, 180, 175, 220],
@@ -161,9 +162,12 @@ class RandomMosaic(MixAugmentationBaseV2):
         # The bounds are derived before the cast to the box dtype: a 258-pixel bfloat16 output has the edge 258 but not
         # the centre 257.
         offset_end = torch.as_tensor(params["dst"], device=input.device)[0, 2]
-        offset_end = offset_end + (0.5 if input._inclusive else 1.0)
+        if input._index_frame:
+            offset_end = offset_end + 0.5
+        elif not input._inclusive:  # A legacy pickle still ends at the last pixel centre.
+            offset_end = offset_end + 1
         offset_end = offset_end.to(input.dtype).repeat(input.data.shape[0], 1)
-        window_start = -0.5 if input._inclusive else 0.0
+        window_start = -0.5 if input._index_frame else 0.0
         idx = torch.arange(0, input.data.shape[0], device=input.device, dtype=torch.long)[to_apply]
 
         num_boxes = input.data.shape[1]
