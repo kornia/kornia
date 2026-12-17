@@ -492,7 +492,7 @@ def _crop_by_boxes_to_size(
     # A box with a size-1 axis has collinear vertices and get_perspective_transform returns NaN for it (#4747).
     # Mask collinear boxes with a unit square before solving so get_perspective_transform never executes
     # a singular solve in autograd, which would otherwise poison backward gradients with NaNs (#6642).
-    unit = torch.tensor([[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]], dtype=src_box.dtype)
+    unit = torch.tensor([[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]], device="cpu", dtype=src_box.dtype)
     unit = _to_device_nonblocking(unit, src_box.device)
     axis_collinear = (
         (src_box[:, :, 0].max(dim=-1).values == src_box[:, :, 0].min(dim=-1).values)

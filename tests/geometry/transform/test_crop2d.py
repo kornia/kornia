@@ -839,6 +839,8 @@ class TestCropByBoxes(BaseTester):
         assert out.shape == (2, 3, 6, 6)
         scalar_reads = sum(e.count for e in profile.key_averages() if e.key == "aten::_local_scalar_dense")
         assert scalar_reads == 0
+        with torch.device("meta"):
+            self.assert_close(kornia.geometry.transform.crop_by_boxes(inp, src, dst), out)
         if device.type == "cuda":
             assert host_synchronizations(kornia.geometry.transform.crop_by_boxes, inp, src, dst) <= 1
 
