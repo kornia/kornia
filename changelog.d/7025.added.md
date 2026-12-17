@@ -1,0 +1,1 @@
+Reduce host synchronizations in `crop_by_boxes` and `crop_by_indices` (`size=None`) by validating batch box shapes on the host after a single stacked transfer instead of issuing multiple `.all()` / `.item()` reads.
