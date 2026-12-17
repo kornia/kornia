@@ -106,14 +106,14 @@ class DETRPostProcessor(nn.Module):
             number of detections above the threshold in that image.
 
         """
-        # NOTE: consider using kornia BoundingBox
         # NOTE: consider having a separate function to convert the detections to a list of bounding boxes
 
         # https://github.com/PaddlePaddle/PaddleDetection/blob/5d1f888362241790000950e2b63115dc8d1c6019/ppdet/modeling/post_process.py#L446
         # box format is cxcywh
         # convert to xywh
         # bboxes[..., :2] -= bboxes[..., 2:] * 0.5  # in-place operation is not torch.compile()-friendly
-        # TODO: replace using kornia BoundingBox
+        # Not through kornia.geometry.boxes.Boxes: it stores corners, so half-precision widths and heights round and
+        # a small bfloat16 box raises, and its validation rejects a query of zero width (#3530).
         cxcy, wh = boxes[..., :2], boxes[..., 2:]
         boxes_xy = torch.cat([cxcy - wh * 0.5, wh], -1)
 
