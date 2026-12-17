@@ -120,6 +120,16 @@ class TestVideoParameterReplay(BaseTester):
         assert child_params["forward_input_shape"].tolist() == [batch_size * frame_num, 1, height, width]
         assert child_params["video_batch_size"].item() == batch_size
 
+    def test_replay_leaves_skipped_clips_unchanged(self, device, dtype):
+        seq = K.AugmentationSequential(K.VideoSequential(K.RandomAffine((30.0, 30.0), p=0.5)))
+        params = seq.forward_parameters(torch.Size((2, 3, 1, 8, 8)))
+        # The gate has one entry per frame: the first clip is rotated, the second is skipped.
+        params[0].data[0].data["batch_prob"] = torch.tensor([1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+        points = torch.tensor([[1.0, 2.0], [4.0, 3.0]], device=device, dtype=dtype).repeat(2, 3, 1, 1)
+        out = seq(points, params=params, data_keys=["keypoints"])
+        self.assert_close(out[1], points[1])
+        assert (out[0] - points[0]).abs().max() > 0.5
+
     @pytest.mark.parametrize("container", [K.ImageSequential, K.AugmentationSequential])
     def test_nested_replay_uses_resized_frame_canvas(self, container, device, dtype):
         seq = K.AugmentationSequential(
