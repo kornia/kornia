@@ -48,7 +48,7 @@ from torch import nn
 from kornia.core._compat import _emit_deprecation_warning, torch_version_ge
 from kornia.core.check import KORNIA_CHECK_SHAPE
 from kornia.core.ops import _device_literal, eye_like
-from kornia.core.utils import _extract_device_dtype
+from kornia.core.utils import _extract_device_dtype, is_exporting
 from kornia.filters import gaussian_blur2d
 
 from .imgwarp import get_affine_matrix2d, get_projective_transform, get_rotation_matrix2d, warp_affine, warp_affine3d
@@ -775,6 +775,29 @@ def _side_to_image_size(side_size: int, height: int, width: int, side: str = "sh
     return (side_size * height) // width, side_size
 
 
+def _require_fixed_spatial_size(input: torch.Tensor) -> None:
+    # ONNX drops the guards on the blur decision and kernel size. torch.export on 2.8 also accepts a
+    # downscale after an upscaling example and silently skips the blur (#6993). From 2.9 it checks the
+    # guard at runtime. Check the real export flag here since Dynamo also traces it as True in torch.compile.
+    unguarded_export = torch_version_ge(2, 8) and not torch_version_ge(2, 9) and is_exporting()
+    if (torch.onnx.is_in_onnx_export() or unguarded_export) and any(
+        isinstance(dim, torch.SymInt) for dim in input.shape[-2:]
+    ):
+        raise ValueError("Export with antialias=True requires a fixed input height and width on this backend.")
+
+
+@torch.jit.unused
+def _check_antialias_export(input: torch.Tensor) -> None:
+    # The strict ONNX retry traces is_in_onnx_export() as False and SymInt as int. Until Dynamo exposes
+    # both directly, inspect the fake tensor at capture time. Neither path adds ops to the graph.
+    from torch._dynamo.comptime import comptime
+
+    comptime(
+        lambda ctx: _require_fixed_spatial_size(ctx.get_local("input").as_fake()),
+        lambda: _require_fixed_spatial_size(input),
+    )
+
+
 def resize(
     input: torch.Tensor,
     size: Union[int, Tuple[int, int]],
@@ -816,7 +839,8 @@ def resize(
         side: Corresponding side if ``size`` is an integer. Can be one of ``'short'``, ``'long'``, ``'vert'``,
             or ``'horz'``.
         antialias: if True, then image will be filtered with Gaussian before downscaling.
-            No effect for upscaling.
+            No effect for upscaling. With antialiasing, use a fixed input height and width for ONNX export
+            and for ``torch.export`` on PyTorch 2.8.
 
     Returns:
         The resized tensor with the shape as the specified size.
@@ -849,6 +873,9 @@ def resize(
 
     original_shape = input.shape
     h, w = input.shape[-2:]
+
+    if antialias and is_exporting():
+        _check_antialias_export(input)
 
     if isinstance(size, int):
         if h <= 0 or w <= 0:

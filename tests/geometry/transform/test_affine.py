@@ -137,6 +137,19 @@ class TestResize(BaseTester):
             self.assert_close(exported(image), module(image), atol=0, rtol=0)
 
     @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+    @pytest.mark.skipif(
+        not torch_version_ge(2, 8) or torch_version_ge(2, 9), reason="torch 2.8 omits the antialias guard"
+    )
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_integer_side_antialias_dynamic_export_torch_2_8(self, strict, device, dtype):
+        # A graph exported while upscaling would also accept 80x100 and skip the blur while downscaling.
+        model = kornia.geometry.transform.Resize(16, antialias=True)
+        dims = {2: torch.export.Dim("h", min=8, max=128), 3: torch.export.Dim("w", min=8, max=128)}
+        image = torch.zeros(1, 3, 10, 14, device=device, dtype=dtype)
+        with pytest.raises((ValueError, RuntimeError), match="antialias=True"):
+            torch.export.export(model, (image,), dynamic_shapes=(dims,), strict=strict)
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
     @pytest.mark.skipif(torch_version_ge(2, 8), reason="export follows each input from torch 2.8")
     @pytest.mark.parametrize("side", ["short", "long"])
     def test_integer_side_dynamic_export_fails_before_2_8(self, side, device, dtype):
@@ -165,6 +178,7 @@ class TestResize(BaseTester):
             image = torch.rand(1, 1, *shape, device=device, dtype=dtype)
             self.assert_close(captured(image), op(image), atol=0, rtol=0)
 
+    @pytest.mark.skipif(not hasattr(torch.jit, "trace"), reason="this torch build has no TorchScript tracer")
     @pytest.mark.parametrize("side", ["short", "long"])
     def test_integer_side_trace_does_not_fix_the_orientation(self, side, device, dtype):
         # torch.jit.trace would record the example's orientation and size the other one wrongly, so it must not succeed.

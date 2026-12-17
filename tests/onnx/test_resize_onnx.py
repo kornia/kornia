@@ -23,6 +23,7 @@ import pytest
 import torch
 
 from kornia.augmentation import LongestMaxSize, SmallestMaxSize
+from kornia.augmentation import Resize as AugmentationResize
 from kornia.core._compat import torch_version_lt
 from kornia.geometry.transform import Resize
 
@@ -157,3 +158,33 @@ def test_resize_export_integer_size_dynamic_height_width(make):
         expected = model(x).numpy()
         assert out.shape == expected.shape
         np.testing.assert_allclose(out, expected, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.skipif(torch_version_lt(2, 8, 0), reason="dynamic integer resize needs torch >= 2.8")
+@pytest.mark.parametrize("resize_cls", [Resize, AugmentationResize], ids=["geometry", "augmentation"])
+@pytest.mark.parametrize("auto", [False, True], ids=["bounded", "auto"])
+def test_resize_export_antialias_rejects_dynamic_spatial_size(resize_cls, auto):
+    # Upscaling 10x14 skips the blur. On torch 2.8 and 2.9 the resulting graph also accepted an 80x100
+    # checkerboard and returned 0 at the top left instead of the downscaled, blurred value of about 0.5.
+    model = resize_cls(16, antialias=True).eval()
+    dim = torch.export.Dim
+    dims = {2: dim.AUTO, 3: dim.AUTO} if auto else {2: dim("h", min=8, max=128), 3: dim("w", min=8, max=128)}
+    with pytest.raises(torch.onnx.OnnxExporterError, match="antialias"):
+        torch.onnx.export(model, (torch.zeros(1, 3, 10, 14),), dynamo=True, dynamic_shapes=(dims,), verbose=False)
+
+
+@pytest.mark.skipif(torch_version_lt(2, 8, 0), reason="dynamic integer resize needs torch >= 2.8")
+@pytest.mark.parametrize("resize_cls", [Resize, AugmentationResize], ids=["geometry", "augmentation"])
+@pytest.mark.parametrize("height,width", [(10, 14), (80, 100)])
+def test_resize_export_antialias_fixed_spatial_size(resize_cls, height, width):
+    model = resize_cls(16, antialias=True).eval()
+    checkerboard = (torch.arange(height)[:, None] + torch.arange(width)[None, :]) % 2
+    x = checkerboard.float()[None, None]
+    program = torch.onnx.export(model, (x,), dynamo=True, verbose=False)
+    session = ort.InferenceSession(program.model_proto.SerializeToString(), providers=["CPUExecutionProvider"])
+    (out,) = session.run(None, {session.get_inputs()[0].name: x.numpy()})
+    np.testing.assert_allclose(out, model(x).numpy(), rtol=1e-4, atol=1e-4)
+    if height == 80:
+        # A factor of five samples only black or white without the blur. The Gaussian mixes both equally
+        # to within 0.001 (sigma 2, weights exp(-i**2 / 8) for i in -4..4, normalized on each axis).
+        np.testing.assert_allclose(out[0, 0, 0, 0], 0.5, atol=1e-3)

@@ -213,8 +213,8 @@ def test_torch_export_int_size_resize_dynamic_hw(
 
     The example is landscape; portrait and square inputs must not hit a guard on the orientation.
     """
-    if in_sequential and not torch_version_ge(2, 14):
-        pytest.skip("torch 2.9's exported guard function raises NameError: name 'L' is not defined (fine from 2.14)")
+    if in_sequential and torch_version_ge(2, 9) and not torch_version_ge(2, 10):
+        pytest.skip("torch 2.9's exported guard function raises NameError: name 'L' is not defined")
     torch.manual_seed(0)
     aug = K.AugmentationSequential(factory(), data_keys=["input"]) if in_sequential else factory()
     dims = {2: torch.export.Dim("h", min=8, max=128), 3: torch.export.Dim("w", min=8, max=128)}
