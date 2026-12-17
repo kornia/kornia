@@ -34,17 +34,19 @@ from kornia.filters import Canny, canny, gaussian_blur2d, sobel, spatial_gradien
 
 from testing.base import BaseTester, dynamo_is_available, supports_reflect_padding, supports_replicate_padding
 
-# Run in a fresh interpreter, since a faulting read kills it. An eager canny call records the dtypes its hysteresis loop
-# hands _hysteresis_step; a 32 x 1 x 256 x 256 edge mask of that dtype then starts right after (start) or ends right
+# Run in a fresh interpreter, since a faulting read kills it. Record the dtypes the compiled branch of canny passes
+# to _hysteresis_step. A 32 x 1 x 256 x 256 edge mask of that dtype then starts right after (start) or ends right
 # before (end) a PROT_NONE page, and the compiled step must read neither page.
 _GUARDED_HYSTERESIS_STEP = """
 import ctypes, importlib, mmap, sys, warnings
+from unittest.mock import patch
 warnings.filterwarnings("ignore")
 import torch
 module = importlib.import_module("kornia.filters.canny")
 step, seen = module._hysteresis_step, set()
 module._hysteresis_step = lambda strong, low: seen.add((strong.dtype, low.dtype)) or step(strong, low)
-module.canny(torch.rand(1, 1, 16, 16, generator=torch.Generator().manual_seed(0)))
+with patch.object(module, "is_compiling", return_value=True):
+    module.canny(torch.rand(1, 1, 16, 16, generator=torch.Generator().manual_seed(0)))
 module._hysteresis_step = step
 ((dtype, low_dtype),) = seen
 shape, n, page = (32, 1, 256, 256), 32 * 256 * 256, mmap.PAGESIZE
