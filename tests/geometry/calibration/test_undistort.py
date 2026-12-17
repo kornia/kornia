@@ -590,8 +590,6 @@ class TestUndistortImage(BaseTester):
     def test_convention_zero_coefficients_are_a_no_op_to_tolerance(self, device, dtype):
         # With every coefficient zero the image still goes through remap's bilinear sampler, so it comes back
         # equal to the input within the dtype tolerance.
-        if dtype == torch.float16 and device.type == "mps":
-            pytest.skip("mps float16: the remap round trip residual exceeds the float16 atol")
         image = _ramp_image(1, 3, 5, 7, device, dtype)
         K = _k_short_focal(device, dtype)
         out = undistort_image(image, K, torch.zeros(1, 4, device=device, dtype=dtype))
