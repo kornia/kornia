@@ -489,9 +489,10 @@ def audit(
     :meth:`~kornia.augmentation.container.AugmentationSequential.forward`.
 
     Unknown or non-rigid operations run normally and make the composed geometry unsupported. Keypoints and boxes through
-    ``RandomElasticTransform``, ``RandomThinPlateSpline`` or ``RandomFisheye`` raise ``NotImplementedError``, as in
-    the sequence (`#4420 <https://github.com/kornia/kornia/issues/4420>`_). The audit runs eagerly; do not audit the
-    same stateful sequence concurrently.
+    ``RandomThinPlateSpline`` or ``RandomFisheye`` raise ``NotImplementedError``, as in the sequence
+    (`#4420 <https://github.com/kornia/kornia/issues/4420>`_). ``RandomElasticTransform`` moves them through its own
+    displacement field and has no matrix. The audit runs eagerly; do not audit the same stateful sequence
+    concurrently.
 
     Convention:
         :ref:`augmentation-audit` states the direction of ``report.matrix``, the pixel-centre rectangle of the

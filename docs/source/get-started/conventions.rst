@@ -553,12 +553,12 @@ Augmentations
   intensity and non-rigid children are skipped, so their effect
   stays. Tensor box outputs are axis-aligned enclosures, so a rotation round
   trip does not restore a box.
-- Non-rigid children cannot move coordinate annotations, so a pipeline that
-  contains :class:`kornia.augmentation.RandomElasticTransform`,
-  :class:`kornia.augmentation.RandomThinPlateSpline` or
+- Non-rigid children have no matrix. :class:`kornia.augmentation.RandomElasticTransform`
+  moves masks, keypoints and boxes through its own displacement field. A
+  pipeline that contains :class:`kornia.augmentation.RandomThinPlateSpline` or
   :class:`kornia.augmentation.RandomFisheye` raises ``NotImplementedError`` on
-  a keypoint or box data key, even at ``p=0``. Elastic warps masks; the other
-  two raise on masks (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
+  a keypoint or box data key, even at ``p=0``, and those two raise on masks
+  (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
 - Intensity augmentations leave masks unchanged, except
   :class:`kornia.augmentation.RandomErasing`, which erases the same rectangle
   in the mask and fills it with ``0`` (background) whatever ``value`` fills

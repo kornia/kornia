@@ -534,6 +534,28 @@ class TestContainerCompile(BaseTester):
         assert out_mask.shape == (2, 1, 8, 8)
         assert out_keypoints.shape == keypoints.shape
 
+    @pytest.mark.parametrize("p", [1.0, 0.5])
+    def test_dynamo_sequential_elastic_keypoints_and_boxes_4420(
+        self, p, device, dtype, torch_optimizer, optimizer_backend
+    ):
+        # The point solver has a fixed step count and no host read, so the whole call stays in one graph.
+        if optimizer_backend == "jit":
+            pytest.skip("the container does not script")
+        aug = K.AugmentationSequential(
+            K.RandomElasticTransform(kernel_size=(3, 3), alpha=(0.5, 0.5), p=p),
+            data_keys=["input", "keypoints", "bbox_xyxy", "bbox_xywh"],
+        )
+        image = torch.rand(2, 3, 16, 16, device=device, dtype=dtype)
+        keypoints = torch.tensor([[[1.0, 2.0], [5.0, 6.0]]], device=device, dtype=dtype).expand(2, -1, -1).clone()
+        boxes = torch.tensor([[[2.0, 3.0, 10.0, 12.0]]], device=device, dtype=dtype).expand(2, -1, -1).clone()
+        # The exclusive xywh key takes the path that removes boxes the image clips away.
+        xywh = torch.tensor([[[2.0, 3.0, 8.0, 9.0]]], device=device, dtype=dtype).expand(2, -1, -1).clone()
+        params = aug.forward_parameters(image.shape)
+        expected = aug(image, keypoints, boxes, xywh, params=params)
+        actual = torch_optimizer(aug, fullgraph=True)(image, keypoints, boxes, xywh, params=params)
+        for out, ref in zip(actual, expected, strict=True):
+            self.assert_close(out, ref)
+
     @pytest.mark.skipif(not dynamo_is_available(), reason="no Dynamo on this torch/python pair")
     def test_traced_replay_of_another_draw_after_a_traced_image_call(self, device, dtype):
         # A traced image call records its params dict without a snapshot. A traced replay of another draw still has to
