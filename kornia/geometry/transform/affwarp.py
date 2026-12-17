@@ -750,24 +750,26 @@ def shear(
     return affine(tensor, shear_matrix[..., :2, :3], mode, padding_mode, align_corners)
 
 
-# From torch 2.9, min/max of symbolic sizes keep a dynamic-shape export valid for every orientation (export and Dynamo
+# From torch 2.8, min/max of symbolic sizes keep a dynamic-shape export valid for every orientation (export and Dynamo
 # trace them as torch.sym_min/sym_max). Up to 2.7, export resolves them from the example input and checks nothing at
-# run time, so the size would be silently wrong for the other orientation; the comparison kept there fails the export
-# instead (2.8 is untested).
-_SYM_MIN_MAX_EXPORT = torch_version_ge(2, 9)
+# run time, so the other orientation would silently get a wrong size; the ``^`` used there fails the export instead.
+_SYM_MIN_MAX_EXPORT = torch_version_ge(2, 8)
 
 
 def _side_to_image_size(side_size: int, height: int, width: int, side: str = "short") -> Tuple[int, int]:
     if side not in ("short", "long", "vert", "horz"):
         raise ValueError(f"side can be one of 'short', 'long', 'vert', and 'horz'. Got '{side}'")
     # Keep the ratio exact until truncation so an integral result cannot round down by one.
-    if _SYM_MIN_MAX_EXPORT and side in ("short", "long"):
+    if _SYM_MIN_MAX_EXPORT and side in ("short", "long") and not torch.jit.is_tracing():
         # Scaling both sides by the chosen one maps it exactly to ``side_size`` without comparing height and width, so
         # a dynamic-shape export does not specialize on the orientation of its example input. Builtin min/max, not
         # torch.sym_min/sym_max: torch 2.9's Dynamo cannot trace those on the plain ints of a static-shape compile.
+        # torch.jit.trace would record the example's orientation here, so it takes the branch below, which it rejects.
         reference = min(height, width) if side == "short" else max(height, width)
         return (side_size * height) // reference, (side_size * width) // reference
-    resize_height = side == "vert" or (side in ("short", "long") and ((side == "short") == (height <= width)))
+    # ``^`` and not ``==``: up to torch 2.14, Dynamo mishandles ``bool == SymBool`` once the image shape changes between
+    # calls (a wrong size on 2.5 and 2.6, an error from 2.7). Up to 2.7, export rejects both on symbolic sizes.
+    resize_height = side == "vert" or (side in ("short", "long") and ((side == "short") ^ (height > width)))
     if resize_height:
         return side_size, (side_size * width) // height
     return (side_size * height) // width, side_size

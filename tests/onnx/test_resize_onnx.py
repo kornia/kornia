@@ -22,6 +22,7 @@ import numpy as np
 import pytest
 import torch
 
+from kornia.augmentation import LongestMaxSize, SmallestMaxSize
 from kornia.core._compat import torch_version_lt
 from kornia.geometry.transform import Resize
 
@@ -132,3 +133,27 @@ def test_resize_export_nearest():
     finally:
         if os.path.exists(temp_path):
             os.unlink(temp_path)
+
+
+@pytest.mark.skipif(torch_version_lt(2, 8, 0), reason="export resolves min/max of symbolic sizes statically before 2.8")
+@pytest.mark.parametrize(
+    "make",
+    [lambda: Resize(16), lambda: Resize(16, side="long"), lambda: SmallestMaxSize(16), lambda: LongestMaxSize(16)],
+    ids=["short", "long", "SmallestMaxSize", "LongestMaxSize"],
+)
+def test_resize_export_integer_size_dynamic_height_width(make):
+    """One model sizes every input from its own shape.
+
+    The exporter drops the guards of ``torch.export``, so a size that depended on the example's orientation would give
+    a wrong shape for the portrait input and no error.
+    """
+    model = make().eval()
+    dims = {2: torch.export.Dim("h", min=8, max=128), 3: torch.export.Dim("w", min=8, max=128)}
+    program = torch.onnx.export(model, (torch.rand(1, 3, 24, 40),), dynamo=True, dynamic_shapes=(dims,), verbose=False)
+    session = ort.InferenceSession(program.model_proto.SerializeToString(), providers=["CPUExecutionProvider"])
+    for height, width in [(24, 40), (40, 24), (21, 21)]:
+        x = torch.rand(1, 3, height, width)
+        (out,) = session.run(None, {session.get_inputs()[0].name: x.numpy()})
+        expected = model(x).numpy()
+        assert out.shape == expected.shape
+        np.testing.assert_allclose(out, expected, rtol=1e-4, atol=1e-4)

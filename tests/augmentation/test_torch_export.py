@@ -200,7 +200,9 @@ def test_torch_export_container_int_size_resize_6024(
 
 
 @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
-@pytest.mark.skipif(not torch_version_ge(2, 9), reason="export resolves torch.sym_min/sym_max statically before 2.9")
+@pytest.mark.skipif(
+    not torch_version_ge(2, 8), reason="export resolves min/max of symbolic sizes statically before 2.8"
+)
 @pytest.mark.parametrize("name,factory", INT_SIZE_RESIZES, ids=[n for n, _ in INT_SIZE_RESIZES])
 @pytest.mark.parametrize("in_sequential", [False, True], ids=["module", "sequential"])
 @pytest.mark.device_agnostic

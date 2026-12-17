@@ -119,7 +119,7 @@ class TestResize(BaseTester):
 
     @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
     @pytest.mark.skipif(
-        not torch_version_ge(2, 9), reason="export resolves torch.sym_min/sym_max statically before 2.9"
+        not torch_version_ge(2, 8), reason="export resolves min/max of symbolic sizes statically before 2.8"
     )
     @pytest.mark.parametrize("side", ["short", "long", "vert", "horz"])
     def test_integer_side_dynamic_export_follows_each_input(self, side, device, dtype):
@@ -135,6 +135,42 @@ class TestResize(BaseTester):
         for shape in [(24, 40), (30, 32), (40, 24), (21, 21)]:
             image = torch.rand(1, 1, *shape, device=device, dtype=dtype)
             self.assert_close(exported(image), module(image), atol=0, rtol=0)
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+    @pytest.mark.skipif(torch_version_ge(2, 8), reason="export follows each input from torch 2.8")
+    @pytest.mark.parametrize("side", ["short", "long"])
+    def test_integer_side_dynamic_export_fails_before_2_8(self, side, device, dtype):
+        # Export there takes the example's orientation from min/max or a plain comparison and checks nothing at run
+        # time, so it must fail rather than size the other orientation wrongly.
+        class IntSideResize(torch.nn.Module):
+            def forward(self, image: torch.Tensor) -> torch.Tensor:
+                return kornia.geometry.transform.resize(image, 16, side=side, interpolation="nearest")
+
+        dims = {2: torch.export.Dim("h", min=8, max=128), 3: torch.export.Dim("w", min=8, max=128)}
+        example = torch.rand(1, 1, 24, 40, device=device, dtype=dtype)
+        with pytest.raises(TypeError, match="SymBool"):
+            torch.export.export(IntSideResize(), (example,), dynamic_shapes={"image": dims}, strict=False)
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+    @pytest.mark.parametrize("side", ["short", "long", "vert", "horz"])
+    def test_integer_side_graph_capture_follows_each_input(self, side, device, dtype):
+        # Default torch.compile settings: the second shape makes height and width symbolic, the third returns to the
+        # first orientation. torch 2.5 reused the portrait graph for it. "compile" in the name would deselect the test.
+        def op(image):
+            return kornia.geometry.transform.resize(image, 16, side=side, interpolation="nearest")
+
+        torch._dynamo.reset()
+        captured = torch.compile(op, backend="eager")
+        for shape in [(24, 40), (40, 24), (30, 50), (21, 21)]:
+            image = torch.rand(1, 1, *shape, device=device, dtype=dtype)
+            self.assert_close(captured(image), op(image), atol=0, rtol=0)
+
+    @pytest.mark.parametrize("side", ["short", "long"])
+    def test_integer_side_trace_does_not_fix_the_orientation(self, side, device, dtype):
+        # torch.jit.trace would record the example's orientation and size the other one wrongly, so it must not succeed.
+        image = torch.rand(1, 1, 24, 40, device=device, dtype=dtype)
+        with pytest.raises(RuntimeError):
+            torch.jit.trace(lambda x: kornia.geometry.transform.resize(x, 16, side=side), (image,), check_trace=False)
 
     def test_smoke(self, device, dtype):
         inp = torch.rand(1, 3, 3, 4, device=device, dtype=dtype)
