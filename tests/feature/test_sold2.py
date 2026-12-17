@@ -210,7 +210,9 @@ class TestCandidateSuppression(BaseTester):
         assert not failures, f"{len(failures)}/361 collinear triplets had incorrect suppression: {failures}"
 
     @pytest.mark.parametrize(
-        "junction", [(10.25, 160), (10, 9), (10, 311)], ids=["too-far", "before-start", "after-end"]
+        "junction",
+        [(10.25, 160), (9.75, 160), (10, 9), (10, 311)],
+        ids=["too-far", "too-far-other-side", "before-start", "after-end"],
     )
     def test_candidate_suppression_preserves_segment(self, device, dtype, junction):
         detector = LineSegmentDetectionModule(LineDetectorCfg(nms_dist_tolerance=0.125))
