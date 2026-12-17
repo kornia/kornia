@@ -24,6 +24,7 @@ from torch import nn
 
 import kornia.augmentation as K
 from kornia.augmentation.base import _AugmentationBase, _BasicAugmentationBase
+from kornia.augmentation.utils.box_frames import _BOX_KEYS, _KEYPOINT_KEYS
 from kornia.augmentation.utils.helpers import deepcopy_dict, override_parameters
 from kornia.constants import DataKey
 from kornia.core.utils import is_exporting
@@ -259,9 +260,9 @@ class AugmentationSequentialOps:
             return InputSequentialOps
         if data_key == DataKey.MASK:
             return MaskSequentialOps
-        if data_key in {DataKey.BBOX, DataKey.BBOX_XYWH, DataKey.BBOX_XYXY}:
+        if data_key in _BOX_KEYS:
             return BoxSequentialOps
-        if data_key == DataKey.KEYPOINTS:
+        if data_key in _KEYPOINT_KEYS:
             return KeypointSequentialOps
         if data_key == DataKey.CLASS:
             return ClassSequentialOps
@@ -880,8 +881,11 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
             # Dispatch to the mix child's own keypoint handler. Unsupported
             # children raise NotImplementedError from apply_transform_keypoint
             # (matching a direct call) instead of silently returning keypoints.
-            out = module.transform_keypoint(_input.data, cls.get_instance_module_param(param), module.flags)
+            out = module._transform_keypoint_in_frame(
+                _input.data, cls.get_instance_module_param(param), module.flags, edge=_input._edge_frame
+            )
             _input = Keypoints(out, raise_if_not_floating_point=False)
+            _input._edge_frame = input._edge_frame
 
         elif isinstance(module, K.IntensityAugmentationBase2D):
             _input = module.transform_keypoints(
@@ -919,7 +923,11 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
         _input = input.clone()
 
         if isinstance(module, (K.GeometricAugmentationBase2D,)):
-            transform = module.compute_inverse_transformation(cls.get_transform_matrix(module, param, _input))
+            matrix = cls.get_transform_matrix(module, param, _input)
+            if _input._edge_frame:
+                # The inverse helper returns the matrix dtype. Keep the inverse in working precision too.
+                matrix = matrix.to(torch.promote_types(matrix.dtype, _input.dtype))
+            transform = module.compute_inverse_transformation(matrix)
             _input = module.inverse_keypoints(
                 _input, cls.get_instance_module_param(param), module.flags, transform=transform, **extra_args
             )

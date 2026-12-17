@@ -82,8 +82,8 @@ class VideoSequential(ImageSequential):
         - like :class:`~kornia.augmentation.container.ImageSequential`, this container takes image tensors only: it has
           no ``data_keys`` and no ``.transform_matrix`` attribute. Register a ``VideoSequential`` as a child of
           :class:`~kornia.augmentation.container.AugmentationSequential` to augment video masks, boxes and keypoints
-          alongside the clip. For video boxes, use ``bbox`` vertices with shape ``(B, T, N, 4, 2)``;
-          coordinate keys ``bbox_xyxy`` and ``bbox_xywh`` do not accept ``(B, T, N, 4)`` tensors.
+          alongside the clip. For video boxes, use ``bbox_edge`` or ``bbox_index`` for ``(B, T, N, 4, 2)`` corners.
+          Only ``bbox_xyxy_edge`` and ``bbox_xyxy_index`` also accept ``(B, T, N, 4)`` tensors.
 
     See Also:
         - :class:`~kornia.augmentation.container.ImageSequential`: applies the same kind of sequence to images.
