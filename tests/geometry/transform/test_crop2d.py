@@ -789,7 +789,8 @@ class TestCropByBoxes(BaseTester):
 
         self.gradcheck(kornia.geometry.transform.crop_by_boxes, (inp, src, dst), requires_grad=(True, False, False))
 
-    def test_crop_by_boxes_rejects_mismatched_and_nan_dst_boxes(self, device, dtype):
+    @pytest.mark.parametrize("w, h", [(2.0, 1.0), (1.0, 2.0)])
+    def test_crop_by_boxes_rejects_mismatched_and_nan_dst_boxes(self, device, dtype, w, h):
         if not supports_bilinear_2d_grid_sample(device, dtype):
             pytest.skip("bilinear 2D grid_sample is unavailable for this device and dtype")
         inp = torch.rand(2, 1, 8, 8, device=device, dtype=dtype)
@@ -799,7 +800,7 @@ class TestCropByBoxes(BaseTester):
         mismatched_dst = torch.tensor(
             [
                 [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
-                [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]],
+                [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]],
             ],
             device=device,
             dtype=dtype,
@@ -810,6 +811,10 @@ class TestCropByBoxes(BaseTester):
         scripted = torch.jit.script(kornia.geometry.transform.crop_by_boxes)
         with pytest.raises(torch.jit.Error, match="Cropping height, width and depth must be exact same in a batch"):
             scripted(inp, src, mismatched_dst)
+        uniform_dst = mismatched_dst[1:].repeat(2, 1, 1)
+        self.assert_close(
+            scripted(inp, src, uniform_dst), kornia.geometry.transform.crop_by_boxes(inp, src, uniform_dst)
+        )
 
         nan_dst = torch.full((1, 4, 2), float("nan"), device=device, dtype=dtype)
         with pytest.raises(AssertionError, match="Cropping height, width and depth must be exact same in a batch"):
@@ -1280,12 +1285,13 @@ class TestCropByIndices(BaseTester):
         out.sum().backward()
         self.assert_close(img.grad, torch.empty_like(img))
 
-    def test_crop_by_indices_variable_sizes_exception(self, device, dtype):
+    @pytest.mark.parametrize("x, y", [(9, 9), (9, 4), (4, 9)])
+    def test_crop_by_indices_variable_sizes_exception(self, device, dtype, x, y):
         img = torch.rand(2, 3, 20, 20, device=device, dtype=dtype)
         src_box = torch.tensor(
             [
                 [[0, 0], [4, 0], [4, 4], [0, 4]],  # 5x5 box
-                [[0, 0], [9, 0], [9, 9], [0, 9]],  # 10x10 box
+                [[0, 0], [x, 0], [x, y], [0, y]],  # a box that differs in width, height or both
             ],
             dtype=dtype,
             device=device,
