@@ -771,11 +771,11 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                             self.mask_dtype = arg[0].dtype
                     else:
                         self.mask_dtype = cast(torch.Tensor, arg).dtype
+                mask_dtype = working_dtype
                 if self.contains_3d_augmentation and isinstance(arg, torch.Tensor) and arg.ndim == 5:
                     # The half-precision volume warp uses a float32 grid. Keep its labels at that precision too.
-                    inp.append(self._cast_mask(arg, _normalize_to_float32_or_float64(working_dtype)))
-                else:
-                    inp.append(self._preproc_mask(arg, working_dtype, image_batch))
+                    mask_dtype = _normalize_to_float32_or_float64(working_dtype)
+                inp.append(self._preproc_mask(arg, mask_dtype, image_batch))
             elif DataKey.get(dcate) in _KEYPOINTS_OPTIONS:
                 inp.append(self._preproc_keypoints(arg, dcate))
             elif DataKey.get(dcate) in _BOXES_OPTIONS:

@@ -556,6 +556,19 @@ class TestAugmentationSequential:
         with pytest.raises(ValueError, match="5D"):
             aug(image, mask)
 
+    def test_transplantation3d_replay_single_mask_uses_the_recorded_batch(self, device, dtype):
+        volume = torch.rand(3, 1, 6, 8, 10, device=device, dtype=dtype)
+        mask = torch.randint(0, 4, volume.shape, device=device)
+        aug = K.AugmentationSequential(K.RandomTransplantation3D(p=1.0), data_keys=["input", "mask"])
+        aug(volume, mask)
+        params = aug._params
+
+        single = mask[:1]
+        replay = aug(single, params=params, data_keys=["mask"])
+        expected = aug(single.expand_as(mask).clone(), params=params, data_keys=["mask"])
+        assert replay.shape == mask.shape
+        assert_close(replay, expected)
+
     def test_3d_augmentation_replay_mask_keeps_its_own_error_5624(self, device, dtype):
         # A 3D augmentation's own "not yet supported" mask error must still surface on replay, not the
         # video/5D-mask ValueError meant for a video (3D volumes and videos are both 5D).
