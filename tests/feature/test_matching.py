@@ -744,6 +744,49 @@ class TestMatchFGINN(BaseTester):
         lafs2 = laf_from_center_scale_ori(center2)
         self.gradcheck(match_fginn, (desc1, desc2, lafs1, lafs2, 0.8, 0.05), nondet_tol=1e-4)
 
+    @pytest.mark.parametrize("mutual", [False, True])
+    def test_empty_desc1(self, device, dtype, mutual):
+        desc1 = torch.empty(0, 8, device=device, dtype=dtype)
+        desc2 = torch.rand(4, 8, device=device, dtype=dtype)
+        lafs1 = torch.empty(1, 0, 2, 3, device=device, dtype=dtype)
+        lafs2 = laf_from_center_scale_ori(torch.rand(1, 4, 2, device=device, dtype=dtype))
+        dists, idxs = match_fginn(desc1, desc2, lafs1, lafs2, 0.8, 10.0, mutual=mutual)
+        assert dists.shape == (0, 1)
+        assert dists.dtype == dtype
+        assert idxs.shape == (0, 2)
+        assert idxs.dtype == torch.long
+
+    def test_mutual_rejects_all_candidates(self, device, dtype):
+        # Query 0 passes the ratio test pointing to desc2[0] (0.2 / 5.0 <= 0.5), while desc2[0]'s nearest query is
+        # query 1 (which itself fails the ratio test: 0.1 / 0.11 > 0.5), so mutual=True drops every match cleanly.
+        desc1 = torch.zeros(2, 2, device=device, dtype=dtype)
+        desc2 = torch.zeros(3, 2, device=device, dtype=dtype)
+        dm = torch.tensor([[0.2, 5.0, 9.0], [0.1, 0.11, 9.0]], device=device, dtype=dtype)
+        lafs1 = laf_from_center_scale_ori(torch.tensor([[[0.0, 0.0], [50.0, 0.0]]], device=device, dtype=dtype))
+        lafs2 = laf_from_center_scale_ori(
+            torch.tensor([[[0.0, 0.0], [50.0, 0.0], [100.0, 0.0]]], device=device, dtype=dtype)
+        )
+        dists, idxs = match_fginn(desc1, desc2, lafs1, lafs2, th=0.5, spatial_th=10.0, mutual=True, dm=dm)
+        assert dists.shape == (0, 1)
+        assert dists.dtype == dtype
+        assert idxs.shape == (0, 2)
+        assert idxs.dtype == torch.long
+
+    @pytest.mark.applies_to(devices=("cuda",), reason="Host synchronization is observable on CUDA only.")
+    @pytest.mark.parametrize("swap", [False, True])
+    @pytest.mark.parametrize("mutual", [False, True])
+    @pytest.mark.parametrize("th", [0.9, -1.0])
+    def test_waits_for_the_device_once_per_filter(self, device, swap, mutual, th):
+        desc1, desc2 = _descriptors_with_planted_matches(device, swap)
+        gen = torch.Generator().manual_seed(0)
+        lafs1 = laf_from_center_scale_ori(torch.rand(1, desc1.shape[0], 2, generator=gen).to(device) * 640.0)
+        lafs2 = laf_from_center_scale_ori(torch.rand(1, desc2.shape[0], 2, generator=gen).to(device) * 640.0)
+        expected_syncs = 2 if mutual and th > 0 else 1
+        assert host_synchronizations(match_fginn, desc1, desc2, lafs1, lafs2, th, 10.0, mutual) == expected_syncs
+        dists, idxs = match_fginn(desc1, desc2, lafs1, lafs2, th, 10.0, mutual)
+        assert (idxs.shape[0] == 0) == (th < 0)
+        assert dists.shape == (idxs.shape[0], 1)
+
 
 class TestAdalam(BaseTester):
     @pytest.mark.slow

@@ -851,20 +851,18 @@ def match_fginn(
     idxs_in_2 = idxs_in_2[:, 0]
 
     ratio = _distance_ratio(vals, vals_2nd)
-    mask = ratio <= th
-    match_dists = ratio[mask]
-    if len(match_dists) == 0:
+    # One nonzero per filter stage: indexing with the boolean mask would wait once per indexed tensor.
+    idxs_in1 = torch.nonzero(ratio <= th)[:, 0]
+    if idxs_in1.numel() == 0:
         return _no_match(distance_matrix)
-    idxs_in1 = torch.arange(0, idxs_in_2.size(0), device=distance_matrix.device)[mask]
-    idxs_in_2 = idxs_in_2[mask]
-    matches_idxs = torch.cat([idxs_in1.view(-1, 1), idxs_in_2.view(-1, 1)], 1)
-    match_dists, matches_idxs = match_dists.view(-1, 1), matches_idxs.view(-1, 2)
-
-    if not mutual:  # returning 1-way matches
-        return match_dists, matches_idxs
-    _, idxs_in_1_mut = _min_over_rows(distance_matrix)
-    good_mask = matches_idxs[:, 0] == idxs_in_1_mut[matches_idxs[:, 1]]
-    return match_dists[good_mask], matches_idxs[good_mask]
+    idxs_in_2 = idxs_in_2[idxs_in1]
+    if mutual:
+        _, idxs_in_1_mut = _min_over_rows(distance_matrix)
+        keep = torch.nonzero(idxs_in1 == idxs_in_1_mut[idxs_in_2])[:, 0]
+        idxs_in1 = idxs_in1[keep]
+        idxs_in_2 = idxs_in_2[keep]
+    matches_idxs = torch.stack([idxs_in1, idxs_in_2], 1)
+    return ratio[idxs_in1].view(-1, 1), matches_idxs
 
 
 class DescriptorMatcher(nn.Module):
