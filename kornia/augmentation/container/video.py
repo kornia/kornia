@@ -214,7 +214,7 @@ class VideoSequential(ImageSequential):
         :meth:`__broadcast_param__` over axis 0 would repeat the mixes instead of the frames. ``mix_pairs`` also
         holds video indices, which must become indices into the ``B * T`` flattened frames. Frame ``t`` of a video
         is mixed with frame ``t`` of its partner video, so all frames of a video cut the same box from the same
-        partner.
+        partner. Shape metadata has no per-video axis.
 
         Args:
             params: Parameters drawn for the ``B`` videos; updated in place to cover the ``B * T`` frames.
@@ -233,8 +233,6 @@ class VideoSequential(ImageSequential):
             elif key == "batch_prob":
                 # (B,) => (B * T,)
                 params[key] = self.__repeat_param_across_channels__(value, frame_num)
-            # ``image_shape`` is the (H, W) of every image and ``forward_input_shape`` / ``video_batch_size`` are
-            # metadata: none of them has a per-video axis, so they stay as drawn.
 
     @staticmethod
     def _batch_index_param(module: nn.Module) -> Optional[str]:
@@ -320,6 +318,7 @@ class VideoSequential(ImageSequential):
         """
         frame_num = batch_shape[self._temporal_channel]
         original_batch_size = batch_shape[0]
+        flat_batch_size = original_batch_size * frame_num
         named_modules = self.get_forward_sequence()
         # Got param generation shape to (B, C, H, W). Ignoring T.
         batch_shape = self.__infer_channel_exclusive_batch_shape__(batch_shape, self._temporal_channel)
@@ -343,9 +342,17 @@ class VideoSequential(ImageSequential):
                 elif is_same_on_batch:
                     mod_shape = torch.Size([frame_num, *batch_shape[1:]])
                 else:
-                    mod_shape = torch.Size([batch_shape[0] * frame_num, *batch_shape[1:]])
+                    mod_shape = torch.Size([flat_batch_size, *batch_shape[1:]])
 
                 mod_param = module.forward_parameters(mod_shape)
+
+                if isinstance(mod_param, dict) and (self.same_on_frame or is_same_on_batch):
+                    input_shape = mod_param.get("forward_input_shape")
+                    if input_shape is not None:
+                        # Replay needs the flattened batch size and the child's canvas, including crop padding.
+                        mod_param["forward_input_shape"] = torch.cat(
+                            (input_shape.new_full((1,), flat_batch_size), input_shape[1:])
+                        )
 
                 if isinstance(mod_param, dict) and self.same_on_frame and is_cutmix:
                     self._record_video_batch_size(mod_param, original_batch_size)
@@ -356,10 +363,7 @@ class VideoSequential(ImageSequential):
                         # TODO: revise ColorJiggle and ColorJitter order param in the future to align the standard.
                         if k == "order" and isinstance(module, (K.ColorJiggle, K.ColorJitter)):
                             continue
-                        if k == "video_batch_size":
-                            continue
-                        if k == "forward_input_shape":
-                            mod_param.update({k: v})
+                        if k in ("forward_input_shape", "video_batch_size"):
                             continue
                         mod_param[k] = self.__broadcast_param__(
                             v, batch_shape, frame_num, self.same_on_frame, is_same_on_batch
@@ -374,7 +378,7 @@ class VideoSequential(ImageSequential):
             elif isinstance(module, (SequentialBase,)):
                 # Frames are flattened to (B * T, ...) before the nested container runs, so it
                 # needs one draw per frame, like the unnested branch above.
-                seq_param = module.forward_parameters(torch.Size([batch_shape[0] * frame_num, *batch_shape[1:]]))
+                seq_param = module.forward_parameters(torch.Size([flat_batch_size, *batch_shape[1:]]))
                 self._record_video_batch_size(seq_param, original_batch_size)
                 if self.same_on_frame:
                     raise ValueError("nn.Sequential is currently unsupported for ``same_on_frame``.")
