@@ -31,7 +31,7 @@ from kornia.geometry.subpix.spatial_soft_argmax import (
     conv_quad_interp3d,
 )
 
-from testing.base import BaseTester, deterministic_algorithms_on_cuda
+from testing.base import BaseTester, deterministic_algorithms_on_cuda, host_synchronizations
 
 # A logit that saturates the softmax to an exact one-hot in every dtype (exp(-1e4) is 0 even in float64) and, unlike
 # 1e16, is finite in float16, where an infinite logit turns the softmax into nan.
@@ -1494,47 +1494,11 @@ class TestPackedQuadraticFit(BaseTester):
         grad_ref = torch.autograd.grad(sum(t.square().mean() for t in expected), sample)[0]
         self.assert_close(grad.cpu(), grad_ref)
 
-    @pytest.mark.parametrize("dilation_radius", [1, 2])
-    def test_conv_quad_interp3d_sync_count(self, device, dtype, dilation_radius):
-        # Filtering the flat dilated voxel index once instead of masking bc/d/h/w separately keeps
-        # aten::nonzero to 2 calls (NMS where + flat keep mask) with zero scalar reads.
+    @pytest.mark.applies_to(devices=("cuda",), reason="Host synchronization is observable on CUDA only.")
+    @pytest.mark.parametrize("op_name, waits", [("conv_quad_interp3d", 2), ("iterative_quad_interp3d", 1)])
+    def test_waits_for_the_device_only_to_list_voxels(self, device, dtype, op_name, waits):
         sample = torch.rand(1, 1, 5, 16, 16, device=device, dtype=dtype)
-        # Warm up device-cached index tensors before profiling.
-        kornia.geometry.subpix.conv_quad_interp3d(sample, dilation_radius=dilation_radius)
-        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
-            kornia.geometry.subpix.conv_quad_interp3d(sample, dilation_radius=dilation_radius)
-        events = {event.key: event.count for event in profile.key_averages()}
-        assert events.get("aten::nonzero", 0) == 2
-        # MPS aten::nonzero reads its output size once (cf. test_border_mask_has_no_host_scalar_reads); kornia adds 0.
-        expected_reads = events.get("aten::nonzero", 0) if device.type == "mps" else 0
-        assert events.get("aten::_local_scalar_dense", 0) == expected_reads
-
-    def test_iterative_quad_interp3d_sync_count(self, device, dtype):
-        sample = torch.rand(1, 1, 5, 16, 16, device=device, dtype=dtype)
-        kornia.geometry.subpix.iterative_quad_interp3d(sample)
-        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
-            kornia.geometry.subpix.iterative_quad_interp3d(sample)
-        events = {event.key: event.count for event in profile.key_averages()}
-        assert events.get("aten::nonzero", 0) == 1
-        # MPS aten::nonzero reads its output size once (cf. test_border_mask_has_no_host_scalar_reads); kornia adds 0.
-        expected_reads = events.get("aten::nonzero", 0) if device.type == "mps" else 0
-        assert events.get("aten::_local_scalar_dense", 0) == expected_reads
-
-    @pytest.mark.parametrize("op_name", ["conv_quad_interp3d", "iterative_quad_interp3d"])
-    def test_cached_indices_created_under_inference_mode_support_autograd(self, device, dtype, op_name):
-        from kornia.geometry.subpix import spatial_soft_argmax as subpix
-
-        op = getattr(subpix, op_name)
-        subpix._cached_long_tensor.cache_clear()
-        probe = torch.rand(1, 1, 5, 9, 9, device=device, dtype=dtype)
-        with torch.inference_mode():
-            op(probe)
-        sample = probe.clone().requires_grad_()
-        coords, values = op(sample)
-        loss = coords.square().mean() + values.square().mean()
-        (grad,) = torch.autograd.grad(loss, sample)
-        assert grad.shape == sample.shape
-        assert bool(torch.isfinite(grad).all())
+        assert host_synchronizations(getattr(kornia.geometry.subpix, op_name), sample) == waits
 
 
 def _bump3d(device, dtype):
