@@ -49,7 +49,8 @@ class RandomFisheye(AugmentationBase2D):
         The input sampling coordinate is ``(x * (1 + r**gamma), y * (1 + r**gamma))``:
         the center changes the distance, but scaling is about the coordinate origin.
         Images use bilinear sampling. In ``AugmentationSequential``, masks use the same mapping with nearest
-        sampling to preserve class labels. Both use zero padding and ``align_corners=True``. These settings are fixed.
+        sampling to preserve class labels. Both use zero padding and ``align_corners=True``. Mask pixels sampled from
+        outside the image receive label 0. These settings are fixed.
         There is no ``transform_matrix`` or ``inverse``. A keypoint or box data key raises
         ``NotImplementedError`` identifying this augmentation, even at ``p=0``
         (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
@@ -117,8 +118,13 @@ class RandomFisheye(AugmentationBase2D):
             input = input.float()
         # create the initial sampling fields
         B, _, H, W = input.shape
-        # A float64 image gets a float64 grid; every other dtype keeps the default-dtype grid it had before.
-        grid_dtype = torch.float64 if input.dtype == torch.float64 else None
+        # Keep the default grid precision unless it is below float32. Float64 inputs always get a float64 grid.
+        if input.dtype == torch.float64:
+            grid_dtype = torch.float64
+        elif torch.get_default_dtype() in (torch.float16, torch.bfloat16):
+            grid_dtype = torch.float32
+        else:
+            grid_dtype = None
         grid = create_meshgrid(H, W, normalized_coordinates=True, dtype=grid_dtype)
         field_x = _to_device_nonblocking(grid[..., 0], input.device, input.dtype)  # 1xHxW
         field_y = _to_device_nonblocking(grid[..., 1], input.device, input.dtype)  # 1xHxW
