@@ -17,6 +17,7 @@
 
 import gc
 import json
+import os
 import sys
 
 import pytest
@@ -32,7 +33,9 @@ from kornia.profiler import (
 )
 from kornia.profiler import model_profiler as profiler_module
 from kornia.profiler.augment import AugmentationPipeline
+from kornia.profiler.metrics.cosine import cosine_similarity
 from kornia.profiler.metrics.gram import gram_similarity
+from kornia.profiler.metrics.l2 import l2_normalized
 from kornia.profiler.metrics.linear import linear_cka
 
 
@@ -356,3 +359,93 @@ def test_repeated_cuda_forward_has_bounded_retained_memory():
         extractor.clear()
         extractor.remove_hooks()
     assert hook_count(model) == 0
+
+
+@pytest.mark.parametrize("half_dtype", [torch.float16, torch.bfloat16])
+def test_profiler_metrics_half_precision_no_overflow(device_name, half_dtype, tmp_path, request):
+    """Accumulate Gram, cosine, and L2 metrics in float32 so half-precision feature maps do not overflow."""
+    if device_name == "mps" and half_dtype == torch.bfloat16:
+        pytest.skip("bfloat16 support on MPS is incomplete")
+    if device_name == "cuda" and not (
+        os.environ.get("KORNIA_TEST_IN_SUBPROCESS")
+        or request.config.getoption("--isolate-half-precision", default=False)
+    ):
+        pytest.skip(f"{half_dtype} on CUDA requires --isolate-half-precision")
+
+    dev = torch.device(device_name)
+    torch.manual_seed(0)
+    x = (torch.randn(1, 64, 112, 112, device=dev) * 3.0).to(half_dtype)
+    y = (x.float() + torch.randn_like(x, dtype=torch.float32) * 0.1).to(half_dtype)
+
+    gram_self = gram_similarity({"l": x}, {"l": x})["l"]
+    gram_pair = gram_similarity({"l": x}, {"l": y})["l"]
+    gram_ref = gram_similarity({"l": x.float()}, {"l": y.float()})["l"]
+    assert gram_self == pytest.approx(1.0, abs=1e-4)
+    assert gram_pair == pytest.approx(gram_ref, abs=1e-5)
+
+    # Float32 features inside half-precision autocast must still stay finite and match float32 outside autocast.
+    x_f32 = x.float()
+    y_f32 = y.float()
+    with torch.autocast(device_type=dev.type, dtype=half_dtype):
+        gram_ac_self = gram_similarity({"l": x_f32}, {"l": x_f32})["l"]
+        gram_ac_pair = gram_similarity({"l": x_f32}, {"l": y_f32})["l"]
+    assert gram_ac_self == pytest.approx(1.0, abs=1e-4)
+    assert gram_ac_pair == pytest.approx(gram_ref, abs=1e-5)
+
+    cos_self = cosine_similarity({"l": x}, {"l": x})["l"]
+    cos_pair = cosine_similarity({"l": x}, {"l": y})["l"]
+    cos_ref = cosine_similarity({"l": x.float()}, {"l": y.float()})["l"]
+    assert cos_self == pytest.approx(1.0, abs=1e-3)
+    assert cos_pair == pytest.approx(cos_ref, abs=1e-5)
+
+    l2_self = l2_normalized({"l": x}, {"l": x})["l"]
+    l2_pair = l2_normalized({"l": x}, {"l": y})["l"]
+    l2_ref = l2_normalized({"l": x.float()}, {"l": y.float()})["l"]
+    assert l2_self == pytest.approx(0.0, abs=1e-6)
+    assert l2_pair == pytest.approx(l2_ref, abs=1e-5)
+
+    # End-to-end JSON report export must succeed without NaN overflow on a half-precision CNN.
+    model = nn.Sequential(nn.Conv2d(3, 16, 3, padding=1)).to(device=dev, dtype=half_dtype).eval()
+    with torch.no_grad():
+        model[0].weight.mul_(4.0)
+    img = (torch.randn(1, 3, 112, 112, device=dev) * 2.0).to(half_dtype)
+    out_path = tmp_path / "half_report.json"
+    report = model_profile_under_input_changes(
+        model,
+        img,
+        img,
+        config={"layers": ["0"], "processing": "none", "metrics": ["gram", "cosine", "l2"]},
+        output=out_path,
+    )
+    loaded = json.loads(out_path.read_text(encoding="utf-8"))
+    assert loaded[0]["gram_0"] == pytest.approx(1.0, abs=1e-4)
+    assert loaded[0]["cosine_0"] == pytest.approx(1.0, abs=1e-3)
+    assert loaded[0]["l2_0"] == pytest.approx(0.0, abs=1e-6)
+    assert report.results == loaded
+
+
+def test_profiler_metrics_preserve_complex_features(device):
+    """Keep complex feature dtypes intact rather than casting them to real float32."""
+    c1 = torch.tensor([[1.0 + 1.0j]], device=device)
+    c2 = torch.tensor([[1.0 - 1.0j]], device=device)
+    assert l2_normalized({"l": c1}, {"l": c2})["l"] == pytest.approx(2.0**0.5, rel=1e-5)
+
+
+def test_duplicate_augmentations_preserved_in_individual_mode(device):
+    """Retain every configured entry when the same augmentation type is repeated with different parameters."""
+    model = nn.Sequential(nn.Conv2d(3, 4, 3, padding=1), nn.ReLU()).to(device)
+    inputs = torch.rand(2, 3, 16, 16, device=device)
+    config = {
+        "input": inputs,
+        "layers": ["0"],
+        "mode": "individual",
+        "metrics": ["cosine", "l2"],
+        "augmentations": [
+            {"name": "blur", "params": {"kernel_size": (5, 5), "sigma": (0.5, 0.5)}},
+            {"name": "blur", "params": {"kernel_size": (5, 5), "sigma": (2.0, 2.0)}},
+            {"name": "brightness", "params": {"brightness": (0.8, 0.8)}},
+        ],
+    }
+    report = model_profile_under_augmentation(model, config)
+    assert [row["tag"] for row in report.results] == ["blur_0", "blur_1", "brightness"]
+    assert report.results[0]["l2_0"] != report.results[1]["l2_0"]
