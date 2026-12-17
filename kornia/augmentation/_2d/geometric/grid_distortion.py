@@ -163,6 +163,9 @@ class RandomGridDistortion(AugmentationBase2D):
 
     def _resolve_sampling_config(self, flags: Optional[Dict[str, Any]] = None) -> Tuple[int, Tuple[float, float]]:
         effective = self.flags if flags is None else flags
+        if effective is self.flags:
+            # Checked in the constructor. Checking a range reads tensor values, which breaks a compiled graph.
+            return effective["num_steps"], effective["distort_limit"]
         num_steps = self._validate_num_steps(effective["num_steps"])
         bound = _range_bound(effective["distort_limit"], "distort_limit", center=0.0, bounds=(-1.0, float("inf")))
         return num_steps, (float(bound[0]), float(bound[1]))

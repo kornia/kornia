@@ -150,6 +150,22 @@ class TestRandomGridDistortion(BaseTester):
         out2 = aug(img, params=aug._params)
         self.assert_close(out1, out2)
 
+    def test_default_maps_are_monotone_pinned_and_differ_per_sample(self, device):
+        # Warping the coordinate ramps returns the sampling maps: 41 px and 5 steps make cells of 8 px.
+        torch.manual_seed(0)
+        ramp = torch.arange(41.0, device=device)
+        image = torch.stack([ramp.expand(41, 41), ramp[:, None].expand(41, 41)]).expand(32, 2, 41, 41)
+        out = RandomGridDistortion(p=1.0)(image)
+        map_x, map_y = out[:, 0, 0], out[:, 1, :, 0]
+        for coords in (map_x, map_y):
+            self.assert_close(coords[:, [0, -1]], ramp[[0, -1]].expand(32, 2))
+            assert (coords.diff(dim=-1) > 0).all()
+            cells = coords[:, ::8].diff(dim=-1)
+            ratio = cells.amax(-1) / cells.amin(-1)
+            assert 1.5 < ratio.max() <= 1.3 / 0.7 + 1e-3
+            assert not torch.equal(coords[0], coords[1])
+        assert not torch.equal(map_x, map_y)
+
     def test_mask_uses_nearest_and_same_grid_maps(self, device, dtype):
         torch.manual_seed(0)
         img = torch.rand(2, 3, 12, 12, device=device, dtype=dtype)
