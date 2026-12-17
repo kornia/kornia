@@ -82,7 +82,7 @@ T = TypeVar("T")
 
 _ALWAYS_SUPPORTED_OPTIONS = frozenset({"resample", "align_corners", "antialias"})
 _TPS_IMAGE_OPTIONS = "_tps_image_options"
-_TPS_CONTROL_KEYS = ("align_corners", "src", "dst", "batch_prob")
+_TPS_CONTROL_KEYS = ("align_corners", "padding_mode", "src", "dst", "batch_prob")
 
 
 def _is_tps_module(module: nn.Module) -> bool:
@@ -343,13 +343,10 @@ def _label_call_options(module: nn.Module, extra_args: Dict[str, Any]) -> Dict[s
     """Options to pass to a label operation. Persistence is owned by the dispatcher."""
     options = {key: value for key, value in extra_args.items() if key not in (_TPS_IMAGE_OPTIONS, "save_kwargs")}
     carrier = extra_args.get(_TPS_IMAGE_OPTIONS)
-    if (
-        isinstance(module, K.RandomThinPlateSpline)
-        and isinstance(carrier, _TPSImageOptions)
-        and carrier.is_label
-        and "align_corners" in carrier.options
-    ):
-        options["align_corners"] = carrier.options["align_corners"]
+    if isinstance(module, K.RandomThinPlateSpline) and isinstance(carrier, _TPSImageOptions) and carrier.is_label:
+        for key in ("align_corners", "padding_mode"):
+            if key in carrier.options:
+                options[key] = carrier.options[key]
     return options
 
 
@@ -871,7 +868,7 @@ class InputSequentialOps(SequentialOpsInterface[torch.Tensor]):
             if isinstance(param, _ImageDraw) and isinstance(module, K.AugmentationSequential):
                 # Strip temporary matrix snapshots but retain this invocation's replay precision.
                 original = cls.get_sequential_module_param(param.original)
-                module._params = module._record_fisheye_replay_dtypes(module, original, [input_dtype])
+                module._params = module._record_warp_replay_dtypes(module, original, [input_dtype])
         elif isinstance(module, (K.auto.operations.OperationBase,)):
             params = cls.get_instance_module_param(param)
             if isinstance(module.op, K.RandomThinPlateSpline):

@@ -26,8 +26,8 @@ from kornia.constants import SamplePadding
 from kornia.core.utils import _normalize_to_float32_or_float64, _to_device_nonblocking
 from kornia.geometry.boxes import Boxes
 from kornia.geometry.keypoints import Keypoints
-from kornia.geometry.transform import warp_image_tps, warp_points_tps
-from kornia.geometry.transform.thin_plate_spline import get_tps_transform
+from kornia.geometry.transform import warp_points_tps
+from kornia.geometry.transform.thin_plate_spline import _warp_image_tps, get_tps_transform
 
 
 def _tps_pullback(
@@ -114,8 +114,6 @@ class RandomThinPlateSpline(AugmentationBase2D):
         p: probability of applying the transformation to each sample.
         keepdim: whether to keep the output shape the same as input (True) or broadcast it
                  to the batch form (False).
-    .. note::
-        This function internally uses :func:`kornia.geometry.transform.warp_image_tps`.
 
     .. image:: _static/img/RandomThinPlateSpline.png
 
@@ -123,7 +121,7 @@ class RandomThinPlateSpline(AugmentationBase2D):
         Five control points use normalized ``(x, y)`` coordinates: ``(-1, -1)``, ``(-1, 1)``,
         ``(1, -1)``, ``(1, 1)``, and ``(0, 0)``. Each destination coordinate receives uniform
         noise between ``-scale`` and ``scale``; zero scale leaves these points unchanged.
-        Sampling is bilinear, with no interpolation-mode argument. Zero scale is an identity warp up to
+        Image sampling is bilinear. Zero scale is an identity warp up to
         interpolation roundoff for either ``align_corners``. There is no ``transform_matrix`` or ``inverse``.
         Keypoints and boxes follow the image in :class:`~kornia.augmentation.container.AugmentationSequential`.
         Keypoints use eight bounded Newton steps from the original position to invert the image sampling map,
@@ -137,8 +135,8 @@ class RandomThinPlateSpline(AugmentationBase2D):
         On a singleton spatial axis, annotations keep their coordinate along that axis and follow the
         image sampling grid along the other axis. When reusing TPS parameters at different canvas sizes,
         each invocation must have its own parameter dictionary so replay records the corresponding frame.
-        A ``mask`` data key raises ``NotImplementedError`` whenever the selected draw includes this step,
-        even at ``p=0``.
+        Categorical masks use nearest-neighbor sampling with the image's spline, padding and pixel convention.
+        With zero padding, samples outside the image receive label 0. Skipped samples retain their labels.
         Half-precision images and coordinates use float32 for the spline and keep their original dtype.
         Its defaults and the ``align_corners`` split across classes
         (`#4412 <https://github.com/kornia/kornia/issues/4412>`_) are listed on
@@ -220,9 +218,20 @@ class RandomThinPlateSpline(AugmentationBase2D):
         flags: Dict[str, Any],
         transform: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        return self._warp(input, params, flags, mode="bilinear")
+
+    def _warp(
+        self, input: torch.Tensor, params: Dict[str, torch.Tensor], flags: Dict[str, Any], mode: str
+    ) -> torch.Tensor:
         centres, kernel, affine = _tps_pullback(params, input)
-        warped = warp_image_tps(
-            input.to(centres.dtype), centres, kernel, affine, flags["align_corners"], flags["padding_mode"].name.lower()
+        warped = _warp_image_tps(
+            input.to(centres.dtype),
+            centres,
+            kernel,
+            affine,
+            flags["align_corners"],
+            flags["padding_mode"].name.lower(),
+            mode,
         )
         return warped.to(input.dtype)
 
@@ -292,10 +301,8 @@ class RandomThinPlateSpline(AugmentationBase2D):
         flags: Dict[str, Any],
         transform: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Reject mask inputs, which this augmentation does not support."""
-        raise NotImplementedError(
-            f"{type(self).__name__} does not support mask inputs. See https://github.com/kornia/kornia/issues/4420."
-        )
+        """Sample discrete labels at the same source positions as the image."""
+        return self._warp(input, params, flags, mode="nearest")
 
     def apply_non_transform_mask(
         self,
@@ -304,7 +311,5 @@ class RandomThinPlateSpline(AugmentationBase2D):
         flags: Dict[str, Any],
         transform: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Reject mask inputs even when the transformation is not applied."""
-        raise NotImplementedError(
-            f"{type(self).__name__} does not support mask inputs. See https://github.com/kornia/kornia/issues/4420."
-        )
+        """Keep the original labels on skipped rows."""
+        return input

@@ -355,6 +355,21 @@ def warp_image_tps(
     if not len(affine_weights.shape) == 3:
         raise ValueError(f"Invalid shape for affine_weights, expected BxNx2. Got {affine_weights.shape}")
 
+    return _warp_image_tps(
+        image, kernel_centers, kernel_weights, affine_weights, align_corners, padding_mode, "bilinear"
+    )
+
+
+def _warp_image_tps(
+    image: torch.Tensor,
+    kernel_centers: torch.Tensor,
+    kernel_weights: torch.Tensor,
+    affine_weights: torch.Tensor,
+    align_corners: bool,
+    padding_mode: str,
+    mode: str,
+) -> torch.Tensor:
+    # Keep the pixel grid and spline evaluation identical for images and categorical masks.
     # A half warp runs in float32: a half-precision sampling grid is off by half a pixel or more.
     out_dtype = image.dtype
     if _samples_half_in_float32(image) and all(
@@ -375,7 +390,7 @@ def warp_image_tps(
     warped: torch.Tensor = warp_points_tps(coords, kernel_centers, kernel_weights, affine_weights)
     warped = warped.view(-1, h, w, 2)
     warped_image: torch.Tensor = _torch_grid_sample(
-        image, warped, padding_mode=padding_mode, align_corners=align_corners
+        image, warped, mode=mode, padding_mode=padding_mode, align_corners=align_corners
     )
 
     return warped_image.to(out_dtype)

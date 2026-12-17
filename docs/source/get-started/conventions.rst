@@ -567,7 +567,7 @@ Augmentations
   :class:`kornia.augmentation.RandomFisheye` raises ``NotImplementedError`` on
   a keypoint or box data key, even at ``p=0``. Elastic, grid distortion and
   fisheye warps support masks. Fisheye uses nearest sampling with zero padding
-  for masks. Thin-plate spline raises on masks
+  for masks. Thin-plate spline uses nearest sampling with the image's padding and pixel convention
   (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
 - Intensity augmentations leave masks unchanged, except
   :class:`kornia.augmentation.RandomErasing`, which erases the same rectangle
