@@ -137,6 +137,18 @@ class TestResize(BaseTester):
             self.assert_close(exported(image), module(image), atol=0, rtol=0)
 
     @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+    @pytest.mark.skipif(not torch_version_ge(2, 8) or torch_version_ge(2, 9), reason="torch 2.8 drops the empty guard")
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_integer_side_export_empty_example(self, strict, device, dtype):
+        model = kornia.geometry.transform.Resize(4, side="long")
+        dims = {2: torch.export.Dim("h", min=8, max=128), 3: torch.export.Dim("w", min=8, max=128)}
+        image = torch.ones(1, 3, 8, 40, device=device, dtype=dtype)
+        exported = torch.export.export(model, (image,), dynamic_shapes=(dims,), strict=strict).module()
+        # The example has zero output rows. A 24x40 input has two and must keep its constant value.
+        self.assert_close(exported(image), image.new_empty((1, 3, 0, 4)))
+        self.assert_close(exported(image.new_ones((1, 3, 24, 40))), image.new_ones((1, 3, 2, 4)))
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
     @pytest.mark.skipif(
         not torch_version_ge(2, 8) or torch_version_ge(2, 9), reason="torch 2.8 omits the antialias guard"
     )

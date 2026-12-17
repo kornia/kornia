@@ -775,6 +775,24 @@ def _side_to_image_size(side_size: int, height: int, width: int, side: str = "sh
     return (side_size * height) // width, side_size
 
 
+def _integer_resize_sizes(
+    side_size: int, h: int, w: int, side: str, antialias: bool
+) -> Tuple[Tuple[int, int], Optional[Tuple[int, int]]]:
+    """Return the interpolation size and, when needed, the extent to keep after interpolation."""
+    if h <= 0 or w <= 0:
+        # A degenerate input has no aspect ratio from which to derive the other side.
+        raise ValueError(f"Input image size must be positive. Got height={h}, width={w}.")
+    size = _side_to_image_size(side_size, h, w, side)
+    if _SYM_MIN_MAX_EXPORT and side != "short" and not antialias and side_size > 0 and is_exporting():
+        # The derived side can truncate to zero. ONNX and torch.export on 2.8 drop the empty-output
+        # guard, so capturing that branch would expand zeros for every image (#6993). Keep a single
+        # interpolation and slice it to the requested extent until export preserves that guard.
+        # max(n, 2 - n) maps zero to two and leaves every positive size alone. Using one as the
+        # placeholder lets torch 2.8/2.9 specialize the nearest-exact index vector to length one.
+        return (max(size[0], 2 - size[0]), max(size[1], 2 - size[1])), size
+    return size, None
+
+
 def _require_fixed_spatial_size(input: torch.Tensor) -> None:
     # ONNX drops the guards on the blur decision and kernel size. torch.export on 2.8 also accepts a
     # downscale after an upscaling example and silently skips the blur (#6993). From 2.9 it checks the
@@ -877,13 +895,9 @@ def resize(
     if antialias and is_exporting():
         _check_antialias_export(input)
 
+    requested_size: Optional[Tuple[int, int]] = None
     if isinstance(size, int):
-        if h <= 0 or w <= 0:
-            # An int size names one side and takes the other from the aspect ratio, which a
-            # degenerate input does not have. Reject it with the message the warping ops use,
-            # rather than letting the division below fail with a bare ZeroDivisionError.
-            raise ValueError(f"Input image size must be positive. Got height={h}, width={w}.")
-        size = _side_to_image_size(size, h, w, side)
+        size, requested_size = _integer_resize_sizes(size, h, w, side, antialias)
     if len(original_shape) == 2:
         # (H, W) -> (1, 1, H, W)
         input = input.unsqueeze(0).unsqueeze(0)
@@ -936,6 +950,9 @@ def resize(
         else:
             output = torch.nn.functional.interpolate(input, size=size, mode=interpolation, align_corners=align_corners)
 
+    if requested_size is not None:
+        size = requested_size
+        output = output[..., : size[0], : size[1]]
     if len(original_shape) == 2:
         output = output[0, 0]
     elif len(original_shape) == 3:

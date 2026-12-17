@@ -161,6 +161,30 @@ def test_resize_export_integer_size_dynamic_height_width(make):
 
 
 @pytest.mark.skipif(torch_version_lt(2, 8, 0), reason="dynamic integer resize needs torch >= 2.8")
+@pytest.mark.parametrize("example_h,interpolation", [(8, "bilinear"), (8, "nearest-exact"), (24, "bilinear")])
+def test_resize_export_empty_and_nonempty_outputs(example_h, interpolation):
+    # 4 * 8 // 40 == 0. Capturing only the empty branch expands zeros for later nonempty outputs.
+    # Capturing only interpolation with a 24x40 example asks ONNX Resize for a zero extent on 8x40.
+    model = Resize(4, side="long", interpolation=interpolation).eval()
+    dims = {2: torch.export.Dim("h", min=8, max=128), 3: torch.export.Dim("w", min=8, max=128)}
+    example = torch.ones(1, 3, example_h, 40)
+    program = torch.onnx.export(model, (example,), dynamo=True, dynamic_shapes=(dims,), verbose=False)
+    session = ort.InferenceSession(program.model_proto.SerializeToString(), providers=["CPUExecutionProvider"])
+    cases = [(24, 40, (2, 4)), (40, 24, (4, 2)), (10, 32, (1, 4)), (8, 40, (0, 4)), (40, 8, (4, 0))]
+    for height, width, expected in cases:
+        x = np.ones((1, 3, height, width), dtype=np.float32)
+        (out,) = session.run(None, {session.get_inputs()[0].name: x})
+        # Both interpolation modes preserve a constant image.
+        np.testing.assert_array_equal(out, np.ones((1, 3, *expected), dtype=np.float32))
+
+    # Each output row samples the midpoint of 12 input rows. Check the sampling grid as well as the shape.
+    ramp = np.broadcast_to(np.arange(24, dtype=np.float32)[:, None], (1, 3, 24, 40))
+    (out,) = session.run(None, {session.get_inputs()[0].name: ramp})
+    rows = [5.5, 17.5] if interpolation == "bilinear" else [6, 18]
+    np.testing.assert_allclose(out, np.broadcast_to(np.array(rows)[:, None], (1, 3, 2, 4)))
+
+
+@pytest.mark.skipif(torch_version_lt(2, 8, 0), reason="dynamic integer resize needs torch >= 2.8")
 @pytest.mark.parametrize("resize_cls", [Resize, AugmentationResize], ids=["geometry", "augmentation"])
 @pytest.mark.parametrize("auto", [False, True], ids=["bounded", "auto"])
 def test_resize_export_antialias_rejects_dynamic_spatial_size(resize_cls, auto):
