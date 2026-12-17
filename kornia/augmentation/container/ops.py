@@ -881,7 +881,9 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
             # Dispatch to the mix child's own keypoint handler. Unsupported
             # children raise NotImplementedError from apply_transform_keypoint
             # (matching a direct call) instead of silently returning keypoints.
-            out = module.transform_keypoint(_input.data, cls.get_instance_module_param(param), module.flags)
+            out = module._transform_keypoint_in_frame(
+                _input.data, cls.get_instance_module_param(param), module.flags, edge=_input._edge_frame
+            )
             _input = Keypoints(out, raise_if_not_floating_point=False)
             _input._edge_frame = input._edge_frame
 

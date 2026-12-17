@@ -368,8 +368,8 @@ class TestBbox2D(BaseTester):
             warnings.simplefilter("ignore", DeprecationWarning)
             assert torch.equal(torch_optimizer(bbox_to_mask, fullgraph=True)(boxes, 5, 3), eager)
 
-    def test_convention_bbox_to_mask_compares_raw_floats_inclusively_4015(self, device, dtype):
-        # The fractional crop window [1.4, 3.0] x [2.0, 2.6] covers the integer
+    def test_wart_bbox_to_mask_compares_raw_floats_inclusively_4015(self, device, dtype):
+        # Wart pin for kornia#4015: the fractional box [1.4, 3.0] x [2.0, 2.6] covers the integer
         # columns 2..3 of row 2 under inclusive raw-float comparison, so the integer edges x=3 and
         # y=2 are inside. The [1.4, 3.6] x [1.4, 2.6] box in test_boxes.py covers two pixels here
         # and six when interpreted as an annotation by Boxes.to_mask.
@@ -922,8 +922,8 @@ class TestBbox3D(BaseTester):
         for extent in infer_bbox_shape(bbox_generator(start, start, size, size)):
             self.assert_close(extent, size, atol=0.0, rtol=0.0)
 
-    def test_convention_bbox_to_mask3d_truncates_fractional_coordinates_4015(self, device, dtype):
-        # The crop window x in [1.6, 3.4] truncates to 1..3 and y, z in [1.6, 2.4] to
+    def test_wart_bbox_to_mask3d_truncates_fractional_coordinates_4015(self, device, dtype):
+        # Wart pin for kornia#4015: x in [1.6, 3.4] truncates to 1..3 and y, z in [1.6, 2.4] to
         # 1..2, filled inclusively: twelve voxels, where Boxes3D.to_mask fills two (test_boxes.py).
         boxes = torch.tensor(
             [

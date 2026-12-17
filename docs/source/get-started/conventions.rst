@@ -610,8 +610,9 @@ Augmentations
   ``RandomMosaic`` window     ``[0, W]``               ``[-0.5, W - 0.5]``
   ==========================  =======================  ====================
 
-  Edge keypoints use the same matrix conversion as boxes. Integer keypoints
-  under ``"keypoints_edge"`` return floating-point coordinates. For precise
+  Edge keypoints use the same matrix conversion as boxes. Integer box tensors
+  and integer ``"keypoints_edge"`` tensors return floating-point coordinates
+  even under autocast. For precise
   large-image transforms, use float32 images and annotations. A bfloat16
   image of width 640 already rounds the flip matrix's translation from 639
   to 640 before the container applies it to annotations.
@@ -661,6 +662,13 @@ Augmentations
 - Dictionary keys match a data-key name exactly or before an ``_``/``-``
   suffix, the longest match winning. Unrecognized keys are returned unchanged
   as metadata, and the caller's dictionary is not modified.
+
+  When upgrading, check field names that used ``_edge`` or ``_index`` as a
+  label. The new names take precedence even with another suffix. For example,
+  ``bbox_xyxy_edge-left`` used to match ``bbox_xyxy`` and now matches
+  ``bbox_xyxy_edge``. To keep pixel-centre coordinates, rename the field to
+  ``bbox_xyxy_index-left``. For points, use ``keypoints-left`` to keep
+  pixel-centre coordinates.
 - A positive ``degrees`` turns the displayed image counter-clockwise with
   :class:`kornia.augmentation.RandomRotation`, matching
   :func:`kornia.geometry.transform.rotate`, and clockwise with

@@ -200,7 +200,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           ``xywh`` inputs. Corner tensors describe quadrilaterals and can have any vertex order. A
           :class:`~kornia.geometry.boxes.Boxes` object under any key is in the edge frame, and a
           :class:`~kornia.geometry.keypoints.Keypoints` object under any key in the pixel-centre frame.
-          Integer ``keypoints_edge`` tensors return floating-point coordinates so subpixel positions survive.
+          Integer box and ``keypoints_edge`` tensors return floating-point coordinates even under autocast.
         - with a :class:`VideoSequential` child, box tensors can hold ``(B, T, N, 4, 2)`` corners under
           every key. The explicit ``bbox_xyxy_edge`` and ``bbox_xyxy_index`` keys also accept their
           ``(B, T, N, 4)`` output layout as input. The older ``bbox_xywh`` video path takes inclusive corners.
@@ -807,19 +807,20 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
     ) -> List[DataType]:
         out: List[DataType] = []
         for in_arg, out_arg, dcate in zip(in_args, out_args, data_keys):
-            if DataKey.get(dcate) in _IMG_OPTIONS:
+            key = DataKey.get(dcate)
+            if key in _IMG_OPTIONS:
                 # It is torch.Tensor type already.
                 out.append(out_arg)
                 # TODO: may add the float to integer (for masks), etc.
-            elif DataKey.get(dcate) in _MSK_OPTIONS:
+            elif key in _MSK_OPTIONS:
                 _out_m = self._postproc_mask(cast(MaskDataType, out_arg), cast(MaskDataType, in_arg))
                 out.append(_out_m)
 
-            elif DataKey.get(dcate) in _KEYPOINTS_OPTIONS:
-                _out_k = self._postproc_keypoint(in_arg, cast(Keypoints, out_arg), dcate)
+            elif key in _KEYPOINTS_OPTIONS:
+                _out_k = self._postproc_keypoint(in_arg, cast(Keypoints, out_arg), key)
                 if (
                     is_autocast_enabled()
-                    and dcate != DataKey.KEYPOINTS_EDGE
+                    and key != DataKey.KEYPOINTS_EDGE
                     and isinstance(in_arg, (torch.Tensor, Keypoints))
                 ):
                     if isinstance(_out_k, list):
@@ -828,16 +829,20 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                         _out_k = _out_k.type(in_arg.dtype)
                 out.append(_out_k)
 
-            elif DataKey.get(dcate) in _BOXES_OPTIONS:
-                _out_b = self._postproc_boxes(in_arg, cast(Boxes, out_arg), dcate)
-                if is_autocast_enabled() and isinstance(in_arg, (torch.Tensor, Boxes)):
+            elif key in _BOXES_OPTIONS:
+                _out_b = self._postproc_boxes(in_arg, cast(Boxes, out_arg), key)
+                if (
+                    is_autocast_enabled()
+                    and isinstance(in_arg, (torch.Tensor, Boxes))
+                    and in_arg.dtype.is_floating_point
+                ):
                     if isinstance(_out_b, list):
                         _out_b = [i.type(in_arg.dtype) for i in _out_b]
                     else:
                         _out_b = _out_b.type(in_arg.dtype)
                 out.append(_out_b)
 
-            elif DataKey.get(dcate) in _CLS_OPTIONS:
+            elif key in _CLS_OPTIONS:
                 out.append(out_arg)
 
             else:
@@ -1294,7 +1299,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         return arg.to(ref.dtype)
 
     def _preproc_boxes(self, arg: DataType, dcate: DataKey) -> Boxes:
-        spec = _box_key(DataKey.get(dcate))
+        key = DataKey.get(dcate)
+        spec = _box_key(key)
         if isinstance(arg, Boxes):
             return arg
         if self.contains_video_sequential:
@@ -1302,7 +1308,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             if spec.mode == "xyxy" and isinstance(arg, torch.Tensor) and arg.ndim == 4:
                 return _video_boxes(spec.import_boxes(arg.flatten(0, 1)), arg.shape[1])
             # All keys accept four corners per frame. The bare keys and xywh retain their legacy imports.
-            corner_mode = "vertices_plus" if spec.bare or dcate == DataKey.BBOX_XYWH else "vertices"
+            corner_mode = "vertices_plus" if spec.bare or key == DataKey.BBOX_XYWH else "vertices"
             video = VideoBoxes._from_corners(cast(torch.Tensor, arg), mode=corner_mode, inclusive=spec.bare)
             if not spec.bare:
                 video._drop_empty()

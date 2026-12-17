@@ -540,7 +540,7 @@ class Boxes:
         - :func:`~kornia.geometry.bbox.transform_bbox`: transforms plain ``xyxy`` or ``xywh`` tensors through their two
           endpoints only.
         - :func:`~kornia.geometry.bbox.nms`: suppresses overlapping boxes of one image, given the ``'xyxy'`` export.
-        - :class:`~kornia.geometry.keypoints.Keypoints`: ``(x, y)`` points in the same pixel frame, with matching pad,
+        - :class:`~kornia.geometry.keypoints.Keypoints`: ``(x, y)`` points in the pixel-centre frame, with matching pad,
           unpad and transform methods.
 
     """

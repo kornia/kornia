@@ -34,7 +34,8 @@ from kornia.core.utils import _to_device_nonblocking
 from kornia.geometry.boxes import Boxes
 
 # Standalone Mosaic documented [0, W] clipping before the frame-named keys. Preserve that reading for
-# existing callers. The explicit keys have identical meanings inside and outside a container.
+# existing callers, including the unchecked xywh import that preserves skipped zero-width rows.
+# The four frame-named box keys have identical meanings inside and outside a container.
 _STANDALONE_MODES = {DataKey.BBOX: "vertices", DataKey.BBOX_XYXY: "xyxy", DataKey.BBOX_XYWH: "xywh"}
 
 
@@ -77,6 +78,8 @@ class MixAugmentationBaseV2(_BasicAugmentationBase):
           sampled; the two transplantation classes, and any mix child of
           :class:`~kornia.augmentation.container.AugmentationSequential`, raise it after the parameters are drawn.
           The concrete class blocks state the supported non-image keys.
+        - Custom keypoint handlers receive pixel-centre coordinates. For ``keypoints_edge``, both entry points
+          subtract half a pixel before calling the handler and add it back to its result.
         - ``batch_prob`` gates the result: a selected image is mixed and an unselected image keeps its input
           values, except where a concrete class changes the output size (see
           :class:`~kornia.augmentation.RandomMosaic`); the transplantation classes read ``acceptor_indices``
@@ -221,6 +224,16 @@ class MixAugmentationBaseV2(_BasicAugmentationBase):
             output = self.apply_transform_keypoint(input, params, flags)
         return output
 
+    def _transform_keypoint_in_frame(
+        self, input: torch.Tensor, params: Dict[str, torch.Tensor], flags: Dict[str, Any], *, edge: bool
+    ) -> torch.Tensor:
+        # Existing mix handlers operate on pixel centres and have no matrix to convert.
+        if not edge:
+            return self.transform_keypoint(input, params, flags)
+        points = input.to(torch.promote_types(input.dtype, torch.float32))
+        output = self.transform_keypoint(points - 0.5, params, flags) + 0.5
+        return output.to(input.dtype) if input.is_floating_point() else output
+
     def transform_class(
         self, input: torch.Tensor, params: Dict[str, torch.Tensor], flags: Dict[str, Any]
     ) -> torch.Tensor:
@@ -330,7 +343,9 @@ class MixAugmentationBaseV2(_BasicAugmentationBase):
                 box = self.transform_boxes(box, self._params, self.flags)
                 output = _export_boxes(box, mode, _input)
             elif dcate in _KEYPOINT_KEYS:
-                output = self.transform_keypoint(_input, self._params, self.flags)
+                output = self._transform_keypoint_in_frame(
+                    _input, self._params, self.flags, edge=dcate == DataKey.KEYPOINTS_EDGE
+                )
             elif dcate == DataKey.CLASS:
                 output = self.transform_class(_input, self._params, self.flags)
             else:

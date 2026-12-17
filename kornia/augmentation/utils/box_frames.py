@@ -115,7 +115,7 @@ def _warn_about_frames(keys: Iterable[DataKey]) -> None:
             )
     box_frames = {key in _EDGE_KEYS for key in keys if key in _BOX_KEYS}
     point_frames = {key in _EDGE_KEYS for key in keys if key in _KEYPOINT_KEYS}
-    if box_frames and point_frames and box_frames != point_frames:
+    if box_frames and point_frames and len(box_frames | point_frames) > 1:
         _warn_once(
             "mixed",
             'These tensor keys use different frames for boxes and keypoints. "bbox_xywh", "bbox_edge" and'

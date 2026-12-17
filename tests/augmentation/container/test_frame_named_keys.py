@@ -117,6 +117,44 @@ class TestConventionFrameNamedKeys(BaseTester):
         self.assert_close(out[1], image.new_tensor([[[1.5, 1.5], [4.5, 3.0]]]))
         self.assert_close(restored, points.float())
 
+    @pytest.mark.parametrize(
+        "key, expected",
+        [
+            ("bbox_xyxy_edge", [1.5, 1.5, 4.5, 3.0]),
+            ("bbox_xyxy_index", [1.75, 1.75, 4.75, 3.25]),
+            ("bbox_xywh", [1.5, 1.5, 4.5, 3.0]),
+        ],
+    )
+    def test_convention_integer_boxes_keep_fractional_resize_under_autocast_6710(self, key, expected, device):
+        # Edges scale by 1.5. Pixel centres acquire an additional (1.5 - 1) / 2 offset.
+        image = torch.zeros(1, 1, 4, 4, device=device)
+        boxes = torch.tensor([[[1, 1, 3, 2]]], device=device)
+        seq = K.AugmentationSequential(K.Resize((6, 6), align_corners=False), data_keys=["input", key])
+        with torch.autocast(device.type):
+            out = seq(image, boxes)[1]
+        assert out.dtype == torch.float32
+        self.assert_close(out, image.new_tensor([[expected]]))
+
+    def test_convention_mix_keypoints_use_pixel_centre_handlers_6710(self, device, dtype):
+        class FlipMix(K.MixAugmentationBaseV2):
+            def apply_transform(self, input, params, flags):
+                return input.flip(-1)
+
+            def apply_transform_keypoint(self, input, params, flags):
+                return torch.stack((63 - input[..., 0], input[..., 1]), dim=-1)
+
+        image = torch.zeros(1, 1, 4, 64, device=device, dtype=dtype)
+        points = image.new_tensor([[[10, 2]]])
+        for key, x in (("keypoints", 53), ("keypoints_edge", 54)):
+            keys = ["input", key]
+            mix = FlipMix(p=1.0, p_batch=1.0, data_keys=keys)
+            expected = image.new_tensor([[[x, 2]]])
+            self.assert_close(mix(image, points)[1], expected, atol=0, rtol=0)
+            seq = K.AugmentationSequential(mix, K.RandomVerticalFlip(p=1.0), data_keys=keys)
+            # The next operation must still see the original frame. H - 1 - y = 1 and H - y = 2.
+            expected[..., 1] = 2 if key == "keypoints_edge" else 1
+            self.assert_close(seq(image, points)[1], expected, atol=0, rtol=0)
+
     def test_convention_edge_keypoints_keep_half_pixel_6710(self, device, dtype):
         # W - x is exact here. In the image dtype the intermediate x - 0.5 may round to x or x - 1.
         width, x, flipped = (256, 130, 126) if dtype == torch.bfloat16 else (2048, 1025, 1023)
@@ -129,6 +167,19 @@ class TestConventionFrameNamedKeys(BaseTester):
             assert out[1].dtype == label_dtype
             self.assert_close(out[1], expected, atol=0, rtol=0)
             self.assert_close(seq.inverse(*out)[1], points, atol=0, rtol=0)
+
+    def test_convention_edge_keypoints_partial_flip_and_resize_inverse_6710(self, device, dtype):
+        image = torch.zeros(2, 1, 4, 8, device=device, dtype=dtype)
+        points = torch.tensor([[[1.0, 2.0]], [[3.0, 1.0]]], device=device)
+        seq = K.AugmentationSequential(
+            K.RandomHorizontalFlip(p=0.5), K.Resize((6, 12), align_corners=False), data_keys=["input", "keypoints_edge"]
+        )
+        params = seq.forward_parameters(image.shape)
+        params[0].data["batch_prob"] = image.new_tensor([1.0, 0.0])
+        out = seq(image, points, params=params)
+        # Flip only x=1 to 7, then scale both samples by 3/2. The inverse needs 2/3 in the points' precision.
+        self.assert_close(out[1], points.new_tensor([[[10.5, 3.0]], [[4.5, 1.5]]]))
+        self.assert_close(seq.inverse(*out)[1], points)
 
     def test_convention_keypoints_object_keeps_pixel_centres_under_edge_key_6710(self, device, dtype):
         image = torch.zeros(1, 1, 4, 8, device=device, dtype=dtype)
@@ -280,6 +331,15 @@ class TestConventionFrameNamedKeys(BaseTester):
         line = image.new_tensor([[[3, 2, 3, 5]]])
         self.assert_close(seq(image, line, params=seq._params)[1], torch.zeros_like(line))
 
+    def test_convention_skipped_mosaic_xywh_keeps_legacy_import_6710(self, device, dtype):
+        image = torch.zeros(1, 1, 8, 8, device=device, dtype=dtype)
+        line = image.new_tensor([[[4, 3, 0, 2]]])
+        keys = ["input", "bbox_xywh"]
+        mosaic = K.RandomMosaic(data_keys=keys, p=0.0)
+        # A standalone skip preserves the input. The container treats an empty extent as a missing annotation.
+        self.assert_close(mosaic(image, line)[1], line)
+        self.assert_close(K.AugmentationSequential(mosaic, data_keys=keys)(image, line)[1], torch.zeros_like(line))
+
     @pytest.mark.parametrize("key", ["bbox_xyxy_edge", "bbox_xyxy_index"])
     def test_convention_standalone_mosaic_import_6710(self, key, device, dtype):
         image = torch.zeros(1, 1, 4, 4, device=device, dtype=dtype)
@@ -354,6 +414,7 @@ class TestFrameWarnings:
             ["input", "bbox_xyxy_edge", "keypoints"],
             ["input", "bbox_xywh", "keypoints"],
             ["input", "bbox_xyxy_index", "keypoints_edge"],
+            ["input", "bbox_edge", "bbox_index", "keypoints", "keypoints_edge"],
         ],
     )
     def test_mixed_frames_warn(self, keys, fresh_warnings):
@@ -386,6 +447,14 @@ class TestFrameWarnings:
         with pytest.warns(BoxFrameWarning, match="bbox_xyxy_index") as record:
             seq({"image": image, "bbox_xyxy": box})
         assert record[0].filename == __file__
+
+    def test_suffixed_frame_keys_take_precedence_over_legacy_prefixes(self, fresh_warnings):
+        seq = K.AugmentationSequential(K.RandomHorizontalFlip(p=1.0), data_keys=None)
+        box = torch.tensor(_BOX)
+        data = {"image": torch.zeros(1, 1, 64, 64), "bbox_xyxy_edge-left": box, "bbox_xyxy_index_left": box}
+        out = seq(data)
+        assert out["bbox_xyxy_edge-left"].tolist() == [[[34.0, 12.0, 54.0, 40.0]]]
+        assert out["bbox_xyxy_index_left"].tolist() == [[[33.0, 12.0, 53.0, 40.0]]]
 
     def test_forward_override_warns_at_caller(self, fresh_warnings):
         seq = K.AugmentationSequential(K.RandomHorizontalFlip(p=1.0))

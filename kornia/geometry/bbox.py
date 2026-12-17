@@ -425,7 +425,8 @@ def bbox_to_mask(
         The ``(width, height)`` form is deprecated in favour of ``size=(height, width)``:
         `#4014 <https://github.com/kornia/kornia/issues/4014>`_. For fractional
         coordinates the raw comparison can differ from the centre inclusion rule of
-        :meth:`~kornia.geometry.boxes.Boxes.to_mask` and the truncation of :func:`bbox_to_mask3d`.
+        :meth:`~kornia.geometry.boxes.Boxes.to_mask` and the truncation of :func:`bbox_to_mask3d`
+        (`#4015 <https://github.com/kornia/kornia/issues/4015>`_).
 
     Args:
         boxes: a tensor containing the coordinates of the bounding boxes to be extracted. The tensor must have the shape
@@ -545,7 +546,8 @@ def bbox_to_mask3d(boxes: torch.Tensor, size: tuple[int, int, int]) -> torch.Ten
 
     .. warning::
         For fractional coordinates the truncation differs from :func:`bbox_to_mask` and
-        the centre inclusion rule of :meth:`~kornia.geometry.boxes.Boxes3D.to_mask`.
+        the centre inclusion rule of :meth:`~kornia.geometry.boxes.Boxes3D.to_mask`
+        (`#4015 <https://github.com/kornia/kornia/issues/4015>`_).
         An invalid box, including a non-finite coordinate, raises ``AssertionError``:
         `#4013 <https://github.com/kornia/kornia/issues/4013>`_.
 

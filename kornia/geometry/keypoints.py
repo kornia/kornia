@@ -70,8 +70,9 @@ class Keypoints:
             it to ``float32``, or ``float64`` when that is the default dtype. Floating-point input keeps its dtype.
 
     Convention:
-        - A point is ``(x, y)`` in pixel coordinates (:ref:`Coordinates and sizes <coordinate-conventions>`), the
-          frame of the :class:`~kornia.geometry.boxes.Boxes` vertices.
+        - A point is ``(x, y)`` in the pixel-centre frame (:ref:`Coordinates and sizes <coordinate-conventions>`).
+          The first pixel centre is ``(0, 0)`` here and ``(0.5, 0.5)`` in the edge frame of
+          :class:`~kornia.geometry.boxes.Boxes`.
         - :meth:`transform_keypoints` maps a point to :math:`M [x, y, 1]^\top` and converts it back with
           :func:`~kornia.geometry.conversions.convert_points_from_homogeneous`. ``inplace=False`` returns a new
           :class:`Keypoints`; ``inplace=True`` and :meth:`transform_keypoints_` rebind ``self`` to the transformed
@@ -87,8 +88,7 @@ class Keypoints:
     See Also:
         - :class:`Keypoints3D`: ``(x, y, z)`` points, transformed by ``4 x 4`` matrices, with no padding.
         - :func:`~kornia.geometry.linalg.transform_points`: the point transform this class applies, on a plain tensor.
-        - :class:`~kornia.geometry.boxes.Boxes`: boxes in the same pixel frame, with matching pad, unpad and transform
-          methods.
+        - :class:`~kornia.geometry.boxes.Boxes`: edge-frame boxes with matching pad, unpad and transform methods.
 
     """
 
