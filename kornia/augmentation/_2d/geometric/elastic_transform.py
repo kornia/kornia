@@ -81,9 +81,12 @@ class RandomElasticTransform(AugmentationBase2D):
           preimage. It never raises.
         - keypoints outside the image move with the border displacement and are not clipped.
         - a box moves 32 points on each edge with the same solver and becomes the axis-aligned box around them,
-          clipped to the image. Over a fold it bounds the moved edges, not every moved interior point. An exclusive
-          box moved wholly outside the image is removed and exports as zeros, as in ``RandomMosaic``. The bare
-          ``bbox`` and ``bbox_xyxy`` keys keep it on the border.
+          clipped to the image, unlike in :class:`~kornia.augmentation.RandomAffine`, whose boxes can reach past the
+          edge. With no inverse to restore the whole box, the clipped box is the visible part of the object. Over a
+          fold it bounds the moved edges, not every moved interior point. Under ``bbox_xywh``, and for a
+          :class:`~kornia.geometry.boxes.Boxes` object, a box moved wholly outside the image is removed and exports
+          as zeros, as in ``RandomMosaic``. The bare ``bbox`` and ``bbox_xyxy`` keys keep it on the border with zero
+          width or height. Some detectors reject such a box. Filter it out before training.
         - ``.inverse()`` is not available, and a container's ``.inverse()`` leaves this warp applied to every key.
 
         Noise has shape ``(B, 2, H, W)`` with channels ``(x, y)``; ``alpha`` scales displacement in
