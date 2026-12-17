@@ -31,7 +31,7 @@ from kornia.geometry.subpix.spatial_soft_argmax import (
     conv_quad_interp3d,
 )
 
-from testing.base import BaseTester, deterministic_algorithms_on_cuda
+from testing.base import BaseTester, deterministic_algorithms_on_cuda, host_synchronizations
 
 # A logit that saturates the softmax to an exact one-hot in every dtype (exp(-1e4) is 0 even in float64) and, unlike
 # 1e16, is finite in float16, where an infinite logit turns the softmax into nan.
@@ -1493,6 +1493,12 @@ class TestPackedQuadraticFit(BaseTester):
         grad = torch.autograd.grad(sum(t.square().mean() for t in actual), cuda_sample)[0]
         grad_ref = torch.autograd.grad(sum(t.square().mean() for t in expected), sample)[0]
         self.assert_close(grad.cpu(), grad_ref)
+
+    @pytest.mark.applies_to(devices=("cuda",), reason="Host synchronization is observable on CUDA only.")
+    @pytest.mark.parametrize("op_name, waits", [("conv_quad_interp3d", 2), ("iterative_quad_interp3d", 1)])
+    def test_waits_for_the_device_only_to_list_voxels(self, device, dtype, op_name, waits):
+        sample = torch.rand(1, 1, 5, 16, 16, device=device, dtype=dtype)
+        assert host_synchronizations(getattr(kornia.geometry.subpix, op_name), sample) == waits
 
 
 def _bump3d(device, dtype):
