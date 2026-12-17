@@ -231,6 +231,15 @@ class TestCopiedLiteral(BaseTester):
         assert out.dtype == dtype
         assert torch.equal(out, expected)
 
+    def test_ignores_the_ambient_default_device(self, device, dtype) -> None:
+        # The literal is built on the host. Under a default device it was built there instead: with "cuda" that waits
+        # for the queued kernels, and a meta tensor has no data to copy.
+        expected = torch.tensor(self._DATA, device=device, dtype=dtype)
+        with torch.device("meta"):
+            out = core_ops._copied_literal(self._DATA, device=device, dtype=dtype)
+        assert out.device == expected.device
+        assert torch.equal(out, expected)
+
     @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
     def test_graph_capture_keeps_a_device_literal(self, device, dtype) -> None:
         # Captured, the literal stays torch.tensor(..., device=device): a host tensor moved inside the graph is no graph
@@ -255,11 +264,13 @@ class TestCopiedLiteral(BaseTester):
 
     @pytest.mark.uses_accelerator
     @requires_cuda
-    def test_cuda_eager_does_not_sync(self) -> None:
+    @pytest.mark.parametrize("default_device", ["cpu", "cuda"])
+    def test_cuda_eager_does_not_sync(self, default_device) -> None:
         torch.cuda.synchronize()
         try:
             torch.cuda.set_sync_debug_mode("error")
             for dtype in (torch.float32, torch.float16, torch.float64):
-                core_ops._copied_literal(self._DATA, device=torch.device("cuda"), dtype=dtype)
+                with torch.device(default_device):
+                    core_ops._copied_literal(self._DATA, device=torch.device("cuda"), dtype=dtype)
         finally:
             torch.cuda.set_sync_debug_mode(0)

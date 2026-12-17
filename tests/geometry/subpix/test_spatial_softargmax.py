@@ -1496,9 +1496,11 @@ class TestPackedQuadraticFit(BaseTester):
 
     @pytest.mark.applies_to(devices=("cuda",), reason="Host synchronization is observable on CUDA only.")
     @pytest.mark.parametrize("op_name, waits", [("conv_quad_interp3d", 2), ("iterative_quad_interp3d", 1)])
-    def test_waits_for_the_device_only_to_list_voxels(self, device, dtype, op_name, waits):
+    @pytest.mark.parametrize("default_device", ["cpu", "cuda"])
+    def test_waits_for_the_device_only_to_list_voxels(self, device, dtype, op_name, waits, default_device):
         sample = torch.rand(1, 1, 5, 16, 16, device=device, dtype=dtype)
-        assert host_synchronizations(getattr(kornia.geometry.subpix, op_name), sample) == waits
+        with torch.device(default_device):
+            assert host_synchronizations(getattr(kornia.geometry.subpix, op_name), sample) == waits
 
 
 def _bump3d(device, dtype):

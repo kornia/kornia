@@ -839,6 +839,7 @@ def _solve_cramer_sym3x3_cuda(
             (0, 6, 4, 3, 7, 5, 4, 8, 2),
             (0, 3, 6, 3, 1, 7, 4, 5, 8),
         ),
+        device="cpu",
         dtype=torch.long,
     ).flatten()
     indices = _to_device_nonblocking(indices, dxx.device)
@@ -858,6 +859,7 @@ def _quadratic_derivatives3d(patch: torch.Tensor) -> tuple[torch.Tensor, ...]:
     """Pack x/y/scale finite differences from an N x 27 neighbourhood on CUDA."""
     indices = torch.tensor(
         (14, 16, 22, 12, 10, 4, 17, 23, 25, 15, 21, 19, 11, 5, 7, 9, 3, 1),
+        device="cpu",
         dtype=torch.long,
     )
     indices = _to_device_nonblocking(indices, patch.device)
