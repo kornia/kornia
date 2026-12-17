@@ -43,6 +43,35 @@ T = TypeVar("T")
 _ALWAYS_SUPPORTED_OPTIONS = frozenset({"resample", "align_corners", "antialias"})
 
 
+class _ImageDraw(ParamItem):
+    """Call-local copy for a matrix that a later image operation will overwrite."""
+
+    original: ParamItem
+    matrix: Optional[torch.Tensor] = None
+
+
+def _remember_repeated_draws(module: nn.Module, param: ParamItem, seen: set[int]) -> ParamItem:
+    # Walk backward, leaving the last occurrence on the normal matrix cache. Its earlier draws need
+    # their image matrices too, since shape and annotation dtype cannot reconstruct a pixel-dependent draw.
+    if type(module) in (K.ImageSequential, K.AugmentationSequential) and isinstance(param.data, list):
+        children = [
+            _remember_repeated_draws(module.get_submodule(child.name), child, seen) for child in reversed(param.data)
+        ]
+        children.reverse()
+        if all(new is old for new, old in zip(children, param.data)):
+            return param
+        draw = _ImageDraw(param.name, children)
+    elif isinstance(module, K.RigidAffineAugmentationBase2D) and not isinstance(module, K.IntensityAugmentationBase2D):
+        if id(module) not in seen:
+            seen.add(id(module))
+            return param
+        draw = _ImageDraw(param.name, param.data)
+    else:
+        return param
+    draw.original = param
+    return draw
+
+
 def _parameter_keys(params: Optional[Union[Dict[str, Any], List[ParamItem], List[PatchParamItem]]]) -> set[str]:
     if isinstance(params, dict):
         return set(params)
@@ -122,6 +151,8 @@ class SequentialOpsInterface(Generic[T], metaclass=ABCMeta):
         cls, module: nn.Module, param: ParamItem, input: Any, extra_args: Optional[Dict[str, Any]] = None
     ) -> torch.Tensor:
         """Get the matrix recorded by these params, not by the module's most recent image call."""
+        if isinstance(param, _ImageDraw) and param.matrix is not None:
+            return param.matrix
         extra_args = _filter_child_options(module, extra_args, param)
         params = cls.get_instance_module_param(param)
         # The image call records the params dict it was given, and its values and their versions, next to the matrix
@@ -417,8 +448,15 @@ class InputSequentialOps(SequentialOpsInterface[torch.Tensor]):
         extra_args = _filter_child_options(module, extra_args, param)
         if isinstance(module, (_AugmentationBase, K.MixAugmentationBaseV2)):
             input = module(input, params=cls.get_instance_module_param(param), data_keys=[DataKey.INPUT], **extra_args)
+            if isinstance(param, _ImageDraw):
+                matrix = module.transform_matrix
+                if matrix is not None:
+                    param.matrix = matrix.clone()
         elif isinstance(module, (K.container.ImageSequentialBase,)):
             input = module.transform_inputs(input, params=cls.get_sequential_module_param(param), extra_args=extra_args)
+            if isinstance(param, _ImageDraw) and isinstance(module, K.AugmentationSequential):
+                # Only the original parameters belong in replay state.
+                module._params = param.original.data
         elif isinstance(module, (K.auto.operations.OperationBase,)):
             input = module(input, params=cls.get_instance_module_param(param))
         else:

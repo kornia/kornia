@@ -27,6 +27,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from kornia.core.utils import _to_device_nonblocking
 from kornia.geometry.conversions import normalize_pixel_coordinates, normalize_pixel_coordinates3d
 from kornia.geometry.grid import create_meshgrid, create_meshgrid3d
 
@@ -838,9 +839,10 @@ def _solve_cramer_sym3x3_cuda(
             (0, 6, 4, 3, 7, 5, 4, 8, 2),
             (0, 3, 6, 3, 1, 7, 4, 5, 8),
         ),
-        device=dxx.device,
+        device="cpu",
         dtype=torch.long,
     ).flatten()
+    indices = _to_device_nonblocking(indices, dxx.device)
     a, b, c, d, e, f, g, h, i = system.index_select(1, indices).reshape(-1, 4, 9).unbind(2)
     determinants = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
     det = determinants[:, 0:1]
@@ -857,9 +859,10 @@ def _quadratic_derivatives3d(patch: torch.Tensor) -> tuple[torch.Tensor, ...]:
     """Pack x/y/scale finite differences from an N x 27 neighbourhood on CUDA."""
     indices = torch.tensor(
         (14, 16, 22, 12, 10, 4, 17, 23, 25, 15, 21, 19, 11, 5, 7, 9, 3, 1),
-        device=patch.device,
+        device="cpu",
         dtype=torch.long,
     )
+    indices = _to_device_nonblocking(indices, patch.device)
     plus, minus, cross_a, cross_b, cross_c, cross_d = patch.index_select(1, indices).reshape(-1, 6, 3).unbind(1)
     gradient = 0.5 * (plus - minus)
     diagonal = plus - 2.0 * patch[:, 13:14] + minus
@@ -1099,11 +1102,8 @@ def conv_quad_interp3d(
 
     # Keep only interior positions (Hessian needs ±1 neighbours in all dims).
     keep = (d_dil >= 1) & (d_dil <= D - 2) & (h_dil >= 1) & (h_dil <= H - 2) & (w_dil >= 1) & (w_dil <= W - 2)
-    bc_u = bc_dil[keep]
-    d_u = d_dil[keep]
-    h_u = h_dil[keep]
-    w_u = w_dil[keep]
-    # Note: bc_u/d_u/h_u/w_u may contain duplicate positions (multiple NMS maxima sharing
+    center_flat = (bc_dil * DHW + d_dil * HW + h_dil * W + w_dil)[keep]
+    # Note: center_flat may contain duplicate positions (multiple NMS maxima sharing
     # a dilated neighbour).  We intentionally skip torch.unique here because:
     # (a) torch.unique output size depends on VALUES not shapes → causes torch.compile
     #     to recompile whenever the unique-element count changes across images, producing
@@ -1115,8 +1115,7 @@ def conv_quad_interp3d(
 
     # ── Step 3: gather 3x3x3 neighbourhood for all kept dilated positions ────
     inp_flat = input.reshape(-1)
-    patch_offsets = _PATCH_DD.to(device) * HW + _PATCH_DH.to(device) * W + _PATCH_DW.to(device)  # (27,)
-    center_flat = bc_u * DHW + d_u * HW + h_u * W + w_u
+    patch_offsets = _to_device_nonblocking(_PATCH_DD * HW + _PATCH_DH * W + _PATCH_DW, device)  # (27,)
     patch = inp_flat[center_flat.unsqueeze(1) + patch_offsets.unsqueeze(0)]  # (NU, 27)
 
     # Named patch elements.  Flat index: k = (dd+1)*9 + (dh+1)*3 + (dw+1), center k=13.
@@ -1168,9 +1167,9 @@ def conv_quad_interp3d(
     # Memory: 1 x BC*D*H*W x int32  (4 bytes/elem)
     #     vs  5 x BC*D*H*W x float32 + 1 x bool  (21 bytes/elem previously)
     #     → ~5x reduction.  For a 640x800x6 octave: 12 MB vs 62 MB.
-    NK = bc_u.shape[0]
+    NK = center_flat.shape[0]
     lut = torch.full((BC * DHW,), -1, dtype=torch.int32, device=device)
-    lut[bc_u * DHW + d_u * HW + h_u * W + w_u] = torch.arange(NK, dtype=torch.int32, device=device)
+    lut[center_flat] = torch.arange(NK, dtype=torch.int32, device=device)
 
     # ── Step 6: iterative lookup — no .any().item() sync ─────────────────────
     d_cur = d_idx.clone()
@@ -1488,7 +1487,7 @@ def iterative_quad_interp3d(
         w_idx = w_idx[keep]
         N = int(keep.shape[0])
 
-    patch_offsets = _PATCH_DD.to(device) * HW + _PATCH_DH.to(device) * W + _PATCH_DW.to(device)
+    patch_offsets = _to_device_nonblocking(_PATCH_DD * HW + _PATCH_DH * W + _PATCH_DW, device)
 
     d_cur = d_idx.clone()
     h_cur = h_idx.clone()

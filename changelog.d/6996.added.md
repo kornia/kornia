@@ -1,0 +1,1 @@
+Reduce `match_fginn` CUDA host synchronizations from 3 to 1 (`mutual=False`) and from 5 to 2 (`mutual=True`, or 1 when no matches pass the ratio test) by gathering matched rows from a single `torch.nonzero` per filter stage instead of boolean-mask indexing each tensor separately.

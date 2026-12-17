@@ -263,7 +263,8 @@ def _copied_literal(
     """
     if is_compiling():
         return torch.tensor(data, device=device, dtype=dtype)
-    return _to_device_nonblocking(torch.tensor(data, dtype=dtype), device)
+    # An explicit host device: an ambient default device would build the literal there, with a wait or a second copy.
+    return _to_device_nonblocking(torch.tensor(data, device="cpu", dtype=dtype), device)
 
 
 def _fits_float16(data: Union[float, List[Any], Tuple[Any, ...]]) -> bool:
