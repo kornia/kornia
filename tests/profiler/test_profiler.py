@@ -193,6 +193,34 @@ def test_reused_module_keeps_every_call(device):
     assert profiler.results == [{"l2_relu#0": pytest.approx(1.0), "l2_relu#1": pytest.approx(0.0)}]
 
 
+def test_layer_listed_twice_counts_one_call_once(device):
+    """Hook a layer once even when its name is listed twice, so one call keeps the plain name."""
+    model = nn.Sequential(nn.Identity()).to(device)
+    extractor = FeatureExtractor(model, ["0", "0"])
+    try:
+        assert hook_count(model) == 1
+        features = extractor(torch.tensor([[1.0, -2.0]], device=device))
+        assert list(features) == ["0"]
+        assert torch.equal(features["0"], torch.tensor([[1.0, -2.0]], device=device))
+    finally:
+        extractor.remove_hooks()
+
+
+@pytest.mark.parametrize("layers", [["layer", "layer#0"], ["layer#0", "layer"], ["layer", "layer#12"]])
+def test_call_index_name_collision_raises(layers):
+    """Refuse selecting ``name`` with ``name#<k>``, whose snapshots would share a key."""
+    model = nn.Module()
+    model.add_module("layer", nn.Identity())
+    model.add_module("layer#0", nn.Identity())
+    model.add_module("layer#12", nn.Identity())
+    with pytest.raises(ValueError, match="cannot both be selected"):
+        FeatureExtractor(model, layers)
+    assert hook_count(model) == 0
+    # Without the plain name selected there is no collision.
+    extractor = FeatureExtractor(model, ["layer#0", "layer#12"])
+    extractor.remove_hooks()
+
+
 @pytest.mark.parametrize("processing", ["none", "flatten", "gap"])
 def test_feature_shapes_and_no_grad(device, processing):
     """Check each processing mode's output shape and detached feature snapshots."""

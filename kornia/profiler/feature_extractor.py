@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import re
 from typing import Dict, List, Optional
 
 import torch
@@ -131,7 +132,8 @@ class FeatureExtractor:
         Automatically selects all layers if none are provided.
 
         Raises:
-            ValueError: If a specified layer name is not found in the model.
+            ValueError: If a specified layer name is not found in the model, or if both ``name`` and
+                ``name#<k>`` are selected, so that a repeated call's key could be another layer's name.
         """
         layer_dict = self._get_layer_dict()
 
@@ -147,8 +149,21 @@ class FeatureExtractor:
             if name not in layer_dict:
                 raise ValueError(f"Layer {name} not found in model")
 
+        # One hook per module: a name listed twice would count one call as two.
+        selected = list(dict.fromkeys(self.layers))
+        # A repeated call of ``name`` is stored as ``name#<k>``; PyTorch allows ``#`` in module names, so refuse a
+        # selection where such a key could be another selected module's name rather than overwrite its snapshot.
+        selected_set = set(selected)
+        for name in selected:
+            match = re.fullmatch(r"(.+)#\d+", name)
+            if match is not None and match.group(1) in selected_set:
+                raise ValueError(
+                    f"Layers {match.group(1)} and {name} cannot both be selected: repeated calls of "
+                    f"{match.group(1)} are stored as {match.group(1)}#<call index>."
+                )
+
         try:
-            for name in self.layers:
+            for name in selected:
                 handle = layer_dict[name].register_forward_hook(self._hook_fn(name))
                 self.handles.append(handle)
         except Exception:
