@@ -22,7 +22,7 @@ from typing import Optional
 
 import torch
 from torch import nn
-from torch.nn.functional import interpolate
+from torch.nn.functional import avg_pool2d, interpolate
 
 from kornia.core.check import KORNIA_CHECK, KORNIA_CHECK_IS_TENSOR, KORNIA_CHECK_SHAPE, KORNIA_CHECK_TYPE
 
@@ -71,68 +71,6 @@ def _preprocess_fast_guided_blur(
     return guidance_sub, input_sub, (ky, kx)
 
 
-Moments = tuple[torch.Tensor, Optional[torch.Tensor]]
-
-
-def _merge_moments(a: Moments, b: Moments, n_a: int, n_b: int, n_guidance: int) -> Moments:
-    """Merge the means and co-moments of two disjoint groups of ``n_a`` and ``n_b`` pixels.
-
-    A state is ``(mean, M)``: ``mean`` is ``(B, D, H, W)`` and ``M`` is ``(B, n_guidance, D, H, W)``, the sums of
-    ``(x_i - mean_i) * (x_j - mean_j)`` of the first ``n_guidance`` channels against all ``D``, or ``None`` for single
-    pixels, whose co-moments are zero. The pairwise update of Chan, Golub and LeVeque adds the spread of the two means
-    to the two co-moments, ``M = M_a + M_b + d_i * d_j * n_a * n_b / n`` with ``d = mean_b - mean_a``, so it never
-    subtracts two large, nearly equal numbers as ``E[x*y] - E[x]*E[y]`` does.
-    """
-    (mean_a, m_a), (mean_b, m_b) = a, b
-    n = n_a + n_b
-    d = mean_b - mean_a
-    mean = torch.add(mean_a, d, alpha=n_b / n)
-    # Two passes over the co-moments at most: they are the largest tensors here.
-    d_guidance = d[:, :n_guidance].unsqueeze(2).mul(n_a * n_b / n)
-    if m_a is None and m_b is None:
-        return mean, d_guidance * d.unsqueeze(1)
-    if m_a is None or m_b is None:
-        return mean, torch.addcmul(m_b if m_a is None else m_a, d_guidance, d.unsqueeze(1))
-    return mean, torch.addcmul(m_a, d_guidance, d.unsqueeze(1)).add_(m_b)
-
-
-def _narrow_moments(state: Moments, dim: int, start: int, length: int) -> Moments:
-    mean, m = state
-    return mean.narrow(dim, start, length), None if m is None else m.narrow(dim, start, length)
-
-
-def _window_moments_1d(state: Moments, k: int, dim: int, unit: int, n_guidance: int) -> Moments:
-    """Merge every ``k`` consecutive states along ``dim``, each standing for ``unit`` pixels.
-
-    States for 1, 2, 4, ... consecutive entries are built by merging pairs, and the ones that make up ``k`` are merged,
-    so the cost grows with ``log2(k)`` instead of ``k``, and a non-finite value only reaches the windows that contain
-    it.
-    """
-    n_out = state[0].shape[dim] - k + 1
-    # Each piece is merged into the total as soon as it is made, so only the total and the current level stay alive.
-    total: Optional[Moments] = _narrow_moments(state, dim, 0, n_out) if k & 1 else None
-    n_total = unit if k & 1 else 0
-    width, part = 1, state
-    while 2 * width <= k:
-        length = part[0].shape[dim] - width
-        part = _merge_moments(
-            _narrow_moments(part, dim, 0, length),
-            _narrow_moments(part, dim, width, length),
-            width * unit,
-            width * unit,
-            n_guidance,
-        )
-        width *= 2
-        if k & width:
-            piece = _narrow_moments(part, dim, n_total // unit, n_out)
-            total = piece if total is None else _merge_moments(total, piece, n_total, width * unit, n_guidance)
-            n_total += width * unit
-    # ``k >= 1`` has a highest set bit, so there is always at least one piece.
-    if total is None:
-        raise AssertionError("unreachable: k >= 1 always yields a piece")
-    return total
-
-
 def _window_statistics(
     g: torch.Tensor,
     p: Optional[torch.Tensor],
@@ -146,9 +84,12 @@ def _window_statistics(
     are ``(B, C_g, H, W)`` and ``(B, C_i, H, W)``, the covariances ``(B, C_g, C_g, H, W)`` and ``(B, C_g, C_i, H, W)``.
 
     In float32, ``E[g*g] - E[g]**2`` loses the local variance of a smooth, bright guidance to cancellation: its error
-    is about ``1e-7 * E[g]**2``, which ``eps=1e-6`` no longer hides (#7038). float32 statistics are therefore merged
-    from smaller groups of pixels with :func:`_merge_moments`, in float32 on every device, MPS included. Other dtypes
-    keep the box-filter means of the products.
+    is about ``1e-7 * E[g]**2``, which ``eps=1e-6`` no longer hides (#7038). The float32 path therefore subtracts each
+    channel's mean over the padded image before taking the products, which makes the error about
+    ``1e-7 * (E[g] - mean)**2``: small where a window is close to the image mean, and above the unshifted error where
+    a window is far below it. Every window mean is two 1D passes, so each sum adds ``kx`` or ``ky`` values instead of
+    ``kx * ky``. It stays in float32 on every device, MPS included. Other dtypes keep the box-filter means of the
+    products.
     """
     n_g = g.shape[1]
     if g.dtype != torch.float32:
@@ -174,13 +115,23 @@ def _window_statistics(
         f"Invalid border, {border_type}. Expected one of constant, reflect, replicate, circular",
     )
     ky, kx = kernel_size
-    # :func:`box_blur`'s padding and anchor, so the windows are the same.
+
+    def window_mean(t: torch.Tensor) -> torch.Tensor:
+        return avg_pool2d(avg_pool2d(t, (1, kx), stride=1), (ky, 1), stride=1)
+
+    # Pad first, with :func:`box_blur`'s padding and anchor, so the windows are the same and a constant border stays
+    # a true zero. The shift is a constant per channel, so the covariances do not depend on it, and it only has to be
+    # near the mean: NaN and inf pixels count as zero in it, so they stay in the windows that contain them. A finite
+    # pixel many orders above the rest still moves the shift, and costs precision in its whole channel.
+    # ``nan_to_num`` and ``mean`` are used instead of ``nanmean``, which the TorchScript ONNX exporter does not have.
     x = _pad(g if p is None else torch.cat([g, p], 1), [(kx - 1) // 2, kx // 2, (ky - 1) // 2, ky // 2], border)
-    state = _window_moments_1d((x, None), kx, -1, 1, n_g)
-    mean, m = _window_moments_1d(state, ky, -2, kx, n_g)
-    if m is None:  # a 1x1 window: every co-moment is zero
-        m = mean.new_zeros(mean.shape[0], n_g, *mean.shape[1:])
-    cov = m / (ky * kx)
+    shift = x.detach().nan_to_num(0.0, 0.0, 0.0).mean((-2, -1), keepdim=True)
+    shift = torch.where(shift.isfinite(), shift, 0.0)  # a sum of very large values can overflow
+    x = x - shift
+    mean = window_mean(x)
+    corr = window_mean((x[:, :n_g].unsqueeze(2) * x.unsqueeze(1)).flatten(1, 2)).unflatten(1, (n_g, x.shape[1]))
+    cov = torch.addcmul(corr, mean[:, :n_g].unsqueeze(2), mean.unsqueeze(1), value=-1)
+    mean = mean + shift
     if p is None:
         return mean, mean, cov, cov
     return mean[:, :n_g], mean[:, n_g:], cov[:, :, :n_g], cov[:, :, n_g:]
@@ -318,11 +269,13 @@ def guided_blur(
           the coefficients are solved in float32 as well (in float64 with a float64 tensor ``eps``). Autocast is
           disabled inside the filter, so a float32 call in an autocast region returns float32. The result has the
           dtype of the rule above.
-        - float32 window statistics (the local means, variances and covariances) are not taken as
-          ``E[g*g] - E[g]**2``, which loses the local variance of a smooth, bright guidance to cancellation at small
-          ``eps`` (#7038). They are merged from the means and co-moments of smaller groups of pixels instead, in
-          float32 on every device, MPS included, so they can differ from the box-filter form in the last bits.
-          float64 statistics keep the box-filter form.
+        - float32 window statistics (the local means, variances and covariances) are taken after subtracting each
+          channel's mean over the padded image, with every window mean as two 1D passes. ``E[g*g] - E[g]**2`` on the
+          raw values loses the local variance of a smooth, bright guidance to cancellation at small ``eps`` (#7038).
+          This stays in float32 on every device, MPS included, so the statistics can differ from the box-filter form
+          in the last bits. The float32 error that remains grows with the distance between a window's mean and the
+          image mean, so pass float64 where a very small ``eps`` has to hold across regions of very different
+          brightness. float64 statistics keep the box-filter form.
 
     Args:
         guidance: image whose edges are kept, with shape ``(B, C_g, H, W)``.
