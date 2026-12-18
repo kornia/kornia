@@ -68,6 +68,7 @@ def undistort_points(
         - the skew entries ``K[0, 1]`` and ``new_K[0, 1]`` are ignored, as in
           :func:`~kornia.geometry.conversions.normalize_points_with_intrinsics`.
         - float16 and bfloat16 inputs are iterated in float32 and the result is returned in their dtype.
+          With mixed dtypes, sensor tilt uses the promoted dtype of the normalized points and coefficients.
         - a caller's autocast region does not change the result, outside TorchScript, where a scripted call keeps the
           caller's precision. Under ``torch.compile`` on MPS it still does (torch ignores the nested guard there).
 
@@ -158,8 +159,12 @@ def undistort_points(
     # Zero tilt is the identity but has nonzero angle derivatives. Branch on the model's
     # coefficient count, not its values, so calibration can learn tilt from a zero initialization.
     if has_tilt:
-        inv_tilt = tilt_projection(dist[..., 12:13], dist[..., 13:14], True)
-        xy = torch.stack([x, y], dim=-1)
+        # transform_points computes in the matrix dtype and returns the points' dtype, so promote both before the
+        # tilt step instead of rounding a wider input to either operand's narrower dtype.
+        tilt_dtype = torch.promote_types(x.dtype, dist.dtype)
+        tilt_params = dist[..., 12:].to(dtype=tilt_dtype)
+        inv_tilt = tilt_projection(tilt_params[..., :1], tilt_params[..., 1:], True)
+        xy = torch.stack([x, y], dim=-1).to(dtype=tilt_dtype)
         # transform_points pairs a batch of transforms with the leading axis of the points, so give it one transform
         # per point set: the tilt then broadcasts against the points like the other coefficients.
         # (TorchScript has no torch.broadcast_shapes, so broadcast 1 x 1 corners for the batch shape.)
