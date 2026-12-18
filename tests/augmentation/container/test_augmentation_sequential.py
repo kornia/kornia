@@ -3209,8 +3209,8 @@ class TestConventionAugmentationSequential(BaseTester):
             aug(image, keypoints)
 
     def test_non_rigid_refusal_lists_every_unhandled_augmentation_4420(self):
-        # A shipped 2D augmentation without an annotation dispatch
-        # augmentation outside them would return the coordinates unchanged, so it must be refused.
+        # The container moves keypoints and boxes through these children only; a shipped 2D augmentation outside them
+        # would return the coordinates unchanged, so it must be refused.
         handled = (
             K.RigidAffineAugmentationBase2D,
             K.IntensityAugmentationBase2D,

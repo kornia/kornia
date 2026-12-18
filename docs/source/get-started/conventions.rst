@@ -1450,8 +1450,8 @@ Quick self-review for generated code, most common first:
 15. Assuming one rotation direction across the augmentations — a positive
     ``degrees`` on ``RandomAffine`` turns the image clockwise, on
     ``RandomRotation`` counter-clockwise.
-16. Expecting ``RandomElasticTransform``, ``RandomThinPlateSpline`` or
-    ``RandomFisheye`` to move boxes and keypoints with the image — they do not.
+16. Expecting ``RandomElasticTransform`` or ``RandomFisheye`` to move boxes
+    and keypoints with the image — they raise on those keys.
 17. Feeding mean/std-normalized or otherwise out-of-``[0, 1]`` tensors
     through a range-dependent intensity augmentation — input clamping discards
     out-of-range information and can produce zeros for an all-negative image.

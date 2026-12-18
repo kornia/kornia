@@ -127,7 +127,10 @@ class RandomThinPlateSpline(AugmentationBase2D):
         Keypoints and boxes follow the image in :class:`~kornia.augmentation.container.AugmentationSequential`.
         Keypoints use eight bounded Newton steps from the original position to invert the image sampling map,
         returning the iterate with the smallest residual. At folds, this tracks a local preimage when one is found.
-        Boxes enclose samples along all four warped edges and are clipped to the image.
+        Boxes enclose samples along all four warped edges and are clipped to the image. A box moved wholly outside
+        has zero width or height at the border with ``bbox`` and ``bbox_xyxy``, and is exported as an all-zero row
+        with ``bbox_xywh``. Unlike ``RandomAffine``, TPS clips boxes because it provides no annotation inverse.
+        Filter out these boxes before passing them to detectors that reject degenerate boxes.
         On a singleton spatial axis, annotations keep their coordinate along that axis and follow the
         image sampling grid along the other axis.
         A ``mask`` data key raises ``NotImplementedError``, even at ``p=0``.
@@ -238,7 +241,8 @@ class RandomThinPlateSpline(AugmentationBase2D):
         # Exclusive vertices are in the pixel-edge frame; the spline acts in pixel-centre coordinates.
         edge_shift = 0.0 if input._inclusive else 0.5
         points = (points.unsqueeze(0) if points.ndim == 3 else points) - edge_shift
-        # Include each corner and seven interior points per edge for a fixed-size approximation to curved edges.
+        # Use the starting corner and seven interior points per edge. In a 480 x 640 comparison at the default scale,
+        # the largest measured side difference versus 256 samples per edge was 0.43 px (1.7 px with four points).
         t = torch.arange(8, device=data.device, dtype=points.dtype).view(8, 1) / 8
         perimeter = torch.lerp(points.unsqueeze(-2), points.roll(-1, dims=-2).unsqueeze(-2), t)
         warped = _warp_annotations(perimeter.flatten(1, 3), params, flags["align_corners"], size)

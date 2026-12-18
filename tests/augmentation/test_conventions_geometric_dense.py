@@ -25,6 +25,7 @@ import torch
 import kornia.augmentation as K
 from kornia.constants import DataKey, Resample, SamplePadding
 from kornia.geometry.boxes import Boxes
+from kornia.geometry.transform import get_tps_transform, warp_points_tps
 
 from testing.base import BaseTester, supports_bilinear_2d_grid_sample
 
@@ -226,6 +227,98 @@ class TestDenseGeometricConventions(BaseTester):
         self.assert_close(moved, keypoints + shift, atol=2e-3, rtol=0)
         self.assert_close(enclosed[..., :2], boxes[..., :2] + shift, atol=2e-3, rtol=0)
         self.assert_close(enclosed[..., 2:], boxes[..., 2:], atol=2e-3, rtol=0)
+
+    @pytest.mark.applies_to(dtypes=("float16", "bfloat16"), reason="compares the half-precision image with float32")
+    def test_tps_half_image_follows_the_sampled_controls(self, device, dtype):
+        # A spline fitted to controls rounded to half precision samples up to a pixel away on a 256 px bfloat16 image,
+        # which on noise is a mean error of 0.07 (0.009 in float16). Rounding the values alone gives under 0.001.
+        torch.manual_seed(0)
+        image = torch.rand(4, 1, 256, 256, device=device)
+        aug = K.RandomThinPlateSpline(p=1)
+        params = aug.forward_parameters(image.shape)
+        half = aug(image.to(dtype), params=params)
+        assert half.dtype == dtype
+        assert (half.float() - aug(image, params=params)).abs().mean() < 2e-3
+
+    @pytest.mark.parametrize("align_corners", [False, True])
+    def test_tps_keypoints_invert_sampled_warps(self, device, dtype, align_corners):
+        # Sampled controls bend the grid, so one Newton step is not enough. ``warp_points_tps`` gives the input position
+        # that an output position samples: it must return each moved keypoint to where it started.
+        # Evaluate the reference in float64 on CPU because MPS does not support that dtype.
+        height, width, batch = 48, 64, 16
+        torch.manual_seed(0)
+        seq = K.AugmentationSequential(
+            K.RandomThinPlateSpline(align_corners=align_corners, p=1), data_keys=["input", "keypoints"]
+        )
+        params = seq.forward_parameters(torch.Size((batch, 1, height, width)))
+        far = torch.tensor([width - 1, height - 1], device=device)
+        keypoints = (torch.rand(batch, 32, 2, device=device) * far).to(dtype)
+        moved = seq(keypoints, data_keys=["keypoints"], params=params).cpu().double()
+        dst, src = (params[0].data[name].to(moved) for name in ("dst", "src"))
+        kernel, affine = get_tps_transform(dst, src)
+        size = moved.new_tensor([width, height])
+        half, offset = ((size - 1) / 2, 0.0) if align_corners else (size / 2, 0.5)
+        sampled = (warp_points_tps((moved + offset) / half - 1, dst, kernel, affine) + 1) * half - offset
+        assert (moved - keypoints.cpu().double()).abs().max() > 5
+        # The half-precision bounds are the rounding of a coordinate below 64, stretched by the warp.
+        tolerance = {torch.float16: 0.03, torch.bfloat16: 0.25, torch.float32: 1e-4, torch.float64: 1e-10}[dtype]
+        self.assert_close(sampled, keypoints.cpu().double(), atol=tolerance, rtol=0)
+
+    @pytest.mark.parametrize("mode", ["xyxy", "xywh"])
+    def test_tps_boxes_enclose_moved_edge_points(self, device, dtype, mode):
+        # A bare ``bbox_xyxy`` holds pixel centres, like keypoints; ``bbox_xywh`` holds pixel edges, half a pixel away.
+        height, width, batch = 48, 64, 16
+        shift, limit = (0.0, [width - 1, height - 1]) if mode == "xyxy" else (0.5, [width, height])
+        torch.manual_seed(0)
+        seq = K.AugmentationSequential(K.RandomThinPlateSpline(p=1), data_keys=["input", "keypoints"])
+        params = seq.forward_parameters(torch.Size((batch, 1, height, width)))
+        corners = torch.tensor([[1, 1, 40, 30], [20, 12, 62, 46]], device=device, dtype=dtype).expand(batch, 2, 4)
+        x0, y0, x1, y1 = corners.unbind(-1)
+        t = torch.linspace(0, 1, 9, device=device, dtype=dtype)
+        x, y = (torch.lerp(low[..., None], high[..., None], t) for low, high in ((x0, x1), (y0, y1)))
+        edges = [(x, y0[..., None]), (x, y1[..., None]), (x0[..., None], y), (x1[..., None], y)]
+        points = torch.cat([torch.stack(torch.broadcast_tensors(*edge), dim=-1) for edge in edges], dim=-2)
+        moved = seq((points - shift).flatten(1, 2), data_keys=["keypoints"], params=params)
+        moved = moved.reshape(points.shape) + shift
+        zero, limit = moved.new_zeros(2), moved.new_tensor(limit)
+        low, high = (torch.minimum(moved.amin(-2).maximum(zero), limit), moved.amax(-2).maximum(zero).minimum(limit))
+        assert (low == 0).any()
+        assert (high == limit).any()
+        origin = 0 if mode == "xyxy" else 1
+        boxes = torch.cat([corners[..., :2], corners[..., 2:] - origin * corners[..., :2]], dim=-1)
+        actual = seq(boxes, data_keys=[f"bbox_{mode}"], params=params)
+        expected = torch.cat([low, high - origin * low], dim=-1)
+        tolerance = {torch.float16: 0.1, torch.bfloat16: 0.6}.get(dtype, 1e-3)
+        self.assert_close(actual, expected, atol=tolerance, rtol=0)
+
+    @pytest.mark.parametrize("mode, expected", [("xyxy", [0, 40, 0, 44]), ("xywh", [0, 0, 0, 0])])
+    def test_tps_box_moved_outside_the_image(self, device, dtype, mode, expected):
+        seq = K.AugmentationSequential(K.RandomThinPlateSpline(p=1), data_keys=["input", f"bbox_{mode}"])
+        params = seq.forward_parameters(torch.Size((1, 1, 100, 100)))
+        src = params[0].data["src"]
+        params[0].data["dst"] = src - src.new_tensor([0.5, 0])  # 25 px to the left
+        box = torch.tensor([[[2, 40, 6, 44] if mode == "xyxy" else [2, 40, 4, 4]]], device=device, dtype=dtype)
+        actual = seq(box, data_keys=[f"bbox_{mode}"], params=params)
+        self.assert_close(actual, box.new_tensor([[expected]]), atol=2e-3, rtol=0)
+
+    def test_tps_keypoints_at_folds_keep_the_smallest_residual(self, device, dtype):
+        # ``scale=1`` folds about a third of the warps. The result may miss the keypoint there, but it stays finite and
+        # never samples farther from the keypoint than the unmoved position does.
+        torch.manual_seed(0)
+        seq = K.AugmentationSequential(K.RandomThinPlateSpline(scale=1.0, p=1), data_keys=["input", "keypoints"])
+        params = seq.forward_parameters(torch.Size((64, 1, 64, 64)))
+        keypoints = (torch.rand(64, 32, 2, device=device) * 63).to(dtype)
+        moved = seq(keypoints, data_keys=["keypoints"], params=params).cpu().double()
+        assert moved.isfinite().all()
+        dst, src = (params[0].data[name].to(moved) for name in ("dst", "src"))
+        kernel, affine = get_tps_transform(dst, src)
+        target = (keypoints.cpu().double() + 0.5) / 32 - 1
+        error, start = (
+            (warp_points_tps(points, dst, kernel, affine) - target).norm(dim=-1) * 32
+            for points in ((moved + 0.5) / 32 - 1, target)
+        )
+        tolerance = {torch.float16: 0.5, torch.bfloat16: 4.0}.get(dtype, 1e-2)
+        assert (error <= start + tolerance).all()
 
     def test_tps_box_encloses_bent_edge(self, device, dtype):
         image = torch.zeros(1, 1, 33, 41, device=device, dtype=dtype)
