@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import weakref
 from functools import partial
 from unittest.mock import patch
 
@@ -1601,6 +1602,27 @@ class TestConventionAugmentationSequential(BaseTester):
         _, inverse_tensor = seq.inverse(output, tensor_mask, params=params)
         for i, mask in enumerate(inverse_list):
             self.assert_close(mask, inverse_tensor[i : i + 1].expand(-1, i + 1, -1, -1))
+
+    def test_mask_list_converts_one_sample_at_a_time_7081(self, device, dtype):
+        refs, alive = [], []
+
+        class Flip(K.RandomHorizontalFlip):
+            def transform_masks(self, mask, *args, **kwargs):
+                alive.append(sum(ref() is not None for ref in refs))
+                refs.append(weakref.ref(mask))
+                return super().transform_masks(mask, *args, **kwargs)
+
+        images = torch.zeros(4, 3, 8, 8, device=device, dtype=dtype)
+        masks = [torch.zeros(1, n, 8, 8, dtype=torch.uint8, device=device) for n in (2, 3, 5, 8)]
+        for mask in masks:
+            mask[..., 1, 2:5] = 1
+        seq = K.AugmentationSequential(Flip(p=1.0), K.ColorJiggle(p=1.0), data_keys=["input", "mask"])
+        _, out = seq(images, masks)
+        # The working float masks of earlier samples are gone before the next sample is converted.
+        assert alive == [0, 0, 0, 0]
+        for got, mask in zip(out, masks):
+            assert got.dtype == torch.uint8
+            assert torch.equal(got, mask.flip(-1))
 
     def test_empty_mask_list_4477(self, device, dtype):
         image = torch.rand(0, 1, 4, 6, device=device, dtype=dtype)

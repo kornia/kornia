@@ -353,6 +353,8 @@ class AugmentationSequentialOps:
             inp, dcate = arg[index], _data_keys[index]
             op = self._get_op(dcate)
             extra_arg = extra_args.get(dcate, {})
+            if isinstance(inp, DeferredMaskList):
+                continue
             if dcate.name == "MASK" and isinstance(inp, list):
                 outputs[index] = MaskSequentialOps.transform_list(inp, module, param=param, extra_args=extra_arg)
             else:
@@ -547,6 +549,15 @@ class ClassSequentialOps(SequentialOpsInterface[torch.Tensor]):
         return input
 
 
+class DeferredMaskList(list):
+    """A per-sample mask list the container transforms itself, one sample at a time, after the child loop.
+
+    ``working`` is the dtype each mask is converted to while it is transformed.
+    """
+
+    working: torch.dtype = torch.float32
+
+
 class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
     """Apply and inverse transformations for mask tensors."""
 
@@ -641,7 +652,12 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
 
     @classmethod
     def transform_list(
-        cls, input: List[torch.Tensor], module: nn.Module, param: ParamItem, extra_args: Optional[Dict[str, Any]] = None
+        cls,
+        input: List[torch.Tensor],
+        module: nn.Module,
+        param: ParamItem,
+        extra_args: Optional[Dict[str, Any]] = None,
+        first_index: int = 0,
     ) -> List[torch.Tensor]:
         """Transform one mask per image sample, allowing different channel counts.
 
@@ -650,6 +666,7 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
             module: Augmentation or nested image sequence to apply.
             param: The full image batch's saved parameters.
             extra_args: Mask interpolation and other runtime overrides.
+            first_index: Batch index of ``input[0]``, to transform a slice of the batch.
 
         Returns:
             One transformed mask per sample, in the same order.
@@ -665,10 +682,12 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
             return [module.transform_masks(inp, params=seq_params, extra_args=extra_args) for inp in input]
         if isinstance(module, K.container.ImageSequentialBase):
             for child_param in cls.get_sequential_module_param(param):
-                input = cls.transform_list(input, module.get_submodule(child_param.name), child_param, extra_args)
+                input = cls.transform_list(
+                    input, module.get_submodule(child_param.name), child_param, extra_args, first_index
+                )
             return input
         if isinstance(module, K.auto.operations.OperationBase):
-            return cls.transform_list(input, module.op, param, extra_args)
+            return cls.transform_list(input, module.op, param, extra_args, first_index)
         if isinstance(module, _AugmentationBase):
             params = cls.get_instance_module_param(param)
             transform = None
@@ -685,7 +704,7 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
                     transform=transform[i : i + 1] if transform is not None else None,
                     **extra_args,
                 )
-                for i, inp in enumerate(input)
+                for i, inp in enumerate(input, first_index)
             ]
             # Each call recorded one sample's slice; keep the batch draw as the child's params, as a tensor mask does.
             module._commit_state(params=params)
