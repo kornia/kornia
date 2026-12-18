@@ -17,7 +17,7 @@
 
 """Camera intrinsics and projection matrices: compose, decompose and build them for two-view geometry."""
 
-from typing import Tuple, Union
+from typing import Optional, Tuple, Union
 
 import torch
 from torch.linalg import qr as linalg_qr
@@ -25,7 +25,15 @@ from torch.linalg import qr as linalg_qr
 from kornia.core.check import KORNIA_CHECK_SHAPE
 from kornia.core.exceptions import ShapeError, ValueCheckError
 from kornia.core.ops import eye_like, vec_like
-from kornia.core.utils import _at_least_float32, _autocast_disabled, _torch_svd_cast
+from kornia.core.utils import (
+    _at_least_float32,
+    _autocast_disabled,
+    _caller_autocast_on,
+    _reconcile_under_autocast,
+    _right_singular_vector,
+    _svd_work_dtype,
+    _torch_svd_in_work_dtype,
+)
 
 from .numeric import cross_product_matrix
 
@@ -164,6 +172,8 @@ def projection_from_KRt(K: torch.Tensor, R: torch.Tensor, t: torch.Tensor) -> to
           camera frame to pixels. ``t`` is the extrinsic translation; the camera centre is ``-R.T @ t``.
         - ``K``, ``R`` and ``t`` must have the same number of dimensions, and ``R`` and ``t`` the same batch shape;
           ``K`` broadcasts against them. :func:`depth_from_point` gives the depth of a point in this camera.
+        - Outside TorchScript, a caller's autocast region does not narrow the product. Mixed float16, bfloat16 and
+          float32 inputs that autocast would reconcile meet in float32 inside a region.
 
     Args:
        K: the camera matrix with the intrinsics with shape ``(*, 3, 3)``.
@@ -189,6 +199,18 @@ def projection_from_KRt(K: torch.Tensor, R: torch.Tensor, t: torch.Tensor) -> to
             f"got {list(K.shape)}, {list(R.shape)} and {list(t.shape)}."
         )
 
+    if torch.jit.is_scripting():
+        return _projection_from_KRt(K, R, t)
+    # A caller's autocast region would run K @ [R | t] in half precision, rounding large world-to-camera
+    # translations and focal-length products before projection even when every input is float32.
+    if _caller_autocast_on(K.device.type):
+        K, R, t = _reconcile_under_autocast(K, R, t)
+        with _autocast_disabled(K.device.type):
+            return _projection_from_KRt(K, R, t)
+    return _projection_from_KRt(K, R, t)
+
+
+def _projection_from_KRt(K: torch.Tensor, R: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
     Rt = torch.cat([R, t], dim=-1)  # 3x4
     return K @ Rt
 
@@ -284,6 +306,8 @@ def depth_from_point(R: torch.Tensor, t: torch.Tensor, X: torch.Tensor) -> torch
     Convention:
         - The sign is not checked. An ``X`` of shape ``(B, 3)`` with a batched ``R`` is read as ``B`` points seen
           by every camera and gives ``(B, B)``, not one point per camera.
+        - Outside TorchScript, a caller's autocast region does not narrow ``R @ X.T``. Mixed float16, bfloat16 and
+          float32 inputs that autocast would reconcile meet in float32 inside a region.
 
     Args:
        R: The rotation matrix with shape ``(*, 3, 3)``.
@@ -298,6 +322,21 @@ def depth_from_point(R: torch.Tensor, t: torch.Tensor, X: torch.Tensor) -> torch
         - :func:`triangulate_points`: the 3D points of matched pixels, whose depths this measures.
 
     """
+    if torch.jit.is_scripting():
+        return _depth_from_point(R, t, X)
+    # World coordinates far from the origin cancel against t in R X + t: rounding R @ X.T to half precision under a
+    # caller's autocast region introduces large depth errors even when every input is float32.
+    if _caller_autocast_on(R.device.type):
+        # Include t when choosing precision for a mixed float32/half camera-point product; other dtypes (such as
+        # float64 t) follow the addition's normal promotion rules and must not prevent reconciling R and X.
+        t_for_reconcile = t if t.dtype in (torch.float16, torch.bfloat16, torch.float32) else None
+        R, X, _ = _reconcile_under_autocast(R, X, t_for_reconcile)
+        with _autocast_disabled(R.device.type):
+            return _depth_from_point(R, t, X)
+    return _depth_from_point(R, t, X)
+
+
+def _depth_from_point(R: torch.Tensor, t: torch.Tensor, X: torch.Tensor) -> torch.Tensor:
     X_tmp = R @ X.transpose(-2, -1)
     return X_tmp[..., 2, :] + t[..., 2, :]
 
@@ -305,13 +344,32 @@ def depth_from_point(R: torch.Tensor, t: torch.Tensor, X: torch.Tensor) -> torch
 # adapted from:
 # https://github.com/opencv/opencv_contrib/blob/master/modules/sfm/src/fundamental.cpp#L61
 # https://github.com/mapillary/OpenSfM/blob/master/opensfm/multiview.py#L14
-def _nullspace(A: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+def _nullspace(A: torch.Tensor, work_dtype: Optional[torch.dtype] = None) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute the null space of A.
 
-    Return the smallest singular value and the corresponding vector.
+    Return the smallest singular value and the corresponding right singular vector.
+    The vector's gradient comes from :func:`~kornia.core.utils._right_singular_vector`, which stays finite when
+    the other singular values are equal (for example, on an essential matrix).
     """
-    _, s, v = _torch_svd_cast(A)
-    return s[..., -1], v[..., -1]
+    _, s, v = _torch_svd_in_work_dtype(A.detach(), work_dtype=work_dtype)
+    return s[..., -1].to(A.dtype), _right_singular_vector(A, s, v, -1).to(A.dtype)
+
+
+def _projections_from_fundamental(F_mat: torch.Tensor, svd_work_dtype: torch.dtype) -> torch.Tensor:
+    R1 = eye_like(3, F_mat)  # Bx3x3
+    t1 = vec_like(3, F_mat)  # Bx3
+
+    Ft_mat = F_mat.transpose(-2, -1)
+
+    _, e2 = _nullspace(Ft_mat, work_dtype=svd_work_dtype)
+
+    R2 = cross_product_matrix(e2) @ F_mat  # Bx3x3
+    t2 = e2[..., :, None]  # Bx3x1
+
+    P1 = torch.cat([R1, t1], dim=-1)  # Bx3x4
+    P2 = torch.cat([R2, t2], dim=-1)  # Bx3x4
+
+    return torch.stack([P1, P2], dim=-1)
 
 
 def projections_from_fundamental(F_mat: torch.Tensor) -> torch.Tensor:
@@ -327,7 +385,11 @@ def projections_from_fundamental(F_mat: torch.Tensor) -> torch.Tensor:
     Convention:
         - ``[..., 0] = [I | 0]`` for the first image and ``[..., 1] = [[e2]_x F | e2]``, with ``e2`` the
           left null vector of ``F``, the epipole in the second image (``e2^T F = 0``).
-        - ``F_mat`` must have exactly one batch dimension.
+        - ``F_mat`` must have exactly one batch dimension. A float16 or bfloat16 ``F_mat`` is decomposed and
+          multiplied in float32 and the pair is returned in its dtype.
+        - A caller's autocast region does not change the result, outside TorchScript.
+        - The derivative of ``e2`` stays finite when the two nonzero singular values of ``F_mat`` are equal,
+          such as for an essential matrix.
 
     Args:
        F_mat: the fundamental matrix with the shape ``(B, 3, 3)``.
@@ -343,17 +405,15 @@ def projections_from_fundamental(F_mat: torch.Tensor) -> torch.Tensor:
     """
     KORNIA_CHECK_SHAPE(F_mat, ["B", "3", "3"], "F_mat must have shape (B, 3, 3).")
 
-    R1 = eye_like(3, F_mat)  # Bx3x3
-    t1 = vec_like(3, F_mat)  # Bx3
-
-    Ft_mat = F_mat.transpose(-2, -1)
-
-    _, e2 = _nullspace(Ft_mat)
-
-    R2 = cross_product_matrix(e2) @ F_mat  # Bx3x3
-    t2 = e2[..., :, None]  # Bx3x1
-
-    P1 = torch.cat([R1, t1], dim=-1)  # Bx3x4
-    P2 = torch.cat([R2, t2], dim=-1)  # Bx3x4
-
-    return torch.stack([P1, P2], dim=-1)
+    dtype = F_mat.dtype
+    F_work = _at_least_float32(F_mat)
+    svd_work_dtype = _svd_work_dtype(F_mat)
+    # A caller's autocast region would run cross_product_matrix(e2) @ F_mat in half precision (and CPU autocast
+    # can reject torch.stack for a different half dtype). Half-precision inputs also multiply in float32 and round
+    # once on return, matching KRt_from_projection.
+    if torch.jit.is_scripting():
+        out = _projections_from_fundamental(F_work, svd_work_dtype)
+    else:
+        with _autocast_disabled(F_mat.device.type):
+            out = _projections_from_fundamental(F_work, svd_work_dtype)
+    return out.to(dtype)
