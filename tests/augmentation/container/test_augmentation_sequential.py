@@ -1624,7 +1624,7 @@ class TestConventionAugmentationSequential(BaseTester):
             assert got.dtype == torch.uint8
             assert torch.equal(got, mask.flip(-1))
 
-    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("nested", [False, True, "subclass"])
     def test_mask_list_follows_each_draw_of_a_repeated_child_7081(self, nested, device, dtype):
         class CenterPeak(K.RandomAffine):
             def compute_transformation(self, input, params, flags):
@@ -1636,7 +1636,11 @@ class TestConventionAugmentationSequential(BaseTester):
         # The first draw moves the bright column from 2 to 4, the second sees it centered. The masks are transformed
         # after both calls, so the first matrix has to come from the image call, not from shape and params.
         shared = CenterPeak(0.0, resample="nearest", align_corners=True, p=1.0)
-        second = K.ImageSequential(shared) if nested else shared
+
+        class MySequential(K.ImageSequential):
+            pass
+
+        second = (MySequential if nested == "subclass" else K.ImageSequential)(shared) if nested else shared
         seq = K.AugmentationSequential(shared, second, data_keys=["input", "mask"])
         image = torch.zeros(1, 1, 9, 9, device=device, dtype=dtype)
         image[..., 3:6, 2] = 1

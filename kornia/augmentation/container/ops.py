@@ -53,7 +53,11 @@ class _ImageDraw(ParamItem):
 def _remember_repeated_draws(module: nn.Module, param: ParamItem, seen: set[int]) -> ParamItem:
     # Walk backward, leaving the last occurrence on the normal matrix cache. Its earlier draws need
     # their image matrices too, since shape and annotation dtype cannot reconstruct a pixel-dependent draw.
-    if type(module) in (K.ImageSequential, K.AugmentationSequential) and isinstance(param.data, list):
+    if (
+        isinstance(module, K.ImageSequential)
+        and not isinstance(module, (K.VideoSequential, K.PatchSequential))
+        and isinstance(param.data, list)
+    ):
         children = [
             _remember_repeated_draws(module.get_submodule(child.name), child, seen) for child in reversed(param.data)
         ]
