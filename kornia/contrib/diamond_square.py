@@ -114,16 +114,15 @@ def _one_diamond_one_square(
 
     """
     KORNIA_CHECK_SHAPE(img, ["B", "C", "H", "W"])
-    # TODO (anguelos) test multi channel and batch size > 1
 
     if diamond_kernel is None:
         diamond_kernel = torch.Tensor([default_diamond_kernel]).to(img)  # 1x3x3
     if square_kernel is None:
         square_kernel = torch.Tensor([default_square_kernel]).to(img)  # 1x3x3
 
-    batch_sz, _, height, width = img.shape
+    batch_sz, channels, height, width = img.shape
     new_img: torch.Tensor = torch.zeros(
-        [batch_sz, 1, 2 * (height - 1) + 1, 2 * (width - 1) + 1], device=img.device, dtype=img.dtype
+        [batch_sz, channels, 2 * (height - 1) + 1, 2 * (width - 1) + 1], device=img.device, dtype=img.dtype
     )
     new_img[:, :, ::2, ::2] = img
 
