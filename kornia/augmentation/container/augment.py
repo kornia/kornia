@@ -25,7 +25,6 @@ from torch import nn
 from kornia.augmentation._2d.base import RigidAffineAugmentationBase2D, _InputMetadata
 from kornia.augmentation._2d.geometric.elastic_transform import RandomElasticTransform
 from kornia.augmentation._2d.geometric.fisheye import RandomFisheye
-from kornia.augmentation._2d.geometric.thin_plate_spline import RandomThinPlateSpline
 from kornia.augmentation._3d.base import AugmentationBase3D, RigidAffineAugmentationBase3D
 from kornia.augmentation.base import _AugmentationBase
 from kornia.augmentation.utils.helpers import _boxes_to_padded_tensor, _raise_input_rank_error
@@ -64,7 +63,7 @@ _IMG_OPTIONS = (DataKey.INPUT, DataKey.IMAGE)
 _MSK_OPTIONS = (DataKey.MASK,)
 _CLS_OPTIONS = (DataKey.CLASS, DataKey.LABEL)
 # Warps without a transformation matrix: they move the image but not keypoints or boxes (#4420).
-_NON_RIGID_WARPS = (RandomElasticTransform, RandomFisheye, RandomThinPlateSpline)
+_NON_RIGID_WARPS = (RandomElasticTransform, RandomFisheye)
 
 MaskDataType = Union[torch.Tensor, List[torch.Tensor]]
 
@@ -150,11 +149,12 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         extra_args: a dict keyed by ``kornia.constants.DataKey`` that **replaces** the default
                     ``{DataKey.MASK: {'resample': Resample.NEAREST, 'align_corners': None}}`` rather than
                     merging into it, so an override that omits a key drops that key's default. An empty dict
-                    is falsy and restores the default. ``DataKey.IMAGE`` honours both entries and
-                    ``DataKey.KEYPOINTS`` honours neither. For ``DataKey.MASK`` on a 2D geometric augmentation
-                    that uses the base mask path the ``resample`` entry is honoured in both directions, and a
-                    dict without one resamples masks with nearest neighbour. ``align_corners`` is
-                    handler-dependent: some warps honor it, but resize mask paths replace it.
+                    is falsy and restores the default. ``DataKey.IMAGE`` honours both entries.
+                    :class:`~kornia.augmentation.RandomThinPlateSpline` uses the image's ``align_corners``,
+                    ``src``, ``dst`` and ``batch_prob`` overrides for its boxes and keypoints. For ``DataKey.MASK`` on a
+                    2D geometric augmentation that uses the base mask path, ``resample`` is honoured in both
+                    directions; without it, masks use nearest neighbour. ``align_corners`` is handler-dependent:
+                    some warps honor it, but resize mask paths replace it.
                     :class:`~kornia.augmentation.RandomResizedCrop` in the default ``cropping_mode='slice'``
                     ignores it for nearest resampling.
                     :class:`~kornia.augmentation.RandomElasticTransform` has its own mask path and honours
@@ -220,8 +220,9 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           the image, after a newer draw or after an edit follows ``params``. Inference tensors have no version
           counter, so an in-place edit made inside ``torch.inference_mode`` is not seen; replace the value instead.
           The mask limitations above apply; a handler the subclass does not implement raises
-          ``NotImplementedError``. A non-rigid warp child has no matrix, so the coordinate keys are refused; see
-          the note below.
+          ``NotImplementedError``. A non-rigid warp child has no matrix:
+          :class:`~kornia.augmentation.RandomThinPlateSpline` moves the coordinate keys with its own spline and the
+          other warps refuse them; see the note below.
         - ``.inverse()`` undoes the 2D geometric steps and leaves intensity, custom rigid and non-rigid steps
           applied. 3D geometric children raise ``NotImplementedError``, mix children ``RuntimeError``. Tensor
           boxes come back as axis-aligned enclosures; pass :class:`~kornia.geometry.boxes.Boxes` to keep rotated
@@ -235,10 +236,11 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           mode still rejects a plain image sequence, and ``skip`` records no matrix.
 
     .. note::
-        :class:`~kornia.augmentation.RandomElasticTransform`, :class:`~kornia.augmentation.RandomThinPlateSpline`
-        and :class:`~kornia.augmentation.RandomFisheye` warp the image without a transformation matrix, so a
-        keypoint or box data key raises ``NotImplementedError`` when any of them is in the pipeline, nested
-        containers included. The check reads the pipeline, not the sampled gates: it raises at ``p=0`` and when
+        :class:`~kornia.augmentation.RandomThinPlateSpline` warps keypoints and boxes with the image.
+        A keypoint or box data key raises ``NotImplementedError`` if
+        :class:`~kornia.augmentation.RandomElasticTransform` or :class:`~kornia.augmentation.RandomFisheye`
+        is in the pipeline, including nested containers. This check reads the pipeline, not the sampled gates:
+        it raises at ``p=0`` and when
         ``random_apply`` does not draw the warp. A ``mask`` key follows the image through
         :class:`~kornia.augmentation.RandomElasticTransform` and raises on the other two
         (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).

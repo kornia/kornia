@@ -553,12 +553,11 @@ Augmentations
   intensity and non-rigid children are skipped, so their effect
   stays. Tensor box outputs are axis-aligned enclosures, so a rotation round
   trip does not restore a box.
-- Non-rigid children cannot move coordinate annotations, so a pipeline that
-  contains :class:`kornia.augmentation.RandomElasticTransform`,
-  :class:`kornia.augmentation.RandomThinPlateSpline` or
-  :class:`kornia.augmentation.RandomFisheye` raises ``NotImplementedError`` on
-  a keypoint or box data key, even at ``p=0``. Elastic warps masks; the other
-  two raise on masks (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
+- :class:`kornia.augmentation.RandomThinPlateSpline` moves keypoints and boxes with the image.
+  A pipeline that contains :class:`kornia.augmentation.RandomElasticTransform`
+  or :class:`kornia.augmentation.RandomFisheye` raises ``NotImplementedError`` on
+  a keypoint or box data key, even at ``p=0``. Elastic warps masks.
+  Thin-plate spline and fisheye raise on masks (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
 - Intensity augmentations leave masks unchanged, except
   :class:`kornia.augmentation.RandomErasing`, which erases the same rectangle
   in the mask and fills it with ``0`` (background) whatever ``value`` fills
@@ -1451,8 +1450,8 @@ Quick self-review for generated code, most common first:
 15. Assuming one rotation direction across the augmentations — a positive
     ``degrees`` on ``RandomAffine`` turns the image clockwise, on
     ``RandomRotation`` counter-clockwise.
-16. Expecting ``RandomElasticTransform``, ``RandomThinPlateSpline`` or
-    ``RandomFisheye`` to move boxes and keypoints with the image — they do not.
+16. Expecting ``RandomElasticTransform`` or ``RandomFisheye`` to move boxes
+    and keypoints with the image — they raise on those keys.
 17. Feeding mean/std-normalized or otherwise out-of-``[0, 1]`` tensors
     through a range-dependent intensity augmentation — input clamping discards
     out-of-range information and can produce zeros for an all-negative image.
