@@ -820,10 +820,10 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
 
     def _remember_draws_for_deferred_masks(
         self, params: List[ParamItem], args: List[DataType], data_keys: List[DataKey]
-    ) -> List[ParamItem]:
+    ) -> Optional[List[ParamItem]]:
         """Keep each draw's image matrix that a later call overwrites, since deferred masks replay after every child."""
         if DataKey.INPUT not in data_keys or is_exporting() or not any(isinstance(a, DeferredMaskList) for a in args):
-            return params
+            return None
         seen: set[int] = set()
         steps = [_remember_repeated_draws(self.get_submodule(p.name), p, seen) for p in reversed(params)]
         steps.reverse()
@@ -951,10 +951,10 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             }
             outputs: Union[torch.Tensor, List[DataType]] = in_args
             mask_list_steps: List[Tuple[nn.Module, ParamItem]] = []
-            steps = self._remember_draws_for_deferred_masks(params, in_args, original_data_keys)
-            for param in steps:
+            remembered = self._remember_draws_for_deferred_masks(params, in_args, original_data_keys)
+            for param in params if remembered is None else remembered:
                 module = self.get_submodule(param.name)
-                if steps is params and (
+                if remembered is None and (
                     type(module) in (ImageSequential, AugmentationSequential)
                     and DataKey.INPUT in original_data_keys
                     and not is_exporting()
