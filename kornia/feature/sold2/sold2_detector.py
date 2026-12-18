@@ -434,9 +434,11 @@ class LineSegmentDetectionModule:
         proj = torch.einsum("bij,bjk->bik", cand_vecs, dir_vecs[..., None]) / line_dists[..., None, None]
         # proj is num_segs x num_junction x 1
         proj_mask = (proj >= 0) * (proj <= 1)
-        cand_angles = torch.acos(
-            torch.einsum("bij,bjk->bik", cand_vecs, dir_vecs[..., None]) / cand_vecs_norm[..., None]
+        # Clamp cosine similarity to [-1, 1] so float rounding on collinear segments does not yield NaN.
+        cos_angles = (torch.einsum("bij,bjk->bik", cand_vecs, dir_vecs[..., None]) / cand_vecs_norm[..., None]).clamp(
+            -1.0, 1.0
         )
+        cand_angles = torch.acos(cos_angles)
         cand_dists = cand_vecs_norm[..., None] * torch.sin(cand_angles)
         junc_dist_mask = cand_dists <= dist_tolerance
         junc_mask = junc_dist_mask * proj_mask

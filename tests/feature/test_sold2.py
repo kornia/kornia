@@ -297,6 +297,22 @@ class TestJunctionsAndSegments(BaseTester):
         expected = torch.tensor([[30.0, 20.0], [float(end[0]), float(end[1])]], device=device, dtype=segments.dtype)
         self.assert_close(segments[0], expected, atol=1.0, rtol=0)
 
+    def test_candidate_suppression_collinear_integer_coords(self, device, dtype):
+        # Collinear integer coordinates can produce cos_angle > 1.0 in float32; clamping prevents NaN from keeping
+        # the overlapping segment (0, 2).
+        detector = LineSegmentDetectionModule()
+        junctions = torch.tensor([[0.0, 0.0], [1.0, 4.0], [2.0, 8.0]], device=device, dtype=dtype)
+        cand = torch.tensor([[0, 1, 1], [1, 0, 1], [1, 1, 0]], device=device, dtype=torch.int32)
+        out = detector.candidate_suppression(junctions, cand.clone())
+        assert out[0, 2].item() == 0
+        assert out[0, 1].item() == 1
+        assert out[1, 2].item() == 1
+
+        # Non-collinear intermediate junction outside dist_tolerance must keep segment (0, 2).
+        non_collinear = torch.tensor([[0.0, 0.0], [1.0, 10.0], [2.0, 0.0]], device=device, dtype=dtype)
+        out_non_collinear = detector.candidate_suppression(non_collinear, cand.clone())
+        assert out_non_collinear[0, 2].item() == 1
+
 
 class TestSOLD2(BaseTester):
     def test_config_is_not_modified_5722(self):
