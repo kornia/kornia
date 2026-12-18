@@ -15,7 +15,7 @@
 # limitations under the License.
 #
 
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 import torch
 import torch.nn.functional as F
@@ -31,6 +31,10 @@ class FeatureExtractor:
         This utility registers forward hooks on specified layers of a model
         and captures their outputs during the forward pass. Optionally, the
         extracted features can be post-processed.
+
+        A layer that runs once per forward pass is stored under its name. A layer that runs more than once, such as
+        a ``relu`` module reused after several convolutions, is stored once per call under ``name#0``,
+        ``name#1``, ... in call order, so no call's output replaces another's.
 
         Args:
             model: PyTorch model from which features will be extracted.
@@ -52,6 +56,7 @@ class FeatureExtractor:
         self.processing = processing
 
         self.features = {}
+        self._calls: Dict[str, int] = {}
         self.handles = []
 
         self._register_hooks()
@@ -103,8 +108,20 @@ class FeatureExtractor:
 
         def hook(module, input, output):
             """Store a detached tensor snapshot for the selected layer."""
-            if isinstance(output, torch.Tensor):
-                self.features[name] = self._process(output.detach().clone())
+            if not isinstance(output, torch.Tensor):
+                return
+            feature = self._process(output.detach().clone())
+            # A module can run more than once in a forward pass, e.g. the ``relu`` that torchvision's ResNet
+            # BasicBlock applies after both convolutions. Keep every call instead of only the last one: a single
+            # call stays under ``name``; from the second call on, the calls are ``name#0``, ``name#1``, ...
+            calls = self._calls.get(name, 0)
+            self._calls[name] = calls + 1
+            if calls == 0:
+                self.features[name] = feature
+                return
+            if calls == 1:
+                self.features[f"{name}#0"] = self.features.pop(name)
+            self.features[f"{name}#{calls}"] = feature
 
         return hook
 
@@ -141,6 +158,7 @@ class FeatureExtractor:
     def clear(self):
         r"""Clear stored features from previous forward passes."""
         self.features = {}
+        self._calls = {}
 
     def remove_hooks(self):
         r"""Remove all registered forward hooks from the model."""
