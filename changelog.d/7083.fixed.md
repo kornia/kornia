@@ -1,0 +1,1 @@
+`kornia.profiler.FeatureExtractor` and `ModelProfiler` now keep every call of a module that runs more than once in a forward pass, under `<name>#0`, `<name>#1`, ..., instead of silently keeping only the last call under `<name>`.

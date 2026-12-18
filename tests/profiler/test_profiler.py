@@ -153,6 +153,74 @@ def test_inplace_snapshot_and_forward_independence(device):
     assert hook_count(model) == 0
 
 
+class ReusedReLU(nn.Module):
+    """Apply one ReLU module twice, as torchvision's ResNet BasicBlock reuses ``self.relu``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.relu = nn.ReLU()
+        self.shift = nn.Identity()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.relu(1.0 - self.shift(self.relu(x)))
+
+
+def test_reused_module_keeps_every_call(device):
+    """Store each call of a module that runs more than once instead of only the last one."""
+    model = ReusedReLU().to(device)
+    extractor = FeatureExtractor(model, ["relu", "shift"])
+    try:
+        x = torch.tensor([[-1.0, 2.0]], device=device)
+        # Hand-computed: relu(x) = [0, 2]; relu(1 - [0, 2]) = relu([1, -1]) = [1, 0].
+        features = extractor(x)
+        assert list(features) == ["shift", "relu#0", "relu#1"]
+        assert torch.equal(features["relu#0"], torch.tensor([[0.0, 2.0]], device=device))
+        assert torch.equal(features["relu#1"], torch.tensor([[1.0, 0.0]], device=device))
+        assert torch.equal(features["shift"], torch.tensor([[0.0, 2.0]], device=device))
+        # Call counts restart with every forward pass.
+        features = extractor(torch.tensor([[0.5, -3.0]], device=device))
+        assert list(features) == ["shift", "relu#0", "relu#1"]
+        assert torch.equal(features["relu#0"], torch.tensor([[0.5, 0.0]], device=device))
+        assert torch.equal(features["relu#1"], torch.tensor([[0.5, 1.0]], device=device))
+    finally:
+        extractor.remove_hooks()
+
+    with ModelProfiler(model, layers=["relu"], processing="none") as profiler:
+        profiler(torch.tensor([[-1.0, 2.0]], device=device), group="a")
+        profiler(torch.tensor([[-1.0, 4.0]], device=device), group="b")
+        profiler.compute(["l2"], ["a", "b"])
+    # l2 is |f_b - f_a| / |f_a| per call: first call [0, 2] -> [0, 4] gives 1; second call [1, 0] -> [1, 0] gives 0.
+    assert profiler.results == [{"l2_relu#0": pytest.approx(1.0), "l2_relu#1": pytest.approx(0.0)}]
+
+
+def test_layer_listed_twice_counts_one_call_once(device):
+    """Hook a layer once even when its name is listed twice, so one call keeps the plain name."""
+    model = nn.Sequential(nn.Identity()).to(device)
+    extractor = FeatureExtractor(model, ["0", "0"])
+    try:
+        assert hook_count(model) == 1
+        features = extractor(torch.tensor([[1.0, -2.0]], device=device))
+        assert list(features) == ["0"]
+        assert torch.equal(features["0"], torch.tensor([[1.0, -2.0]], device=device))
+    finally:
+        extractor.remove_hooks()
+
+
+@pytest.mark.parametrize("layers", [["layer", "layer#0"], ["layer#0", "layer"], ["layer", "layer#12"]])
+def test_call_index_name_collision_raises(layers):
+    """Refuse selecting ``name`` with ``name#<k>``, whose snapshots would share a key."""
+    model = nn.Module()
+    model.add_module("layer", nn.Identity())
+    model.add_module("layer#0", nn.Identity())
+    model.add_module("layer#12", nn.Identity())
+    with pytest.raises(ValueError, match="cannot both be selected"):
+        FeatureExtractor(model, layers)
+    assert hook_count(model) == 0
+    # Without the plain name selected there is no collision.
+    extractor = FeatureExtractor(model, ["layer#0", "layer#12"])
+    extractor.remove_hooks()
+
+
 @pytest.mark.parametrize("processing", ["none", "flatten", "gap"])
 def test_feature_shapes_and_no_grad(device, processing):
     """Check each processing mode's output shape and detached feature snapshots."""
