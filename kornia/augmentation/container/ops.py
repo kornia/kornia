@@ -326,7 +326,9 @@ class AugmentationSequentialOps:
             order.insert(0, order.pop(image_index))
 
         input_options = extra_args.get(DataKey.INPUT, {})
-        tps_options = {key: input_options[key] for key in ("align_corners", "src", "dst") if key in input_options}
+        tps_options = {
+            key: input_options[key] for key in ("align_corners", "src", "dst", "batch_prob") if key in input_options
+        }
         if tps_options and not any(isinstance(child, K.RandomThinPlateSpline) for child in module.modules()):
             tps_options = {}
         outputs = list(arg)

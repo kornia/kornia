@@ -148,6 +148,42 @@ class TestDenseGeometricConventions(BaseTester):
         self.assert_close(replay[1], enclosed)
 
     @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("probability", [0.5, 1.0])
+    def test_tps_annotations_use_image_batch_prob_override(self, device, dtype, nested, probability):
+        image = torch.zeros(2, 1, 17, 21, device=device, dtype=dtype)
+        image[:, :, 8, 10] = 1
+        keypoints = image.new_tensor([[[10, 8]], [[10, 8]]])
+        boxes = image.new_tensor([[[7, 6, 6, 4]], [[7, 6, 6, 4]]])
+        tps = K.RandomThinPlateSpline(scale=0, p=probability)
+        original = torch.tensor([1.0, 0.0])
+        override = torch.tensor([0.0, 1.0])
+        seq = K.AugmentationSequential(
+            K.ImageSequential(tps) if nested else tps,
+            data_keys=["input", "keypoints", "bbox_xywh"],
+            extra_args={DataKey.INPUT: {"batch_prob": override}},
+        )
+        params = seq.forward_parameters(image.shape)
+        sampled = params[0].data[0].data if nested else params[0].data
+        sampled["batch_prob"] = original.clone()
+        sampled["dst"] = sampled["src"] + sampled["src"].new_tensor([6 / 21, -4 / 17])
+
+        output, moved, enclosed = seq(image, keypoints, boxes, params=params)
+        # p=1 bypasses both gates. Otherwise only the second row follows the (+3, -2) translation.
+        first_x, first_y = (13, 6) if probability == 1.0 else (10, 8)
+        expected_points = image.new_tensor([[[first_x, first_y]], [[13, 6]]])
+        expected_boxes = image.new_tensor([[[first_x - 3, first_y - 2, 6, 4]], [[10, 4, 6, 4]]])
+        peaks = output.flatten(1).argmax(-1)
+        assert peaks.tolist() == [first_y * 21 + first_x, 6 * 21 + 13]
+        self.assert_close(moved, expected_points, atol=2e-3, rtol=0)
+        self.assert_close(enclosed, expected_boxes, atol=2e-3, rtol=0)
+
+        replay_points, replay_boxes = seq(keypoints, boxes, data_keys=["keypoints", "bbox_xywh"], params=params)
+        self.assert_close(replay_points, expected_points, atol=2e-3, rtol=0)
+        self.assert_close(replay_boxes, expected_boxes, atol=2e-3, rtol=0)
+        assert torch.equal(sampled["batch_prob"], original)
+        assert override.tolist() == [0, 1]
+
+    @pytest.mark.parametrize("nested", [False, True])
     @pytest.mark.parametrize("override", ["src", "dst", "both"])
     def test_tps_annotations_use_image_control_point_overrides(self, device, dtype, nested, override):
         image = torch.zeros(1, 1, 17, 21, device=device, dtype=dtype)
