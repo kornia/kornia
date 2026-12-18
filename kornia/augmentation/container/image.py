@@ -626,8 +626,11 @@ def _get_new_batch_shape(param: ParamItem, batch_shape: torch.Size, module: Opti
             new_batch_shape[-len(dims) :] = dims
             batch_shape = torch.Size(new_batch_shape)
 
+    batch_prob = data.get("batch_prob", None)
+    empty_batch = batch_shape[0] == 0 or (isinstance(batch_prob, torch.Tensor) and batch_prob.numel() == 0)
+
     if (
-        batch_shape[0] == 0
+        empty_batch
         and isinstance(module, _AugmentationBase)
         and ("output_size" in data or isinstance(module, (K.RandomCrop, K.CenterCrop, K.RandomResizedCrop, K.Resize)))
     ):
@@ -673,9 +676,8 @@ def _get_new_batch_shape(param: ParamItem, batch_shape: torch.Size, module: Opti
             ]
             return torch.Size(new_batch_shape)
         # Inline check for common PyTorch float torch.Tensor case
-        batch_prob = data.get("batch_prob", None)
-        if batch_prob is None:
-            # batch_prob missing, fallback do not update shape
+        if batch_prob is None or (isinstance(batch_prob, torch.Tensor) and batch_prob.numel() == 0):
+            # batch_prob missing or empty, fallback do not update shape
             return batch_shape
         # Avoid repeated indexing, always fetch scalar efficiently
         prob = batch_prob.item() if batch_prob.numel() == 1 else batch_prob[0].item()

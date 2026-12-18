@@ -191,7 +191,7 @@ class VideoSequential(ImageSequential):
                               | ch_size | | ch_size |  ..., | ch_size |
         """
         repeated = param[:, None, ...].repeat(1, frame_num, *([1] * len(param.shape[1:])))
-        return repeated.reshape(-1, *list(param.shape[1:]))
+        return repeated.reshape(param.shape[0] * frame_num, *list(param.shape[1:]))
 
     def __broadcast_param__(
         self, v: torch.Tensor, batch_shape: torch.Size, frame_num: int, same_on_frame: bool, same_on_batch: bool
@@ -256,6 +256,8 @@ class VideoSequential(ImageSequential):
     @staticmethod
     def _video_to_frame_indices(v: torch.Tensor, frame_num: int) -> torch.Tensor:
         """Map video indices, already repeated over the frames, to frame ``t`` of each indexed video."""
+        if frame_num == 0:
+            return v
         frames = torch.arange(v.shape[0], device=v.device, dtype=v.dtype) % frame_num
         return v * frame_num + frames.view(-1, *([1] * (v.ndim - 1)))
 
@@ -290,17 +292,18 @@ class VideoSequential(ImageSequential):
 
         return input.reshape(-1, *input.shape[2:])
 
-    def _input_shape_convert_back(self, input: torch.Tensor, frame_num: int) -> torch.Tensor:
+    def _input_shape_convert_back(self, input: torch.Tensor, frame_num: int, batch_size: int = -1) -> torch.Tensor:
         """Reshape a flattened video tensor back to its original layout.
 
         Args:
             input: Flattened tensor with the frame dimension merged into the batch axis.
             frame_num: Number of frames in each video clip.
+            batch_size: Number of video clips in the batch, or ``-1`` to infer it when ``frame_num > 0``.
 
         Returns:
             The tensor reshaped back to the original video layout.
         """
-        input = input.view(-1, frame_num, *input.shape[1:])
+        input = input.reshape(batch_size, frame_num, *input.shape[1:])
         if self.data_format == "BCTHW":
             input = input.transpose(1, 2)
         if self.data_format == "BTCHW":
@@ -336,7 +339,10 @@ class VideoSequential(ImageSequential):
                     getattr(module, "same_on_batch", False) and batch_index_param is None and not is_cutmix
                 )
 
-                if self.same_on_frame and is_same_on_batch:
+                is_empty_frames = batch_shape[0] == 0 or frame_num == 0
+                if is_empty_frames:
+                    mod_shape = torch.Size([0, *batch_shape[1:]])
+                elif self.same_on_frame and is_same_on_batch:
                     mod_shape = torch.Size([1, *batch_shape[1:]])
                 elif self.same_on_frame:
                     mod_shape = batch_shape
@@ -347,7 +353,10 @@ class VideoSequential(ImageSequential):
 
                 mod_param = module.forward_parameters(mod_shape)
 
-                if isinstance(mod_param, dict) and self.same_on_frame and is_cutmix:
+                if is_empty_frames:
+                    if isinstance(mod_param, (dict, list)):
+                        self._record_video_batch_size(mod_param, original_batch_size)
+                elif isinstance(mod_param, dict) and self.same_on_frame and is_cutmix:
                     self._record_video_batch_size(mod_param, original_batch_size)
                     self._broadcast_cutmix_params(mod_param, frame_num)
                 elif isinstance(mod_param, dict):
@@ -401,12 +410,13 @@ class VideoSequential(ImageSequential):
         Returns:
             Transformed video tensor in the original video layout.
         """
+        batch_size: int = input.size(0)
         frame_num: int = input.size(self._temporal_channel)
         input = self._input_shape_convert_in(input, frame_num)
 
         input = super().transform_inputs(input, params, extra_args=extra_args)
 
-        return self._input_shape_convert_back(input, frame_num)
+        return self._input_shape_convert_back(input, frame_num, batch_size)
 
     def inverse_inputs(
         self, input: torch.Tensor, params: List[ParamItem], extra_args: Optional[Dict[str, Any]] = None
@@ -421,12 +431,13 @@ class VideoSequential(ImageSequential):
         Returns:
             Inverse-transformed video tensor in the original layout.
         """
+        batch_size: int = input.size(0)
         frame_num: int = input.size(self._temporal_channel)
         input = self._input_shape_convert_in(input, frame_num)
 
         input = super().inverse_inputs(input, params, extra_args=extra_args)
 
-        return self._input_shape_convert_back(input, frame_num)
+        return self._input_shape_convert_back(input, frame_num, batch_size)
 
     def transform_masks(
         self, input: torch.Tensor, params: List[ParamItem], extra_args: Optional[Dict[str, Any]] = None
@@ -441,12 +452,13 @@ class VideoSequential(ImageSequential):
         Returns:
             Transformed mask tensor in the original video layout.
         """
+        batch_size: int = input.size(0)
         frame_num: int = input.size(self._temporal_channel)
         input = self._input_shape_convert_in(input, frame_num)
 
         input = super().transform_masks(input, params, extra_args=extra_args)
 
-        return self._input_shape_convert_back(input, frame_num)
+        return self._input_shape_convert_back(input, frame_num, batch_size)
 
     def inverse_masks(
         self, input: torch.Tensor, params: List[ParamItem], extra_args: Optional[Dict[str, Any]] = None
@@ -461,12 +473,13 @@ class VideoSequential(ImageSequential):
         Returns:
             Inverse-transformed mask tensor in the original layout.
         """
+        batch_size: int = input.size(0)
         frame_num: int = input.size(self._temporal_channel)
         input = self._input_shape_convert_in(input, frame_num)
 
         input = super().inverse_masks(input, params, extra_args=extra_args)
 
-        return self._input_shape_convert_back(input, frame_num)
+        return self._input_shape_convert_back(input, frame_num, batch_size)
 
     def transform_boxes(
         self, input: Union[torch.Tensor, Boxes], params: List[ParamItem], extra_args: Optional[Dict[str, Any]] = None
