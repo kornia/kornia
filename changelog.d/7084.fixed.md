@@ -1,0 +1,1 @@
+`AugmentationSequential` transforms a `mask` list one sample at a time through every child and converts each mask back to its own dtype before the next, instead of converting the whole list to floating point up front, which lowers peak memory for many instance masks.

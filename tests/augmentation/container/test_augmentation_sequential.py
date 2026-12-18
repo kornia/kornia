@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import weakref
 from functools import partial
 from unittest.mock import patch
 
@@ -1601,6 +1602,59 @@ class TestConventionAugmentationSequential(BaseTester):
         _, inverse_tensor = seq.inverse(output, tensor_mask, params=params)
         for i, mask in enumerate(inverse_list):
             self.assert_close(mask, inverse_tensor[i : i + 1].expand(-1, i + 1, -1, -1))
+
+    def test_mask_list_converts_one_sample_at_a_time_7081(self, device, dtype):
+        refs, alive = [], []
+
+        class Flip(K.RandomHorizontalFlip):
+            def transform_masks(self, mask, *args, **kwargs):
+                alive.append(sum(ref() is not None for ref in refs))
+                refs.append(weakref.ref(mask))
+                return super().transform_masks(mask, *args, **kwargs)
+
+        images = torch.zeros(4, 3, 8, 8, device=device, dtype=dtype)
+        masks = [torch.zeros(1, n, 8, 8, dtype=torch.uint8, device=device) for n in (2, 3, 5, 8)]
+        for mask in masks:
+            mask[..., 1, 2:5] = 1
+        seq = K.AugmentationSequential(Flip(p=1.0), K.ColorJiggle(p=1.0), data_keys=["input", "mask"])
+        _, out = seq(images, masks)
+        # The working float masks of earlier samples are gone before the next sample is converted.
+        assert alive == [0, 0, 0, 0]
+        for got, mask in zip(out, masks):
+            assert got.dtype == torch.uint8
+            assert torch.equal(got, mask.flip(-1))
+
+    @pytest.mark.parametrize("nested", [False, True, "subclass"])
+    def test_mask_list_follows_each_draw_of_a_repeated_child_7081(self, nested, device, dtype):
+        class CenterPeak(K.RandomAffine):
+            def compute_transformation(self, input, params, flags):
+                peak = input.sum(dim=(1, 2)).argmax(dim=-1)
+                matrix = self.identity_matrix(input).clone()
+                matrix[:, 0, 2] = input.shape[-1] // 2 - peak
+                return matrix
+
+        # The first draw moves the bright column from 2 to 4, the second sees it centered. The masks are transformed
+        # after both calls, so the first matrix has to come from the image call, not from shape and params.
+        shared = CenterPeak(0.0, resample="nearest", align_corners=True, p=1.0)
+
+        class MySequential(K.ImageSequential):
+            pass
+
+        second = (MySequential if nested == "subclass" else K.ImageSequential)(shared) if nested else shared
+        seq = K.AugmentationSequential(shared, second, data_keys=["input", "mask"])
+        image = torch.zeros(1, 1, 9, 9, device=device, dtype=dtype)
+        image[..., 3:6, 2] = 1
+        result, masks = seq(image, [image.to(torch.uint8)])
+        expected = torch.zeros_like(image)
+        expected[..., 3:6, 4] = 1
+        self.assert_close(result, expected)
+        assert torch.equal(masks[0], expected.to(torch.uint8))
+
+    def test_empty_mask_list_rejects_unsupported_child_7081(self, device, dtype):
+        seq = K.AugmentationSequential(K.RandomMixUpV2(p=1.0), data_keys=["input", "mask"])
+        params = seq.forward_parameters(torch.Size((0, 3, 4, 4)))
+        with pytest.raises(NotImplementedError, match="RandomMixUpV2 does not support mask lists"):
+            seq([], params=params, data_keys=["mask"])
 
     def test_empty_mask_list_4477(self, device, dtype):
         image = torch.rand(0, 1, 4, 6, device=device, dtype=dtype)

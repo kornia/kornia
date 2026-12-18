@@ -45,7 +45,9 @@ from .image import ImageSequential
 from .ops import (
     AugmentationSequentialOps,
     DataType,
+    DeferredMaskList,
     InputSequentialOps,
+    MaskSequentialOps,
     _filter_child_options,
     _remember_repeated_draws,
     _validate_extra_args,
@@ -731,7 +733,11 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 )
 
     def _arguments_preproc(
-        self, *args: DataType, data_keys: List[DataKey], params: Optional[List[ParamItem]] = None
+        self,
+        *args: DataType,
+        data_keys: List[DataKey],
+        params: Optional[List[ParamItem]] = None,
+        defer_lists: bool = False,
     ) -> List[DataType]:
         # Resolve this call's image dtype before any mask is converted, so a mask that precedes the image in
         # dictionary insertion order uses it too, rather than the previous call's image dtype (or ``float32`` on
@@ -775,7 +781,13 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                             self.mask_dtype = arg[0].dtype
                     else:
                         self.mask_dtype = cast(torch.Tensor, arg).dtype
-                inp.append(self._preproc_mask(arg, working_dtype, image_batch))
+                if defer_lists and isinstance(arg, list):
+                    # Converted one sample at a time in ``_transform_mask_list``, not all up front.
+                    deferred = DeferredMaskList(arg)
+                    deferred.working = working_dtype if working_dtype is not None else torch.float
+                    inp.append(deferred)
+                else:
+                    inp.append(self._preproc_mask(arg, working_dtype, image_batch))
             elif DataKey.get(dcate) in _KEYPOINTS_OPTIONS:
                 inp.append(self._preproc_keypoints(arg, dcate))
             elif DataKey.get(dcate) in _BOXES_OPTIONS:
@@ -785,6 +797,37 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             else:
                 raise NotImplementedError(f"input type of {dcate} is not implemented.")
         return inp
+
+    def _transform_mask_list(
+        self,
+        masks: DeferredMaskList,
+        steps: List[Tuple[nn.Module, ParamItem]],
+        extra_args: Optional[Dict[str, Any]],
+    ) -> List[torch.Tensor]:
+        """Run every child on one sample's masks before the next sample, so one converted mask is alive at a time."""
+        out: List[torch.Tensor] = []
+        if not masks:
+            # No sample to loop over; still let each child reject an unsupported mask list.
+            for module, param in steps:
+                MaskSequentialOps.transform_list([], module, param, extra_args)
+        for i, mask in enumerate(masks):
+            work = [self._cast_mask(mask, masks.working)]
+            for module, param in steps:
+                work = MaskSequentialOps.transform_list(work, module, param, extra_args, i)
+            out.append(work[0].to(mask.dtype))
+            del work
+        return out
+
+    def _remember_draws_for_deferred_masks(
+        self, params: List[ParamItem], args: List[DataType], data_keys: List[DataKey]
+    ) -> Optional[List[ParamItem]]:
+        """Keep each draw's image matrix that a later call overwrites, since deferred masks replay after every child."""
+        if DataKey.INPUT not in data_keys or is_exporting() or not any(isinstance(a, DeferredMaskList) for a in args):
+            return None
+        seen: set[int] = set()
+        steps = [_remember_repeated_draws(self.get_submodule(p.name), p, seen) for p in reversed(params)]
+        steps.reverse()
+        return steps
 
     def _arguments_postproc(
         self, in_args: List[DataType], out_args: List[DataType], data_keys: List[DataKey]
@@ -865,7 +908,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             self._validate_args_datakeys(*args, data_keys=original_data_keys, params=params)
             self._reject_coordinates_through_non_rigid_warps(original_data_keys)
 
-            in_args = self._arguments_preproc(*args, data_keys=original_data_keys, params=params)
+            in_args = self._arguments_preproc(*args, data_keys=original_data_keys, params=params, defer_lists=True)
 
             # Annotation handlers may read the matrix recorded by the image call. Process INPUT first for every child,
             # including nested containers and policies, then restore the caller's order below.
@@ -907,9 +950,11 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 if key in present
             }
             outputs: Union[torch.Tensor, List[DataType]] = in_args
-            for param in params:
+            mask_list_steps: List[Tuple[nn.Module, ParamItem]] = []
+            remembered = self._remember_draws_for_deferred_masks(params, in_args, original_data_keys)
+            for param in params if remembered is None else remembered:
                 module = self.get_submodule(param.name)
-                if (
+                if remembered is None and (
                     type(module) in (ImageSequential, AugmentationSequential)
                     and DataKey.INPUT in original_data_keys
                     and not is_exporting()
@@ -919,6 +964,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     )
                 ):
                     param = _remember_repeated_draws(module, param, set())
+                mask_list_steps.append((module, param))
                 outputs = self.transform_op.transform(*outputs, module=module, param=param, extra_args=extra_args)
                 if len(self.transform_op.data_keys) == 1 or not isinstance(outputs, (list, tuple)):
                     # One data key can itself hold a mask list; keep it as one argument for the next child.
@@ -930,6 +976,13 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     extra_args=extra_args.get(DataKey.INPUT),
                     image_transformed=DataKey.INPUT in original_data_keys,
                 )
+
+            outputs = [
+                self._transform_mask_list(o, mask_list_steps, extra_args.get(DataKey.MASK))
+                if isinstance(o, DeferredMaskList)
+                else o
+                for o in outputs
+            ]
 
             if input_first_order != list(range(len(input_first_order))):
                 restore_order = [input_first_order.index(i) for i in range(len(input_first_order))]
