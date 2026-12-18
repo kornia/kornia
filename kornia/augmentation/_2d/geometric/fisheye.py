@@ -51,6 +51,8 @@ class RandomFisheye(AugmentationBase2D):
         Images use bilinear sampling. In ``AugmentationSequential``, masks use the same mapping with nearest
         sampling to preserve class labels. Both use zero padding and ``align_corners=True``. Mask pixels sampled from
         outside the image receive label 0. These settings are fixed.
+        For mask-only replay, pass the sequence's saved ``_params`` from the image call to retain its working dtype.
+        Parameters generated from a shape alone do not record an image dtype.
         There is no ``transform_matrix`` or ``inverse``. A keypoint or box data key raises
         ``NotImplementedError`` identifying this augmentation, even at ``p=0``
         (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).

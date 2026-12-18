@@ -3196,6 +3196,33 @@ class TestConventionAugmentationSequential(BaseTester):
             assert (labels[0] != mask[0]).any()
             assert (warped[0] != image[0]).any()
 
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="Replay starts in float64 and then switches to float32.")
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("wide_labels", [False, True])
+    def test_fisheye_mask_only_replay_keeps_saved_image_precision(self, device, nested, wide_labels):
+        # At (row=2, col=3), the source column is 3 + 0.5**gamma. In float64 it is just
+        # below 3.5; float32 rounds gamma to 1 and samples column 4 on the half-pixel tie.
+        center = torch.zeros(2, device=device, dtype=torch.float64)
+        warp = K.RandomFisheye(center, center, torch.ones_like(center), p=1.0)
+        child = K.ImageSequential(warp) if nested else warp
+        seq = K.AugmentationSequential(child, data_keys=["input", "mask"])
+        image = torch.zeros(1, 1, 5, 5, device=device, dtype=torch.float64)
+        mask = torch.arange(1, 26, device=device).reshape_as(image)
+        if wide_labels:
+            mask = mask + 2**24
+        raw_params = seq.forward_parameters(image.shape)
+        warp_params = raw_params[0].data[0].data if nested else raw_params[0].data
+        warp_params["gamma"] = image.new_tensor([1.0 + 1e-9])
+
+        _, expected = seq(image, mask, params=raw_params)
+        saved_params = seq._params
+        self.assert_close(expected[..., 2, 3], mask[..., 2, 3], atol=0, rtol=0)
+
+        seq(image.float(), data_keys=["input"])
+        actual = seq(mask, params=saved_params, data_keys=["mask"])
+        assert actual.dtype == mask.dtype
+        self.assert_close(actual, expected, atol=0, rtol=0)
+
     @staticmethod
     def _non_rigid_warp(augmentation, p, device, dtype):
         if augmentation == "RandomElasticTransform":
