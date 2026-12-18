@@ -806,12 +806,28 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
     ) -> List[torch.Tensor]:
         """Run every child on one sample's masks before the next sample, so one converted mask is alive at a time."""
         out: List[torch.Tensor] = []
+        if not masks:
+            # No sample to loop over; still let each child reject an unsupported mask list.
+            for module, param in steps:
+                MaskSequentialOps.transform_list([], module, param, extra_args)
         for i, mask in enumerate(masks):
             work = [self._cast_mask(mask, masks.working)]
             for module, param in steps:
                 work = MaskSequentialOps.transform_list(work, module, param, extra_args, i)
             out.append(work[0].to(mask.dtype))
+            del work
         return out
+
+    def _remember_draws_for_deferred_masks(
+        self, params: List[ParamItem], args: List[DataType], data_keys: List[DataKey]
+    ) -> List[ParamItem]:
+        """Keep each draw's image matrix that a later call overwrites, since deferred masks replay after every child."""
+        if DataKey.INPUT not in data_keys or is_exporting() or not any(isinstance(a, DeferredMaskList) for a in args):
+            return params
+        seen: set[int] = set()
+        steps = [_remember_repeated_draws(self.get_submodule(p.name), p, seen) for p in reversed(params)]
+        steps.reverse()
+        return steps
 
     def _arguments_postproc(
         self, in_args: List[DataType], out_args: List[DataType], data_keys: List[DataKey]
@@ -935,9 +951,10 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             }
             outputs: Union[torch.Tensor, List[DataType]] = in_args
             mask_list_steps: List[Tuple[nn.Module, ParamItem]] = []
-            for param in params:
+            steps = self._remember_draws_for_deferred_masks(params, in_args, original_data_keys)
+            for param in steps:
                 module = self.get_submodule(param.name)
-                if (
+                if steps is params and (
                     type(module) in (ImageSequential, AugmentationSequential)
                     and DataKey.INPUT in original_data_keys
                     and not is_exporting()
