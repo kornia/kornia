@@ -599,7 +599,9 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 params = self._params
             self._validate_args_datakeys(*args, data_keys=self.transform_op.data_keys, params=params)
 
-            in_args, _ = self._arguments_preproc(*args, data_keys=self.transform_op.data_keys)
+            in_args, _ = self._arguments_preproc(
+                *args, data_keys=self.transform_op.data_keys, params=params, broadcast_replay_masks=False
+            )
 
             if params is None:
                 raise ValueError(
@@ -739,7 +741,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
     def _record_fisheye_replay_dtypes(
         sequential: nn.Module, params: List[ParamItem], dtypes: List[torch.dtype]
     ) -> List[ParamItem]:
-        """Record the preprocessing precision of this invocation without mutating its draw."""
+        """Copy the draw and publish the same mask-slot precision in each nested replay cache."""
         metadata = None
         recorded = params
         for index, param in enumerate(params):
@@ -762,6 +764,11 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 isinstance(child, ImageSequential) and not isinstance(child, PatchSequential) and isinstance(data, list)
             ):
                 updated = AugmentationSequential._record_fisheye_replay_dtypes(child, data, dtypes)
+                if updated is not data and isinstance(child, AugmentationSequential):
+                    # Image dispatch publishes an image-only fallback. Once the parent has processed its
+                    # masks, the completed draw is authoritative for both the parent and the inner cache.
+                    # The source tree has no temporary matrices from repeated-draw dispatch.
+                    child._params = updated
             else:
                 continue
             if updated is not data:
@@ -803,7 +810,11 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         return dtypes
 
     def _arguments_preproc(
-        self, *args: DataType, data_keys: List[DataKey], params: Optional[List[ParamItem]] = None
+        self,
+        *args: DataType,
+        data_keys: List[DataKey],
+        params: Optional[List[ParamItem]] = None,
+        broadcast_replay_masks: bool = True,
     ) -> Tuple[List[DataType], List[torch.dtype]]:
         # Resolve this call's image dtype before any mask is converted, so a mask that precedes the image in
         # dictionary insertion order uses it too, rather than the previous call's image dtype (or ``float32`` on
@@ -828,8 +839,10 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     image_batch = arg.shape[0]
                 break
         if not has_image and params is not None:
-            # A replay has no image in this call; fall back to the batch its params were drawn for.
-            image_batch = self._batch_size_from_params(params)
+            # A forward replay can broadcast a singleton to the recorded batch. An inverse takes the
+            # masks as supplied, but must still use the same precision as a replay of that draw.
+            if broadcast_replay_masks:
+                image_batch = self._batch_size_from_params(params)
             replay_dtypes = self._mask_replay_dtypes(params, data_keys.count(DataKey.MASK))
         inp: List[DataType] = []
         for arg, dcate in zip(args, data_keys):

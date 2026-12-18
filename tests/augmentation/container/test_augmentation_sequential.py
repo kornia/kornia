@@ -3255,22 +3255,50 @@ class TestConventionAugmentationSequential(BaseTester):
 
     @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="Large mask labels need float64 working precision.")
     @pytest.mark.parametrize("repeated", [False, True])
-    def test_fisheye_mask_replay_from_inner_sequential(self, device, repeated):
+    @pytest.mark.parametrize("mixed", [False, True])
+    def test_fisheye_mask_replay_from_inner_sequential(self, device, repeated, mixed):
+        image = torch.zeros(1, 1, 5, 5, device=device, dtype=torch.float64)
+        labels = torch.arange(1, 26, device=device).reshape_as(image)
+        wide_labels = labels + 2**24
+        center = image.new_zeros(2)
+        warp = K.RandomFisheye(center, center, torch.ones_like(center), p=1.0)
+        inner = K.AugmentationSequential(warp, K.RandomHorizontalFlip(p=1.0))
+        keys = ["input", "mask", "input", "mask"] if mixed else ["input", "mask"]
+        outer = K.AugmentationSequential(inner, data_keys=keys)
+        params = outer.forward_parameters(image.shape)
+        draw = params[0].data
+        draw[0].data["gamma"] = image.new_tensor([1.0 + 1e-9])
+        if repeated:
+            draw.append(draw[-1])  # reuse the rigid child and trigger the nested matrix-cache snapshot path
+
+        if mixed:
+            _, expected_wide, _, expected_small = outer(image, wide_labels, image.float(), labels, params=params)
+            actual_wide, actual_small = inner(wide_labels, labels, data_keys=["mask", "mask"], params=inner._params)
+            self.assert_close(actual_wide, expected_wide, atol=0, rtol=0)
+            self.assert_close(actual_small, expected_small, atol=0, rtol=0)
+        else:
+            _, expected = outer(image, wide_labels, params=params)
+            actual = inner(wide_labels, data_keys=["mask"], params=inner._params)
+            self.assert_close(actual, expected, atol=0, rtol=0)
+
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="Large mask labels need float64 working precision.")
+    @pytest.mark.parametrize("saved_explicitly", [False, True])
+    def test_fisheye_mask_only_inverse_uses_saved_precision(self, device, saved_explicitly):
         image = torch.zeros(1, 1, 5, 5, device=device, dtype=torch.float64)
         mask = torch.full_like(image, 2**24 + 1, dtype=torch.int64)
         center = image.new_zeros(2)
         warp = K.RandomFisheye(center, center, torch.ones_like(center), p=1.0)
-        inner = K.AugmentationSequential(warp, K.RandomHorizontalFlip(p=1.0))
-        outer = K.AugmentationSequential(inner, data_keys=["input", "mask"])
-        params = outer.forward_parameters(image.shape)
-        if repeated:
-            draw = params[0].data
-            draw.append(draw[-1])  # reuse the rigid child and trigger the nested matrix-cache snapshot path
-
-        _, expected = outer(image, mask, params=params)
-        saved = inner._params
-        actual = inner(mask, data_keys=["mask"], params=saved)
-        self.assert_close(actual, expected, atol=0, rtol=0)
+        seq = K.AugmentationSequential(warp, data_keys=["input", "mask"])
+        _, warped = seq(image, mask)
+        self.assert_close(warped[..., 2, 2], mask[..., 2, 2], atol=0, rtol=0)
+        if saved_explicitly:
+            saved = seq._params
+            seq(image.float(), data_keys=["input"])
+        else:
+            saved = None  # Use the container's cached draw rather than passing params.
+        actual = seq.inverse(warped, params=saved, data_keys=["mask"])
+        # The inverse deliberately leaves the fisheye warp applied, rather than resampling the mask again.
+        self.assert_close(actual, warped, atol=0, rtol=0)
 
     @staticmethod
     def _non_rigid_warp(augmentation, p, device, dtype):
