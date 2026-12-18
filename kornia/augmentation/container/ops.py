@@ -453,10 +453,12 @@ class InputSequentialOps(SequentialOpsInterface[torch.Tensor]):
                 if matrix is not None:
                     param.matrix = matrix.clone()
         elif isinstance(module, (K.container.ImageSequentialBase,)):
+            input_dtype = input.dtype
             input = module.transform_inputs(input, params=cls.get_sequential_module_param(param), extra_args=extra_args)
             if isinstance(param, _ImageDraw) and isinstance(module, K.AugmentationSequential):
-                # Only the original parameters belong in replay state.
-                module._params = param.original.data
+                # Strip temporary matrix snapshots but retain this invocation's replay precision.
+                original = cls.get_sequential_module_param(param.original)
+                module._params = module._record_fisheye_replay_dtypes(module, original, [input_dtype])
         elif isinstance(module, (K.auto.operations.OperationBase,)):
             input = module(input, params=cls.get_instance_module_param(param))
         else:

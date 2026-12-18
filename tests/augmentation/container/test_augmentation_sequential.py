@@ -3223,6 +3223,55 @@ class TestConventionAugmentationSequential(BaseTester):
         assert actual.dtype == mask.dtype
         self.assert_close(actual, expected, atol=0, rtol=0)
 
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="Replay compares float32 and float64 precision.")
+    @pytest.mark.parametrize("two_masks", [False, True])
+    def test_fisheye_mask_only_replay_uses_each_masks_dtype(self, device, two_masks):
+        image = torch.zeros(1, 1, 5, 5, device=device, dtype=torch.float64)
+        labels = torch.arange(1, 26, device=device).reshape_as(image)
+        wide_labels = labels + 2**24
+        center = image.new_zeros(2)
+        warp = K.RandomFisheye(center, center, torch.ones_like(center), p=1.0)
+        keys = ["input", "mask", "input", "mask"] if two_masks else ["input", "input", "mask"]
+        args = (image.float(), labels, image, wide_labels) if two_masks else (image.float(), image, wide_labels)
+        seq = K.AugmentationSequential(warp, data_keys=keys)
+        params = seq.forward_parameters(image.shape)
+        params[0].data["gamma"] = image.new_tensor([1.0 + 1e-9])
+        expected = seq(*args, params=params)
+        saved = seq._params
+        seq(image.float(), data_keys=["input"])
+
+        if two_masks:
+            # The two precisions pick different source columns at the same sampling boundary.
+            self.assert_close(expected[1][..., 2, 3], labels[..., 2, 4], atol=0, rtol=0)
+            self.assert_close(expected[3][..., 2, 3], wide_labels[..., 2, 3], atol=0, rtol=0)
+            replay = seq(labels, wide_labels, data_keys=["mask", "mask"], params=saved)
+            self.assert_close(replay[0], expected[1], atol=0, rtol=0)
+            self.assert_close(replay[1], expected[3], atol=0, rtol=0)
+            with pytest.raises(ValueError, match="same order"):
+                seq(wide_labels, data_keys=["mask"], params=saved)
+        else:
+            replay = seq(wide_labels, data_keys=["mask"], params=saved)
+            self.assert_close(replay, expected[-1], atol=0, rtol=0)
+
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="Large mask labels need float64 working precision.")
+    @pytest.mark.parametrize("repeated", [False, True])
+    def test_fisheye_mask_replay_from_inner_sequential(self, device, repeated):
+        image = torch.zeros(1, 1, 5, 5, device=device, dtype=torch.float64)
+        mask = torch.full_like(image, 2**24 + 1, dtype=torch.int64)
+        center = image.new_zeros(2)
+        warp = K.RandomFisheye(center, center, torch.ones_like(center), p=1.0)
+        inner = K.AugmentationSequential(warp, K.RandomHorizontalFlip(p=1.0))
+        outer = K.AugmentationSequential(inner, data_keys=["input", "mask"])
+        params = outer.forward_parameters(image.shape)
+        if repeated:
+            draw = params[0].data
+            draw.append(draw[-1])  # reuse the rigid child and trigger the nested matrix-cache snapshot path
+
+        _, expected = outer(image, mask, params=params)
+        saved = inner._params
+        actual = inner(mask, data_keys=["mask"], params=saved)
+        self.assert_close(actual, expected, atol=0, rtol=0)
+
     @staticmethod
     def _non_rigid_warp(augmentation, p, device, dtype):
         if augmentation == "RandomElasticTransform":

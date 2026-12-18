@@ -66,7 +66,7 @@ _CLS_OPTIONS = (DataKey.CLASS, DataKey.LABEL)
 # Warps without a transformation matrix: they move the image but not keypoints or boxes (#4420).
 _NON_RIGID_WARPS = (RandomElasticTransform, RandomFisheye, RandomThinPlateSpline)
 
-_FISHEYE_REPLAY_DTYPE = "_fisheye_replay_dtype"
+_FISHEYE_REPLAY_DTYPE_PREFIX = "_fisheye_replay_dtype_"
 
 MaskDataType = Union[torch.Tensor, List[torch.Tensor]]
 
@@ -554,12 +554,13 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         """
         extra_args = _validate_extra_args(self, extra_args, params)
         self.clear_state()
+        input_dtype = input.dtype
         for param in params:
             module = self.get_submodule(param.name)
             input = InputSequentialOps.transform(input, module=module, param=param, extra_args=extra_args)
             self._update_image_sequence_matrix(module, param, input, extra_args=extra_args)
         if not is_exporting():
-            self._params = params
+            self._params = self._record_fisheye_replay_dtypes(self, params, [input_dtype])
         return input
 
     def identity_matrix(self, input: torch.Tensor) -> torch.Tensor:
@@ -598,7 +599,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 params = self._params
             self._validate_args_datakeys(*args, data_keys=self.transform_op.data_keys, params=params)
 
-            in_args = self._arguments_preproc(*args, data_keys=self.transform_op.data_keys)
+            in_args, _ = self._arguments_preproc(*args, data_keys=self.transform_op.data_keys)
 
             if params is None:
                 raise ValueError(
@@ -735,22 +736,32 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 )
 
     @staticmethod
-    def _record_fisheye_replay_dtype(
-        sequential: nn.Module, params: List[ParamItem], dtype: torch.dtype
+    def _record_fisheye_replay_dtypes(
+        sequential: nn.Module, params: List[ParamItem], dtypes: List[torch.dtype]
     ) -> List[ParamItem]:
-        """Record the image dtype in fisheye draws without mutating caller-owned params."""
+        """Record the preprocessing precision of this invocation without mutating its draw."""
+        metadata = None
         recorded = params
         for index, param in enumerate(params):
             child = sequential.get_submodule(param.name)
             data = param.data
             updated: Union[Dict[str, torch.Tensor], List[ParamItem]]
             if isinstance(child, RandomFisheye) and isinstance(data, dict):
-                # Store dtype as tensor metadata, so replay does not read values or sync devices.
-                updated = {**data, _FISHEYE_REPLAY_DTYPE: torch.empty(0, dtype=dtype, device="cpu")}
+                # One dtype per mask slot, or the image dtype for an image-only call. Empty tensors
+                # carry dtype without allocating elements or requiring a device sync on replay.
+                if metadata is None:
+                    metadata = {
+                        f"{_FISHEYE_REPLAY_DTYPE_PREFIX}{i}": torch.empty(0, dtype=dtype, device="cpu")
+                        for i, dtype in enumerate(dtypes)
+                    }
+                updated = {
+                    key: value for key, value in data.items() if not key.startswith(_FISHEYE_REPLAY_DTYPE_PREFIX)
+                }
+                updated.update(metadata)
             elif (
                 isinstance(child, ImageSequential) and not isinstance(child, PatchSequential) and isinstance(data, list)
             ):
-                updated = AugmentationSequential._record_fisheye_replay_dtype(child, data, dtype)
+                updated = AugmentationSequential._record_fisheye_replay_dtypes(child, data, dtypes)
             else:
                 continue
             if updated is not data:
@@ -760,24 +771,40 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         return recorded
 
     @staticmethod
-    def _fisheye_replay_dtype(params: List[ParamItem]) -> Optional[torch.dtype]:
-        """Read the saved image dtype, if this draw was recorded by an image forward."""
+    def _fisheye_replay_dtypes(params: List[ParamItem]) -> List[torch.dtype]:
+        """Read the saved positional mask precisions from the fisheye draw."""
         for param in params:
             if not isinstance(param, ParamItem):
                 continue  # Patch-param records do not carry fisheye replay metadata.
             if isinstance(param.data, dict):
-                metadata = param.data.get(_FISHEYE_REPLAY_DTYPE)
-                if metadata is not None:
-                    return metadata.dtype
+                dtypes = [
+                    value.dtype for key, value in param.data.items() if key.startswith(_FISHEYE_REPLAY_DTYPE_PREFIX)
+                ]
             elif isinstance(param.data, list):
-                dtype = AugmentationSequential._fisheye_replay_dtype(param.data)
-                if dtype is not None:
-                    return dtype
-        return None
+                dtypes = AugmentationSequential._fisheye_replay_dtypes(param.data)
+            else:
+                continue
+            if dtypes:
+                return dtypes
+        return []
+
+    @staticmethod
+    def _mask_replay_dtypes(params: List[ParamItem], mask_count: int) -> List[torch.dtype]:
+        """Match replay masks to saved slots, or reuse a common dtype for every mask."""
+        if mask_count == 0:
+            return []
+        dtypes = AugmentationSequential._fisheye_replay_dtypes(params)
+        if not dtypes:
+            return []
+        if all(dtype == dtypes[0] for dtype in dtypes):
+            return [dtypes[0]] * mask_count
+        if len(dtypes) != mask_count:
+            raise ValueError("For mask-only replay with mixed precisions, supply all original masks in the same order.")
+        return dtypes
 
     def _arguments_preproc(
         self, *args: DataType, data_keys: List[DataKey], params: Optional[List[ParamItem]] = None
-    ) -> List[DataType]:
+    ) -> Tuple[List[DataType], List[torch.dtype]]:
         # Resolve this call's image dtype before any mask is converted, so a mask that precedes the image in
         # dictionary insertion order uses it too, rather than the previous call's image dtype (or ``float32`` on
         # a fresh container). It is kept in a local rather than read back from ``self.input_dtype``, so the same
@@ -785,6 +812,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         # after an image use the most recent image in the call. For mask-only fisheye replay, prefer the dtype
         # attached to the saved draw over the last image seen by this container.
         working_dtype = self.input_dtype
+        mask_dtypes: List[torch.dtype] = []
+        replay_dtypes: List[torch.dtype] = []
         image_batch: Optional[int] = None
         has_image = False
         for arg, dcate in zip(args, data_keys):
@@ -801,9 +830,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         if not has_image and params is not None:
             # A replay has no image in this call; fall back to the batch its params were drawn for.
             image_batch = self._batch_size_from_params(params)
-            replay_dtype = self._fisheye_replay_dtype(params)
-            if replay_dtype is not None:
-                working_dtype = replay_dtype
+            replay_dtypes = self._mask_replay_dtypes(params, data_keys.count(DataKey.MASK))
         inp: List[DataType] = []
         for arg, dcate in zip(args, data_keys):
             if DataKey.get(dcate) in _IMG_OPTIONS:
@@ -824,7 +851,9 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                             self.mask_dtype = arg[0].dtype
                     else:
                         self.mask_dtype = cast(torch.Tensor, arg).dtype
-                inp.append(self._preproc_mask(arg, working_dtype, image_batch))
+                dtype = replay_dtypes[len(mask_dtypes)] if replay_dtypes else working_dtype or torch.float32
+                mask_dtypes.append(dtype)
+                inp.append(self._preproc_mask(arg, dtype, image_batch))
             elif DataKey.get(dcate) in _KEYPOINTS_OPTIONS:
                 inp.append(self._preproc_keypoints(arg, dcate))
             elif DataKey.get(dcate) in _BOXES_OPTIONS:
@@ -833,7 +862,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 inp.append(arg)
             else:
                 raise NotImplementedError(f"input type of {dcate} is not implemented.")
-        return inp
+        return inp, mask_dtypes or [working_dtype or torch.float32]
 
     def _arguments_postproc(
         self, in_args: List[DataType], out_args: List[DataType], data_keys: List[DataKey]
@@ -914,7 +943,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             self._validate_args_datakeys(*args, data_keys=original_data_keys, params=params)
             self._reject_coordinates_through_non_rigid_warps(original_data_keys)
 
-            in_args = self._arguments_preproc(*args, data_keys=original_data_keys, params=params)
+            in_args, replay_dtypes = self._arguments_preproc(*args, data_keys=original_data_keys, params=params)
 
             # Annotation handlers may read the matrix recorded by the image call. Process INPUT first for every child,
             # including nested containers and policies, then restore the caller's order below.
@@ -990,7 +1019,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             self.transform_op.data_keys = self.data_keys
         if not is_exporting():
             self._params = (
-                self._record_fisheye_replay_dtype(self, params, cast(torch.Tensor, in_args[0]).dtype)
+                self._record_fisheye_replay_dtypes(self, params, replay_dtypes)
                 if DataKey.INPUT in original_data_keys
                 else params
             )
