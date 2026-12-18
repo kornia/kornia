@@ -125,7 +125,8 @@ class DETRPostProcessor(nn.Module):
 
         # retrieve the boxes with the highest score for each class
         # https://github.com/lyuwenyu/RT-DETR/blob/b6bf0200b249a6e35b44e0308b6058f55b99696b/rtdetrv2_pytorch/src/zoo/rtdetr/rtdetr_postprocessor.py#L55-L62
-        scores, index = torch.topk(scores.flatten(1), self.num_top_queries, dim=-1)
+        top_k = min(self.num_top_queries, scores.shape[1] * scores.shape[2])
+        scores, index = torch.topk(scores.flatten(1), top_k, dim=-1)
         labels = mod(index, self.num_classes)
         index = index // self.num_classes
         boxes = boxes_xy.gather(dim=1, index=index.unsqueeze(-1).repeat(1, 1, boxes_xy.shape[-1]))
