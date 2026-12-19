@@ -2477,6 +2477,21 @@ class TestConventionAugmentationSequential(BaseTester):
         self.assert_close(matrix_points[..., :2], output_points)
         self.assert_close(output_points, torch.tensor(expected_points, device=device, dtype=dtype))
 
+    @pytest.mark.parametrize("wrap", [False, True])
+    def test_policy_matrix_matches_keypoints_7088(self, wrap, device, dtype):
+        from kornia.augmentation.auto import AutoAugment
+
+        # One sub-policy that always rotates, so the policy always moves the keypoints.
+        policy = AutoAugment(policy=[[("rotate", 1.0, 9)]])
+        child = K.ImageSequential(policy) if wrap else policy
+        outer = K.AugmentationSequential(child, K.RandomHorizontalFlip(p=1.0), data_keys=["input", "keypoints"])
+        image = torch.rand(1, 3, 32, 40, device=device, dtype=dtype)
+        points = torch.tensor([[[5.0, 6.0], [20.0, 16.0], [35.0, 28.0]]], device=device, dtype=dtype)
+        _, output_points = outer(image, points)
+        homogeneous = torch.cat((points, torch.ones_like(points[..., :1])), dim=-1)
+        matrix_points = homogeneous @ outer.transform_matrix.transpose(-2, -1)
+        self.assert_close(matrix_points[..., :2], output_points)
+
     @pytest.mark.parametrize("nested_first", [False, True])
     def test_convention_nested_non_rigid_container_is_skipped_4476(self, nested_first, device, dtype):
         # A nested container whose children are all non-rigid records no matrix and is skipped, in either order and

@@ -1,0 +1,1 @@
+`AugmentationSequential.transform_matrix` now includes the geometric operations run by `AutoAugment`, `RandAugment` and `TrivialAugment`, both as direct children and inside an `ImageSequential`; previously they were silently left out.

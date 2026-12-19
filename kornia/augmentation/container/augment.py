@@ -414,6 +414,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             RigidAffineAugmentationBase2D,
             RigidAffineAugmentationBase3D,
             AugmentationSequential,
+            # Auto-augment policies chain the matrices of the operations they ran.
+            TransformMatrixMinIn,
         )
 
         self.data_keys: Optional[List[DataKey]]
@@ -503,6 +505,10 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     matrix = module.transform_matrix if sequence_matrices is None else next(sequence_matrices)
                     if matrix is not None:
                         yield matrix
+            elif isinstance(module, TransformMatrixMinIn):
+                matrix = module.transform_matrix if sequence_matrices is None else next(sequence_matrices)
+                if matrix is not None:
+                    yield matrix
             elif isinstance(module, (RigidAffineAugmentationBase2D, RigidAffineAugmentationBase3D)):
                 yield InputSequentialOps.get_transform_matrix(module, param, input, extra_args=child_args)
 
