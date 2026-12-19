@@ -153,6 +153,30 @@ def test_inplace_snapshot_and_forward_independence(device):
     assert hook_count(model) == 0
 
 
+def test_repeated_module_keeps_every_call(device):
+    """Keep every call of a module that runs more than once in one forward pass."""
+
+    class Twice(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.relu = nn.ReLU()
+
+        def forward(self, x):
+            return self.relu(1 - self.relu(x))
+
+    extractor = FeatureExtractor(Twice().to(device), ["relu"])
+    try:
+        features = extractor(torch.tensor([[-1.0, 2.0]], device=device))
+        assert list(features) == ["relu", "relu_1"]
+        assert torch.equal(features["relu"], torch.tensor([[0.0, 2.0]], device=device))
+        assert torch.equal(features["relu_1"], torch.tensor([[1.0, 0.0]], device=device))
+        second = extractor(torch.tensor([[-3.0, -4.0]], device=device))
+        assert list(second) == ["relu", "relu_1"]
+        assert torch.equal(second["relu"], torch.tensor([[0.0, 0.0]], device=device))
+    finally:
+        extractor.remove_hooks()
+
+
 @pytest.mark.parametrize("processing", ["none", "flatten", "gap"])
 def test_feature_shapes_and_no_grad(device, processing):
     """Check each processing mode's output shape and detached feature snapshots."""

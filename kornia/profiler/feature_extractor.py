@@ -53,6 +53,7 @@ class FeatureExtractor:
 
         self.features = {}
         self.handles = []
+        self._call_counts = {}
 
         self._register_hooks()
 
@@ -104,7 +105,10 @@ class FeatureExtractor:
         def hook(module, input, output):
             """Store a detached tensor snapshot for the selected layer."""
             if isinstance(output, torch.Tensor):
-                self.features[name] = self._process(output.detach().clone())
+                call = self._call_counts.get(name, 0)
+                self._call_counts[name] = call + 1
+                key = name if call == 0 else f"{name}_{call}"
+                self.features[key] = self._process(output.detach().clone())
 
         return hook
 
@@ -139,8 +143,9 @@ class FeatureExtractor:
             raise
 
     def clear(self):
-        r"""Clear stored features from previous forward passes."""
+        r"""Clear stored features and call counts from previous forward passes."""
         self.features = {}
+        self._call_counts = {}
 
     def remove_hooks(self):
         r"""Remove all registered forward hooks from the model."""
