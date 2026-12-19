@@ -345,7 +345,7 @@ class ImageSequentialBase(SequentialBase):
             module = self.get_submodule(param.name)
             input = InputSequentialOps.transform(input, module=module, param=param, extra_args=extra_args)
             if not is_exporting():
-                if isinstance(module, K.AugmentationSequential):
+                if isinstance(module, (K.AugmentationSequential, TransformMatrixMinIn)):
                     # A repeated child can replace or mutate its matrix on the next invocation.
                     matrix = module.transform_matrix
                     self._sequence_matrices.append(None if matrix is None else matrix.clone())
