@@ -15,6 +15,8 @@
 # limitations under the License.
 #
 
+import importlib
+
 import pytest
 import torch
 
@@ -386,6 +388,37 @@ class TestImageHistogram2d(BaseTester):
         for max_value, bandwidth in [(1.0, None), (2.0, None), (1.0, 0.5), (1.0, 0.25)]:
             expected = TestImageHistogram2d.fcn(image, 0.0, max_value, 2, bandwidth)[0]
             self.assert_close(compiled(image, 0.0, max_value, 2, bandwidth)[0], expected)
+
+    @pytest.mark.parametrize("kernel", ["triangular", "gaussian", "uniform", "epanechnikov"])
+    @pytest.mark.parametrize("explicit_centers", [False, True])
+    def test_chunked_bins_match_a_single_step(self, device, dtype, kernel, explicit_centers, monkeypatch):
+        image = torch.linspace(0.0, 1.0, 2 * 3 * 5 * 7, device=device, dtype=dtype).reshape(2, 3, 5, 7)
+        centers = torch.linspace(0.1, 0.8, 11, device=device, dtype=dtype) if explicit_centers else None
+        weight = torch.arange(1.0, 12.0, device=device)
+        module = importlib.import_module("kornia.enhance.histogram")
+
+        results = []
+        for limit in (image.numel() * 11, image.numel() * 4):  # all 11 bins at once, then 4, 4 and 3
+            monkeypatch.setattr(module, "_MAX_KERNEL_VALUES", limit)
+            x = image.clone().requires_grad_()
+            hist, pdf = TestImageHistogram2d.fcn(x, 0.0, 1.0, 11, None, centers, True, kernel)
+            grad = torch.zeros_like(x)
+            if kernel != "uniform":
+                (grad,) = torch.autograd.grad((hist * weight).sum(), x)
+            results.append((hist, pdf, grad))
+
+        for chunked, single in zip(results[1], results[0]):
+            self.assert_close(chunked, single)
+
+    @pytest.mark.applies_to(devices=("cpu",), reason="measures CPU allocations with the profiler")
+    def test_cpu_allocations_do_not_grow_with_the_bins(self, device, dtype):
+        image = torch.linspace(0.0, 1.0, 512 * 512, device=device, dtype=dtype).reshape(512, 512)
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU], profile_memory=True) as profile:
+            hist, _ = TestImageHistogram2d.fcn(image, 0.0, 1.0, 64)
+        assert hist.shape == (64,)
+        # All 64 bins at once take 2**24 kernel values. Sixteen bins, 2**22 values, fit in one step.
+        largest = max(event.cpu_memory_usage for event in profile.events())
+        assert largest <= 2**22 * hist.element_size()
 
 
 class TestHistogram2d(BaseTester):

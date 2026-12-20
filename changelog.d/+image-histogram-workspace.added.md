@@ -1,0 +1,1 @@
+`image_histogram2d` evaluates its kernel for a few bins at a time instead of building one copy of the image per bin. A 1080p channel with 256 bins needs about 0.1 GB of extra memory instead of 8.3 GB. Counts and gradients are unchanged.
