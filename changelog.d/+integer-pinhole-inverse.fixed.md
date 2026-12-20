@@ -1,0 +1,1 @@
+`PinholeCamera.unproject`, `PinholeCamera.intrinsics_inverse` and `DepthWarper` accept integer camera matrices. The inverse was truncated to the integer dtype, so every pixel unprojected onto the optical axis.

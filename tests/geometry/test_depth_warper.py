@@ -245,6 +245,27 @@ class TestDepthWarper(BaseTester):
         assert step.dtype == torch.float32
         self.assert_close(step.item(), self.STEP_A, rtol=1e-4, atol=0.0)
 
+    def test_integer_cameras_warp_like_floating_ones(self, device):
+        # f = 500, principal point (32, 24), baseline 1. Pixel (40, 30) at depth 10 lands on (40 + 500 / 10, 30), and
+        # half a pixel is 0.5 / 500 of inverse depth. The truncated inverse sampled one place for every pixel, and the
+        # step was 0.
+        k = torch.tensor([[[500, 0, 32, 0], [0, 500, 24, 0], [0, 0, 1, 0], [0, 0, 0, 1]]], device=device)
+        e_src = torch.eye(4, device=device, dtype=torch.int64)[None]
+        e_dst = e_src.clone()
+        e_dst[:, 0, 3] = 1
+        height, width = torch.tensor([48], device=device), torch.tensor([64], device=device)
+        pinhole_src = kornia.geometry.camera.PinholeCamera(k, e_src, height, width)
+        pinhole_dst = kornia.geometry.camera.PinholeCamera(k, e_dst, height, width)
+        warper = kornia.geometry.depth.DepthWarper(pinhole_dst, 48, 64).compute_projection_matrix(pinhole_src)
+
+        grid = warper.warp_grid(torch.full((1, 1, 48, 64), 10.0, device=device))
+        expected = torch.tensor([2 * 90 / 63 - 1, 2 * 30 / 47 - 1], device=device)
+        self.assert_close(grid[0, 30, 40], expected, rtol=1e-5, atol=1e-5)
+        self.assert_close(warper._compute_projection(40.0, 30.0, 0.1), torch.tensor([[90.0, 30.0]], device=device))
+        step = warper.compute_subpixel_step()
+        assert step.dtype == torch.get_default_dtype()
+        self.assert_close(step.item(), 0.001, rtol=1e-4, atol=0.0)
+
     def test_compute_projection_value_6603(self, device, dtype):
         # The centre pixel of the source camera at inverse depth 1 lands f * b = 50 pixels to the left. The baseline
         # is the one the camera holds: 0.1 rounds in half precision, and that moves the pixel by a part of a pixel.

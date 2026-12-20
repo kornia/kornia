@@ -346,10 +346,14 @@ class PinholeCamera:
         which is one. See the Convention block on :class:`~kornia.geometry.camera.pinhole.PinholeCamera`.
 
         Returns:
-            torch.Tensor of shape ``(B, 4, 4)``.
+            torch.Tensor of shape ``(B, 4, 4)``, in the default floating dtype for integer intrinsics.
 
         """
-        return _embed_intrinsics(_torch_inverse_cast(self.camera_matrix))
+        camera_matrix = self.camera_matrix
+        # An integer dtype truncates ``1 / fx`` and ``-cx / fx`` of the inverse to zero.
+        if not (camera_matrix.is_floating_point() or camera_matrix.is_complex()):
+            camera_matrix = camera_matrix.to(torch.get_default_dtype())
+        return _embed_intrinsics(_torch_inverse_cast(camera_matrix))
 
     def scale(self, scale_factor: torch.Tensor) -> "PinholeCamera":
         r"""Scale the pinhole model.
@@ -483,8 +487,12 @@ class PinholeCamera:
             tensor([[0.4963, 0.7682, 1.0000]])
 
         """
-        P_inv = _torch_inverse_cast(self._projection_matrix())
-        return transform_points(P_inv, convert_points_to_homogeneous(point_2d) * depth)
+        scaled = convert_points_to_homogeneous(point_2d) * depth
+        P = self._projection_matrix()
+        # The inverse of an integer camera is fractional: invert it in the dtype that transform_points applies it in.
+        if not (P.is_floating_point() or P.is_complex()):
+            P = P.to(scaled.dtype if scaled.is_floating_point() else torch.get_default_dtype())
+        return transform_points(_torch_inverse_cast(P), scaled)
 
     def _projection_matrix(self) -> torch.Tensor:
         r"""Return the 4x4 projection built from the intrinsics' top-left 3x3 block.

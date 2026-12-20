@@ -867,6 +867,43 @@ class TestPinholeCamera(BaseTester):
 
         self.gradcheck(inverse, (intrinsics,))
 
+    @staticmethod
+    def _integer_camera(device, dtype):
+        # f = 500, principal point (320, 240), world-to-camera translation (1, 0, 0).
+        k = torch.tensor([[[500, 0, 320, 0], [0, 500, 240, 0], [0, 0, 1, 0], [0, 0, 0, 1]]], device=device, dtype=dtype)
+        e = torch.tensor([[[1, 0, 0, 1], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]], device=device, dtype=dtype)
+        size = torch.tensor([480], device=device)
+        return kornia.geometry.camera.PinholeCamera(k, e, size, size)
+
+    @pytest.mark.parametrize("camera_dtype", [torch.int16, torch.int32, torch.int64])
+    def test_integer_intrinsics_inverse_is_fractional(self, device, camera_dtype):
+        # 1 / 500 = 0.002, -320 / 500 = -0.64 and -240 / 500 = -0.48 were truncated to zero.
+        inverse = self._integer_camera(device, camera_dtype).intrinsics_inverse()
+        expected = [[[0.002, 0.0, -0.64, 0.0], [0.0, 0.002, -0.48, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]]
+        assert inverse.dtype == torch.get_default_dtype()
+        self.assert_close(inverse, torch.tensor(expected, device=device), rtol=1e-6, atol=1e-7)
+
+    @pytest.mark.applies_to(dtypes=("float32", "float64"), reason="Half-precision pixels round the expected point.")
+    @pytest.mark.parametrize("camera_dtype", [torch.int32, torch.int64])
+    def test_unproject_with_an_integer_camera(self, device, dtype, camera_dtype, torch_optimizer):
+        # x = (400 - 320) * 2 / 500 - 1 = -0.68 and y = (300 - 240) * 2 / 500 = 0.24. It returned (-1, 0, 2), on the
+        # optical axis, for every pixel.
+        camera = self._integer_camera(device, camera_dtype)
+        pixel = torch.tensor([[[400.0, 300.0]]], device=device, dtype=dtype)
+        depth = torch.tensor([[[2.0]]], device=device, dtype=dtype)
+        world = torch_optimizer(camera.unproject)(pixel, depth)
+        expected = torch.tensor([[[-0.68, 0.24, 2.0]]], device=device, dtype=dtype)
+        tol = 1e-6 if dtype == torch.float32 else 1e-12
+        self.assert_close(world, expected, rtol=tol, atol=tol)
+        self.assert_close(camera.project(world), pixel, rtol=tol, atol=0.0)
+
+    def test_unproject_integer_pixels_with_an_integer_camera(self, device):
+        pixel = torch.tensor([[[400, 300]]], device=device)
+        depth = torch.tensor([[[2]]], device=device)
+        world = self._integer_camera(device, torch.int64).unproject(pixel, depth)
+        assert world.dtype == torch.get_default_dtype()
+        self.assert_close(world, torch.tensor([[[-0.68, 0.24, 2.0]]], device=device), rtol=1e-6, atol=1e-6)
+
     def test_wart_scale_rescales_the_principal_point_by_the_half_pixel_rule_4263(self, device, dtype):
         # Wart pin for #4263: scale(s) gives cx' = s * cx (2.0 for cx = 4, s = 0.5), the half-pixel rule, while
         # kornia's integer pixel centres give cx' = s * cx + (s - 1) / 2 = 1.75. Delete when #4263 is repaired.
