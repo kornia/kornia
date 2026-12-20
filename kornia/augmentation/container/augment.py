@@ -235,9 +235,10 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           mode still rejects a plain image sequence, and ``skip`` records no matrix.
         - Auto-augment policies (:class:`~kornia.augmentation.auto.AutoAugment`,
           :class:`~kornia.augmentation.auto.RandAugment`, :class:`~kornia.augmentation.auto.TrivialAugment`) and
-          :class:`~kornia.augmentation.auto.PolicySequential` contribute the matrix they record in the image call, as
-          a direct child or inside a plain :class:`ImageSequential`, and ``rigid`` mode accepts them. One whose own
-          ``transformation_matrix_mode`` is ``skip`` records none and is skipped.
+          :class:`~kornia.augmentation.auto.PolicySequential` contribute the matrix they record in the image call in
+          ``silent`` mode, as a direct child or inside a plain :class:`ImageSequential`. One with a step that has no
+          matrix, such as an elastic warp, or whose own ``transformation_matrix_mode`` is ``skip``, records none and
+          is skipped. ``rigid`` mode rejects them.
 
     .. note::
         :class:`~kornia.augmentation.RandomElasticTransform`, :class:`~kornia.augmentation.RandomThinPlateSpline`
@@ -418,10 +419,12 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         self._valid_ops_for_transform_computation: Tuple[Any, ...] = (
             RigidAffineAugmentationBase2D,
             RigidAffineAugmentationBase3D,
-            # Children that record their own matrix: nested ``AugmentationSequential`` containers, the auto-augment
-            # policies (``AutoAugment``, ``RandAugment``, ``TrivialAugment``) and ``PolicySequential``.
-            TransformMatrixMinIn,
+            AugmentationSequential,
         )
+        if self._transformation_matrix_arg in ("silent", "silence"):
+            # The auto-augment policies and ``PolicySequential`` record their own matrix too. ``rigid`` mode keeps
+            # rejecting them, since a policy can run a step that has no matrix.
+            self._valid_ops_for_transform_computation += (TransformMatrixMinIn,)
 
         self.data_keys: Optional[List[DataKey]]
         if data_keys is not None:

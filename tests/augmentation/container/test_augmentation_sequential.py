@@ -24,7 +24,6 @@ import torch
 
 import kornia
 import kornia.augmentation as K
-from kornia.augmentation.auto.operations import OperationBase, PolicySequential
 from kornia.augmentation.container.augment import _NON_RIGID_WARPS
 from kornia.augmentation.container.base import ParamItem
 from kornia.constants import BorderType, DataKey, Resample
@@ -2712,30 +2711,29 @@ class TestConventionAugmentationSequential(BaseTester):
             self._assert_matrix_moves_points_7088(outer, points, output_points)
 
     def test_convention_policy_child_in_rigid_mode_7088(self, device, dtype):
-        # A policy records its own matrix, as a nested AugmentationSequential does, so ``rigid`` mode accepts it
-        # instead of raising.
-        policy = K.auto.AutoAugment(policy=[[("rotate", 1.0, 9)]])
+        # A policy can run a step without a matrix, such as an elastic warp, so ``rigid`` mode keeps rejecting a
+        # policy child; only ``silent`` mode reads the matrix it records.
         outer = K.AugmentationSequential(
-            policy,
+            K.auto.AutoAugment(policy=[[("rotate", 1.0, 9)]]),
             K.RandomHorizontalFlip(p=1.0),
-            data_keys=["input", "keypoints"],
             transformation_matrix_mode="rigid",
         )
-        image = torch.rand(1, 1, 32, 40, device=device, dtype=dtype)
-        points = torch.tensor([[[5.0, 6.0], [20.0, 16.0], [35.0, 28.0]]], device=device, dtype=dtype)
-        _, output_points = outer(image, points)
-        self._assert_matrix_moves_points_7088(outer, points, output_points)
+        with pytest.raises(RuntimeError, match="under `rigid` computation mode"):
+            outer(torch.rand(1, 1, 32, 40, device=device, dtype=dtype))
 
+    @pytest.mark.parametrize("elastic_p", [0.0, 1.0])
     @pytest.mark.parametrize("elastic_first", [False, True])
     @pytest.mark.parametrize("wrap", [False, True])
-    def test_policy_step_without_a_matrix_7088(self, elastic_first, wrap, device, dtype):
-        # An elastic warp has no matrix, so a policy that runs one has none either. The container reads the policy's
-        # matrix on every image call: it has to come back as ``None`` and be skipped, as a direct non-rigid child is.
-        # With the elastic step last, chaining its ``None`` raised; with it first, the flip alone was reported.
-        steps = [K.RandomHorizontalFlip(p=1.0), K.RandomElasticTransform(p=1.0)]
+    def test_policy_step_without_a_matrix_7088(self, elastic_p, elastic_first, wrap, device, dtype):
+        # An elastic warp has no matrix, so a policy with such a step has none either. The container reads the
+        # policy's matrix on every image call: it has to come back as ``None`` and be skipped, as a direct non-rigid
+        # child is. With the elastic step last, chaining its ``None`` raised; with it first, the flip alone was
+        # reported. The rule does not look at the gate, which is a traced value under ``torch.compile``: the policy
+        # has no matrix also when the elastic step did not run.
+        steps = [K.RandomHorizontalFlip(p=1.0), K.RandomElasticTransform(p=elastic_p)]
         if elastic_first:
             steps.reverse()
-        policy = PolicySequential(*(OperationBase(step) for step in steps))
+        policy = K.auto.operations.PolicySequential(*(K.auto.operations.OperationBase(step) for step in steps))
         outer = K.AugmentationSequential(K.ImageSequential(policy) if wrap else policy)
         image = torch.rand(1, 1, 8, 10, device=device, dtype=dtype)
         assert outer(image).shape == image.shape
