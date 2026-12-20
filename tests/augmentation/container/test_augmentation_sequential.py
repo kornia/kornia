@@ -2726,14 +2726,16 @@ class TestConventionAugmentationSequential(BaseTester):
         _, output_points = outer(image, points)
         self._assert_matrix_moves_points_7088(outer, points, output_points)
 
+    @pytest.mark.parametrize("elastic_first", [False, True])
     @pytest.mark.parametrize("wrap", [False, True])
-    def test_policy_step_without_a_matrix_7088(self, wrap, device, dtype):
+    def test_policy_step_without_a_matrix_7088(self, elastic_first, wrap, device, dtype):
         # An elastic warp has no matrix, so a policy that runs one has none either. The container reads the policy's
-        # matrix on every image call: it has to come back as ``None`` and be skipped, as a direct non-rigid child is,
-        # instead of raising.
-        policy = PolicySequential(
-            OperationBase(K.RandomHorizontalFlip(p=1.0)), OperationBase(K.RandomElasticTransform(p=1.0))
-        )
+        # matrix on every image call: it has to come back as ``None`` and be skipped, as a direct non-rigid child is.
+        # With the elastic step last, chaining its ``None`` raised; with it first, the flip alone was reported.
+        steps = [K.RandomHorizontalFlip(p=1.0), K.RandomElasticTransform(p=1.0)]
+        if elastic_first:
+            steps.reverse()
+        policy = PolicySequential(*(OperationBase(step) for step in steps))
         outer = K.AugmentationSequential(K.ImageSequential(policy) if wrap else policy)
         image = torch.rand(1, 1, 8, 10, device=device, dtype=dtype)
         assert outer(image).shape == image.shape
