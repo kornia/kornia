@@ -24,6 +24,7 @@ import torch
 
 import kornia
 import kornia.augmentation as K
+from kornia.augmentation.auto.operations import OperationBase, PolicySequential
 from kornia.augmentation.container.augment import _NON_RIGID_WARPS
 from kornia.augmentation.container.base import ParamItem
 from kornia.constants import BorderType, DataKey, Resample
@@ -2724,6 +2725,20 @@ class TestConventionAugmentationSequential(BaseTester):
         points = torch.tensor([[[5.0, 6.0], [20.0, 16.0], [35.0, 28.0]]], device=device, dtype=dtype)
         _, output_points = outer(image, points)
         self._assert_matrix_moves_points_7088(outer, points, output_points)
+
+    @pytest.mark.parametrize("wrap", [False, True])
+    def test_policy_step_without_a_matrix_7088(self, wrap, device, dtype):
+        # An elastic warp has no matrix, so a policy that runs one has none either. The container reads the policy's
+        # matrix on every image call: it has to come back as ``None`` and be skipped, as a direct non-rigid child is,
+        # instead of raising.
+        policy = PolicySequential(
+            OperationBase(K.RandomHorizontalFlip(p=1.0)), OperationBase(K.RandomElasticTransform(p=1.0))
+        )
+        outer = K.AugmentationSequential(K.ImageSequential(policy) if wrap else policy)
+        image = torch.rand(1, 1, 8, 10, device=device, dtype=dtype)
+        assert outer(image).shape == image.shape
+        assert policy.transform_matrix is None
+        assert outer.transform_matrix is None
 
     @pytest.mark.parametrize("crop_cls", [K.CenterCrop, K.RandomCrop, K.RandomResizedCrop])
     def test_convention_slice_crop_inverse_restores_the_canvas(self, crop_cls, device, dtype):

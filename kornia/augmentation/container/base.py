@@ -592,6 +592,10 @@ class TransformMatrixMinIn:
         # So that it was None in the beginning. We hereby use lazy computation here.
         if self._transform_matrix is None and len(self._transform_matrices) != 0:
             matrices = [_materialize_matrix(mat) for mat in self._transform_matrices]
+            if any(mat is None for mat in matrices):
+                # A step without a matrix, such as an elastic warp in a policy, leaves the chain undefined. Chaining
+                # ``None`` raised instead, and a container reads a policy's matrix on every image call.
+                return None
             self._transform_matrix = matrices[0]
             for mat in matrices[1:]:
                 self._update_transform_matrix(mat)
