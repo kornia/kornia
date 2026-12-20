@@ -2666,6 +2666,65 @@ class TestConventionAugmentationSequential(BaseTester):
         with pytest.raises(RuntimeError, match="under `rigid` computation mode"):
             outer(torch.rand(1, 1, 6, 8, device=device, dtype=dtype))
 
+    def _assert_matrix_moves_points_7088(self, outer, points, output_points):
+        homogeneous = torch.cat((points, torch.ones_like(points[..., :1])), dim=-1)
+        matrix_points = (homogeneous @ outer.transform_matrix.transpose(-2, -1))[..., :2]
+        # The keypoints and the matrix round differently, by a few eps of the largest coordinate (40 px): up to
+        # 1.1e-5 px in float32 over 200 seeds of these setups, and 1.3 eps in float16 and bfloat16 over 30 seeds.
+        # The default float32 tolerance is 1e-5 for a coordinate near zero, where the gap reached 8.6e-6 px.
+        if points.dtype in (torch.float16, torch.bfloat16):
+            tol = {"atol": 4 * torch.finfo(points.dtype).eps * 40, "rtol": 0.0}
+        else:
+            tol = {"atol": 1e-4, "rtol": 1e-4}
+        self.assert_close(matrix_points, output_points, **tol)
+
+    @pytest.mark.parametrize(
+        "make_policy",
+        [K.auto.AutoAugment, partial(K.auto.RandAugment, 2, 10), K.auto.TrivialAugment],
+        ids=["AutoAugment", "RandAugment", "TrivialAugment"],
+    )
+    @pytest.mark.parametrize("wrap", [False, True])
+    def test_policy_matrix_matches_keypoints_7088(self, make_policy, wrap, device, dtype):
+        # The default policies record the matrix of the operations they ran. The chained matrix has to move the
+        # keypoints as the pipeline does, both for a direct policy child and for one inside a plain ImageSequential.
+        policy = make_policy()
+        child = K.ImageSequential(policy) if wrap else policy
+        outer = K.AugmentationSequential(child, K.RandomHorizontalFlip(p=1.0), data_keys=["input", "keypoints"])
+        torch.manual_seed(0)
+        image = torch.rand(4, 3, 32, 40, device=device, dtype=dtype)
+        points = torch.rand(4, 10, 2, device=device, dtype=dtype) * image.new_tensor([39.0, 31.0])
+        for _ in range(8):
+            _, output_points = outer(image, points)
+            self._assert_matrix_moves_points_7088(outer, points, output_points)
+
+    def test_repeated_policy_matrix_7088(self, device, dtype):
+        # ``random_apply`` can run the same policy instance several times in one call. Each run replaces the policy's
+        # matrix, so the container has to keep the matrix of every run, not read the last one for all of them.
+        policy = K.auto.AutoAugment(policy=[[("rotate", 1.0, 9)]])
+        nested = K.ImageSequential(policy, random_apply=(3, 3))
+        outer = K.AugmentationSequential(nested, data_keys=["input", "keypoints"])
+        image = torch.rand(2, 1, 32, 40, device=device, dtype=dtype)
+        points = torch.tensor([[[5.0, 6.0], [20.0, 16.0], [35.0, 28.0]]], device=device, dtype=dtype).repeat(2, 1, 1)
+        torch.manual_seed(0)
+        for _ in range(4):
+            _, output_points = outer(image, points)
+            self._assert_matrix_moves_points_7088(outer, points, output_points)
+
+    def test_convention_policy_child_in_rigid_mode_7088(self, device, dtype):
+        # A policy records its own matrix, as a nested AugmentationSequential does, so ``rigid`` mode accepts it
+        # instead of raising.
+        policy = K.auto.AutoAugment(policy=[[("rotate", 1.0, 9)]])
+        outer = K.AugmentationSequential(
+            policy,
+            K.RandomHorizontalFlip(p=1.0),
+            data_keys=["input", "keypoints"],
+            transformation_matrix_mode="rigid",
+        )
+        image = torch.rand(1, 1, 32, 40, device=device, dtype=dtype)
+        points = torch.tensor([[[5.0, 6.0], [20.0, 16.0], [35.0, 28.0]]], device=device, dtype=dtype)
+        _, output_points = outer(image, points)
+        self._assert_matrix_moves_points_7088(outer, points, output_points)
+
     @pytest.mark.parametrize("crop_cls", [K.CenterCrop, K.RandomCrop, K.RandomResizedCrop])
     def test_convention_slice_crop_inverse_restores_the_canvas(self, crop_cls, device, dtype):
         # Slice-mode crops invert like resample-mode ones: the output is warped back onto the input canvas.

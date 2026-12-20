@@ -233,6 +233,11 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           skipped. In ``silent`` mode, plain :class:`ImageSequential` children contribute their geometric operations,
           using each operation's recorded parameters even when the sampled sequence repeats a member. The ``rigid``
           mode still rejects a plain image sequence, and ``skip`` records no matrix.
+        - Auto-augment policies (:class:`~kornia.augmentation.auto.AutoAugment`,
+          :class:`~kornia.augmentation.auto.RandAugment`, :class:`~kornia.augmentation.auto.TrivialAugment`) and
+          :class:`~kornia.augmentation.auto.PolicySequential` contribute the matrix they record in the image call, as
+          a direct child or inside a plain :class:`ImageSequential`, and ``rigid`` mode accepts them. One whose own
+          ``transformation_matrix_mode`` is ``skip`` records none and is skipped.
 
     .. note::
         :class:`~kornia.augmentation.RandomElasticTransform`, :class:`~kornia.augmentation.RandomThinPlateSpline`
@@ -413,7 +418,9 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         self._valid_ops_for_transform_computation: Tuple[Any, ...] = (
             RigidAffineAugmentationBase2D,
             RigidAffineAugmentationBase3D,
-            AugmentationSequential,
+            # Children that record their own matrix: nested ``AugmentationSequential`` containers, the auto-augment
+            # policies (``AutoAugment``, ``RandAugment``, ``TrivialAugment``) and ``PolicySequential``.
+            TransformMatrixMinIn,
         )
 
         self.data_keys: Optional[List[DataKey]]
@@ -493,7 +500,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 yield from AugmentationSequential._image_sequence_matrices(
                     module, InputSequentialOps.get_sequential_module_param(param), input, child_args, sequence_matrices
                 )
-            elif isinstance(module, AugmentationSequential):
+            elif isinstance(module, TransformMatrixMinIn):
                 if sequence_matrices is None and type(module) is AugmentationSequential:
                     if module._transformation_matrix_arg != "skip":
                         yield from AugmentationSequential._image_sequence_matrices(
