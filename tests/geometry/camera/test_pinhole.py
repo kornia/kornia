@@ -1451,6 +1451,7 @@ class TestPinholeCameraHalfPrecision(BaseTester):
         expected = torch.tensor([[[24.0, -9.0, 20.0]]], device=device, dtype=dtype)
         self.assert_close(points, expected, rtol=0.0, atol=max(60 * torch.finfo(dtype).eps, 1e-4))
 
+    @pytest.mark.applies_to(devices=("cpu",), reason="torch has no integer matrix product on every accelerator")
     def test_integer_camera_returns_fractional_pixels(self, device):
         eye = torch.eye(4, device=device, dtype=torch.int64)[None]
         size = torch.ones(1, device=device)
