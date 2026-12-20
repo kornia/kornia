@@ -1399,6 +1399,51 @@ class TestPinholeCameraAutocast(BaseTester):
         self.assert_close(actual, reference.project(points), rtol=0, atol=0)
 
 
+class TestPinholeCameraHalfPrecision(BaseTester):
+    """Points and cameras in half precision are computed in float32 and rounded once."""
+
+    # A 1600 x 900 camera at t = (0, 0, 40), so cx * tz = 32000. The point (24, -9, 20) is at depth 60 and projects
+    # to (1000 * 24 / 60 + 800, 1000 * -9 / 60 + 450) = (1200, 300). The numerator 1000 * 24 + 800 * 60 = 72000 and
+    # the product u * depth = 72000 are past the float16 range, while every input and every result is inside it.
+
+    @staticmethod
+    def _camera(device, dtype):
+        intrinsics = torch.eye(4, device=device, dtype=dtype)[None]
+        intrinsics[0, 0, 0] = intrinsics[0, 1, 1] = 1000.0
+        intrinsics[0, 0, 2], intrinsics[0, 1, 2] = 800.0, 450.0
+        extrinsics = torch.eye(4, device=device, dtype=dtype)[None]
+        extrinsics[0, 2, 3] = 40.0
+        size = torch.ones(1, device=device)
+        return kornia.geometry.camera.PinholeCamera(intrinsics, extrinsics, 900 * size, 1600 * size)
+
+    @pytest.mark.parametrize("camera_dtype", [torch.float32, None], ids=["float32-camera", "same-dtype-camera"])
+    def test_project_numerator_beyond_float16(self, camera_dtype, device, dtype):
+        camera = self._camera(device, camera_dtype or dtype)
+        uv = camera.project(torch.tensor([[[24.0, -9.0, 20.0]]], device=device, dtype=dtype))
+        assert uv.dtype == dtype
+        self.assert_close(uv, torch.tensor([[[1200.0, 300.0]]], device=device, dtype=dtype))
+
+    @pytest.mark.parametrize("camera_dtype", [torch.float32, None], ids=["float32-camera", "same-dtype-camera"])
+    def test_unproject_product_beyond_float16(self, camera_dtype, device, dtype):
+        camera = self._camera(device, camera_dtype or dtype)
+        pixels = torch.tensor([[[1200.0, 300.0]]], device=device, dtype=dtype)
+        points = camera.unproject(pixels, torch.tensor([[[60.0]]], device=device, dtype=dtype))
+        assert points.dtype == dtype
+        expected = torch.tensor([[[24.0, -9.0, 20.0]]], device=device, dtype=dtype)
+        self.assert_close(points, expected, rtol=0.0, atol=max(60 * torch.finfo(dtype).eps, 1e-4))
+
+    def test_half_camera_with_float32_points(self, device, dtype):
+        uv = self._camera(device, dtype).project(torch.tensor([[[24.0, -9.0, 20.0]]], device=device))
+        assert uv.dtype == torch.float32
+        self.assert_close(uv, torch.tensor([[[1200.0, 300.0]]], device=device))
+
+    def test_integer_points_take_the_camera_dtype(self, device, dtype):
+        camera = self._camera(device, dtype)
+        uv = camera.project(torch.tensor([[[24, -9, 20]]], device=device))
+        points = camera.unproject(torch.tensor([[[1200, 300]]], device=device), torch.tensor([[[60]]], device=device))
+        assert uv.dtype == points.dtype == dtype
+
+
 class TestLegacyPinholeVectorApiRemoved:
     """The legacy 12-vector pinhole helpers are removed; ``PinholeCamera`` replaces them (#4268, #4283)."""
 
