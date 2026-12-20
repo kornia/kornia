@@ -25,7 +25,7 @@ from kornia.augmentation._2d.mix.base import MixAugmentationBaseV2
 from kornia.constants import DataKey, Resample
 from kornia.core.check import KORNIA_UNWRAP
 from kornia.core.ops import eye_like
-from kornia.core.utils import _to_device_nonblocking, is_exporting
+from kornia.core.utils import _samples_half_in_float32, _to_device_nonblocking, is_exporting
 from kornia.geometry.boxes import Boxes
 from kornia.geometry.transform import crop_by_indices, crop_by_transform_mat, get_perspective_transform
 
@@ -307,5 +307,8 @@ class RandomMosaic(MixAugmentationBaseV2):
     ) -> torch.Tensor:
         flags = KORNIA_UNWRAP(maybe_flags, Dict[str, Any])
         output = self._compose_images(input, params, flags=flags)
+        # Use the warp's working dtype before the crop corners are rounded to the image dtype.
+        if flags["cropping_mode"] == "resample" and _samples_half_in_float32(output):
+            output = output.float()
         transform = self.compute_transformation(output, params, flags=flags)
-        return self._crop_images(output, params, flags=flags, transform=transform)
+        return self._crop_images(output, params, flags=flags, transform=transform).to(input.dtype)
