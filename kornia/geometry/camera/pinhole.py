@@ -454,7 +454,7 @@ class PinholeCamera:
         """
         if len(point_3d.shape) < 2:
             raise ValueError(f"Input must be at least a 2D tensor. Got {point_3d.shape}")
-        P = self._projection_matrix()
+        P = self._projection_matrix(point_3d)
         return convert_points_from_homogeneous(transform_points(P, point_3d))
 
     def unproject(self, point_2d: torch.Tensor, depth: torch.Tensor) -> torch.Tensor:
@@ -488,14 +488,11 @@ class PinholeCamera:
 
         """
         scaled = convert_points_to_homogeneous(point_2d) * depth
-        P = self._projection_matrix()
-        # The inverse of an integer camera is fractional: invert it in the dtype that transform_points applies it in.
-        if not (P.is_floating_point() or P.is_complex()):
-            P = P.to(scaled.dtype if scaled.is_floating_point() else torch.get_default_dtype())
-        return transform_points(_torch_inverse_cast(P), scaled)
+        P_inv = _torch_inverse_cast(self._projection_matrix(scaled))
+        return transform_points(P_inv, scaled)
 
-    def _projection_matrix(self) -> torch.Tensor:
-        r"""Return the 4x4 projection built from the intrinsics' top-left 3x3 block.
+    def _projection_matrix(self, points: torch.Tensor) -> torch.Tensor:
+        r"""Return the 4x4 projection built from the intrinsics' top-left 3x3 block, to apply to ``points``.
 
         Both :meth:`project` and :meth:`unproject` go through this matrix, so they agree on
         which intrinsics are usable: a 3x3 ``K`` zero-padded to 4x4 round-trips exactly like its
@@ -504,6 +501,12 @@ class PinholeCamera:
         bit for bit on CPU, and to the dtype's rounding on MPS.
         """
         K, E = _reconcile_under_autocast(self._intrinsics[..., :3, :3], self._extrinsics)
+        # An integer camera takes the dtype of the points, float32 at least: its inverse is fractional, and torch has
+        # no integer batched product on CUDA.
+        if K.dtype == E.dtype and not (K.is_floating_point() or K.is_complex()):
+            floating = points.is_floating_point() or points.is_complex()
+            work = torch.promote_types(points.dtype, torch.float32) if floating else torch.get_default_dtype()
+            K, E = K.to(work), E.to(work)
         P = torch.zeros(*K.shape[:-2], 4, 4, device=K.device, dtype=K.dtype)
         # Outside a caller's autocast region, which would round these products to half precision and the pixels with
         # them, 0.02 px in bfloat16 at 256 px on top of the product of transform_points (#6601).

@@ -868,9 +868,10 @@ class TestPinholeCamera(BaseTester):
         self.gradcheck(inverse, (intrinsics,))
 
     @staticmethod
-    def _integer_camera(device, dtype):
-        # f = 500, principal point (320, 240), world-to-camera translation (1, 0, 0).
-        k = torch.tensor([[[500, 0, 320, 0], [0, 500, 240, 0], [0, 0, 1, 0], [0, 0, 0, 1]]], device=device, dtype=dtype)
+    def _integer_camera(device, dtype, focal=500):
+        # Principal point (320, 240), world-to-camera translation (1, 0, 0).
+        k = [[[focal, 0, 320, 0], [0, focal, 240, 0], [0, 0, 1, 0], [0, 0, 0, 1]]]
+        k = torch.tensor(k, device=device, dtype=dtype)
         e = torch.tensor([[[1, 0, 0, 1], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]], device=device, dtype=dtype)
         size = torch.tensor([480], device=device)
         return kornia.geometry.camera.PinholeCamera(k, e, size, size)
@@ -883,19 +884,27 @@ class TestPinholeCamera(BaseTester):
         assert inverse.dtype == torch.get_default_dtype()
         self.assert_close(inverse, torch.tensor(expected, device=device), rtol=1e-6, atol=1e-7)
 
-    @pytest.mark.applies_to(dtypes=("float32", "float64"), reason="Half-precision pixels round the expected point.")
     @pytest.mark.parametrize("camera_dtype", [torch.int32, torch.int64])
-    def test_unproject_with_an_integer_camera(self, device, dtype, camera_dtype, torch_optimizer):
-        # x = (400 - 320) * 2 / 500 - 1 = -0.68 and y = (300 - 240) * 2 / 500 = 0.24. It returned (-1, 0, 2), on the
-        # optical axis, for every pixel.
-        camera = self._integer_camera(device, camera_dtype)
+    @pytest.mark.parametrize(("focal", "x", "y"), [(500, -0.68, 0.24), (70000, 160 / 70000 - 1, 120 / 70000)])
+    def test_unproject_with_an_integer_camera(self, device, dtype, camera_dtype, focal, x, y):
+        # x = (400 - 320) * 2 / f - 1 and y = (300 - 240) * 2 / f. It returned (-1, 0, 2), on the optical axis, for
+        # every pixel. A focal length of 70000 is past the float16 range.
+        camera = self._integer_camera(device, camera_dtype, focal)
         pixel = torch.tensor([[[400.0, 300.0]]], device=device, dtype=dtype)
         depth = torch.tensor([[[2.0]]], device=device, dtype=dtype)
-        world = torch_optimizer(camera.unproject)(pixel, depth)
-        expected = torch.tensor([[[-0.68, 0.24, 2.0]]], device=device, dtype=dtype)
-        tol = 1e-6 if dtype == torch.float32 else 1e-12
-        self.assert_close(world, expected, rtol=tol, atol=tol)
-        self.assert_close(camera.project(world), pixel, rtol=tol, atol=0.0)
+        world = camera.unproject(pixel, depth)
+        expected = torch.tensor([[[x, y, 2.0]]], device=device, dtype=dtype)
+        self.assert_close(world, expected, rtol=0.0, atol=8 * torch.finfo(dtype).eps)
+        if focal == 500 and dtype in (torch.float32, torch.float64):
+            self.assert_close(camera.project(world), pixel, rtol=32 * torch.finfo(dtype).eps, atol=0.0)
+
+    def test_dynamo_unproject_with_an_integer_camera(self, device, dtype, torch_optimizer, optimizer_backend):
+        if optimizer_backend == "jit":
+            pytest.skip("TorchScript cannot script PinholeCamera.unproject")
+        camera = self._integer_camera(device, torch.int64)
+        pixel = torch.tensor([[[400.0, 300.0]]], device=device, dtype=dtype)
+        depth = torch.tensor([[[2.0]]], device=device, dtype=dtype)
+        self.assert_close(torch_optimizer(camera.unproject)(pixel, depth), camera.unproject(pixel, depth))
 
     def test_unproject_integer_pixels_with_an_integer_camera(self, device):
         pixel = torch.tensor([[[400, 300]]], device=device)
@@ -1396,9 +1405,10 @@ class TestPinholeCameraAutocast(BaseTester):
         # The guard of transform_points alone leaves this: 0.02 px in bfloat16.
         skip_unsupported_autocast(device, autocast_dtype)
         camera = self._camera(device)
-        expected = camera._projection_matrix()
+        points = torch.ones(1, 1, 3, device=device)
+        expected = camera._projection_matrix(points)
         with torch.autocast(device.type, dtype=getattr(torch, autocast_dtype)):
-            actual = camera._projection_matrix()
+            actual = camera._projection_matrix(points)
         assert actual.dtype == torch.float32
         self.assert_close(actual, expected, rtol=0, atol=0)
 
