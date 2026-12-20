@@ -1443,6 +1443,21 @@ class TestPinholeCameraHalfPrecision(BaseTester):
         points = camera.unproject(torch.tensor([[[1200, 300]]], device=device), torch.tensor([[[60]]], device=device))
         assert uv.dtype == points.dtype == dtype
 
+    def test_scalar_depth_keeps_the_pixel_dtype(self, device, dtype):
+        camera = self._camera(device, torch.float32)
+        pixels = torch.tensor([[[1200.0, 300.0]]], device=device, dtype=dtype)
+        points = camera.unproject(pixels, torch.tensor(60.0, device=device))
+        assert points.dtype == dtype
+        expected = torch.tensor([[[24.0, -9.0, 20.0]]], device=device, dtype=dtype)
+        self.assert_close(points, expected, rtol=0.0, atol=max(60 * torch.finfo(dtype).eps, 1e-4))
+
+    def test_integer_camera_returns_fractional_pixels(self, device):
+        eye = torch.eye(4, device=device, dtype=torch.int64)[None]
+        size = torch.ones(1, device=device)
+        camera = kornia.geometry.camera.PinholeCamera(eye, eye, 4 * size, 4 * size)
+        uv = camera.project(torch.tensor([[[1, 2, 4]]], device=device))
+        self.assert_close(uv, torch.tensor([[[0.25, 0.5]]], device=device))
+
 
 class TestLegacyPinholeVectorApiRemoved:
     """The legacy 12-vector pinhole helpers are removed; ``PinholeCamera`` replaces them (#4268, #4283)."""

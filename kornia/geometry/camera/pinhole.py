@@ -460,7 +460,7 @@ class PinholeCamera:
             raise ValueError(f"Input must be at least a 2D tensor. Got {point_3d.shape}")
         P = self._projection_matrix()
         uv = convert_points_from_homogeneous(transform_points(P, _at_least_float32(point_3d)))
-        return uv.to(self._output_dtype(point_3d.dtype))
+        return self._restore_dtype(uv, point_3d.dtype)
 
     def unproject(self, point_2d: torch.Tensor, depth: torch.Tensor) -> torch.Tensor:
         r"""Unproject a 2d point in 3d.
@@ -494,11 +494,15 @@ class PinholeCamera:
         """
         P_inv = _torch_inverse_cast(self._projection_matrix())
         scaled = convert_points_to_homogeneous(_at_least_float32(point_2d)) * _at_least_float32(depth)
-        return transform_points(P_inv, scaled).to(self._output_dtype(torch.promote_types(point_2d.dtype, depth.dtype)))
+        # A 0-dim depth does not widen the dtype of floating pixels. torch.result_type says so too, but breaks compile.
+        keeps = depth.ndim == 0 and point_2d.is_floating_point()
+        dtype = point_2d.dtype if keeps else torch.promote_types(point_2d.dtype, depth.dtype)
+        return self._restore_dtype(transform_points(P_inv, scaled), dtype)
 
-    def _output_dtype(self, dtype: torch.dtype) -> torch.dtype:
-        """Return ``dtype``, the points', or the intrinsics' one where the points are integers."""
-        return dtype if dtype.is_floating_point else self._intrinsics.dtype
+    def _restore_dtype(self, result: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        """Cast to the points' ``dtype``, or to the camera's for integer points. Neither is an integer result."""
+        dtype = dtype if dtype.is_floating_point else self._intrinsics.dtype
+        return result.to(dtype) if dtype.is_floating_point else result
 
     def _projection_matrix(self) -> torch.Tensor:
         r"""Return the 4x4 projection built from the intrinsics' top-left 3x3 block.
