@@ -501,7 +501,9 @@ class PinholeCamera:
 
     def _restore_dtype(self, result: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
         """Cast to the points' ``dtype``, or to the camera's for integer points. Neither is an integer result."""
-        dtype = dtype if dtype.is_floating_point else self._intrinsics.dtype
+        if not dtype.is_floating_point:
+            # Under autocast a half matrix and a float32 one make a float32 camera.
+            dtype = _reconcile_under_autocast(self._intrinsics, self._extrinsics)[0].dtype
         return result.to(dtype) if dtype.is_floating_point else result
 
     def _projection_matrix(self) -> torch.Tensor:

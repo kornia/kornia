@@ -1451,6 +1451,16 @@ class TestPinholeCameraHalfPrecision(BaseTester):
         expected = torch.tensor([[[24.0, -9.0, 20.0]]], device=device, dtype=dtype)
         self.assert_close(points, expected, rtol=0.0, atol=max(60 * torch.finfo(dtype).eps, 1e-4))
 
+    def test_integer_points_take_the_reconciled_camera_dtype_under_autocast(self, device):
+        half = self._camera(device, torch.float16)
+        camera = kornia.geometry.camera.PinholeCamera(half.intrinsics, half.extrinsics.float(), half.height, half.width)
+        pixels, depth = torch.tensor([[[1200, 300]]], device=device), torch.tensor([[[60]]], device=device)
+        with torch.autocast(device.type, dtype=torch.bfloat16 if device.type == "cpu" else torch.float16):
+            uv = camera.project(torch.tensor([[[24, -9, 20]]], device=device))
+            points = camera.unproject(pixels, depth)
+        self.assert_close(uv, torch.tensor([[[1200.0, 300.0]]], device=device))
+        self.assert_close(points, torch.tensor([[[24.0, -9.0, 20.0]]], device=device), rtol=0.0, atol=1e-4)
+
     @pytest.mark.applies_to(devices=("cpu",), reason="torch has no integer matrix product on every accelerator")
     def test_integer_camera_returns_fractional_pixels(self, device):
         eye = torch.eye(4, device=device, dtype=torch.int64)[None]
