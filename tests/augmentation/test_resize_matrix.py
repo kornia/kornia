@@ -112,10 +112,12 @@ class TestResizeMatrix(BaseTester):
         params["src"] = image.new_tensor([[[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]]]).repeat(2, 1, 1)
         out = aug(image, params=params)
         sx, sy = size[1] / w, size[0] / h
+        matrix_dtype = torch.promote_types(dtype, torch.float32) if kind == "crop" else dtype
+        assert aug.transform_matrix.dtype == matrix_dtype
         expected = torch.tensor(
             [[sx, 0, (sx - 1) / 2], [0, sy, (sy - 1) / 2], [0, 0, 1]],
             device=device,
-            dtype=aug.transform_matrix.dtype,
+            dtype=matrix_dtype,
         )
         self.assert_close(aug.transform_matrix, expected.expand(2, -1, -1))
         self.assert_close(out, torch.nn.functional.interpolate(image, size, mode="bilinear", align_corners=False))
@@ -160,7 +162,8 @@ class TestResizeMatrix(BaseTester):
         aug = K.RandomResizedCrop((4, 6), cropping_mode="resample", align_corners=align_corners)
         params = aug.forward_parameters(image.shape)
         output = aug(image, params=params)
-        matrix_dtype = aug.transform_matrix.dtype
+        matrix_dtype = torch.promote_types(dtype, torch.float32)
+        assert aug.transform_matrix.dtype == matrix_dtype
         expected = get_perspective_transform(
             params["src"].to(device=device, dtype=matrix_dtype),
             params["dst"].to(device=device, dtype=matrix_dtype),
@@ -185,7 +188,8 @@ class TestResizeMatrix(BaseTester):
             )
         aug(image, params=params, resample=Resample.get(resample))
         src, dst = aug._params["src"], aug._params["dst"]
-        matrix_dtype = aug.transform_matrix.dtype
+        matrix_dtype = torch.promote_types(dtype, torch.float32) if kind == "crop" else dtype
+        assert aug.transform_matrix.dtype == matrix_dtype
         if kind == "crop":
             src, dst = src.to(device=device, dtype=matrix_dtype), dst.to(device=device, dtype=matrix_dtype)
             expected = get_perspective_transform(src, dst)
