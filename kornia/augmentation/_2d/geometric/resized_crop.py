@@ -25,7 +25,7 @@ from kornia.augmentation import random_generator as rg
 from kornia.augmentation._2d.base import _input_metadata_only
 from kornia.augmentation._2d.geometric.base import GeometricAugmentationBase2D
 from kornia.constants import Resample
-from kornia.core.utils import _to_device_nonblocking, is_compiling
+from kornia.core.utils import _samples_half_in_float32, _to_device_nonblocking, is_compiling
 from kornia.geometry.transform import crop_by_indices, crop_by_transform_mat, get_perspective_transform
 from kornia.geometry.transform._crop import (
     _compiled_slice_resize,
@@ -169,12 +169,15 @@ class RandomResizedCrop(GeometricAugmentationBase2D):
             flags["resample"] == Resample.NEAREST
             or (not flags["align_corners"] and flags["resample"] in (Resample.BILINEAR, Resample.BICUBIC))
         ):
-            src = _to_device_nonblocking(params["src"], input.device, input.dtype)
-            dst = _to_device_nonblocking(params["dst"], input.device, input.dtype)
+            # Half corners cannot hold a start past 256 (bfloat16) or 2048 (float16), so the matrix stays float32.
+            coord_dtype = torch.promote_types(input.dtype, torch.float32)
+            src = _to_device_nonblocking(params["src"], input.device, coord_dtype)
+            dst = _to_device_nonblocking(params["dst"], input.device, coord_dtype)
             return _half_pixel_resize_transform(src, dst).expand(input.shape[0], -1, -1)
         if flags["cropping_mode"] in ("resample", "slice"):
-            src = _to_device_nonblocking(params["src"], input.device, input.dtype)
-            dst = _to_device_nonblocking(params["dst"], input.device, input.dtype)
+            coord_dtype = torch.promote_types(input.dtype, torch.float32)
+            src = _to_device_nonblocking(params["src"], input.device, coord_dtype)
+            dst = _to_device_nonblocking(params["dst"], input.device, coord_dtype)
             transform: torch.Tensor = get_perspective_transform(src, dst)
             # A one-pixel crop or output axis makes the box vertices collinear, and the solve returns NaN or a
             # singular matrix. Corner-aligned resizing samples the crop's first pixel along that axis, which the
@@ -197,14 +200,17 @@ class RandomResizedCrop(GeometricAugmentationBase2D):
             if not isinstance(transform, torch.Tensor):
                 raise TypeError(f"Expected the `transform` be a torch.Tensor. Got {type(transform)}.")
 
+            # crop_by_transform_mat casts the matrix to the image dtype, which would round the float32 crop again.
+            out_dtype = input.dtype
+            sample = input.float() if _samples_half_in_float32(input) else input
             output = crop_by_transform_mat(
-                input,
+                sample,
                 transform[:, :2, :],
                 flags["size"],
                 mode=flags["resample"].name.lower(),
                 padding_mode="zeros",
                 align_corners=flags["align_corners"],
-            )
+            ).to(out_dtype)
             # A one-pixel crop axis has no scale to warp with: the matrix puts its pixel at output index 0, and the
             # rest of that axis repeats it, as slice mode's interpolation does.
             one_pixel = _one_pixel_axes(params["src"], input.device)
@@ -262,6 +268,9 @@ class RandomResizedCrop(GeometricAugmentationBase2D):
         if not isinstance(transform, torch.Tensor):
             raise TypeError(f"Expected the `transform` be a torch.Tensor. Got {type(transform)}.")
 
+        out_dtype = input.dtype
+        if _samples_half_in_float32(input):
+            input = input.float()
         return crop_by_transform_mat(
             input,
             transform[:, :2, :],
@@ -269,4 +278,4 @@ class RandomResizedCrop(GeometricAugmentationBase2D):
             flags["resample"].name.lower(),
             flags["padding_mode"],
             flags["align_corners"],
-        )
+        ).to(out_dtype)

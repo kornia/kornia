@@ -1,0 +1,1 @@
+`CenterCrop`, `RandomCrop` and `RandomResizedCrop` now crop a float16 or bfloat16 image at the window their parameters name, where a start the half type cannot hold had moved a resampled crop by one or more pixels and recorded the wrong translation.

@@ -23,7 +23,7 @@ from kornia.augmentation._2d.base import RigidAffineAugmentationBase2D
 from kornia.augmentation.base import _mixed_gate_shape_error
 from kornia.augmentation.utils import _transform_output_shape
 from kornia.constants import Resample
-from kornia.core.utils import _torch_inverse_cast
+from kornia.core.utils import _samples_half_in_float32, _torch_inverse_cast
 from kornia.geometry.boxes import Boxes
 from kornia.geometry.keypoints import Keypoints
 
@@ -124,7 +124,12 @@ class GeometricAugmentationBase2D(RigidAffineAugmentationBase2D):
             transform = self.generate_transformation_matrix(input, params, flags)
         else:
             transform = self.transform_matrix
-        return torch.as_tensor(transform, device=input.device, dtype=input.dtype)
+        # A half image cannot hold a crop start past 256 (bfloat16) or 2048 (float16). Keep a float32 crop
+        # matrix instead of rounding it back to the image dtype, which would move the inverse and the keypoints.
+        matrix_dtype = input.dtype
+        if isinstance(transform, torch.Tensor) and _samples_half_in_float32(input) and transform.dtype == torch.float32:
+            matrix_dtype = torch.float32
+        return torch.as_tensor(transform, device=input.device, dtype=matrix_dtype)
 
     def apply_non_transform_mask(
         self,

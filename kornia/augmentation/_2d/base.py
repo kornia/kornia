@@ -265,15 +265,22 @@ class RigidAffineAugmentationBase2D(AugmentationBase2D):
             # the `where` — this is a hot per-call cost (~40% of a flip's forward is the matrix
             # path) that the image output never needs. Mirrors the `transform_inputs` fast path.
             trans_matrix = trans_matrix_applied
-            if is_autocast_enabled():
+            if is_autocast_enabled() and not (
+                in_tensor.dtype in (torch.float16, torch.bfloat16) and trans_matrix.dtype == torch.float32
+            ):
                 trans_matrix = trans_matrix.type(input.dtype)
             return trans_matrix
 
         trans_matrix_identity = self.identity_matrix(in_tensor)
 
-        if is_autocast_enabled():
+        if is_autocast_enabled() and not (
+            in_tensor.dtype in (torch.float16, torch.bfloat16) and trans_matrix_applied.dtype == torch.float32
+        ):
             trans_matrix_applied = trans_matrix_applied.type(input.dtype)
             trans_matrix_identity = trans_matrix_identity.type(input.dtype)
+        elif trans_matrix_identity.dtype != trans_matrix_applied.dtype:
+            # Crop matrices for a half image stay float32; the identity used for skipped samples must match.
+            trans_matrix_identity = trans_matrix_identity.to(dtype=trans_matrix_applied.dtype)
 
         # If batch sizes line up, do the where-blend. Otherwise (e.g. VideoSequential
         # passes B-sized batch_prob into a B*T-sized input) fall back to all-or-nothing.

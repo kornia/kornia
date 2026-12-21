@@ -462,7 +462,13 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
                     flags = override_parameters(module.flags, child_args, in_place=False)
                     mat = module.generate_transformation_matrix(input, param.data, flags)
                 elif module.transform_matrix is not None:
-                    mat = torch.as_tensor(module.transform_matrix, device=input.device, dtype=input.dtype)
+                    mat_dtype = input.dtype
+                    if module.transform_matrix.dtype == torch.float32 and input.dtype in (
+                        torch.float16,
+                        torch.bfloat16,
+                    ):
+                        mat_dtype = torch.float32
+                    mat = torch.as_tensor(module.transform_matrix, device=input.device, dtype=mat_dtype)
                 else:
                     raise RuntimeError(f"{module}._transform_matrix is None while `recompute=False`.")
                 res_mat = mat if res_mat is None else _chain_transform_matrices(mat, res_mat)
@@ -474,7 +480,10 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
                 if isinstance(module, K.AugmentationSequential) and not recompute:
                     _mat = module.transform_matrix
                     if _mat is not None:
-                        _mat = torch.as_tensor(_mat, device=input.device, dtype=input.dtype)
+                        mat_dtype = input.dtype
+                        if _mat.dtype == torch.float32 and input.dtype in (torch.float16, torch.bfloat16):
+                            mat_dtype = torch.float32
+                        _mat = torch.as_tensor(_mat, device=input.device, dtype=mat_dtype)
                 else:
                     maybe_param_data = cast(Optional[List[ParamItem]], param.data)
                     _mat = module.get_transformation_matrix(

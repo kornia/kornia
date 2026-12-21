@@ -422,7 +422,7 @@ class TestCenterCropAlternative(CommonTests):
         expected_transformation = torch.tensor(
             [[[1.0, 0.0, -1.0], [0.0, 1.0, -1.0], [0.0, 0.0, 1.0]]],
             device=self.device,
-            dtype=self.dtype,
+            dtype=torch.promote_types(self.dtype, torch.float32),
         ).repeat(2, 1, 1)
         parameters = {
             "size": (2, 2),
@@ -3076,7 +3076,9 @@ class TestCenterCrop(BaseTester):
         # The odd height leaves 3 spare rows; the crop starts at floor(3 / 2) = 1, as it does on the even width.
         expected = inp[..., 1:3, 1:3]
         expected_transform = torch.tensor(
-            [[[1.0, 0.0, -1.0], [0.0, 1.0, -1.0], [0.0, 0.0, 1.0]]], device=device, dtype=dtype
+            [[[1.0, 0.0, -1.0], [0.0, 1.0, -1.0], [0.0, 0.0, 1.0]]],
+            device=device,
+            dtype=torch.promote_types(dtype, torch.float32),
         )
         aug = CenterCrop(2)
         out = aug(inp)
@@ -3332,7 +3334,7 @@ class TestRandomCrop(BaseTester):
 
         self.assert_close(
             transform[0, :2, :2],
-            torch.diag(torch.tensor(expected_scale, device=device, dtype=dtype)),
+            torch.diag(torch.tensor(expected_scale, device=device, dtype=transform.dtype)),
         )
 
     @pytest.mark.parametrize("exporting", [False, True])
@@ -3359,7 +3361,7 @@ class TestRandomCrop(BaseTester):
 
         transform = aug.compute_transformation(image, params, aug.flags)
 
-        scale = torch.tensor(expected_scale, device=device, dtype=dtype)
+        scale = torch.tensor(expected_scale, device=device, dtype=transform.dtype)
         expected = torch.diag_embed(torch.cat((scale, scale.new_ones(1))))
         expected[:2, 2] = (scale - 1) / 2 - params["src"][0, 0].to(scale)
         self.assert_close(transform[0], expected)
@@ -3689,7 +3691,7 @@ class TestRandomCrop(BaseTester):
     def test_padding_no_forward(self, device, dtype):
         torch.manual_seed(0)
         inp = torch.tensor([[[[3.0, 4.0, 5.0], [6.0, 7.0, 8.0]]]], device=device, dtype=dtype)
-        trans = torch.eye(3, device=device, dtype=dtype)[None]
+        trans = torch.eye(3, device=device, dtype=torch.promote_types(dtype, torch.float32))[None]
         # Not return transform
         rc = RandomCrop(
             size=(2, 3),
