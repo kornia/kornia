@@ -161,7 +161,10 @@ class TestResizeMatrix(BaseTester):
         params = aug.forward_parameters(image.shape)
         output = aug(image, params=params)
         matrix_dtype = aug.transform_matrix.dtype
-        expected = get_perspective_transform(params["src"].to(dtype=matrix_dtype), params["dst"].to(dtype=matrix_dtype))
+        expected = get_perspective_transform(
+            params["src"].to(device=device, dtype=matrix_dtype),
+            params["dst"].to(device=device, dtype=matrix_dtype),
+        )
         self.assert_close(aug.transform_matrix, expected, atol=0, rtol=0)
         # Slice/resample agree for corner alignment; False intentionally uses distinct grids.
         if align_corners and dtype in (torch.float32, torch.float64):
@@ -184,7 +187,7 @@ class TestResizeMatrix(BaseTester):
         src, dst = aug._params["src"], aug._params["dst"]
         matrix_dtype = aug.transform_matrix.dtype
         if kind == "crop":
-            src, dst = src.to(dtype=matrix_dtype), dst.to(dtype=matrix_dtype)
+            src, dst = src.to(device=device, dtype=matrix_dtype), dst.to(device=device, dtype=matrix_dtype)
             expected = get_perspective_transform(src, dst)
         else:
             expected = get_perspective_transform(src, dst).to(image)
