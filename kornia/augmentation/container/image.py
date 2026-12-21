@@ -438,7 +438,8 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
 
         Returns:
             the chained matrix, or ``None`` if no geometric module contributes one. In a caller's autocast region it
-            keeps the input's dtype, and float32 input is computed in float32.
+            keeps the input's dtype, and float32 input is computed in float32. A half input with a cached crop matrix
+            returns float32.
         """
         if params is None:
             raise NotImplementedError("requires params to be provided.")
