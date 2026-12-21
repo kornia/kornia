@@ -91,6 +91,29 @@ class TestGeometricCropConventions(BaseTester):
         restored = crop.inverse(out)
         self.assert_close(restored[..., top : top + 3, left : left + 3], expected)
 
+    @pytest.mark.parametrize("cropping_mode", ["slice", "resample"])
+    def test_random_crop_padding_offset_keeps_unrepresentable_half_padding(self, cropping_mode, device, dtype):
+        # Casting left padding 257 to bfloat16 records 256, so a 3x3 slice of the original window stored
+        # translation -1 instead of 0. CPU autocast rounds the same float32 product.
+        image = torch.arange(9, device=device, dtype=dtype).reshape(1, 1, 3, 3)
+        crop = K.RandomCrop((3, 3), padding=(257, 0, 0, 0), cropping_mode=cropping_mode, resample="nearest", p=1.0)
+        params = crop.forward_parameters(image.shape)
+        matrix_dtype = torch.promote_types(dtype, torch.float32)
+        # Keep 257 in a dtype that can hold it: a bfloat16 ``src`` would start the slice at 256.
+        params["src"] = torch.tensor([[[257, 0], [259, 0], [259, 2], [257, 2]]], device=device, dtype=matrix_dtype)
+        expected_translation = torch.zeros(2, device=device, dtype=matrix_dtype)
+
+        def _assert_replay() -> None:
+            out = crop(image, params=params)
+            self.assert_close(out, image)
+            self.assert_close(crop.transform_matrix[0, :2, 2], expected_translation)
+            self.assert_close(crop.inverse(out), image)
+
+        _assert_replay()
+        autocast_dtype = torch.bfloat16 if device.type == "cpu" else torch.float16
+        with torch.autocast(device.type, dtype=autocast_dtype):
+            _assert_replay()
+
     def test_random_resized_crop_of_a_wide_half_image_matches_float32(self, device, dtype):
         image, _, _ = self._wide_image_and_its_center(device, dtype)
         half = K.RandomResizedCrop((16, 16), cropping_mode="resample", resample="nearest")
