@@ -82,8 +82,10 @@ class Z1Projection:
 
         Args:
             points: Vector2 representing the points to unproject.
-            depth: a :class:`torch.Tensor` of shape ``(*,)`` or ``(*, 1)`` matching or broadcastable to the points'
-                leading dimensions, as :func:`~kornia.geometry.camera.unproject_points_z1` accepts, or a python scalar.
+            depth: a :class:`torch.Tensor` of shape ``(*,)`` broadcastable to the points' leading dimensions, or
+                ``(*, 1)`` with the same rank as ``points`` (for example ``(1, 5, 1)`` rather than ``(5, 1)`` for
+                ``(2, 5, 2)`` points, matching :func:`~kornia.geometry.camera.unproject_points_z1`), or a python
+                scalar.
 
         Returns:
             Vector3 representing the unprojected points.
