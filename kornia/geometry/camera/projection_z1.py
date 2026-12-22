@@ -144,7 +144,7 @@ def dx_project_points_z1(points_in_camera: torch.Tensor) -> torch.Tensor:
 
     ``J = dx_project_points_z1(points)`` takes camera-frame points ``(..., 3)`` and returns the Jacobian of
     :func:`project_points_z1` at each, ``(..., 2, 3)``: the derivatives of ``(x / z, y / z)`` with respect to
-    ``(x, y, z)``. At ``z = 0`` its nonzero entries are infinite, or ``nan`` where ``x`` or ``y`` is 0. Chain it
+    ``(x, y, z)``. Where ``abs(z) <= 1e-8`` it is ``[[1, 0, 0], [0, 1, 0]]``. Chain it
     with :func:`dx_distort_points_affine` or :func:`dx_distort_points_kannala_brandt` for the Jacobian of a whole
     camera model.
 

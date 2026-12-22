@@ -1137,6 +1137,23 @@ class TestDepthWarperConventions(BaseTester):
             kornia.geometry.depth.depth_warp(dst_test, src_test, depth, image, 4, 5), actual, atol=0.0, rtol=0.0
         )
 
+    @pytest.mark.parametrize("tz", [0.5, -2.0])
+    def test_warp_grid_keeps_the_intrinsics_of_compute_projection_matrix_4267(self, device, dtype, tz):
+        # The destination intrinsics are read in compute_projection_matrix, with the pose, so rescaling the camera
+        # afterwards does not move the grid: neither at a regular depth nor at z = 0 (depth 2 and tz = -2).
+        height, width = torch.tensor([4], device=device), torch.tensor([5], device=device)
+        extrinsics = _tx_plus_one(device, dtype)
+        extrinsics[0, 2, 3] = tz
+        dst = PinholeCamera(_k44_warp(device, dtype), extrinsics, height, width)
+        src = PinholeCamera(_k44_warp(device, dtype), _eye4(device, dtype), height, width)
+        warper = DepthWarper(dst, 4, 5).compute_projection_matrix(src)
+        depth = torch.full((1, 1, 4, 5), 2.0, device=device, dtype=dtype)
+        before = warper.warp_grid(depth)
+        dst.scale_(2.0)
+        self.assert_close(warper.warp_grid(depth), before, atol=0.0, rtol=0.0)
+        # the camera did change: a new projection gives another grid
+        assert not torch.equal(warper.compute_projection_matrix(src).warp_grid(depth), before)
+
     def test_intrinsics_block_gradcheck(self, device):
         k = _k44_warp(device, torch.float64)
         k[:, 3, 3] = 0.0

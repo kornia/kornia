@@ -23,10 +23,10 @@ from kornia.geometry.camera.distortion_kannala_brandt import (
     distort_points_kannala_brandt,
     undistort_points_kannala_brandt,
 )
-from kornia.geometry.vector import Vector2
+from kornia.geometry.vector import Vector2, Vector3
 
 
-def _per_camera(params: torch.Tensor, points: Vector2) -> torch.Tensor:
+def _per_camera(params: torch.Tensor, points: Vector2 | Vector3) -> torch.Tensor:
     """Insert point axes after the camera axes of batched ``params``, so camera ``b`` applies to ``points[b]``.
 
     ``(P,)`` params apply to every point and ``(B, P)`` params with ``(B, 2)`` points are already aligned; ``(B, P)``

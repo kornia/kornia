@@ -26,7 +26,12 @@ import torch
 from kornia.geometry.camera.distortion_kannala_brandt import _project_points_kannala_brandt
 from kornia.geometry.vector import Vector2, Vector3
 from kornia.image import ImageSize
-from kornia.sensors.camera.distortion_model import AffineTransform, BrownConradyTransform, KannalaBrandtK3Transform
+from kornia.sensors.camera.distortion_model import (
+    AffineTransform,
+    BrownConradyTransform,
+    KannalaBrandtK3Transform,
+    _per_camera,
+)
 from kornia.sensors.camera.projection_model import OrthographicProjection, Z1Projection
 
 
@@ -419,11 +424,11 @@ class KannalaBrandtK3(CameraModelBase):
     r"""Model a fisheye camera with the Kannala-Brandt K3 distortion of the ray angle.
 
     ``cam = KannalaBrandtK3(image_size, params)`` takes the ``(8,)`` or ``(B, 8)`` vector
-    ``[fx, fy, cx, cy, k0, k1, k2, k3]``. :meth:`~CameraModelBase.project` maps the angle :math:`\theta` between the
-    ray of a point in front of the camera (:math:`z > 0`) and the optical axis to the normalized radius
-    :math:`\theta (1 + k_0 \theta^2 + k_1 \theta^4 + k_2 \theta^6 + k_3 \theta^8)`; a point with :math:`z < 0`
-    projects like its reflection :math:`(-x, -y, -z)`. :meth:`~CameraModelBase.unproject` inverts the map
-    iteratively. It is :class:`CameraModelBase` with
+    ``[fx, fy, cx, cy, k0, k1, k2, k3]``. :meth:`project` maps the angle :math:`\theta` between the ray of a point
+    and the optical axis to the normalized radius
+    :math:`\theta (1 + k_0 \theta^2 + k_1 \theta^4 + k_2 \theta^6 + k_3 \theta^8)`; a point with :math:`z \leq 0`
+    has an angle of 90 degrees or more and keeps its side of the image. :meth:`~CameraModelBase.unproject` inverts
+    the map iteratively for :math:`z > 0`. It is :class:`CameraModelBase` with
     :class:`~kornia.sensors.camera.distortion_model.KannalaBrandtK3Transform` and
     :class:`~kornia.sensors.camera.projection_model.Z1Projection`.
 
@@ -454,7 +459,7 @@ class KannalaBrandtK3(CameraModelBase):
               the camera-frame ray rather than from its :math:`z = 1` projection. A point on the camera plane
               (``z = 0``) is therefore exactly :math:`\theta = \pi / 2`, and a ray beyond 90 degrees keeps its
               angle and its side of the image. A ray at or beyond 90 degrees has no point at a positive
-              ``depth``, so :meth:`unproject` does not invert it.
+              ``depth``, so :meth:`~CameraModelBase.unproject` does not invert it.
 
         Args:
             points: Vector3 representing 3D points in the camera frame.
@@ -463,7 +468,8 @@ class KannalaBrandtK3(CameraModelBase):
             Vector2 representing the projected 2D points.
 
         """
-        return Vector2(_project_points_kannala_brandt(points.data[..., :2], points.z, self.params))
+        params = _per_camera(self.params, points)
+        return Vector2(_project_points_kannala_brandt(points.data[..., :2], points.z, params))
 
 
 class Orthographic(CameraModelBase):

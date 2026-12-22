@@ -108,11 +108,10 @@ def _project_points_kannala_brandt(xy: torch.Tensor, z: torch.Tensor, params: to
     safe_radius = torch.where(on_axis | (radius_sq == 0), ones, radius_sq).sqrt()
 
     theta = safe_radius.atan2(z)
-    scaling = _kannala_brandt_radius(theta, params[..., 4], params[..., 5], params[..., 6], params[..., 7])
-    scaling = scaling / safe_radius
-
-    u = torch.where(on_axis, fx * x / safe_z + cx, fx * scaling * x + cx)
-    v = torch.where(on_axis, fy * y / safe_z + cy, fy * scaling * y + cy)
+    r_distorted = _kannala_brandt_radius(theta, params[..., 4], params[..., 5], params[..., 6], params[..., 7])
+    # the unit direction first: r_distorted / radius alone overflows float16 near the axis behind the camera
+    u = torch.where(on_axis, fx * x / safe_z + cx, fx * r_distorted * (x / safe_radius) + cx)
+    v = torch.where(on_axis, fy * y / safe_z + cy, fy * r_distorted * (y / safe_radius) + cy)
     return torch.stack([u, v], dim=-1)
 
 

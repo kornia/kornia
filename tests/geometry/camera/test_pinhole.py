@@ -270,11 +270,13 @@ class TestCam2Pixel(BaseTester):
         cam_coords = torch.tensor([[[[1.0, 2.0, 0.0], [1.0, 2.0, 4.0]]]], device=device, dtype=dtype)
         expected = kornia.geometry.camera.cam2pixel(cam_coords, _k44(device, dtype))
         message = (
-            "`eps` is deprecated since kornia 0.9.1 and ignored by `cam2pixel`: the divide is skipped where "
+            "`eps` is deprecated since kornia 0.9.3 and ignored by `cam2pixel`: the divide is skipped where "
             "abs(z) <= 1e-8, as in `project_points`. It will be removed in a future release."
         )
-        with pytest.warns(DeprecationWarning, match=re.escape(message)):
+        with pytest.warns(DeprecationWarning, match=re.escape(message)) as record:
             actual = kornia.geometry.camera.cam2pixel(cam_coords, _k44(device, dtype), eps=1e-6)
+        # the warning names the caller's line, not kornia's
+        assert [w.filename for w in record if "cam2pixel" in str(w.message)] == [__file__]
         self.assert_close(actual, expected, atol=0.0, rtol=0.0)
 
     @pytest.mark.parametrize("eps", [None, 1e-12])
@@ -1327,6 +1329,26 @@ class TestPinholeCamera(BaseTester):
         block[..., :3, :3] = intrinsics[..., :3, :3]
         projective = (block @ extrinsics)[0] @ torch.tensor([1.0, 2.0, 4.0, 1.0], device=device, dtype=dtype)
         self.assert_close(cam.project(point), (projective[:2] / projective[2])[None])
+
+    def test_project_keeps_the_fused_product_at_regular_depth_4267(self, device, dtype):
+        # Only the abs(z) <= 1e-8 points change: elsewhere project is still the plain divide of (K E) X, bit for bit.
+        # K (E X) rounds differently, by up to 0.5 px in float16 and 8 px in bfloat16.
+        angle = torch.tensor(0.3, device=device, dtype=torch.float32)
+        extrinsics = _e44(device, dtype, tx=0.1, ty=-0.2, tz=0.3)
+        extrinsics[0, 0, 0] = extrinsics[0, 2, 2] = torch.cos(angle).to(dtype)
+        extrinsics[0, 0, 2] = torch.sin(angle).to(dtype)
+        extrinsics[0, 2, 0] = -torch.sin(angle).to(dtype)
+        cam = kornia.geometry.camera.PinholeCamera(
+            _k44(device, dtype, fx=517.3, fy=516.5, cx=318.6, cy=255.3),
+            extrinsics,
+            torch.tensor([480], device=device),
+            torch.tensor([640], device=device),
+        )
+        points = torch.linspace(-1.0, 1.0, 150, device=device, dtype=dtype).reshape(1, 50, 3)
+        points = points + torch.tensor([0.0, 0.0, 3.0], device=device, dtype=dtype)
+        fused = kornia.geometry.linalg.transform_points(cam._projection_matrix(), points)
+        expected = kornia.geometry.conversions.convert_points_from_homogeneous(fused)
+        self.assert_close(cam.project(points), expected, atol=0.0, rtol=0.0)
 
     def test_project_matches_a_per_camera_loop_for_rank_4_points_4267(self, device, dtype):
         # Batched cameras pair with their own points along the camera axis for (B, H, W, 3) input, a z = 0 row

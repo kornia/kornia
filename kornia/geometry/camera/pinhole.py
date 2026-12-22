@@ -36,20 +36,25 @@ def _embed_intrinsics(camera_matrix: torch.Tensor) -> torch.Tensor:
     return intrinsics
 
 
-def _project_camera_points(points_in_camera: torch.Tensor, intrinsics: torch.Tensor) -> torch.Tensor:
-    r"""Project camera-frame points with the masked perspective divide first and the intrinsics second.
+def _skip_divide_after_intrinsics(
+    projected: torch.Tensor, camera_matrix: torch.Tensor, divided: torch.Tensor
+) -> torch.Tensor:
+    r"""Apply the masked divide of :func:`~kornia.geometry.camera.perspective.project_points` after ``K``.
 
-    Where ``abs(z) <= 1e-8`` the divide is skipped: ``z`` is replaced by ``1``, so the intrinsics map the undivided
-    ``(x, y)``, as :func:`~kornia.geometry.camera.perspective.project_points` does. Elsewhere the divide is exact.
-    ``~(abs(z) <= 1e-8)`` selects the divide, so a ``nan`` depth stays ``nan``. As in
-    :meth:`PinholeCamera.project`, only the top-left :math:`3 \times 3` block of the :math:`(*, 4, 4)` intrinsics
-    is applied.
+    ``projected`` is ``K p`` for camera-frame points ``p`` and the ``(*, 3, 3)`` ``camera_matrix`` ``K``, whose
+    third row is ``(0, 0, 1)``, so the third component of ``projected`` is the camera-frame ``z``. ``divided`` is the
+    caller's divide of ``projected``; it is returned wherever ``~(abs(z) <= 1e-8)``, so a ``nan`` depth stays ``nan``
+    and a regular depth keeps the caller's arithmetic bit for bit. Where ``abs(z) <= 1e-8`` the divide is skipped and
+    ``K`` is applied to the undivided ``(x, y)``: by linearity ``K (x, y, 1) = K p + K[:, 2] (1 - z)``.
     """
-    z = points_in_camera[..., 2:3]
-    divide = ~(torch.abs(z) <= 1e-8)
-    safe_points = torch.cat([points_in_camera[..., :2], torch.where(divide, z, torch.ones_like(z))], dim=-1)
-    camera_matrix = _embed_intrinsics(intrinsics[..., :3, :3])
-    return convert_points_from_homogeneous(transform_points(camera_matrix, safe_points))
+    if projected.shape[-2] == 0:  # no points: as transform_points, return before broadcasting against K
+        return divided
+    z = projected[..., 2:3]
+    principal_point = camera_matrix[..., :2, 2].to(projected.dtype)
+    while principal_point.dim() < projected.dim():
+        principal_point = principal_point.unsqueeze(-2)
+    undivided = projected[..., :2] + principal_point * (1 - z)
+    return torch.where(torch.abs(z) <= 1e-8, undivided, divided)
 
 
 class PinholeCamera:
@@ -468,7 +473,10 @@ class PinholeCamera:
         """
         if len(point_3d.shape) < 2:
             raise ValueError(f"Input must be at least a 2D tensor. Got {point_3d.shape}")
-        return _project_camera_points(transform_points(self.extrinsics, point_3d), self.intrinsics)
+        projected = transform_points(self._projection_matrix(), point_3d)
+        return _skip_divide_after_intrinsics(
+            projected, self._intrinsics[..., :3, :3], convert_points_from_homogeneous(projected)
+        )
 
     def unproject(self, point_2d: torch.Tensor, depth: torch.Tensor) -> torch.Tensor:
         r"""Unproject a 2d point in 3d.
@@ -506,11 +514,11 @@ class PinholeCamera:
     def _projection_matrix(self) -> torch.Tensor:
         r"""Return the 4x4 projection built from the intrinsics' top-left 3x3 block.
 
-        :meth:`unproject` inverts this matrix, and :meth:`project` applies the same two parts in turn (the
-        extrinsics, then the masked divide and the same 3x3 block), so they agree on which intrinsics are
-        usable: a 3x3 ``K`` zero-padded to 4x4 round-trips exactly like its homogeneous embedding, instead of
-        projecting while ``unproject`` raises on the singular 4x4 product. For a homogeneous embedding the result
-        matches ``intrinsics @ extrinsics`` bit for bit on CPU, and to the dtype's rounding on MPS.
+        Both :meth:`project` and :meth:`unproject` go through this matrix, so they agree on
+        which intrinsics are usable: a 3x3 ``K`` zero-padded to 4x4 round-trips exactly like its
+        homogeneous embedding, instead of projecting while ``unproject`` raises on the singular
+        4x4 product. For a homogeneous embedding the result matches ``intrinsics @ extrinsics``
+        bit for bit on CPU, and to the dtype's rounding on MPS.
         """
         K, E = _reconcile_under_autocast(self._intrinsics[..., :3, :3], self._extrinsics)
         P = torch.zeros(*K.shape[:-2], 4, 4, device=K.device, dtype=K.dtype)
@@ -761,7 +769,7 @@ def cam2pixel(cam_coords_src: torch.Tensor, dst_proj_src: torch.Tensor, eps: flo
         The skipped-divide result is a finite placeholder, not a valid pixel:
         `#4555 <https://github.com/kornia/kornia/issues/4555>`_.
 
-    .. deprecated:: 0.9.1
+    .. deprecated:: 0.9.3
         ``eps`` is ignored: it used to be added to the depth, and the divide is now skipped where
         ``abs(z) <= 1e-8``. Passing a non-default value warns in eager mode; the parameter will be removed in a
         future release.
@@ -789,7 +797,7 @@ def cam2pixel(cam_coords_src: torch.Tensor, dst_proj_src: torch.Tensor, eps: flo
         raise ValueError(f"Input dst_proj_src has to be in the shape of Bx4x4. Got {dst_proj_src.shape}")
     if not torch.jit.is_scripting() and not torch.jit.is_tracing() and not is_compiling() and eps != 1e-12:
         warnings.warn(
-            "`eps` is deprecated since kornia 0.9.1 and ignored by `cam2pixel`: the divide is skipped where "
+            "`eps` is deprecated since kornia 0.9.3 and ignored by `cam2pixel`: the divide is skipped where "
             "abs(z) <= 1e-8, as in `project_points`. It will be removed in a future release.",
             DeprecationWarning,
             stacklevel=2,
@@ -804,9 +812,11 @@ def cam2pixel(cam_coords_src: torch.Tensor, dst_proj_src: torch.Tensor, eps: flo
         dst_proj_src = dst_proj_src.float()
     # apply projection matrix to points
     point_coords: torch.Tensor = transform_points(dst_proj_src[:, None], cam_coords_src)
-    # the masked divide of `convert_points_from_homogeneous`: skipped where abs(z) <= 1e-8, and selected with
-    # `~(abs(z) <= 1e-8)` so that a nan depth stays nan
-    pixel_coords_dst: torch.Tensor = convert_points_from_homogeneous(point_coords)
+    z_coord: torch.Tensor = point_coords[..., 2:3]
+    # `~(abs <= eps)` rather than `abs > eps` so that a nan depth takes the divide and stays nan
+    pixel_coords_dst: torch.Tensor = point_coords[..., :2] / torch.where(
+        ~(torch.abs(z_coord) <= 1e-8), z_coord, torch.ones_like(z_coord)
+    )
     # only half-precision points are rounded back; integer points keep the floating result
     if out_dtype in (torch.float16, torch.bfloat16):
         pixel_coords_dst = pixel_coords_dst.to(out_dtype)

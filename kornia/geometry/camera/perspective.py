@@ -49,7 +49,7 @@ def project_points(point_3d: torch.Tensor, camera_matrix: torch.Tensor) -> torch
         - where ``abs(z) <= 1e-8`` the divide is skipped and ``K`` is applied to the undivided ``(x, y)``,
           giving ``fx x + cx``; elsewhere the divide is exact, and a ``nan`` ``z`` gives ``nan``.
           :meth:`~kornia.geometry.camera.pinhole.PinholeCamera.project`,
-          :func:`~kornia.geometry.camera.projection_z1.project_points_z1`, :class:`~kornia.geometry.depth.DepthWarper`
+          :func:`~kornia.geometry.camera.project_points_z1`, :class:`~kornia.geometry.depth.DepthWarper`
           and the perspective models of :mod:`kornia.sensors.camera` follow the same rule.
 
     .. warning::

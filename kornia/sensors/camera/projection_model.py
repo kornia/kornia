@@ -47,7 +47,7 @@ class Z1Projection:
         Convention:
             - ``points`` is in the **camera frame** and the result is on the normalized :math:`z = 1` plane,
               not in pixels: the map is ``xy / z`` with the divide skipped where ``abs(z) <= 1e-8``, the rule of
-              :func:`~kornia.geometry.camera.projection_z1.project_points_z1`; a ``nan`` ``z`` gives ``nan``.
+              :func:`~kornia.geometry.camera.project_points_z1`; a ``nan`` ``z`` gives ``nan``.
 
         .. warning::
             The skipped-divide result is a finite placeholder, and a point behind the camera projects to a

@@ -532,6 +532,16 @@ class TestKannalaBrandtK3Projection(BaseTester):
         )
         self.assert_close(projected.data, expected)
 
+    def test_convention_ray_near_the_axis_behind_the_camera_4267(self, device, dtype):
+        # Near the optical axis behind the camera theta is close to 180 degrees: the pinhole shortcut of the front
+        # axis does not apply, and r_distorted / radius alone overflows float16 (fx * (r_d / r) * x was inf there).
+        rays = torch.tensor([[1e-2, 0.0, -1.0], [1e-6, 0.0, -1.0]], device=device, dtype=dtype)
+        expected = torch.tensor([[3084.352986, 240.0], [3110.722501, 240.0]], device=device, dtype=dtype)
+        half = dtype in (torch.float16, torch.bfloat16)
+        if half:  # radius_sq of the 1e-6 ray underflows in half precision
+            rays, expected = rays[:1], expected[:1]
+        self.assert_close(self._camera(device, dtype).project(Vector3(rays)).data, expected, low_tolerance=half)
+
     def test_front_rays_match_the_z1_plane_path(self, device, dtype):
         # In front of the camera the angle from the ray equals atan of the z = 1 radius, so the result is the
         # one the z = 1 plane path gave, on-axis rays included.

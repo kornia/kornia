@@ -55,7 +55,7 @@ from kornia.filters.sobel import spatial_gradient
 from kornia.geometry.grid import create_meshgrid
 
 from .camera import PinholeCamera, pixel2cam, project_points
-from .camera.pinhole import _embed_intrinsics, _project_camera_points
+from .camera.pinhole import _embed_intrinsics, _skip_divide_after_intrinsics
 from .conversions import normalize_pixel_coordinates, normalize_points_with_intrinsics
 from .linalg import convert_points_to_homogeneous, transform_points
 
@@ -645,7 +645,7 @@ class DepthWarper(nn.Module):
         self._pinhole_dst: PinholeCamera = pinhole_dst
         self._pinhole_src: PinholeCamera | None = None
         self._dst_proj_src: torch.Tensor | None = None
-        self._dst_trans_src: torch.Tensor | None = None
+        self._dst_camera_matrix: torch.Tensor | None = None
 
         # Meshgrid only depends on (height, width), can be staticmethod cached
         self.grid: torch.Tensor = self._create_meshgrid(height, width)
@@ -710,11 +710,12 @@ class DepthWarper(nn.Module):
             dst_trans_src[..., :3, :3] = composed_rmat
             dst_trans_src[..., :3, 3:] = composed_tvec
 
-            dst_proj_src = torch.matmul(_embed_intrinsics(dst_intrinsics), dst_trans_src)
+            dst_camera_matrix = _embed_intrinsics(dst_intrinsics)
+            dst_proj_src = torch.matmul(dst_camera_matrix, dst_trans_src)
 
         self._pinhole_src = pinhole_src
         self._dst_proj_src = dst_proj_src
-        self._dst_trans_src = dst_trans_src
+        self._dst_camera_matrix = dst_camera_matrix[..., :3, :3]
         return self
 
     def _source_points(self, x: float, y: float, invds: tuple[float, ...]) -> torch.Tensor:
@@ -787,7 +788,7 @@ class DepthWarper(nn.Module):
     def _warp_grid(self, depth_src: torch.Tensor) -> torch.Tensor:
         """Compute :meth:`warp_grid`, in float32 for half-precision depth, whose pixel coordinates would round."""
         # TODO: add type and value checkings
-        if self._dst_proj_src is None or self._dst_trans_src is None or self._pinhole_src is None:
+        if self._dst_proj_src is None or self._dst_camera_matrix is None or self._pinhole_src is None:
             raise ValueError("Please, call compute_projection_matrix.")
 
         if len(depth_src.shape) != 4:
@@ -813,13 +814,16 @@ class DepthWarper(nn.Module):
             depth_src, intrinsics_inverse.to(device=device, dtype=dtype), pixel_coords
         )  # BxHxWx3
 
-        # move the points into the destination camera frame and project them there, applying K after the
-        # masked divide so that this warp and warp_frame_depth agree where a point reaches z = 0
-        cam_coords_dst: torch.Tensor = transform_points(
-            self._dst_trans_src[:, None].to(device=device, dtype=dtype), cam_coords_src
+        # reproject the camera coordinates to the pixel: the divide of `cam2pixel`, with `K` applied to the
+        # undivided point where it is skipped, so that this warp and warp_frame_depth agree where a point reaches z = 0
+        projected: torch.Tensor = transform_points(
+            self._dst_proj_src[:, None].to(device=device, dtype=dtype), cam_coords_src
         )  # BxHxWx3
-        pixel_coords_src: torch.Tensor = _project_camera_points(
-            cam_coords_dst, self._pinhole_dst.intrinsics[:, None].to(device=device, dtype=dtype)
+        z = projected[..., 2:3]
+        pixel_coords_src: torch.Tensor = _skip_divide_after_intrinsics(
+            projected,
+            self._dst_camera_matrix[:, None].to(device=device, dtype=dtype),
+            projected[..., :2] / torch.where(~(torch.abs(z) <= 1e-8), z, torch.ones_like(z)),
         )  # BxHxWx2
 
         # normalize between -1 and 1 the coordinates
