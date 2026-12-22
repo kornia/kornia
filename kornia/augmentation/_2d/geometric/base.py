@@ -28,16 +28,14 @@ from kornia.geometry.boxes import Boxes
 from kornia.geometry.keypoints import Keypoints
 
 
-def _flip_matrix_dtype(input: torch.Tensor, extent: torch.Tensor, axis: int) -> torch.dtype:
+def _flip_matrix_dtype(input: torch.Tensor, axis: int) -> torch.dtype:
     if input.dtype not in (torch.float16, torch.bfloat16):
         return input.dtype
     max_exact_offset = 256 if input.dtype == torch.bfloat16 else 2048
     if is_compiling():
         # A symbolic shape cannot be compared in Python; float32 is safe for every size.
         return torch.float32
-    if extent.device.type != "cpu":
-        return torch.float32
-    return torch.float32 if extent.item() - 1 > max_exact_offset else input.dtype
+    return torch.float32 if input.shape[axis] - 1 > max_exact_offset else input.dtype
 
 
 class GeometricAugmentationBase2D(RigidAffineAugmentationBase2D):
