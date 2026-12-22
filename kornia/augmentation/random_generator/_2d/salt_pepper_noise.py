@@ -97,9 +97,6 @@ class SaltAndPepperGenerator(RandomGeneratorBase):
             _device,
             _dtype,
         )
-        if self._generator is None:
-            amount_factor = amount_factor.to(device=_device, dtype=_dtype)
-            salt_and_pepper_factor = salt_and_pepper_factor.to(device=_device, dtype=_dtype)
 
         ## Generate noise masks.
         mask_noise = _adapted_uniform(

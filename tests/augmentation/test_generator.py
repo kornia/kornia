@@ -99,9 +99,8 @@ class TestExplicitGenerator(BaseTester):
 
     @pytest.mark.parametrize("case", _CASES, ids=lambda case: case.name)
     @pytest.mark.parametrize("same_on_batch", [False, True])
+    @pytest.mark.applies_to(devices=("cuda",), reason="CUDA sampling requires the CUDA test device")
     def test_parameter_draws_match_global_stream_without_consuming_it_cuda(self, case, same_on_batch, device, dtype):
-        if device.type != "cuda":
-            pytest.skip("CUDA sampling requires the CUDA test device")
         self._assert_parameter_draws_match_global_stream(case, same_on_batch, device, dtype)
 
     @pytest.mark.parametrize(
@@ -123,10 +122,12 @@ class TestExplicitGenerator(BaseTester):
         self.assert_close(a, aug(x, generator=torch.Generator().manual_seed(1)))
 
     @pytest.mark.parametrize("sampling_device", ["cpu", "cuda"])
+    @pytest.mark.applies_to(
+        when=lambda p: p["sampling_device"] == "cpu" or p["device_name"] == "cuda",
+        reason="CUDA sampling requires the CUDA test device",
+    )
     def test_nested_random_apply_and_replay(self, sampling_device, device, dtype):
         """Order selection, gates, noise, and nested children share the call's stream."""
-        if sampling_device == "cuda" and device.type != "cuda":
-            pytest.skip("CUDA sampling requires the CUDA test device")
         x = torch.linspace(0, 1, 768, device=device, dtype=dtype).reshape(4, 3, 8, 8)
         seq = K.AugmentationSequential(
             K.ImageSequential(
@@ -139,11 +140,12 @@ class TestExplicitGenerator(BaseTester):
         seq.to(device=sampling_device, dtype=dtype)
         before = torch.random.get_rng_state().clone()
         cuda_before = torch.cuda.get_rng_state().clone() if torch.cuda.is_available() else None
-        expected = seq(x, generator=torch.Generator(device=sampling_device).manual_seed(19))
+        expected = seq(x, generator=torch.Generator(device=sampling_device).manual_seed(20))
         params = seq._params
+        assert "ImageSequential_0" in [param.name for param in params]
         assert torch.equal(before, torch.random.get_rng_state())
         torch.rand(17)
-        actual = seq(x, generator=torch.Generator(device=sampling_device).manual_seed(19))
+        actual = seq(x, generator=torch.Generator(device=sampling_device).manual_seed(20))
         assert torch.equal(expected, actual)
         generator = torch.Generator(device=sampling_device).manual_seed(42)
         state = generator.get_state().clone()
@@ -154,10 +156,9 @@ class TestExplicitGenerator(BaseTester):
         assert not torch.equal(before, torch.random.get_rng_state())  # only the unrelated draw consumed it
 
     @pytest.mark.parametrize("persistent", [False, True])
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="Native streams need a CPU or CUDA device")
     def test_rotation90_generator_stream(self, persistent, device, dtype):
         """The standalone quarter-turn sampler accepts persistent and call-local streams."""
-        if device.type not in ("cpu", "cuda"):
-            pytest.skip("Native streams need a CPU or CUDA device")
         sampler = Rotation90Generator((0, 3)).to(device=device, dtype=dtype)
         stream = torch.Generator(device=device).manual_seed(13)
         if persistent:
@@ -301,10 +302,9 @@ class TestExplicitGenerator(BaseTester):
         _equal_params(aug.forward_parameters(shape, generator=torch.Generator().manual_seed(3)), expected)
         assert torch.equal(before, torch.random.get_rng_state())
 
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="Native Dirichlet sampling needs a CPU or CUDA generator")
     def test_beta_reparameterization(self, device):
         """An explicit generator preserves the native Beta sample and its concentration gradients."""
-        if device.type not in ("cpu", "cuda"):
-            pytest.skip("Native Dirichlet sampling needs a CPU or CUDA generator")
         concentrations = torch.tensor([0.2, 1.0, 5.0], device=device, dtype=torch.float64, requires_grad=True)
         beta = torch.distributions.Beta(concentrations, concentrations + 0.3)
         torch.manual_seed(5)
@@ -331,10 +331,9 @@ class TestExplicitGenerator(BaseTester):
             lambda: K.RandomSaltAndPepperNoise(amount=0.1, salt_vs_pepper=0.5, p=1.0),
         ],
     )
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="This tests native CPU/CUDA generator sampling")
     def test_sampling_device_stream(self, factory, device):
         """Explicit native-device gates and distribution draws leave both global streams untouched."""
-        if device.type not in ("cpu", "cuda"):
-            pytest.skip("This tests native CPU/CUDA generator sampling")
         aug = factory()
         aug.set_rng_device_and_dtype(device, torch.float32)
         shape = torch.Size((4, 3, 8, 8))
@@ -352,10 +351,9 @@ class TestExplicitGenerator(BaseTester):
             assert torch.equal(device_state, torch.cuda.get_rng_state(device))
 
     @pytest.mark.parametrize("factory", [K.RandomMixUpV2, K.RandomMosaic])
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="Native generator sampling needs a CPU or CUDA device")
     def test_default_host_range_permutation_stays_on_cpu(self, factory, device):
         """Configuring CUDA sampling does not move a host-range permutation off the global CPU stream."""
-        if device.type not in ("cpu", "cuda"):
-            pytest.skip("Native generator sampling needs a CPU or CUDA device")
         aug = factory(p=1.0)
         aug.set_rng_device_and_dtype(device, torch.float32)
         with mock.patch.object(torch, "randperm", wraps=torch.randperm) as randperm:
@@ -363,20 +361,18 @@ class TestExplicitGenerator(BaseTester):
         assert randperm.call_count == 1
         assert torch.device(randperm.call_args.kwargs["device"]).type == "cpu"
 
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="Native generator sampling needs a CPU or CUDA device")
     def test_default_motion_blur_index_stays_on_cpu(self, device):
         """The unbound motion-blur kernel index retains its global CPU draw."""
-        if device.type not in ("cpu", "cuda"):
-            pytest.skip("Native generator sampling needs a CPU or CUDA device")
         aug = K.RandomMotionBlur((3, 5), 30.0, 0.5, p=1.0)
         aug.set_rng_device_and_dtype(device, torch.float32)
         params = aug.generate_parameters(torch.Size((4, 3, 8, 8)))
         assert params["idx"].device.type == "cpu"
 
     @pytest.mark.parametrize("factory", [K.RandomMotionBlur, K.RandomMotionBlur3D])
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="Native generator sampling needs a CPU or CUDA device")
     def test_default_motion_blur_kernel_range_stays_on_cpu(self, factory, device, dtype):
         """Kernel-size bounds keep the host/default dtype independently of the angle sampler."""
-        if device.type not in ("cpu", "cuda"):
-            pytest.skip("Native generator sampling needs a CPU or CUDA device")
         aug = factory((3, 5), 30.0, 0.5, p=1.0)
         aug.set_rng_device_and_dtype(device, dtype)
         assert aug._param_generator.ksize_sampler.low.device.type == "cpu"
@@ -394,10 +390,9 @@ class TestExplicitGenerator(BaseTester):
         assert torch.equal(state, aug._generator.get_state())
 
     @pytest.mark.parametrize("same_on_batch", [False, True])
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="Native generator sampling needs a CPU or CUDA generator")
     def test_tps_sampling_device_stream(self, device, dtype, same_on_batch):
         """TPS draws on its configured device before converting control-point noise to the output dtype."""
-        if device.type not in ("cpu", "cuda"):
-            pytest.skip("Native generator sampling needs a CPU or CUDA generator")
         aug = K.RandomThinPlateSpline(scale=0.2, same_on_batch=same_on_batch, p=1.0)
         aug.set_rng_device_and_dtype(device, dtype)
         dist = torch.distributions.Uniform(aug.dist.low.to(device), aug.dist.high.to(device), validate_args=False)
