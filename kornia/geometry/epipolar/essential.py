@@ -302,7 +302,11 @@ def _five_point_candidates(design: torch.Tensor) -> Tuple[torch.Tensor, torch.Te
     pivots = lu.diagonal(dim1=-2, dim2=-1).abs()
     rank_deficient = (info > 0) | (pivots.amin(-1) <= 1e3 * torch.finfo(A.dtype).eps * pivots.amax(-1))
     A = torch.where(rank_deficient[:, None, None], torch.eye(5, 9, device=A.device, dtype=A.dtype), A)
-    candidates, valid = _nister_candidates(_null_space_householder(A), design.dtype)
+    # The solver writes E = x X + y Y + z Z + W, so it misses a true E with no W component. The Householder basis
+    # leaves a rectified pair's E (pure sideways motion, rows y1 == y2) exactly orthogonal to the last null vector,
+    # for every roll about the optical axis (#7091). Rotating X and W keeps W's component of that family at 0.6.
+    mix = A.new_tensor([[0.8, 0.0, 0.0, 0.6], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [-0.6, 0.0, 0.0, 0.8]])
+    candidates, valid = _nister_candidates(_null_space_householder(A) @ mix, design.dtype)
     valid = valid & ~rank_deficient[:, None]
     return torch.where(valid[..., None, None], candidates, torch.full_like(candidates, float("nan"))), valid
 
