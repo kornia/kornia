@@ -23,9 +23,21 @@ from kornia.augmentation._2d.base import RigidAffineAugmentationBase2D
 from kornia.augmentation.base import _mixed_gate_shape_error
 from kornia.augmentation.utils import _transform_output_shape
 from kornia.constants import Resample
-from kornia.core.utils import _samples_half_in_float32, _torch_inverse_cast
+from kornia.core.utils import _samples_half_in_float32, _torch_inverse_cast, is_compiling
 from kornia.geometry.boxes import Boxes
 from kornia.geometry.keypoints import Keypoints
+
+
+def _flip_matrix_dtype(input: torch.Tensor, extent: torch.Tensor, axis: int) -> torch.dtype:
+    if input.dtype not in (torch.float16, torch.bfloat16):
+        return input.dtype
+    max_exact_offset = 256 if input.dtype == torch.bfloat16 else 2048
+    if is_compiling():
+        # A symbolic shape cannot be compared in Python; float32 is safe for every size.
+        return torch.float32
+    if extent.device.type != "cpu":
+        return torch.float32
+    return torch.float32 if extent.item() - 1 > max_exact_offset else input.dtype
 
 
 class GeometricAugmentationBase2D(RigidAffineAugmentationBase2D):

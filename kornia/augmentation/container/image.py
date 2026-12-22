@@ -438,8 +438,10 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
 
         Returns:
             the chained matrix, or ``None`` if no geometric module contributes one. In a caller's autocast region it
-            keeps the input's dtype, and float32 input is computed in float32. A half input with a cached crop matrix
-            returns float32.
+            keeps the input's dtype for float32 and float64 input. A float16 or bfloat16 input returns float32 when
+            a crop records its matrix, or when a horizontal or vertical flip's offset (width - 1 or height - 1) is
+            not exact in that dtype: above 256 for bfloat16, 2048 for float16. Inside a ``torch.compile`` region,
+            a half-precision input uses float32 for the flip matrix.
         """
         if params is None:
             raise NotImplementedError("requires params to be provided.")

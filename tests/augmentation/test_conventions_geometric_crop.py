@@ -79,6 +79,35 @@ class TestGeometricCropConventions(BaseTester):
         restored = crop.inverse(out)
         self.assert_close(restored[..., start : start + 3, start : start + 3], expected)
 
+    @pytest.mark.parametrize("flip_dim", [-1, -2])
+    @pytest.mark.parametrize("autocast", [False, True])
+    def test_flip_before_center_crop_keeps_exact_translation(self, flip_dim, autocast, device, dtype):
+        width, start = (4106, 2049) if dtype == torch.float16 else (522, 257)
+        image = torch.zeros((1, 1, 8, width), device=device, dtype=dtype)
+        image[..., start] = 1
+        expected = image[..., :8].clone()
+        expected[..., -1] = 1
+        flip_cls = K.RandomHorizontalFlip if flip_dim == -1 else K.RandomVerticalFlip
+        if flip_dim == -2:
+            image, expected = image.transpose(-1, -2), expected.transpose(-1, -2)
+        seq = K.AugmentationSequential(
+            flip_cls(p=1.0), K.CenterCrop((8, 8), cropping_mode="resample", resample="nearest")
+        )
+        autocast_dtype = torch.bfloat16 if device.type == "cpu" else torch.float16
+        with torch.autocast(device.type, dtype=autocast_dtype, enabled=autocast):
+            out = seq(image)
+            cached = seq.transform_matrix
+            recomputed = seq.get_transformation_matrix(image, params=seq._params, recompute=True)
+
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        matrix_dtype = torch.promote_types(dtype, torch.float32)
+        matrix = torch.eye(3, device=device, dtype=matrix_dtype).unsqueeze(0)
+        axis = 0 if flip_dim == -1 else 1
+        matrix[0, axis, axis] = -1
+        matrix[0, axis, 2] = width - 1 - start
+        torch.testing.assert_close(cached, matrix, rtol=0, atol=0)
+        torch.testing.assert_close(recomputed, matrix, rtol=0, atol=0)
+
     def test_random_crop_of_a_wide_half_image_starts_at_its_offset(self, device, dtype):
         image, _, _ = self._wide_image_and_its_center(device, dtype)
         crop = K.RandomCrop((3, 3), cropping_mode="resample", resample="nearest")
