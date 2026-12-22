@@ -114,6 +114,31 @@ class TestNormalizeOnnx(BaseTester):
         with pytest.raises(ValueError, match=f"{wrong} length and number of channels do not match"):
             getattr(kornia.enhance, fn_name)(data, mean, std)
 
+    @pytest.mark.device_agnostic
+    @pytest.mark.parametrize("module_name", ["Normalize", "Denormalize"])
+    @pytest.mark.parametrize("wrong", ["mean", "std"])
+    @pytest.mark.parametrize(
+        "data_shape, bad_shape",
+        [
+            ((2, 1, 4, 4), (3,)),
+            ((2, 1, 4, 4), (1, 3)),
+            ((2, 1, 4, 4), (1, 3, 1, 1)),
+            ((2, 3, 4, 4), (1, 3, 2, 4)),
+            ((2, 3, 4, 4), (1, 3, 1, 1, 1)),
+        ],
+    )
+    def test_mismatched_statistics_rejected_on_onnx_export(self, module_name, wrong, data_shape, bad_shape):
+        """Reject channel, spatial, and rank mismatches during ONNX export."""
+        pytest.importorskip("onnx")
+        data = torch.ones(data_shape)
+        valid = torch.ones(1, data_shape[1], 1, 1)
+        bad = torch.ones(bad_shape)
+        mean, std = (bad, valid) if wrong == "mean" else (valid, bad)
+        module = getattr(kornia.enhance, module_name)(mean, std)
+        buffer = io.BytesIO()
+        with pytest.raises(ValueError, match=f"{wrong} length and number of channels do not match"):
+            torch.onnx.export(module, (data,), buffer, dynamo=False, opset_version=17)
+
 
 class TestNormalize(BaseTester):
     @pytest.mark.parametrize("shape", [(2, 3, 4, 5), (2, 3, 2, 4, 5)])
@@ -373,11 +398,11 @@ class TestNormalizeConstantsAreBuffers(BaseTester):
         with pytest.raises(ValueError):
             module(torch.ones(2, 1, 4, 4))
 
-    def test_normalize_sequence_is_checked_against_the_channels(self):
+    def test_normalize_sequence_is_checked_against_the_channels(self, device, dtype):
         """A (C,) list raises ValueError on a 1-channel input, matching Denormalize."""
         module = kornia.enhance.Normalize([0.1, 0.2, 0.3], [1.0, 1.0, 1.0])
         with pytest.raises(ValueError, match="mean length and number of channels do not match"):
-            module(torch.ones(2, 1, 4, 4))
+            module(torch.ones(2, 1, 4, 4, device=device, dtype=dtype))
 
     def test_denormalize_nested_sequence_gives_per_sample_statistics(self):
         x = torch.ones(2, 3, 1, 1)
@@ -385,11 +410,11 @@ class TestNormalizeConstantsAreBuffers(BaseTester):
         expected = torch.tensor([1.0, 3.0]).view(2, 1, 1, 1).expand(2, 3, 1, 1)
         assert torch.equal(out, expected)
 
-    def test_normalize_nested_sequence_gives_per_sample_statistics(self):
-        x = torch.ones(2, 3, 2, 2)
+    def test_normalize_nested_sequence_gives_per_sample_statistics(self, device, dtype):
+        x = torch.ones(2, 3, 2, 2, device=device, dtype=dtype)
         out = kornia.enhance.Normalize([[0.0] * 3, [1.0] * 3], [[1.0] * 3, [2.0] * 3])(x)
-        expected = torch.tensor([1.0, 0.0]).view(2, 1, 1, 1).expand(2, 3, 2, 2)
-        assert torch.equal(out, expected)
+        expected = torch.tensor([1.0, 0.0], device=device, dtype=dtype).view(2, 1, 1, 1).expand(2, 3, 2, 2)
+        self.assert_close(out, expected)
 
     def test_python_constants_take_the_onnx_branch(self, monkeypatch):
         """The ONNX branch indexes ``mean.shape[0]``, so a 0-d constant would raise IndexError."""

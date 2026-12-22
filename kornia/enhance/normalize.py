@@ -62,7 +62,6 @@ def _prepare_statistics(
     data: torch.Tensor,
     mean: Union[torch.Tensor, float],
     std: Union[torch.Tensor, float],
-    *,
     include_onnx_shape_hint: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Validate and align ``mean`` and ``std`` to broadcast onto ``data`` without expanding its shape."""
@@ -71,9 +70,9 @@ def _prepare_statistics(
             raise ValueError("Only torch.Tensor is accepted when converting to ONNX.")
         # Scalar and per-channel statistics broadcast from a leading batch dimension of one.
         if mean.dim() <= 1:
-            mean = mean.view(1, -1)
+            mean = mean.reshape(1, -1)
         if std.dim() <= 1:
-            std = std.view(1, -1)
+            std = std.reshape(1, -1)
         if mean.shape[0] != 1 or std.shape[0] != 1:
             msg = "Batch dimension must be one for broadcasting when converting to ONNX."
             if include_onnx_shape_hint:
@@ -81,10 +80,8 @@ def _prepare_statistics(
                     f"Try changing mean shape and std shape from ({mean.shape}, {std.shape}) to (1, C) or (1, C, 1, 1)."
                 )
             raise ValueError(msg)
-        if mean.dim() > data.dim():
-            raise ValueError(f"mean length and number of channels do not match. Got {mean.shape} and {data.shape}.")
-        if std.dim() > data.dim():
-            raise ValueError(f"std length and number of channels do not match. Got {std.shape} and {data.shape}.")
+        _validate_statistic_shape(data, mean, "mean")
+        _validate_statistic_shape(data, std, "std")
     else:
         if isinstance(mean, (int, float)):
             mean = torch.tensor(mean, device=data.device, dtype=data.dtype)
