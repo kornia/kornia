@@ -28,7 +28,8 @@ from kornia.augmentation._2d.geometric.fisheye import RandomFisheye
 from kornia.augmentation._2d.geometric.thin_plate_spline import RandomThinPlateSpline
 from kornia.augmentation._3d.base import AugmentationBase3D, RigidAffineAugmentationBase3D
 from kornia.augmentation.base import _AugmentationBase
-from kornia.augmentation.utils.helpers import _boxes_to_padded_tensor, _raise_input_rank_error
+from kornia.augmentation.utils.box_frames import _BOX_KEYS, _KEYPOINT_KEYS, _box_key, _warn_about_frames
+from kornia.augmentation.utils.helpers import _boxes_to_padded_tensor, _raise_input_rank_error, _video_boxes
 from kornia.constants import DataKey, Resample
 from kornia.core.check import _check_async
 from kornia.core.external import PILImage as Image
@@ -58,8 +59,8 @@ __all__ = ["AugmentationSequential"]
 
 # Dynamo cannot trace membership checks against a Python set; tuples keep these constants
 # capture-friendly while preserving the membership-only behavior used below.
-_BOXES_OPTIONS = (DataKey.BBOX, DataKey.BBOX_XYXY, DataKey.BBOX_XYWH)
-_KEYPOINTS_OPTIONS = (DataKey.KEYPOINTS,)
+_BOXES_OPTIONS = tuple(_BOX_KEYS)
+_KEYPOINTS_OPTIONS = _KEYPOINT_KEYS
 _IMG_OPTIONS = (DataKey.INPUT, DataKey.IMAGE)
 _MSK_OPTIONS = (DataKey.MASK,)
 _CLS_OPTIONS = (DataKey.CLASS, DataKey.LABEL)
@@ -105,7 +106,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         *args: a list of kornia augmentation modules.
 
         data_keys: the input type sequential for applying augmentations. Accepts "input", "image", "mask",
-                   "bbox", "bbox_xyxy", "bbox_xywh", "keypoints", "class", "label".
+                   "bbox_xyxy_edge", "bbox_xyxy_index", "bbox_edge", "bbox_index", "bbox_xywh", "keypoints",
+                   "keypoints_edge", "class", "label", and the bare "bbox" and "bbox_xyxy".
 
         same_on_batch: apply the same transformation across the batch. If None, it will not overwrite the function-wise
                        settings.
@@ -165,14 +167,16 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         - each child keeps the contract of its own base and class; mix and 3D children do not inherit every
           :class:`~kornia.augmentation.AugmentationBase2D` convention.
         - ``data_keys`` names one entry per positional argument, case-insensitively: ``input`` (alias
-          ``image``), ``mask``, ``bbox``, ``bbox_xyxy``, ``bbox_xywh``, ``keypoints`` and ``label`` (alias
-          ``class``); any other name raises a ``ValueError`` that is also a ``KeyError``. With ``data_keys=None``
-          the call takes a dict whose keys are these names, optionally followed by a ``_`` or ``-`` suffix
-          (``mask_2``, ``class_id``). The longest matching name wins and a suffix needs its separator:
-          ``bbox_xyxy2`` is a ``bbox`` key and must hold vertices. Unrecognized keys (``images``, ``masks``,
-          ``labels``) are returned unchanged, without a warning. The input dict is not modified.
-        - the layouts are ``(B, C, H, W)`` for images and masks, ``(B, N, 4, 2)`` vertices for ``bbox``,
-          ``(B, N, 4)`` for ``bbox_xyxy`` and ``bbox_xywh``, and ``(B, N, 2)`` in ``(x, y)`` for ``keypoints``;
+          ``image``), ``mask``, a box key, a keypoint key and ``label`` (alias ``class``); the box and keypoint keys
+          are the members of :class:`~kornia.constants.DataKey`, named by frame below. Any other name raises a
+          ``ValueError`` that is also a ``KeyError``. With ``data_keys=None`` the call takes a dict whose keys are
+          these names, optionally followed by a ``_`` or ``-`` suffix (``mask_2``, ``class_id``). The longest
+          matching name wins and a suffix needs its separator: ``bbox_xyxy2`` is a ``bbox`` key and must hold
+          vertices. Unrecognized keys (``images``, ``masks``, ``labels``) are returned unchanged, without a warning.
+          The input dict is not modified.
+        - the layouts are ``(B, C, H, W)`` for images and masks, ``(B, N, 4, 2)`` vertices for the ``bbox`` keys,
+          ``(B, N, 4)`` for the ``bbox_xyxy`` keys and ``bbox_xywh``, and ``(B, N, 2)`` in ``(x, y)`` for the
+          ``keypoints`` keys;
           ``N = 0`` is accepted. 3D inputs are ``(D, H, W)`` or ``(B, C, D, H, W)``; rank 4 is rejected as
           ambiguous. A ``(B, H, W)`` mask is returned as ``(B, 1, H, W)``, or as ``(B, H, W)`` under
           ``keepdim=True``. A single tensor mask, ``(H, W)``, ``(1, H, W)``, ``(1, C, H, W)`` or one ``(C, H, W)``,
@@ -187,17 +191,32 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           a bare augmentation gives; next to a video or 3D child it lists the shapes the container runs, the
           video's 5D layout or ``(D, H, W)`` and ``(B, C, D, H, W)``
           (`#4424 <https://github.com/kornia/kornia/issues/4424>`_).
-        - a tensor under the bare ``bbox`` or ``bbox_xyxy`` key holds corners in the pixel-centre frame of the
-          image matrices, read as the inclusive ``'vertices_plus'`` or ``'xyxy_plus'`` mode of
-          :class:`~kornia.geometry.boxes.Boxes`, and the matrices move them as they move keypoints: flips map
-          ``x' = W - 1 - x`` and ``y' = H - 1 - y``, as :func:`~kornia.geometry.transform.hflip` does, and its
-          numbers are those of the releases before `#6710 <https://github.com/kornia/kornia/issues/6710>`_. A
-          :class:`~kornia.geometry.boxes.Boxes` object under any key, and a tensor under ``bbox_xywh``, holds
-          exclusive boxes, transformed in the edge frame: ``e' = M (e - 1/2) + 1/2``, so a flip maps
-          ``x' = W - x`` and a 2x resize ``x' = 2 x``. A ``bbox_xywh`` row with zero width or height is no box, as
-          a box ``RandomMosaic`` clips away is: it is accepted, so one container's output is another's input, and
-          every output gives an all-zero row for it. Negative extents still raise. Labels pass through geometric
-          steps untouched.
+        - box and keypoint keys name a coordinate frame
+          (`#6710 <https://github.com/kornia/kornia/issues/6710>`_). A tensor under ``bbox_xyxy_edge``,
+          ``bbox_edge``, ``bbox_xywh`` or ``keypoints_edge`` is in the edge frame of COCO and torchvision, pixel
+          ``i`` spanning ``[i, i + 1)``: the pixel-centre matrices of the children apply as
+          ``e' = M (e - 1/2) + 1/2``, so a flip maps ``x' = W - x`` and a 2x resize with
+          ``align_corners=False`` maps ``x' = 2 x``. A tensor under
+          ``bbox_xyxy_index``, ``bbox_index`` or ``keypoints`` is in the pixel-centre frame, pixel ``i`` centred at
+          ``i``: the matrices move it as they are, as :func:`~kornia.geometry.transform.hflip` moves pixels, so a
+          flip maps ``x' = W - 1 - x`` and the same resize maps ``x' = 2 x + 1/2``. Boxes are regions in both frames:
+          ``RandomMosaic`` clips them to ``[0, W]`` in the edge frame and to ``[-1/2, W - 1/2]`` in the pixel-centre
+          frame, and ``min_bbox_size`` compares ``(xmax - xmin) * (ymax - ymin)``. Under the frame-named box keys a
+          row with zero width or height is no box: it is accepted, so one container's output is another's input,
+          and every output gives an all-zero row for it. Negative coordinate extents raise for ``xyxy`` and
+          ``xywh`` inputs. Corner tensors describe quadrilaterals and can have any vertex order. A
+          :class:`~kornia.geometry.boxes.Boxes` object under any key is in the edge frame, and a
+          :class:`~kornia.geometry.keypoints.Keypoints` object under any key in the pixel-centre frame.
+          Integer box and ``keypoints_edge`` tensors return floating-point coordinates even under autocast.
+        - with a :class:`VideoSequential` child, box tensors can hold ``(B, T, N, 4, 2)`` corners under
+          every key. The explicit ``bbox_xyxy_edge`` and ``bbox_xyxy_index`` keys also accept their
+          ``(B, T, N, 4)`` output layout as input. The older ``bbox_xywh`` video path takes inclusive corners.
+        - the bare ``bbox_xyxy`` and ``bbox`` keys are aliases of ``bbox_xyxy_index`` and ``bbox_index`` and keep the
+          numbers of the releases before `#6710 <https://github.com/kornia/kornia/issues/6710>`_ for every
+          transformed coordinate. Two differences keep their earlier inputs working: an all-zero row is a box at the
+          origin, and an extent above ``-1`` passes. They warn once per process with
+          :class:`~kornia.augmentation.BoxFrameWarning`, as does a call that mixes the two frames. Labels pass
+          through geometric steps untouched.
         - masks are resampled with nearest interpolation by default (see ``extra_args``; padding can still add the
           fill value) and come back in their own dtype. Floating masks use the image's working dtype; integer
           masks use at least float32 (float64 with a float64 image). Integer labels not exactly representable
@@ -269,7 +288,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         >>> aug_list = AugmentationSequential(
         ...     kornia.augmentation.ColorJiggle(0.1, 0.1, 0.1, 0.1, p=1.0),
         ...     kornia.augmentation.RandomAffine(360, p=1.0),
-        ...     data_keys=["input", "mask", "bbox", "keypoints"],
+        ...     data_keys=["input", "mask", "bbox_index", "keypoints"],
         ...     same_on_batch=False,
         ...     random_apply=10,
         ... )
@@ -302,7 +321,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         ...         kornia.augmentation.ColorJiggle(0.1, 0.1, 0.1, 0.1, p=1.0),
         ...         kornia.augmentation.RandomAffine(360, p=1.0),
         ...     ),
-        ...     data_keys=["input", "mask", "bbox", "keypoints"]
+        ...     data_keys=["input", "mask", "bbox_index", "keypoints"]
         ... )
         >>> out = aug_list(input, mask, bbox, points)
         >>> [o.shape for o in out]  # doctest: +ELLIPSIS
@@ -328,7 +347,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         ...     VideoSequential(
         ...         kornia.augmentation.ColorJiggle(0.1, 0.1, 0.1, 0.1, p=1.0),
         ...     ),
-        ...     data_keys=["input", "mask", "bbox", "keypoints"],
+        ...     data_keys=["input", "mask", "bbox_index", "keypoints"],
         ...     random_apply=1,
         ...     random_apply_weights=[0.5, 0.3]
         ... )
@@ -352,7 +371,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
 
     With ``data_keys=None``, dictionary keys match data-key names case-insensitively, optionally followed
     by an underscore or hyphen suffix (for example, ``image_2`` or ``bbox_xyxy-left``). The longest matching
-    name wins, so coordinate boxes with an underscore/hyphen suffix retain their coordinate format.
+    name wins, so coordinate boxes with an underscore/hyphen suffix retain their coordinate format, and
+    ``bbox_xyxy_edge`` is the edge-frame key, not ``bbox_xyxy`` with an ``_edge`` suffix.
     Without that separator, ``bbox_xyxy2`` matches ``bbox`` and requires vertex boxes. ``input`` and ``class`` are
     aliases of ``image`` and ``label``. Unrecognized items are returned without augmentation, and the
     caller's dictionary is left intact.
@@ -364,7 +384,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         ...    torch.tensor([[28.0, 53.0, 143.0, 164.0], [254.0, 158.0, 364.0, 290.0], [307.0, 204.0, 413.0, 350.0]]),
         ...    torch.tensor([[254.0, 158.0, 364.0, 290.0], [307.0, 204.0, 413.0, 350.0]])
         ... ]
-        >>> bbox = [Boxes.from_tensor(i).to_tensor("vertices_plus") for i in bbox]
+        >>> bbox = [Boxes.from_tensor(i).to_tensor("vertices") for i in bbox]
         >>> aug_dict = K.AugmentationSequential(
         ...    K.ColorJiggle(0.1, 0.1, 0.1, 0.1, p=1.0),
         ...    K.RandomHorizontalFlip(p=1.0),
@@ -374,10 +394,10 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         ...    same_on_batch=False,
         ...    random_apply=10,
         ... )
-        >>> data = {'image': img, 'mask': mask[0], 'mask-b': mask[1], 'bbox': bbox[0], 'bbox-other':bbox[1]}
+        >>> data = {'image': img, 'mask': mask[0], 'mask-b': mask[1], 'bbox_edge': bbox[0], 'bbox_edge-other': bbox[1]}
         >>> out = aug_dict(data)
         >>> out.keys()
-        dict_keys(['image', 'mask', 'mask-b', 'bbox', 'bbox-other'])
+        dict_keys(['image', 'mask', 'mask-b', 'bbox_edge', 'bbox_edge-other'])
 
     """
 
@@ -428,6 +448,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
 
             if self.data_keys[0] != DataKey.INPUT:
                 raise NotImplementedError(f"The first input must be {DataKey.INPUT}.")
+
+            _warn_about_frames(self.data_keys)
 
         self.transform_op = AugmentationSequentialOps(self.data_keys)
 
@@ -590,6 +612,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         self.transform_op.data_keys = self.transform_op.preproc_datakeys(data_keys)
 
         try:
+            _warn_about_frames(self.transform_op.data_keys)
             if params is None:
                 params = self._params
             self._validate_args_datakeys(*args, data_keys=self.transform_op.data_keys, params=params)
@@ -791,33 +814,42 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
     ) -> List[DataType]:
         out: List[DataType] = []
         for in_arg, out_arg, dcate in zip(in_args, out_args, data_keys):
-            if DataKey.get(dcate) in _IMG_OPTIONS:
+            key = DataKey.get(dcate)
+            if key in _IMG_OPTIONS:
                 # It is torch.Tensor type already.
                 out.append(out_arg)
                 # TODO: may add the float to integer (for masks), etc.
-            elif DataKey.get(dcate) in _MSK_OPTIONS:
+            elif key in _MSK_OPTIONS:
                 _out_m = self._postproc_mask(cast(MaskDataType, out_arg), cast(MaskDataType, in_arg))
                 out.append(_out_m)
 
-            elif DataKey.get(dcate) in _KEYPOINTS_OPTIONS:
-                _out_k = self._postproc_keypoint(in_arg, cast(Keypoints, out_arg), dcate)
-                if is_autocast_enabled() and isinstance(in_arg, (torch.Tensor, Keypoints)):
+            elif key in _KEYPOINTS_OPTIONS:
+                _out_k = self._postproc_keypoint(in_arg, cast(Keypoints, out_arg), key)
+                if (
+                    is_autocast_enabled()
+                    and key != DataKey.KEYPOINTS_EDGE
+                    and isinstance(in_arg, (torch.Tensor, Keypoints))
+                ):
                     if isinstance(_out_k, list):
                         _out_k = [i.type(in_arg.dtype) for i in _out_k]
                     else:
                         _out_k = _out_k.type(in_arg.dtype)
                 out.append(_out_k)
 
-            elif DataKey.get(dcate) in _BOXES_OPTIONS:
-                _out_b = self._postproc_boxes(in_arg, cast(Boxes, out_arg), dcate)
-                if is_autocast_enabled() and isinstance(in_arg, (torch.Tensor, Boxes)):
+            elif key in _BOXES_OPTIONS:
+                _out_b = self._postproc_boxes(in_arg, cast(Boxes, out_arg), key)
+                if (
+                    is_autocast_enabled()
+                    and isinstance(in_arg, (torch.Tensor, Boxes))
+                    and in_arg.dtype.is_floating_point
+                ):
                     if isinstance(_out_b, list):
                         _out_b = [i.type(in_arg.dtype) for i in _out_b]
                     else:
                         _out_b = _out_b.type(in_arg.dtype)
                 out.append(_out_b)
 
-            elif DataKey.get(dcate) in _CLS_OPTIONS:
+            elif key in _CLS_OPTIONS:
                 out.append(out_arg)
 
             else:
@@ -859,6 +891,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             original_keys, data_keys, args, invalid_data = self._preproc_dict_data(cast(Dict[str, DataType], args[0]))
 
         original_data_keys = self.transform_op.preproc_datakeys(data_keys)
+        _warn_about_frames(original_data_keys)
         self.transform_op.data_keys = original_data_keys
 
         try:
@@ -1283,42 +1316,29 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         return arg.to(ref.dtype)
 
     def _preproc_boxes(self, arg: DataType, dcate: DataKey) -> Boxes:
-        if DataKey.get(dcate) in [DataKey.BBOX]:
-            mode = "vertices_plus"
-        elif DataKey.get(dcate) in [DataKey.BBOX_XYXY]:
-            mode = "xyxy_plus"
-        elif DataKey.get(dcate) in [DataKey.BBOX_XYWH]:
-            mode = "xywh"
-        else:
-            raise ValueError(f"Unsupported mode `{DataKey.get(dcate).name}`.")
+        key = DataKey.get(dcate)
+        spec = _box_key(key)
         if isinstance(arg, Boxes):
             return arg
-        # A tensor under the bare ``"bbox"`` or ``"bbox_xyxy"`` key keeps the legacy inclusive storage, in which image
-        # matrices move its corners as they are: its outputs keep their numbers until frame-named keys exist. Every
-        # other input is stored exclusive and transformed in the edge frame (#6710).
-        legacy = DataKey.get(dcate) in [DataKey.BBOX, DataKey.BBOX_XYXY]
         if self.contains_video_sequential:
-            arg = cast(torch.Tensor, arg)
-            # Video boxes are (B, T, N, 4, 2) inclusive corners under every key.
-            return VideoBoxes._from_corners(arg, mode="vertices_plus", inclusive=legacy)
+            # Explicit xyxy keys also accept their own (B, T, N, 4) output on replay and inverse.
+            if spec.mode == "xyxy" and isinstance(arg, torch.Tensor) and arg.ndim == 4:
+                return _video_boxes(spec.import_boxes(arg.flatten(0, 1)), arg.shape[1])
+            # All keys accept four corners per frame. The bare keys and xywh retain their legacy imports.
+            corner_mode = "vertices_plus" if spec.bare or key == DataKey.BBOX_XYWH else "vertices"
+            video = VideoBoxes._from_corners(cast(torch.Tensor, arg), mode=corner_mode, inclusive=spec.bare)
+            if not spec.bare:
+                video._drop_empty()
+            video._index_frame = spec.pixel_centre
+            return video
         if self.contains_3d_augmentation:
             raise NotImplementedError("3D box handlers are not yet supported.")
-        arg = cast(torch.Tensor, arg)
-        # A zero extent under ``"bbox_xywh"`` is no box, such as the all-zero row ``RandomMosaic`` gives for a box
-        # outside its window: it is accepted and removed, so one container's output is another's input.
-        return Boxes._from_tensor(arg, mode=mode, inclusive=legacy, allow_empty=not legacy)
+        return spec.import_boxes(cast(torch.Tensor, arg))
 
     def _postproc_boxes(
         self, in_arg: DataType, out_arg: Boxes, dcate: DataKey
     ) -> Union[torch.Tensor, List[torch.Tensor], Boxes]:
-        if DataKey.get(dcate) in [DataKey.BBOX]:
-            mode = "vertices_plus"
-        elif DataKey.get(dcate) in [DataKey.BBOX_XYXY]:
-            mode = "xyxy_plus"
-        elif DataKey.get(dcate) in [DataKey.BBOX_XYWH]:
-            mode = "xywh"
-        else:
-            raise ValueError(f"Unsupported mode `{DataKey.get(dcate).name}`.")
+        mode = _box_key(DataKey.get(dcate)).mode
 
         # TODO: handle 3d scenarios
         if isinstance(in_arg, Boxes):
@@ -1331,6 +1351,10 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
 
     def _preproc_keypoints(self, arg: DataType, dcate: DataKey) -> Keypoints:
         dtype = None
+        edge = DataKey.get(dcate) == DataKey.KEYPOINTS_EDGE
+        if edge and isinstance(arg, torch.Tensor):
+            # Keep continuous edge coordinates through the pipeline. Cast once at export for floating inputs.
+            arg = arg.to(torch.promote_types(arg.dtype, torch.float32))
 
         if self.contains_video_sequential:
             if isinstance(arg, VideoKeypoints):
@@ -1349,6 +1373,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 dtype = arg.dtype
                 arg = arg.float()
             video_result = VideoKeypoints.from_tensor(arg)
+            video_result._edge_frame = edge
             return video_result.type(dtype) if dtype else video_result
         if self.contains_3d_augmentation:
             raise NotImplementedError("3D keypoint handlers are not yet supported.")
@@ -1360,6 +1385,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             arg = arg.float()
         # TODO: Add List[torch.Tensor] in the future.
         result = Keypoints.from_tensor(arg)
+        result._edge_frame = edge
         return result.type(dtype) if dtype else result
 
     def _postproc_keypoint(
@@ -1368,4 +1394,11 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         if isinstance(in_arg, Keypoints):
             return out_arg
 
-        return out_arg.to_tensor()
+        out = out_arg.to_tensor()
+        if (
+            DataKey.get(dcate) == DataKey.KEYPOINTS_EDGE
+            and isinstance(in_arg, torch.Tensor)
+            and in_arg.is_floating_point()
+        ):
+            return cast(torch.Tensor, out).to(in_arg.dtype)
+        return out
