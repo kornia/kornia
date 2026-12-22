@@ -1211,7 +1211,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         working = dtype if dtype is not None else torch.float
         if isinstance(arg, list):
             # A list holds one mask per sample (see the class docstring); it is not broadcast.
-            return _MaskList([self._prepare_mask(mask, working) for mask in arg])
+            # Keep the masks as given: a converted copy per sample is what ``_MaskList`` avoids.
+            return _MaskList([(mask, self._prepare_mask(mask, working)[1]) for mask in arg])
         mask, working = self._prepare_mask(arg, working)
         return self._broadcast_single_mask(mask.to(working), image_batch)
 

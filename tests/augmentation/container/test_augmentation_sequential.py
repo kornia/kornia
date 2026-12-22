@@ -1504,11 +1504,13 @@ class TestConventionAugmentationSequential(BaseTester):
         out = aug(img, torch.rand(1, 3, 4, device=device, dtype=dtype))
         assert out[1].shape == (1, 1, 3, 4)
 
-    def test_mask_list_releases_working_copies_between_samples(self, device, dtype, monkeypatch):
+    @pytest.mark.parametrize("label_dtype", [torch.uint8, torch.int64])
+    def test_mask_list_releases_working_copies_between_samples(self, label_dtype, device, dtype, monkeypatch):
         # A ragged instance batch can be several times larger than the images. Observe
-        # the promoted masks directly, independent of the device allocator and cache.
+        # the promoted masks directly, independent of the device allocator and cache. The
+        # precision check of int64 labels makes a promoted copy too, before any child runs.
         image = torch.arange(48, device=device, dtype=dtype).reshape(2, 1, 4, 6)
-        masks = [image[:1].byte(), image[1:].expand(1, 3, 4, 6).remainder(3).bool()]
+        masks = [image[:1].to(label_dtype), image[1:].expand(1, 3, 4, 6).remainder(3).bool()]
         originals = [mask.clone() for mask in masks]
         horizontal, vertical = K.RandomHorizontalFlip(p=0.5), K.RandomVerticalFlip(p=1.0)
         seq = K.AugmentationSequential(horizontal, vertical, data_keys=["input", "mask"])
