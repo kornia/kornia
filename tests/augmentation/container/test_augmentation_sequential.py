@@ -2860,7 +2860,10 @@ class TestConventionAugmentationSequential(BaseTester):
     def test_integer_mask_cast_dynamo_4478(self, device, dtype, torch_optimizer):
         # Exercise the dtype conversion and validation with a real fullgraph compiler, without RNG capture.
         mask = torch.tensor([0, 257, 2049, 26001], device=device).reshape(1, 1, 2, 2)
-        op = partial(K.AugmentationSequential._cast_mask, dtype=dtype)
+
+        def op(mask):
+            return K.AugmentationSequential._prepare_mask(mask, dtype)[0]
+
         compiled = torch_optimizer(op, fullgraph=True)
         self.assert_close(compiled(mask), op(mask), atol=0, rtol=0)
         if device.type == "cpu":
