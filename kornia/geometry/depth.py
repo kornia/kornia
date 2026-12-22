@@ -55,7 +55,7 @@ from kornia.filters.sobel import spatial_gradient
 from kornia.geometry.grid import create_meshgrid
 
 from .camera import PinholeCamera, cam2pixel, pixel2cam, project_points
-from .camera.pinhole import _embed_intrinsics
+from .camera.pinhole import _check_invertible_dtype, _embed_intrinsics
 from .conversions import normalize_pixel_coordinates, normalize_points_with_intrinsics
 from .linalg import convert_points_to_homogeneous, transform_points
 
@@ -676,17 +676,14 @@ class DepthWarper(nn.Module):
         src_extrinsics, dst_extrinsics, dst_intrinsics = _reconcile_under_autocast(
             pinhole_src.extrinsics, self._pinhole_dst.extrinsics, self._pinhole_dst.camera_matrix
         )
+        _check_invertible_dtype(src_extrinsics, dst_extrinsics, dst_intrinsics)
         # Half cameras compose in float32: the product's rounding moves a warp's pixels by a large part of a pixel.
-        # Integer ones compose in the default floating dtype, which the source rays and the subpixel step need.
         # Cameras of different dtypes are rejected outside a region, as before.
-        if all(t.dtype == src_extrinsics.dtype for t in (dst_extrinsics, dst_intrinsics)):
-            work = src_extrinsics.dtype
-            if _samples_half_in_float32(src_extrinsics):
-                work = torch.float32
-            elif not (src_extrinsics.is_floating_point() or src_extrinsics.is_complex()):
-                work = torch.get_default_dtype()
-            src_extrinsics, dst_extrinsics = src_extrinsics.to(work), dst_extrinsics.to(work)
-            dst_intrinsics = dst_intrinsics.to(work)
+        if _samples_half_in_float32(src_extrinsics) and all(
+            t.dtype == src_extrinsics.dtype for t in (dst_extrinsics, dst_intrinsics)
+        ):
+            src_extrinsics, dst_extrinsics = src_extrinsics.float(), dst_extrinsics.float()
+            dst_intrinsics = dst_intrinsics.float()
         batch_shape = src_extrinsics.shape[:-2]
         device = src_extrinsics.device
         dtype = src_extrinsics.dtype
@@ -775,10 +772,7 @@ class DepthWarper(nn.Module):
         moved = dxdd > 0
         safe = torch.where(moved, dxdd, torch.ones_like(dxdd))
         step = torch.where(moved, 0.5 / safe, torch.full_like(dxdd, float("inf")))
-        extrinsics = self._pinhole_dst.extrinsics
-        # The step is a fraction, which an integer camera's dtype truncates to zero.
-        keeps = extrinsics.is_floating_point() or extrinsics.is_complex()
-        return torch.min(step).to(extrinsics.dtype if keeps else step.dtype)
+        return torch.min(step).to(self._pinhole_dst.extrinsics.dtype)
 
     def warp_grid(self, depth_src: torch.Tensor) -> torch.Tensor:
         """Compute where each source pixel samples the destination image, given the depth in the source frame.

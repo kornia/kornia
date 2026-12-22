@@ -22,6 +22,7 @@ import pytest
 import torch
 
 import kornia
+from kornia.core.exceptions import TypeCheckError
 from kornia.geometry.camera.pinhole import PinholeCamerasList
 from kornia.geometry.camera.utils import (
     create_extrinsics_with_rotation,
@@ -867,51 +868,27 @@ class TestPinholeCamera(BaseTester):
 
         self.gradcheck(inverse, (intrinsics,))
 
-    @staticmethod
-    def _integer_camera(device, dtype, focal=500):
-        # Principal point (320, 240), world-to-camera translation (1, 0, 0).
-        k = [[[focal, 0, 320, 0], [0, focal, 240, 0], [0, 0, 1, 0], [0, 0, 0, 1]]]
-        k = torch.tensor(k, device=device, dtype=dtype)
-        e = torch.tensor([[[1, 0, 0, 1], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]], device=device, dtype=dtype)
-        size = torch.tensor([480], device=device)
-        return kornia.geometry.camera.PinholeCamera(k, e, size, size)
+    @pytest.mark.parametrize("camera_dtype", [torch.uint8, torch.int32, torch.int64])
+    def test_integer_camera_is_not_inverted(self, device, camera_dtype):
+        # The inverse was truncated to integers, 1 / 200 to 0: every pixel unprojected onto the optical axis.
+        k = [[[200, 0, 32, 0], [0, 200, 24, 0], [0, 0, 1, 0], [0, 0, 0, 1]]]
+        k = torch.tensor(k, device=device, dtype=camera_dtype)
+        eye = torch.eye(4, device=device, dtype=camera_dtype)[None]
+        size = torch.tensor([64], device=device)
+        pixel, depth = torch.tensor([[[42.0, 44.0]]], device=device), torch.tensor([[[2.0]]], device=device)
+        message = f"must be floating point to be inverted; got {camera_dtype}.*float"
 
-    @pytest.mark.parametrize("camera_dtype", [torch.int16, torch.int32, torch.int64])
-    def test_integer_intrinsics_inverse_is_fractional(self, device, camera_dtype):
-        # 1 / 500 = 0.002, -320 / 500 = -0.64 and -240 / 500 = -0.48 were truncated to zero.
-        inverse = self._integer_camera(device, camera_dtype).intrinsics_inverse()
-        expected = [[[0.002, 0.0, -0.64, 0.0], [0.0, 0.002, -0.48, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]]
-        assert inverse.dtype == torch.get_default_dtype()
-        self.assert_close(inverse, torch.tensor(expected, device=device), rtol=1e-6, atol=1e-7)
+        camera = kornia.geometry.camera.PinholeCamera(k, eye, size, size)
+        with pytest.raises(TypeCheckError, match=message):
+            camera.intrinsics_inverse()
+        with pytest.raises(TypeCheckError, match=message):
+            camera.unproject(pixel, depth)
+        with pytest.raises(TypeCheckError, match=message):
+            kornia.geometry.camera.PinholeCamera(k.float(), eye, size, size).unproject(pixel, depth)
 
-    @pytest.mark.parametrize("camera_dtype", [torch.int32, torch.int64])
-    @pytest.mark.parametrize(("focal", "x", "y"), [(500, -0.68, 0.24), (70000, 160 / 70000 - 1, 120 / 70000)])
-    def test_unproject_with_an_integer_camera(self, device, dtype, camera_dtype, focal, x, y):
-        # x = (400 - 320) * 2 / f - 1 and y = (300 - 240) * 2 / f. It returned (-1, 0, 2), on the optical axis, for
-        # every pixel. A focal length of 70000 is past the float16 range.
-        camera = self._integer_camera(device, camera_dtype, focal)
-        pixel = torch.tensor([[[400.0, 300.0]]], device=device, dtype=dtype)
-        depth = torch.tensor([[[2.0]]], device=device, dtype=dtype)
-        world = camera.unproject(pixel, depth)
-        expected = torch.tensor([[[x, y, 2.0]]], device=device, dtype=dtype)
-        self.assert_close(world, expected, rtol=0.0, atol=8 * torch.finfo(dtype).eps)
-        if focal == 500 and dtype in (torch.float32, torch.float64):
-            self.assert_close(camera.project(world), pixel, rtol=32 * torch.finfo(dtype).eps, atol=0.0)
-
-    def test_dynamo_unproject_with_an_integer_camera(self, device, dtype, torch_optimizer, optimizer_backend):
-        if optimizer_backend == "jit":
-            pytest.skip("TorchScript cannot script PinholeCamera.unproject")
-        camera = self._integer_camera(device, torch.int64)
-        pixel = torch.tensor([[[400.0, 300.0]]], device=device, dtype=dtype)
-        depth = torch.tensor([[[2.0]]], device=device, dtype=dtype)
-        self.assert_close(torch_optimizer(camera.unproject)(pixel, depth), camera.unproject(pixel, depth))
-
-    def test_unproject_integer_pixels_with_an_integer_camera(self, device):
-        pixel = torch.tensor([[[400, 300]]], device=device)
-        depth = torch.tensor([[[2]]], device=device)
-        world = self._integer_camera(device, torch.int64).unproject(pixel, depth)
-        assert world.dtype == torch.get_default_dtype()
-        self.assert_close(world, torch.tensor([[[-0.68, 0.24, 2.0]]], device=device), rtol=1e-6, atol=1e-6)
+        # (42 - 32) * 2 / 200 and (44 - 24) * 2 / 200
+        world = kornia.geometry.camera.PinholeCamera(k.float(), eye.float(), size, size).unproject(pixel, depth)
+        self.assert_close(world, torch.tensor([[[0.1, 0.2, 2.0]]], device=device))
 
     def test_wart_scale_rescales_the_principal_point_by_the_half_pixel_rule_4263(self, device, dtype):
         # Wart pin for #4263: scale(s) gives cx' = s * cx (2.0 for cx = 4, s = 0.5), the half-pixel rule, while
@@ -1405,10 +1382,9 @@ class TestPinholeCameraAutocast(BaseTester):
         # The guard of transform_points alone leaves this: 0.02 px in bfloat16.
         skip_unsupported_autocast(device, autocast_dtype)
         camera = self._camera(device)
-        points = torch.ones(1, 1, 3, device=device)
-        expected = camera._projection_matrix(points)
+        expected = camera._projection_matrix()
         with torch.autocast(device.type, dtype=getattr(torch, autocast_dtype)):
-            actual = camera._projection_matrix(points)
+            actual = camera._projection_matrix()
         assert actual.dtype == torch.float32
         self.assert_close(actual, expected, rtol=0, atol=0)
 
