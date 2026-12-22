@@ -40,6 +40,68 @@ def _promote_integer_data(data: torch.Tensor) -> torch.Tensor:
     return data.to(torch.get_default_dtype())
 
 
+def _validate_statistic_shape(data: torch.Tensor, stat: torch.Tensor, name: str) -> None:
+    """Check that ``stat`` broadcasts onto ``data`` without changing ``data``'s shape."""
+    if stat.dim() == 1:
+        if stat.shape[0] not in (1, data.shape[1]):
+            raise ValueError(f"{name} length and number of channels do not match. Got {stat.shape} and {data.shape}.")
+    elif stat.dim() >= 2 and (stat.dim() > data.dim() or any(s not in (1, d) for s, d in zip(stat.shape, data.shape))):
+        raise ValueError(f"{name} length and number of channels do not match. Got {stat.shape} and {data.shape}.")
+
+
+def _align_statistic(stat: torch.Tensor, target_ndim: int) -> torch.Tensor:
+    """Reshape a validated statistic tensor to ``target_ndim`` for elementwise ops on ``(B, C, *)``."""
+    if stat.dim() == 1:
+        return stat.reshape(1, -1, *([1] * (target_ndim - 2)))
+    while stat.dim() < target_ndim:
+        stat = stat.unsqueeze(-1)
+    return stat
+
+
+def _prepare_statistics(
+    data: torch.Tensor,
+    mean: Union[torch.Tensor, float],
+    std: Union[torch.Tensor, float],
+    *,
+    include_onnx_shape_hint: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Validate and align ``mean`` and ``std`` to broadcast onto ``data`` without expanding its shape."""
+    if torch.onnx.is_in_onnx_export():
+        if not isinstance(mean, torch.Tensor) or not isinstance(std, torch.Tensor):
+            raise ValueError("Only torch.Tensor is accepted when converting to ONNX.")
+        # Scalar and per-channel statistics broadcast from a leading batch dimension of one.
+        if mean.dim() <= 1:
+            mean = mean.view(1, -1)
+        if std.dim() <= 1:
+            std = std.view(1, -1)
+        if mean.shape[0] != 1 or std.shape[0] != 1:
+            msg = "Batch dimension must be one for broadcasting when converting to ONNX."
+            if include_onnx_shape_hint:
+                msg += (
+                    f"Try changing mean shape and std shape from ({mean.shape}, {std.shape}) to (1, C) or (1, C, 1, 1)."
+                )
+            raise ValueError(msg)
+        if mean.dim() > data.dim():
+            raise ValueError(f"mean length and number of channels do not match. Got {mean.shape} and {data.shape}.")
+        if std.dim() > data.dim():
+            raise ValueError(f"std length and number of channels do not match. Got {std.shape} and {data.shape}.")
+    else:
+        if isinstance(mean, (int, float)):
+            mean = torch.tensor(mean, device=data.device, dtype=data.dtype)
+        else:
+            _validate_statistic_shape(data, mean, "mean")
+
+        if isinstance(std, (int, float)):
+            std = torch.tensor(std, device=data.device, dtype=data.dtype)
+        else:
+            _validate_statistic_shape(data, std, "std")
+
+    mean = _as_tensor_nonblocking(mean, data.device, data.dtype)
+    std = _as_tensor_nonblocking(std, data.device, data.dtype)
+
+    return _align_statistic(mean, data.dim()), _align_statistic(std, data.dim())
+
+
 class Normalize(nn.Module):
     """Normalize an image with a stored per-channel mean and standard deviation (module form).
 
@@ -114,14 +176,16 @@ class Normalize(nn.Module):
         # statistic would otherwise truncate here, before `normalize` sees it.
         input = _promote_integer_data(input)
 
-        # A Python number becomes (1,) and a sequence (1, *shape), the shapes the
-        # constructor used to store, built in the input dtype so float64 keeps its bits.
+        # A Python number becomes (1,) and a sequence keeps its own shape, as in
+        # `Denormalize.forward`: a (C,) sequence is checked against the channel count,
+        # a (B, C) sequence gives per-sample statistics, and the ONNX branch never sees
+        # a 0-d tensor.
         mean = self.mean
         std = self.std
         if not isinstance(mean, torch.Tensor):
-            mean = torch.as_tensor(mean, device=input.device, dtype=input.dtype)[None]
+            mean = torch.atleast_1d(torch.as_tensor(mean, device=input.device, dtype=input.dtype))
         if not isinstance(std, torch.Tensor):
-            std = torch.as_tensor(std, device=input.device, dtype=input.dtype)[None]
+            std = torch.atleast_1d(torch.as_tensor(std, device=input.device, dtype=input.dtype))
         return normalize(input, mean, std)
 
     def __repr__(self) -> str:
@@ -129,7 +193,7 @@ class Normalize(nn.Module):
         return self.__class__.__name__ + repr
 
 
-def normalize(data: torch.Tensor, mean: torch.Tensor, std: torch.Tensor) -> torch.Tensor:
+def normalize(data: torch.Tensor, mean: Union[torch.Tensor, float], std: Union[torch.Tensor, float]) -> torch.Tensor:
     """Normalize an image or video with a per-channel mean and standard deviation.
 
     ``out = normalize(data, mean, std)`` returns ``(data - mean) / std`` for each channel of ``data`` ``(B, C, *)``,
@@ -142,8 +206,9 @@ def normalize(data: torch.Tensor, mean: torch.Tensor, std: torch.Tensor) -> torc
 
     Args:
         data: image or video with shape ``(B, C, *)``.
-        mean: mean of each channel: a number, a 0-d tensor, or a tensor with shape ``(C,)``, ``(1, C)`` for all samples
-            or ``(B, C)`` for one per sample. A list raises.
+        mean: mean of each channel: a number, a 0-d tensor, or a tensor with shape ``(C,)``, ``(1, C)``, ``(B, C)``,
+            or any shape of rank at most ``data.ndim`` that broadcasts onto ``data`` without expanding its shape (such
+            as ``(1, C, 1, 1)`` or ``(B, C, 1, 1)``). A list raises.
         std: standard deviation of each channel, in the same forms.
 
     Returns:
@@ -173,49 +238,8 @@ def normalize(data: torch.Tensor, mean: torch.Tensor, std: torch.Tensor) -> torc
 
     """
     data = _promote_integer_data(data)
-    shape = data.shape
-
-    if torch.onnx.is_in_onnx_export():
-        if not isinstance(mean, torch.Tensor) or not isinstance(std, torch.Tensor):
-            raise ValueError("Only torch.Tensor is accepted when converting to ONNX.")
-        # Scalar and per-channel statistics broadcast from a leading batch dimension of one.
-        if mean.dim() <= 1:
-            mean = mean.view(1, -1)
-        if std.dim() <= 1:
-            std = std.view(1, -1)
-        if mean.shape[0] != 1 or std.shape[0] != 1:
-            raise ValueError(
-                "Batch dimension must be one for broadcasting when converting to ONNX."
-                f"Try changing mean shape and std shape from ({mean.shape}, {std.shape}) to (1, C) or (1, C, 1, 1)."
-            )
-    else:
-        if isinstance(mean, (int, float)):
-            mean = torch.tensor([mean] * shape[1], device=data.device, dtype=data.dtype)
-
-        if isinstance(std, (int, float)):
-            std = torch.tensor([std] * shape[1], device=data.device, dtype=data.dtype)
-
-        # Allow broadcast on channel dimension
-        if mean.shape and mean.shape[0] != 1 and mean.shape[0] != data.shape[1] and mean.shape[:2] != data.shape[:2]:
-            raise ValueError(f"mean length and number of channels do not match. Got {mean.shape} and {data.shape}.")
-
-        # Allow broadcast on channel dimension
-        if std.shape and std.shape[0] != 1 and std.shape[0] != data.shape[1] and std.shape[:2] != data.shape[:2]:
-            raise ValueError(f"std length and number of channels do not match. Got {std.shape} and {data.shape}.")
-
-    mean = _as_tensor_nonblocking(mean, data.device, data.dtype)
-    std = _as_tensor_nonblocking(std, data.device, data.dtype)
-
-    mean = mean[..., None]
-    std = std[..., None]
-
-    numel = 1
-    for dim in shape[2:]:
-        numel *= dim
-
-    out: torch.Tensor = (data.reshape(shape[0], shape[1], numel) - mean) / std
-
-    return out.reshape(shape)
+    mean_t, std_t = _prepare_statistics(data, mean, std, include_onnx_shape_hint=True)
+    return (data - mean_t) / std_t
 
 
 class Denormalize(nn.Module):
@@ -317,7 +341,9 @@ def denormalize(data: torch.Tensor, mean: Union[torch.Tensor, float], std: Union
 
     Args:
         data: image or video with shape ``(B, C, *)``.
-        mean: mean of each channel: a number, a 0-d tensor, or a tensor with shape ``(C,)``, ``(1, C)`` or ``(B, C)``.
+        mean: mean of each channel: a number, a 0-d tensor, or a tensor with shape ``(C,)``, ``(1, C)``, ``(B, C)``,
+            or any shape of rank at most ``data.ndim`` that broadcasts onto ``data`` without expanding its shape (such
+            as ``(1, C, 1, 1)`` or ``(B, C, 1, 1)``).
         std: standard deviation of each channel, in the same forms.
 
     Returns:
@@ -346,50 +372,8 @@ def denormalize(data: torch.Tensor, mean: Union[torch.Tensor, float], std: Union
 
     """
     data = _promote_integer_data(data)
-    shape = data.shape
-
-    if torch.onnx.is_in_onnx_export():
-        if not isinstance(mean, torch.Tensor) or not isinstance(std, torch.Tensor):
-            raise ValueError("Only torch.Tensor is accepted when converting to ONNX.")
-        # Scalar and per-channel statistics broadcast from a leading batch dimension of one.
-        if mean.dim() <= 1:
-            mean = mean.view(1, -1)
-        if std.dim() <= 1:
-            std = std.view(1, -1)
-        if mean.shape[0] != 1 or std.shape[0] != 1:
-            raise ValueError("Batch dimension must be one for broadcasting when converting to ONNX.")
-    else:
-        if isinstance(mean, (int, float)):
-            mean = torch.tensor([mean] * shape[1], device=data.device, dtype=data.dtype)
-
-        if isinstance(std, (int, float)):
-            std = torch.tensor([std] * shape[1], device=data.device, dtype=data.dtype)
-
-        # Allow broadcast on channel dimension
-        if mean.shape and mean.shape[0] != 1 and mean.shape[0] != data.shape[1] and mean.shape[:2] != data.shape[:2]:
-            raise ValueError(f"mean length and number of channels do not match. Got {mean.shape} and {data.shape}.")
-
-        # Allow broadcast on channel dimension
-        if std.shape and std.shape[0] != 1 and std.shape[0] != data.shape[1] and std.shape[:2] != data.shape[:2]:
-            raise ValueError(f"std length and number of channels do not match. Got {std.shape} and {data.shape}.")
-
-    mean = _as_tensor_nonblocking(mean, data.device, data.dtype)
-    std = _as_tensor_nonblocking(std, data.device, data.dtype)
-
-    if mean.dim() == 1:
-        mean = mean.view(1, -1, *([1] * (data.dim() - 2)))
-    # If the torch.Tensor is >1D (e.g., (B, C)), reshape to (B, C, 1, ...)
-    else:
-        while len(mean.shape) < data.dim():
-            mean = mean.unsqueeze(-1)
-
-    if std.dim() == 1:
-        std = std.view(1, -1, *([1] * (data.dim() - 2)))
-    else:
-        while len(std.shape) < data.dim():
-            std = std.unsqueeze(-1)
-
-    return torch.addcmul(mean, data, std)
+    mean_t, std_t = _prepare_statistics(data, mean, std)
+    return torch.addcmul(mean_t, data, std_t)
 
 
 def normalize_min_max(
