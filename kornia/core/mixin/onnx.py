@@ -211,9 +211,9 @@ def _eval_mode(module: Any) -> Iterator[None]:
 # The attributes in which a module keeps what its last call stored for later reads: the output cache that ``show()`` /
 # ``save()`` render; the parameters that ``inverse()`` and a replay use; an augmentation's transformation matrix, built
 # or lazy, with the params dict and values it was computed from, which the containers' annotation handlers match
-# against; a container's per-child matrices; and ``AugmentationSequential``'s input and mask dtypes. A test in
-# ``tests/core/test_onnx_mixin.py`` fails when an augmentation writes an attribute outside its constructor that is
-# neither listed here nor classified there.
+# against; a container's per-child matrices, and what a replay with no image reads in place of some of them; and
+# ``AugmentationSequential``'s input and mask dtypes. A test in ``tests/core/test_onnx_mixin.py`` fails when an
+# augmentation writes an attribute outside its constructor that is neither listed here nor classified there.
 _PER_CALL_STATE = (
     "_output_image",
     "_params",
@@ -222,6 +222,7 @@ _PER_CALL_STATE = (
     "_transform_matrix_params",
     "_transform_matrix_params_snapshot",
     "_transform_matrices",
+    "_replay_matrices",
     "input_dtype",
     "mask_dtype",
 )

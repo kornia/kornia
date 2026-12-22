@@ -40,7 +40,7 @@ from kornia.geometry.boxes import Boxes, VideoBoxes
 from kornia.geometry.keypoints import Keypoints, VideoKeypoints
 from kornia.image.utils import image_to_tensor
 
-from .base import TransformMatrixMinIn, _DeferredMatrix
+from .base import TransformMatrixMinIn, _chain_transform_matrices, _DeferredMatrix, _materialize_matrix, _MatrixPair
 from .image import ImageSequential
 from .ops import (
     AugmentationSequentialOps,
@@ -238,7 +238,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           :class:`~kornia.augmentation.auto.PolicySequential` contribute the matrix they record in the image call in
           ``silent`` mode, as a direct child or inside a plain :class:`ImageSequential`. One with a step that has no
           matrix, such as an elastic warp, or whose own ``transformation_matrix_mode`` is ``skip``, records none and
-          is skipped. ``rigid`` mode rejects them.
+          is skipped. ``rigid`` mode rejects them. After a replay with no image (``params=`` given, no
+          ``INPUT`` key), the matrix leaves the policies out, although the annotations are still moved by them.
 
     .. note::
         :class:`~kornia.augmentation.RandomElasticTransform`, :class:`~kornia.augmentation.RandomThinPlateSpline`
@@ -403,6 +404,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
     ) -> None:
         self._transform_matrix: Optional[torch.Tensor]
         self._transform_matrices: List[Optional[torch.Tensor]] = []
+        # What a replay with no image reports instead of the recorded matrix at that index, where a policy ran.
+        self._replay_matrices: Dict[int, Optional[torch.Tensor]] = {}
 
         super().__init__(
             *args,
@@ -421,10 +424,6 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             RigidAffineAugmentationBase3D,
             AugmentationSequential,
         )
-        if self._transformation_matrix_arg in ("silent", "silence"):
-            # The auto-augment policies and ``PolicySequential`` record their own matrix too. ``rigid`` mode keeps
-            # rejecting them, since a policy can run a step that has no matrix.
-            self._valid_ops_for_transform_computation += (TransformMatrixMinIn,)
 
         self.data_keys: Optional[List[DataKey]]
         if data_keys is not None:
@@ -464,7 +463,33 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
     def clear_state(self) -> None:
         """Reset cached params and transformation-matrix state."""
         self._reset_transform_matrix_state()
+        if not is_exporting():
+            self._replay_matrices = {}
         return super().clear_state()
+
+    def _replay_matrix(self) -> Optional[torch.Tensor]:
+        """Get what a replay with no image reports for the last image call: its matrix without the policies."""
+        # A container unpickled from an earlier version has no such attribute until its next call.
+        replacements = getattr(self, "_replay_matrices", None)
+        if not replacements:
+            return self.transform_matrix
+        recorded = (replacements.get(index, mat) for index, mat in enumerate(self._transform_matrices))
+        matrices = [_materialize_matrix(mat) for mat in recorded if mat is not None]
+        if not matrices or any(mat is None for mat in matrices):
+            return None
+        chained = matrices[0]
+        for mat in matrices[1:]:
+            chained = _chain_transform_matrices(mat, chained)
+        return chained
+
+    def _record_matrix(self, matrix: Optional[torch.Tensor], replay_matrix: Optional[torch.Tensor]) -> None:
+        # A nested container whose children are all non-rigid records no matrix under its own mode: skip it, as its
+        # own mode skipped them. Appending ``None`` made the product raise or drop it depending on the child order.
+        if matrix is None:
+            return
+        if replay_matrix is not matrix:
+            self._replay_matrices[len(self._transform_matrices)] = replay_matrix
+        self._transform_matrices.append(matrix)
 
     def _update_transform_matrix_for_valid_op(self, module: nn.Module) -> None:
         if is_exporting():
@@ -482,10 +507,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             self._transform_matrices.append(_DeferredMatrix(module, lazy_args))
             return
         matrix = module.transform_matrix
-        # A nested container whose children are all non-rigid records no matrix under its own mode: skip it, as its
-        # own mode skipped them. Appending ``None`` made the product raise or drop it depending on the child order.
-        if matrix is not None:
-            self._transform_matrices.append(matrix)
+        self._record_matrix(matrix, module._replay_matrix() if isinstance(module, TransformMatrixMinIn) else matrix)
 
     @staticmethod
     def _image_sequence_matrices(
@@ -493,9 +515,12 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         params: List[ParamItem],
         input: DataType,
         extra_args: Optional[Dict[str, Any]] = None,
-        sequence_matrices: Optional[Iterator[Optional[torch.Tensor]]] = None,
-    ) -> Iterator[torch.Tensor]:
-        """Read invocation snapshots and parameter-aware geometric matrices from a plain image sequence."""
+        sequence_matrices: Optional[Iterator[_MatrixPair]] = None,
+    ) -> Iterator[_MatrixPair]:
+        """Read invocation snapshots and parameter-aware geometric matrices from a plain image sequence.
+
+        ``sequence_matrices`` is ``None`` in a replay with no image.
+        """
         for param in params:
             module = container.get_submodule(param.name)
             child_args = _filter_child_options(module, extra_args, param)
@@ -509,12 +534,16 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                         yield from AugmentationSequential._image_sequence_matrices(
                             module, InputSequentialOps.get_sequential_module_param(param), input, child_args
                         )
+                elif sequence_matrices is None:
+                    # The matrix a policy holds is the one of its last image call, which can have another batch size
+                    # than the matrices rebuilt from ``params``.
+                    matrix = module._replay_matrix()
+                    yield matrix, matrix
                 else:
-                    matrix = module.transform_matrix if sequence_matrices is None else next(sequence_matrices)
-                    if matrix is not None:
-                        yield matrix
+                    yield next(sequence_matrices)
             elif isinstance(module, (RigidAffineAugmentationBase2D, RigidAffineAugmentationBase3D)):
-                yield InputSequentialOps.get_transform_matrix(module, param, input, extra_args=child_args)
+                matrix = InputSequentialOps.get_transform_matrix(module, param, input, extra_args=child_args)
+                yield matrix, matrix
 
     def _update_image_sequence_matrix(
         self,
@@ -531,15 +560,29 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             and self._transformation_matrix_arg in ("silent", "silence")
             and not is_exporting()
         ):
-            self._transform_matrices.extend(
-                self._image_sequence_matrices(
-                    module,
-                    InputSequentialOps.get_sequential_module_param(param),
-                    input,
-                    extra_args,
-                    iter(module._sequence_matrices) if image_transformed else None,
-                )
-            )
+            for pair in self._image_sequence_matrices(
+                module,
+                InputSequentialOps.get_sequential_module_param(param),
+                input,
+                extra_args,
+                iter(module._sequence_matrices) if image_transformed else None,
+            ):
+                self._record_matrix(*pair)
+        elif not image_transformed and isinstance(module, AugmentationSequential) and not is_exporting():
+            # Read as its last image call left it, like any direct child, but without the policies it ran.
+            if self._transformation_matrix_arg != "skip":
+                matrix = module._replay_matrix()
+                self._record_matrix(matrix, matrix)
+        elif (
+            image_transformed
+            and self._transformation_matrix_arg in ("silent", "silence")
+            and isinstance(module, TransformMatrixMinIn)
+            and not isinstance(module, AugmentationSequential)
+        ):
+            # An auto-augment policy or a ``PolicySequential`` records its own matrix in the image call that runs
+            # it, so it is read in that call only: a replay with no image leaves it out. ``rigid`` mode keeps
+            # rejecting a policy, since one can run a step that has no matrix.
+            self._update_transform_matrix_for_valid_op(module)
         else:
             self._update_transform_matrix_by_module(module)
 
