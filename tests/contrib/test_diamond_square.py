@@ -47,7 +47,6 @@ class TestDiamondSquare(BaseTester):
         assert not torch.equal(out[0, 0], out[0, 1])
         assert not torch.equal(out[0, 0], out[1, 0])
 
-
     def test_normalize(self, device, dtype):
         torch.manual_seed(0)
         output_size = (1, 1, 3, 4)
