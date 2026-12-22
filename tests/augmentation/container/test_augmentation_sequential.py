@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import weakref
 from functools import partial
 from unittest.mock import patch
 
@@ -1503,6 +1504,86 @@ class TestConventionAugmentationSequential(BaseTester):
         out = aug(img, torch.rand(1, 3, 4, device=device, dtype=dtype))
         assert out[1].shape == (1, 1, 3, 4)
 
+    def test_mask_list_releases_working_copies_between_samples(self, device, dtype, monkeypatch):
+        # A ragged instance batch can be several times larger than the images. Observe
+        # the promoted masks directly, independent of the device allocator and cache.
+        image = torch.arange(48, device=device, dtype=dtype).reshape(2, 1, 4, 6)
+        masks = [image[:1].byte(), image[1:].expand(1, 3, 4, 6).remainder(3).bool()]
+        originals = [mask.clone() for mask in masks]
+        horizontal, vertical = K.RandomHorizontalFlip(p=0.5), K.RandomVerticalFlip(p=1.0)
+        seq = K.AugmentationSequential(horizontal, vertical, data_keys=["input", "mask"])
+        params = seq.forward_parameters(image.shape)
+        params[0].data["batch_prob"] = torch.tensor([1.0, 0.0])
+
+        def observe(method):
+            refs = []
+
+            def record(mask, *args, **kwargs):
+                if refs:
+                    assert refs[-1]() is None
+                refs.append(weakref.ref(mask))
+                return method(mask, *args, **kwargs)
+
+            return record, refs
+
+        forward, forward_refs = observe(horizontal.transform_masks)
+        inverse, inverse_refs = observe(vertical.inverse_masks)
+        monkeypatch.setattr(horizontal, "transform_masks", forward)
+        monkeypatch.setattr(vertical, "inverse_masks", inverse)
+        out_image, out = seq(image, masks, params=params)
+        self.assert_close(horizontal._params["batch_prob"], params[0].data["batch_prob"])
+        self.assert_close(out[0], masks[0].flip((-2, -1)))
+        self.assert_close(out[1], masks[1].flip(-2))
+        _, restored = seq.inverse(out_image, out, params=params)
+        self.assert_close(horizontal._params["batch_prob"], params[0].data["batch_prob"])
+        assert len(forward_refs) == len(inverse_refs) == len(masks)
+        for actual, source, expected in zip(restored, masks, originals):
+            self.assert_close(actual, expected)
+            self.assert_close(source, expected)
+
+    def test_mask_list_keeps_fractional_values_between_children(self, device, dtype):
+        # Bilinear resizing [0, 2] to four columns gives [0, 2/3, 4/3, 2].
+        # The center of the next resize is 1. Casting at the intermediate size
+        # would average 0 and 1 instead, then truncate 0.5 to zero.
+        image = torch.zeros(2, 1, 2, 2, device=device, dtype=dtype)
+        labels = torch.tensor([[0, 2], [0, 2]], device=device, dtype=torch.uint8)
+        masks = [labels[None, None], labels.expand(1, 3, 2, 2).long()]
+        seq = K.AugmentationSequential(
+            K.Resize((2, 4), align_corners=True),
+            K.Resize((2, 3), align_corners=True),
+            data_keys=["input", "mask"],
+            extra_args={DataKey.MASK: {"resample": "bilinear", "align_corners": True}},
+        )
+        _, outputs = seq(image, masks)
+        replayed = seq(masks, params=seq._params, data_keys=["mask"])
+        for source, actual, replay in zip(masks, outputs, replayed):
+            expected = source.new_tensor([0, 1, 2]).expand(1, source.shape[1], 2, 3)
+            self.assert_close(actual, expected)
+            self.assert_close(replay, expected)
+
+    def test_mask_list_uses_each_draw_of_a_repeated_child(self, device, dtype):
+        # One pixel per mask at (x, y) = (1, 1). The same child moves it twice with different draws, so the
+        # later draw must not replace the matrix of the earlier one. The moves are whole pixels.
+        image = torch.zeros(2, 1, 5, 6, device=device, dtype=dtype)
+        masks = [torch.zeros(1, n, 5, 6, device=device, dtype=torch.uint8) for n in (1, 3)]
+        for mask in masks:
+            mask[..., 1, 1] = 7
+        shift = K.RandomAffine(0.0, translate=(0.1, 0.1), p=1.0)
+        seq = K.AugmentationSequential(shift, K.ImageSequential(shift), data_keys=["input", "mask"])
+        params = seq.forward_parameters(image.shape)
+        first, second = params[0].data, params[1].data[0].data
+        first["translations"] = first["translations"].new_tensor([[3.0, 0.0], [0.0, 1.0]])
+        second["translations"] = second["translations"].new_tensor([[0.0, 2.0], [1.0, 0.0]])
+        out_image, out = seq(image, masks, params=params)
+        for mask, (x, y) in zip(out, [(4, 3), (2, 2)]):
+            expected = torch.zeros_like(mask)
+            expected[..., y, x] = 7
+            self.assert_close(mask, expected)
+        for actual, source in zip(seq.inverse(out_image, out, params=params)[1], masks):
+            self.assert_close(actual, source)
+        for actual, expected in zip(seq(masks, params=params, data_keys=["mask"]), out):
+            self.assert_close(actual, expected)
+
     def test_per_sample_mask_lists_follow_mixed_gates_4477(self, device, dtype):
         image = torch.arange(24, device=device, dtype=dtype).reshape(2, 1, 3, 4)
         masks = [image[:1].clone(), image[1:].expand(-1, 2, -1, -1).clone()]
@@ -2719,15 +2800,20 @@ class TestConventionAugmentationSequential(BaseTester):
             inverse = inverse[0] if as_list else inverse
             assert torch.equal(inverse, mask)
 
-    def test_convention_inexact_integer_mask_labels_raise_4478(self, dtype):
+    @pytest.mark.parametrize("as_list", [False, True])
+    def test_convention_inexact_integer_mask_labels_raise_4478(self, as_list, dtype):
         # CPU assertions report immediately; invalid asynchronous accelerator assertions can poison the stream.
         working = torch.float64 if dtype == torch.float64 else torch.float32
         label = 2**53 + 1 if working == torch.float64 else 2**24 + 1
         image = torch.ones(1, 1, 2, 2, dtype=dtype)
         mask = torch.full_like(image, label, dtype=torch.int64)
         seq = K.AugmentationSequential(K.RandomHorizontalFlip(p=1.0), data_keys=["input", "mask"])
-        with pytest.raises(RuntimeError, match=r"Integer mask labels.*exactly representable"):
-            seq(image, mask)
+        # Invalid labels must fail before the container draws or applies a transform.
+        with (
+            patch.object(seq, "forward_parameters", side_effect=AssertionError("unexpected parameter draw")),
+            pytest.raises(RuntimeError, match=r"Integer mask labels.*exactly representable"),
+        ):
+            seq(image, [mask] if as_list else mask)
 
     @pytest.mark.parametrize("mask_dtype", [torch.int32, torch.uint32, torch.int64, torch.uint64])
     def test_integer_mask_boundary_labels_4478(self, dtype, mask_dtype):

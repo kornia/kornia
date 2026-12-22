@@ -48,6 +48,7 @@ from .ops import (
     DataType,
     InputSequentialOps,
     _filter_child_options,
+    _MaskList,
     _remember_repeated_draws,
     _validate_extra_args,
 )
@@ -820,7 +821,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 out.append(out_arg)
                 # TODO: may add the float to integer (for masks), etc.
             elif key in _MSK_OPTIONS:
-                _out_m = self._postproc_mask(cast(MaskDataType, out_arg), cast(MaskDataType, in_arg))
+                _out_m = self._postproc_mask(cast(Union[MaskDataType, _MaskList], out_arg), cast(MaskDataType, in_arg))
                 out.append(_out_m)
 
             elif key in _KEYPOINTS_OPTIONS:
@@ -1203,25 +1204,26 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
 
     def _preproc_mask(
         self, arg: MaskDataType, dtype: Optional[torch.dtype], image_batch: Optional[int] = None
-    ) -> MaskDataType:
+    ) -> Union[MaskDataType, _MaskList]:
         # ``dtype`` is the calling image's working dtype, resolved by ``_arguments_preproc``; ``float32`` when the
         # call has no image and no earlier call recorded one. ``image_batch`` is the batch size of a ``(B, C, H, W)``
         # image in the call, ``None`` when there is none.
         working = dtype if dtype is not None else torch.float
         if isinstance(arg, list):
             # A list holds one mask per sample (see the class docstring); it is not broadcast.
-            return [self._cast_mask(a, working) for a in arg]
-        return self._broadcast_single_mask(self._cast_mask(arg, working), image_batch)
+            return _MaskList([self._prepare_mask(mask, working) for mask in arg])
+        mask, working = self._prepare_mask(arg, working)
+        return self._broadcast_single_mask(mask.to(working), image_batch)
 
     @staticmethod
-    def _cast_mask(mask: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-        """Convert masks without silently rounding integer class labels."""
+    def _prepare_mask(mask: torch.Tensor, dtype: torch.dtype) -> Tuple[torch.Tensor, torch.dtype]:
+        """Resolve the working dtype and check label precision before drawing parameters or running any child."""
         if not mask.is_floating_point():
             dtype = _normalize_to_float32_or_float64(dtype)
-        converted = mask.to(dtype)
         # Smaller integer types (and bool) are exactly representable in float32. For wider types, even float64
         # cannot represent every int64 label, so check the actual round trip instead of a conservative bound.
         if mask.dtype in (torch.int32, torch.int64, torch.uint32, torch.uint64):
+            converted = mask.to(dtype)
             limits = torch.iinfo(mask.dtype)
             # The exclusive upper bound is an exact power of two. limits.max itself can round up to that bound.
             # The minimum is exact too, so integer-to-float conversion cannot round below it. Replace overflow
@@ -1234,7 +1236,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 "Use a float64 image where supported or remap labels to smaller integers."
             )
             _check_async(exact, message)
-        return converted
+            return converted, dtype
+        return mask, dtype
 
     @staticmethod
     def _broadcast_single_mask(mask: torch.Tensor, image_batch: Optional[int]) -> torch.Tensor:
@@ -1305,10 +1308,12 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 return batch
         return None
 
-    def _postproc_mask(self, arg: MaskDataType, like: MaskDataType) -> MaskDataType:
+    def _postproc_mask(self, arg: Union[MaskDataType, _MaskList], like: MaskDataType) -> MaskDataType:
         # Each mask output goes back to the dtype of its own argument, per element for a list. A single shared
         # dtype would cast every mask to whichever mask came last: an integer semantic mask followed by a boolean
         # one came back boolean, and its labels collapsed to ``True``.
+        if isinstance(arg, _MaskList):
+            return arg.finish(cast(List[torch.Tensor], like))
         if isinstance(arg, list):
             likes = like if isinstance(like, list) else [like] * len(arg)
             return [a.to(ref.dtype) for a, ref in zip(arg, likes)]
