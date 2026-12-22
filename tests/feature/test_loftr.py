@@ -310,6 +310,89 @@ class TestLoFTR(BaseTester):
         assert out["batch_indexes"].shape == (0,)
 
 
+class TestLoFTRStateDict(BaseTester):
+    @pytest.mark.parametrize("prefixed", [False, True])
+    @pytest.mark.parametrize("plain_dict", [False, True])
+    @pytest.mark.parametrize("assign", [False, True])
+    def test_load_state_dict_preserves_reusable_checkpoint(self, device, dtype, prefixed, plain_dict, assign):
+        parent = torch.nn.Module()
+        parent.matcher = LoFTR(None).to(device, dtype)
+        source = parent if prefixed else parent.matcher
+        state = source.state_dict()
+        if plain_dict:
+            state = dict(state)
+        entries = tuple(state.items())
+        metadata = copy.deepcopy(getattr(state, "_metadata", None))
+
+        standalone = LoFTR(None).to(device, dtype)
+        result = standalone.load_state_dict(state, assign=assign)
+        assert result.missing_keys == []
+        assert result.unexpected_keys == []
+        expected = parent.matcher.state_dict()
+        for name, value in standalone.state_dict().items():
+            self.assert_close(value, expected[name], rtol=0, atol=0)
+            if assign:
+                key = f"matcher.{name}" if prefixed else name
+                assert value.data_ptr() == state[key].data_ptr()
+        assert standalone.training  # Loading a checkpoint does not change the caller's mode.
+
+        assert tuple(state) == tuple(key for key, _ in entries)
+        assert all(state[key] is value for key, value in entries)
+        assert getattr(state, "_metadata", None) == metadata
+        # The same checkpoint still restores the model that produced it, including its matcher prefix.
+        source.load_state_dict(state)
+
+    @pytest.mark.parametrize("strict", [False, True])
+    @pytest.mark.parametrize("plain_dict", [False, True])
+    def test_incomplete_state_dict_is_not_rewritten(self, device, dtype, strict, plain_dict):
+        parent = torch.nn.Module()
+        parent.matcher = LoFTR(None).to(device, dtype)
+        state = parent.state_dict()
+        if plain_dict:
+            state = dict(state)
+        del state["matcher.backbone.conv1.weight"]
+        entries = tuple(state.items())
+        metadata = copy.deepcopy(getattr(state, "_metadata", None))
+
+        standalone = LoFTR(None).to(device, dtype)
+        if strict:
+            with pytest.raises(RuntimeError, match=r"backbone\.conv1\.weight"):
+                standalone.load_state_dict(state)
+        else:
+            result = standalone.load_state_dict(state, strict=False)
+            assert result.missing_keys == ["backbone.conv1.weight"]
+            assert result.unexpected_keys == []
+
+        assert tuple(state) == tuple(key for key, _ in entries)
+        assert all(state[key] is value for key, value in entries)
+        assert getattr(state, "_metadata", None) == metadata
+
+    @pytest.mark.parametrize("prefixed", [False, True])
+    @pytest.mark.parametrize("legacy", [False, True])
+    def test_batchnorm_checkpoint_version_is_preserved(self, device, dtype, prefixed, legacy):
+        parent = torch.nn.Module()
+        parent.matcher = LoFTR(None).to(device, dtype)
+        source = parent if prefixed else parent.matcher
+        state = source.state_dict()
+        prefix = "matcher." if prefixed else ""
+        assert state._metadata[f"{prefix}backbone.bn1"]["version"] == 2
+        del state[f"{prefix}backbone.bn1.num_batches_tracked"]
+        if legacy:
+            state = dict(state)  # Older BatchNorm checkpoints have no version or batch counter.
+        entries = tuple(state.items())
+        metadata = copy.deepcopy(getattr(state, "_metadata", None))
+
+        if legacy:
+            parent.matcher.load_state_dict(state)
+        else:
+            with pytest.raises(RuntimeError, match=r"backbone\.bn1\.num_batches_tracked"):
+                parent.matcher.load_state_dict(state)
+
+        assert tuple(state) == tuple(key for key, _ in entries)
+        assert all(state[key] is value for key, value in entries)
+        assert getattr(state, "_metadata", None) == metadata
+
+
 class TestLoFTRConfigIsPerInstance(BaseTester):
     """Building a LoFTR must not write into ``default_cfg`` or into a caller-passed config."""
 

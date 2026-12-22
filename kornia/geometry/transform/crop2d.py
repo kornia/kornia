@@ -20,7 +20,8 @@
 The crop functions take channels-first images ``(B, C, H, W)`` and raise for an unbatched one. A box is
 ``(B, 4, 2)``: four ``(x, y)`` pixel corners, top-left, top-right, bottom-right, bottom-left, with **inclusive**
 coordinates, so box ``(1, 1)``..``(2, 2)`` is a 2x2 pixel block, and the corners of an exclusive ``xyxy`` box
-(torchvision) select one more row and column (`#3934 <https://github.com/kornia/kornia/issues/3934>`_). Sizes are
+(torchvision) select one more row and column. These are pixel-index windows, not annotation boxes
+(`#6710 <https://github.com/kornia/kornia/issues/6710>`_). Sizes are
 ``(h, w)``. Except for the integer slicing of :func:`crop_by_indices` and of the default mode of
 :class:`CenterCrop2D`, the crops resample by a source→destination pixel matrix through
 :func:`~kornia.geometry.transform.warp_affine` or :func:`~kornia.geometry.transform.warp_perspective`, into an output
@@ -41,6 +42,7 @@ Which function to use:
   :class:`~kornia.augmentation.CenterCrop`.
 """
 
+import math
 from typing import Optional, Tuple, Union
 
 import torch
@@ -50,7 +52,7 @@ from torch import nn
 from kornia.constants import Resample
 from kornia.core._compat import _emit_deprecation_warning
 from kornia.core.check import KORNIA_CHECK, KORNIA_CHECK_SHAPE
-from kornia.core.utils import _samples_half_in_float32, is_compiling, is_exporting
+from kornia.core.utils import _samples_half_in_float32, _to_device_nonblocking, is_compiling, is_exporting
 from kornia.geometry.bbox import infer_bbox_shape
 from kornia.geometry.transform._crop import _compiled_slice_resize
 
@@ -428,13 +430,29 @@ def crop_by_boxes(
     bbox: Tuple[torch.Tensor, torch.Tensor] = infer_bbox_shape(dst_box)
     if bbox[0].shape[0] == 0:
         return _crop_by_boxes_to_size(input_tensor, src_box, dst_box, (0, 0), mode, padding_mode, align_corners)
-    if not ((bbox[0] == bbox[0][0]).all() and (bbox[1] == bbox[1][0]).all()):
-        raise AssertionError(
-            f"Cropping height, width and depth must be exact same in a batch. Got height {bbox[0]} and width {bbox[1]}."
-        )
 
-    h_out: int = int(bbox[0][0].item())
-    w_out: int = int(bbox[1][0].item())
+    # Read both axes to Python in a single device transfer instead of four separate
+    # host synchronizations (`== .all()` + `.item()` for height and width).
+    if not torch.jit.is_scripting():
+        h_vals, w_vals = torch.stack((bbox[0], bbox[1]), dim=0).tolist()
+        h0, w0 = h_vals[0], w_vals[0]
+        # Guard NaN explicitly: CPython `list.count(x)` treats `x is x` as equal.
+        if math.isnan(h0) or math.isnan(w0) or h_vals.count(h0) != len(h_vals) or w_vals.count(w0) != len(w_vals):
+            raise AssertionError(
+                "Cropping height, width and depth must be exact same in a batch. "
+                f"Got height {bbox[0]} and width {bbox[1]}."
+            )
+        h_out = int(h0)
+        w_out = int(w0)
+    else:
+        hw = torch.stack((bbox[0], bbox[1]), dim=0).cpu()
+        if not ((hw[0] == hw[0][0]).all() and (hw[1] == hw[1][0]).all()):
+            raise AssertionError(
+                "Cropping height, width and depth must be exact same in a batch. "
+                f"Got height {bbox[0]} and width {bbox[1]}."
+            )
+        h_out = int(hw[0][0].item())
+        w_out = int(hw[1][0].item())
 
     return _crop_by_boxes_to_size(input_tensor, src_box, dst_box, (h_out, w_out), mode, padding_mode, align_corners)
 
@@ -475,7 +493,8 @@ def _crop_by_boxes_to_size(
     # A box with a size-1 axis has collinear vertices and get_perspective_transform returns NaN for it (#4747).
     # Mask collinear boxes with a unit square before solving so get_perspective_transform never executes
     # a singular solve in autograd, which would otherwise poison backward gradients with NaNs (#6642).
-    unit = torch.tensor([[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]], device=src_box.device, dtype=src_box.dtype)
+    unit = torch.tensor([[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]], device="cpu", dtype=src_box.dtype)
+    unit = _to_device_nonblocking(unit, src_box.device)
     axis_collinear = (
         (src_box[:, :, 0].max(dim=-1).values == src_box[:, :, 0].min(dim=-1).values)
         | (src_box[:, :, 1].max(dim=-1).values == src_box[:, :, 1].min(dim=-1).values)
@@ -714,10 +733,19 @@ def crop_by_indices(
     if size is not None:
         size = (size[0], size[1])
 
-    # Move the four coordinate columns to Python in a single device sync (one ``tolist`` over a
+    # Move the coordinate columns to Python in a single device sync (one ``tolist`` over a
     # stacked tensor) instead of a ``unique`` per column plus a device-to-host ``int(...)`` inside
     # every loop iteration — the coordinates index Python-level slicing, so they must be host ints.
-    x1l, x2l, y1l, y2l = torch.stack([x1, x2, y1, y2], dim=0).tolist()
+    # When ``size`` is omitted, include bottom-right ``y + 1`` in the same transfer so inferred box
+    # dimensions are checked and converted on the host without extra device synchronizations.
+    if size is None:
+        x1l, x2l, y1l, y2l, y2brl = torch.stack([x1, x2, y1, y2, src[:, 2, 1] + 1], dim=0).tolist()
+        inferred_h = [yb - yt for yb, yt in zip(y2brl, y1l)]
+        inferred_w = [xr - xl for xr, xl in zip(x2l, x1l)]
+    else:
+        x1l, x2l, y1l, y2l = torch.stack([x1, x2, y1, y2], dim=0).tolist()
+        inferred_h = []
+        inferred_w = []
     # A negative index would wrap to the far edge, so the part of a box left of or above the image is clipped,
     # like the part past the right or bottom edge, which the slice clips. ``'pad'`` pads it back on that side.
     left = [max(-v, 0) for v in x1l]
@@ -756,13 +784,12 @@ def crop_by_indices(
             return out.clone(memory_format=torch.contiguous_format)
 
     if size is None:
-        h, w = infer_bbox_shape(src)
-        if B > 0 and ((h != h[0]).any() | (w != w[0]).any()).item():
+        if B > 0 and (inferred_h.count(inferred_h[0]) != B or inferred_w.count(inferred_w[0]) != B):
             raise ValueError(
                 "All boxes in the batch must have the same height and width when `size` is None. "
                 "Please pass `size` explicitly when box dimensions vary across the batch."
             )
-        size = (int(h[0].item()), int(w[0].item())) if B > 0 else (0, 0)
+        size = (inferred_h[0], inferred_w[0]) if B > 0 else (0, 0)
     # Unbind only when batch-slice gradients would allocate a full input buffer for every crop. On that
     # path the rows are also joined with one ``cat``: writing them into ``out`` row by row would make the
     # backward clone the gradient of the whole output once per row.

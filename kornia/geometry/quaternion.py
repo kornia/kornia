@@ -379,7 +379,8 @@ class Quaternion(nn.Module):
         t_ = torch.as_tensor(t, dtype=scale.dtype, device=scale.device)
         k = t_.detach().round()
         sin_t_pi = (1.0 - 2.0 * k.remainder(2.0)) * torch.sin(pi * (t_ - k))
-        on_cut = is_real & (w < 0) & (sin_t_pi != 0)
+        # At integer t the added value is zero, but its derivative with respect to t is not.
+        on_cut = is_real & (w < 0)
         vec_x = vec[..., :1]
         vec = torch.cat((torch.where(on_cut, vec_x + scale * sin_t_pi, vec_x), vec[..., 1:]), -1)
         return Quaternion(torch.cat((scale * (t * theta).cos(), vec), -1))

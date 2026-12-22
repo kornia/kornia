@@ -1,0 +1,1 @@
+`Z1Projection.unproject`, and so `CameraModel.unproject` for the pinhole, Brown-Conrady and Kannala-Brandt models, now accepts a `(*, 1)` depth like `unproject_points_z1` and `OrthographicProjection`, instead of raising for `N > 1` or returning a `(1, 1, 3)` result for one point.

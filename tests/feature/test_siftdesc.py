@@ -29,7 +29,13 @@ from kornia.feature.siftdesc import (
 )
 from kornia.filters import gaussian_blur2d
 
-from testing.base import BaseTester, supports_conv2d, supports_replicate_padding
+from testing.base import (
+    DYNAMO_UNAVAILABLE_REASON,
+    BaseTester,
+    dynamo_is_available,
+    supports_conv2d,
+    supports_replicate_padding,
+)
 
 
 @pytest.mark.parametrize("ksize", [5, 13, 25])
@@ -459,6 +465,18 @@ class TestDenseSIFTDescriptor(BaseTester):
             "DenseSIFTDescriptor(num_ang_bins=6, num_spatial_bins=3, spatial_bin_size=5, rootsift=False, stride=2, "
             "clipval=0.2)"
         )
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+    def test_onnx_export_matches_eager(self):
+        """The dynamo ONNX exporter takes Dense SIFT's descriptor clipping, and the export matches eager."""
+        pytest.importorskip("onnxscript")
+        ort = pytest.importorskip("onnxruntime")
+        model = DenseSIFTDescriptor().eval()
+        image = torch.rand(1, 1, 24, 20)
+        program = torch.onnx.export(model, (image,), dynamo=True)
+        session = ort.InferenceSession(program.model_proto.SerializeToString(), providers=["CPUExecutionProvider"])
+        (actual,) = session.run(None, {session.get_inputs()[0].name: image.numpy()})
+        self.assert_close(torch.from_numpy(actual), model(image))
 
     def test_pooling_kernel_accessor_is_isolated_and_tracks_to(self, device):
         """Dense SIFT's accessor must return a copy of the kernel used in forward (#4083)."""

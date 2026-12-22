@@ -124,8 +124,8 @@ Kornia: Differentiable Computer Vision for PyTorch
                  </div>
                </div>
 
-            **Registration by pure gradient descent.** Gradients flow through every operator, so vision ops
-            can sit inside your model or your loss — no labels, no training data.
+            **Registration by pure gradient descent.** Differentiable warps can sit inside your model
+            or your loss — no labels, no training data.
 
             :doc:`See details <get-started/differentiability>` :octicon:`arrow-right`
 
@@ -226,8 +226,8 @@ models. Six places to start below; the full map is the :doc:`API reference <api>
       :link: filters
       :link-type: doc
 
-      Canny, Sobel, Gaussian, bilateral and morphology, batched and differentiable — usable as a layer
-      or inside a loss.
+      Sobel, Gaussian, bilateral and morphology, batched and differentiable — usable as a layer or
+      inside a loss. Canny's magnitude keeps a gradient; its thresholded edge map does not.
 
       +++
       |count-filters| operators · ``kornia.filters`` :octicon:`arrow-right`

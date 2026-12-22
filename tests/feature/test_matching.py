@@ -51,23 +51,8 @@ from kornia.feature.matching import (
 )
 from kornia.feature.steerers import DiscreteSteerer
 
-from testing.base import BaseTester, supports_matmul
+from testing.base import BaseTester, host_synchronizations, supports_matmul
 from testing.casts import dict_to
-
-
-def _host_synchronizations(match, *args):
-    """Count the CUDA host synchronizations of one call to ``match``, after a warm-up call."""
-    match(*args)
-    torch.cuda.synchronize()
-    previous = torch.cuda.get_sync_debug_mode()
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        torch.cuda.set_sync_debug_mode("warn")
-        try:
-            match(*args)
-        finally:
-            torch.cuda.set_sync_debug_mode(previous)
-    return sum("called a synchronizing CUDA operation" in str(warning.message) for warning in caught)
 
 
 def _descriptors_with_planted_matches(device, swap):
@@ -152,7 +137,7 @@ class TestMatchMNN(BaseTester):
     @pytest.mark.applies_to(devices=("cuda",), reason="Host synchronization is observable on CUDA only.")
     @pytest.mark.parametrize("swap", [False, True])
     def test_waits_for_the_device_once(self, device, swap):
-        assert _host_synchronizations(match_mnn, *_descriptors_with_planted_matches(device, swap)) == 1
+        assert host_synchronizations(match_mnn, *_descriptors_with_planted_matches(device, swap)) == 1
 
 
 class TestMatchSNN(BaseTester):
@@ -225,7 +210,7 @@ class TestMatchSNN(BaseTester):
     @pytest.mark.applies_to(devices=("cuda",), reason="Host synchronization is observable on CUDA only.")
     @pytest.mark.parametrize("swap", [False, True])
     def test_waits_for_the_device_once(self, device, swap):
-        assert _host_synchronizations(match_snn, *_descriptors_with_planted_matches(device, swap), 0.9) == 1
+        assert host_synchronizations(match_snn, *_descriptors_with_planted_matches(device, swap), 0.9) == 1
 
 
 class TestFirstToSecondNearestRatio(BaseTester):
@@ -576,7 +561,7 @@ class TestMatchSMNN(BaseTester):
     @pytest.mark.applies_to(devices=("cuda",), reason="Host synchronization is observable on CUDA only.")
     @pytest.mark.parametrize("swap", [False, True])
     def test_waits_for_the_device_once(self, device, swap):
-        assert _host_synchronizations(match_smnn, *_descriptors_with_planted_matches(device, swap), 0.9) == 1
+        assert host_synchronizations(match_smnn, *_descriptors_with_planted_matches(device, swap), 0.9) == 1
 
     @pytest.mark.parametrize("swap", [False, True])
     def test_matches_the_definition_on_random_descriptors(self, device, dtype, swap):
@@ -758,6 +743,49 @@ class TestMatchFGINN(BaseTester):
         lafs1 = laf_from_center_scale_ori(center1)
         lafs2 = laf_from_center_scale_ori(center2)
         self.gradcheck(match_fginn, (desc1, desc2, lafs1, lafs2, 0.8, 0.05), nondet_tol=1e-4)
+
+    @pytest.mark.parametrize("mutual", [False, True])
+    def test_empty_desc1(self, device, dtype, mutual):
+        desc1 = torch.empty(0, 8, device=device, dtype=dtype)
+        desc2 = torch.rand(4, 8, device=device, dtype=dtype)
+        lafs1 = torch.empty(1, 0, 2, 3, device=device, dtype=dtype)
+        lafs2 = laf_from_center_scale_ori(torch.rand(1, 4, 2, device=device, dtype=dtype))
+        dists, idxs = match_fginn(desc1, desc2, lafs1, lafs2, 0.8, 10.0, mutual=mutual)
+        assert dists.shape == (0, 1)
+        assert dists.dtype == dtype
+        assert idxs.shape == (0, 2)
+        assert idxs.dtype == torch.long
+
+    def test_mutual_rejects_all_candidates(self, device, dtype):
+        # Query 0 passes the ratio test pointing to desc2[0] (0.2 / 5.0 <= 0.5), while desc2[0]'s nearest query is
+        # query 1 (which itself fails the ratio test: 0.1 / 0.11 > 0.5), so mutual=True drops every match cleanly.
+        desc1 = torch.zeros(2, 2, device=device, dtype=dtype)
+        desc2 = torch.zeros(3, 2, device=device, dtype=dtype)
+        dm = torch.tensor([[0.2, 5.0, 9.0], [0.1, 0.11, 9.0]], device=device, dtype=dtype)
+        lafs1 = laf_from_center_scale_ori(torch.tensor([[[0.0, 0.0], [50.0, 0.0]]], device=device, dtype=dtype))
+        lafs2 = laf_from_center_scale_ori(
+            torch.tensor([[[0.0, 0.0], [50.0, 0.0], [100.0, 0.0]]], device=device, dtype=dtype)
+        )
+        dists, idxs = match_fginn(desc1, desc2, lafs1, lafs2, th=0.5, spatial_th=10.0, mutual=True, dm=dm)
+        assert dists.shape == (0, 1)
+        assert dists.dtype == dtype
+        assert idxs.shape == (0, 2)
+        assert idxs.dtype == torch.long
+
+    @pytest.mark.applies_to(devices=("cuda",), reason="Host synchronization is observable on CUDA only.")
+    @pytest.mark.parametrize("swap", [False, True])
+    @pytest.mark.parametrize("mutual", [False, True])
+    @pytest.mark.parametrize("th", [0.9, -1.0])
+    def test_waits_for_the_device_once_per_filter(self, device, swap, mutual, th):
+        desc1, desc2 = _descriptors_with_planted_matches(device, swap)
+        gen = torch.Generator().manual_seed(0)
+        lafs1 = laf_from_center_scale_ori(torch.rand(1, desc1.shape[0], 2, generator=gen).to(device) * 640.0)
+        lafs2 = laf_from_center_scale_ori(torch.rand(1, desc2.shape[0], 2, generator=gen).to(device) * 640.0)
+        expected_syncs = 2 if mutual and th > 0 else 1
+        assert host_synchronizations(match_fginn, desc1, desc2, lafs1, lafs2, th, 10.0, mutual) == expected_syncs
+        dists, idxs = match_fginn(desc1, desc2, lafs1, lafs2, th, 10.0, mutual)
+        assert (idxs.shape[0] == 0) == (th < 0)
+        assert dists.shape == (idxs.shape[0], 1)
 
 
 class TestAdalam(BaseTester):
@@ -1222,10 +1250,28 @@ def _sine_pattern(shape, frequency, chirp, phase, device, dtype):
     return values.to(dtype).to(device)
 
 
+def _nearby_unit_descriptors(device):
+    """Unit descriptors and copies of them about 0.04 away, whose distances cancel in a float16 or bfloat16 matmul."""
+    d1 = torch.nn.functional.normalize(_sine_pattern((4, 128), 0.71, 0.13, 0.0, device, torch.float32), dim=-1)
+    d2 = d1 + 0.005 * _sine_pattern((4, 128), 0.53, 0.29, 1.0, device, torch.float32)
+    return d1, d2
+
+
+# The distances between the rows of ``_nearby_unit_descriptors``, in float64 with plain NumPy:
+#   a, b = (d.double().numpy() for d in _nearby_unit_descriptors("cpu"))
+#   numpy.sqrt(((a[:, None] - b[None]) ** 2).sum(-1))
+_NEARBY_DISTANCES = [
+    [0.0421617785, 1.9859218, 0.48299669, 1.87670687],
+    [1.9879374, 0.0376599957, 1.98532947, 0.465747409],
+    [0.480865953, 1.98560772, 0.0415220692, 1.98842792],
+    [1.87693279, 0.468950714, 1.98753287, 0.0396953891],
+]
+
+
 class TestCDist(BaseTester):
     @pytest.mark.applies_to(
-        when=lambda p: not p["use_autocast"] or p["device_name"] in ("cpu", "cuda"),
-        reason="autocast coverage requires CPU or CUDA",
+        when=lambda p: not p["use_autocast"] or p["device_name"] in ("cpu", "cuda", "mps"),
+        reason="autocast region of CPU, CUDA and MPS only",
     )
     @pytest.mark.parametrize("desc_dtype", [torch.float16, torch.bfloat16])
     @pytest.mark.parametrize("use_autocast", [False, True])
@@ -1238,7 +1284,7 @@ class TestCDist(BaseTester):
         # Only one coordinate differs, so its absolute difference is the Euclidean distance.
         expected = torch.tensor([[0.03125, 0.0078125]], device=device, dtype=desc_dtype)
         distance_fn = torch.jit.script(_cdist) if scripted else _cdist
-        autocast_device = "cuda" if device.type == "cuda" else "cpu"
+        autocast_device = device.type if device.type in ("cuda", "mps") else "cpu"
         with torch.autocast(device_type=autocast_device, enabled=use_autocast):
             actual = distance_fn(desc1, desc2)
             distances, indices = match_nn(desc1, desc2)
@@ -1273,6 +1319,29 @@ class TestCDist(BaseTester):
             actual = _cdist(desc1, desc2)
         self.assert_close(actual, torch.tensor([[0.03125, 0.0078125]], device=device, dtype=desc_dtype))
         assert actual.dtype == desc_dtype
+
+    @pytest.mark.applies_to(devices=("cpu", "cuda", "mps"), reason="autocast region of CPU, CUDA and MPS only")
+    @pytest.mark.parametrize("low", [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize("exporting", [False, True])
+    def test_fallback_under_mixed_precision_keeps_nearby_distances_7022(self, device, monkeypatch, exporting, low):
+        # MPS takes the matmul fallback below torch 2.13 (forced here on newer torch too) and export takes it on every
+        # device. Autocast must not lower that matmul, or the distances between nearby descriptors cancel.
+        monkeypatch.setattr(matching, "_MPS_HAS_CDIST_BACKWARD", False)
+        monkeypatch.setattr(matching, "is_exporting", lambda: exporting)
+        d1, d2 = _nearby_unit_descriptors(device)
+        with torch.autocast(device.type, dtype=low):
+            actual = _cdist(d1, d2)
+        assert actual.dtype == torch.float32
+        self.assert_close(actual, torch.tensor(_NEARBY_DISTANCES, device=device))
+
+    @pytest.mark.applies_to(devices=("mps",), reason="the documented limitation is on MPS only")
+    @pytest.mark.xfail(strict=True, reason="a scripted call on MPS ignores the autocast guard; see stability.rst")
+    def test_scripted_fallback_under_mixed_precision_on_mps_7022(self, device):
+        # TorchScript does not apply the MPS autocast-off region, so the scripted fallback still lowers the matmul.
+        d1, d2 = _nearby_unit_descriptors(device)
+        with torch.autocast("mps", dtype=torch.float16):
+            actual = torch.jit.script(_cdist)(d1, d2)
+        self.assert_close(actual, torch.tensor(_NEARBY_DISTANCES, device=device))
 
     @pytest.mark.parametrize(("dtype1", "dtype2"), [(torch.float16, torch.float32), (torch.float16, torch.bfloat16)])
     def test_mixed_dtypes_raise(self, device, dtype1, dtype2):
@@ -1460,7 +1529,7 @@ class TestSquaredDistanceMatching(BaseTester):
     def test_waits_for_the_device_once(self, device, match):
         desc1, desc2 = _descriptors_for_the_squared_path(device, torch.float32)
         assert _squared_distances(desc1, desc2) is not None
-        assert _host_synchronizations(match, desc1, desc2) == 1
+        assert host_synchronizations(match, desc1, desc2) == 1
 
     @SQUARED_PATH
     @pytest.mark.parametrize("match", [match_nn, match_mnn, match_snn, match_smnn])
@@ -1968,6 +2037,38 @@ class TestConventionsMatching(BaseTester):
             assert idxs.tolist() == [[0, 0]]  # a ratio equal to th is kept
             self.assert_close(dists, torch.tensor([[0.5]], device=device, dtype=dtype))
             assert run(dm, 0.49)[1].shape[0] == 0
+
+    @pytest.mark.parametrize("matcher", ["snn", "smnn", "smnn-reverse", "smnn-blocked", "fginn"])
+    def test_ambiguous_ratio_does_not_poison_distance_gradients(self, device, dtype, matcher):
+        # The first and last queries each have two exact matches. Only (1, 2) is kept.
+        dm = torch.tensor([[0.0, 0.0, 3.0], [2.0, 4.0, 1.0], [0.0, 0.0, 5.0]], device=device, dtype=dtype)
+        reverse = matcher in ("smnn-reverse", "smnn-blocked")
+        if reverse:
+            # Make the reverse ratio 1/2 dominate the forward ratio 1/3.
+            dm[0, 2] = 2.0
+            dm[1, 0] = 3.0
+        if matcher == "smnn-blocked":
+            # More than two blocks of 512 rows exercise the CPU column reduction.
+            dm = torch.cat([dm, dm[2:].expand(1022, -1)])
+        dm.requires_grad_()
+        desc1 = dm.new_zeros((dm.shape[0], 2))
+        desc2 = dm.new_zeros((dm.shape[1], 2))
+        if matcher == "snn":
+            ratios, indices = match_snn(desc1, desc2, dm=dm)
+        elif matcher == "fginn":
+            lafs = self._lafs([[0.0, 0.0], [20.0, 0.0], [40.0, 0.0]], device, dtype)
+            ratios, indices = match_fginn(desc1, desc2, lafs, lafs, dm=dm)
+        else:
+            ratios, indices = match_smnn(desc1, desc2, dm=dm)
+
+        assert indices.tolist() == [[1, 2]]
+        self.assert_close(ratios, dm.new_tensor([[0.5]]))
+        (gradient,) = torch.autograd.grad(ratios.sum(), dm)
+        # The only output is a 1/2 quotient with derivatives 1/2 and -1/4.
+        expected = torch.zeros_like(dm)
+        expected[1, 2] = 0.5
+        expected[0 if reverse else 1, 2 if reverse else 0] = -0.25
+        self.assert_close(gradient, expected, rtol=0, atol=0)
 
     def test_convention_match_mnn_keeps_mutual_nearest_neighbours_only(self, device, dtype):
         d1, d2 = self._descriptors(device, dtype)

@@ -3215,6 +3215,27 @@ class TestNormalizePixelCoordinates(BaseTester):
         expected = torch.tensor([[-1.0, -1.0], [-0.33333333, -0.33333333], [1.0, 1.0]], device=device, dtype=dtype)
         self.assert_close(out, expected)
 
+    def test_convention_half_pixel_formula(self, device, dtype):
+        # Convention pin: align_corners=False maps x -> (2*x + 1)/W - 1, the convention of grid_sample's own
+        # default, which then reads the first and last pixel centres back at those pixels.
+        # Snippet used to generate expected (stdlib only):
+        #   H = 3, W = 5: (2 * 0 + 1) / 5 - 1, (2 * 0 + 1) / 3 - 1, (2 * 4 + 1) / 5 - 1, (2 * 2 + 1) / 3 - 1
+        #   -> -0.8, -0.6666666666666667, 0.8, 0.6666666666666667
+        #   H = 2, W = 4, img = arange(1, 9).view(2, 4): img[0, 0], img[1, 3] -> 1.0, 8.0
+        # The read-back uses H = 2, W = 4, whose corners (+-0.75, +-0.5) are exact in every dtype: float16 rounds
+        # -0.8 to -0.7998, and on MPS grid_sample then reads pixel (0, 0) of a 3 x 5 ramp 0.0017 off.
+        pts = torch.tensor([[0.0, 0.0], [4.0, 2.0]], device=device, dtype=dtype)
+
+        out = kornia.geometry.conversions.normalize_pixel_coordinates(pts, 3, 5, align_corners=False)
+
+        expected = torch.tensor([[-0.8, -2.0 / 3.0], [0.8, 2.0 / 3.0]], device=device, dtype=dtype)
+        self.assert_close(out, expected)
+        corners = torch.tensor([[0.0, 0.0], [3.0, 1.0]], device=device, dtype=dtype)
+        grid = kornia.geometry.conversions.normalize_pixel_coordinates(corners, 2, 4, align_corners=False)
+        img = torch.arange(1.0, 9.0, device=device, dtype=dtype).view(1, 1, 2, 4)
+        sampled = torch.nn.functional.grid_sample(img, grid.view(1, 1, 2, 2), align_corners=False).flatten()
+        self.assert_close(sampled, torch.tensor([1.0, 8.0], device=device, dtype=dtype), atol=0.0, rtol=0.0)
+
     def test_convention_positional_order_is_height_then_width(self, device, dtype):
         # Convention pin: the positional signature is (pixel_coordinates, height, width), which is
         # the reverse of the per-point (x, y) -> (width, height) scaling order: slot 0 is scaled by
@@ -3639,6 +3660,43 @@ def test_normal_transform_capture_matches_eager_bitwise(align_corners, size):
     assert_close(exported(runtime), ExportTransform()(runtime), atol=0.0, rtol=0.0)
 
 
+@pytest.mark.parametrize("align_corners", [True, False])
+@pytest.mark.parametrize("size", [3, 11, 31, 251, 4051])
+@pytest.mark.skipif(not dynamic_export_is_available(), reason=DYNAMIC_EXPORT_UNAVAILABLE_REASON)
+def test_normal_transform3d_capture_matches_eager_bitwise(align_corners, size):
+    """The 3-D twin of the test above (#4503): the same single-division offset, the same sizes.
+
+    All three spatial dims are dynamic, so the depth and height offsets round under capture as well;
+    with only the width symbolic, a two-step ``ty``/``tz`` offset passes every size here.
+    """
+
+    class ExportTransform(torch.nn.Module):
+        def forward(self, volume):
+            return kornia.geometry.normal_transform_pixel3d(
+                volume.shape[-3], volume.shape[-2], volume.shape[-1], device=volume.device, align_corners=align_corners
+            )
+
+    example = torch.zeros(1, 1, 2, 4, 2)
+    exported = torch.export.export(
+        ExportTransform(),
+        (example,),
+        dynamic_shapes=(
+            {
+                2: torch.export.Dim("depth", min=1, max=size + 1),
+                3: torch.export.Dim("height", min=1, max=size + 1),
+                4: torch.export.Dim("width", min=1, max=size + 1),
+            },
+        ),
+    ).module()
+
+    # Each axis takes the probed size in turn while the other two stay at a mixed static-looking
+    # shape, so every offset is exercised at the size where the two-step form diverged, and the
+    # 4051 row stays cheap (no size**3 volume is ever allocated).
+    for shape in [(size, 4, 2), (2, size, 4), (4, 2, size), (size, size, 3), (3, size, size)]:
+        runtime = torch.zeros(1, 1, *shape)
+        assert_close(exported(runtime), ExportTransform()(runtime), atol=0.0, rtol=0.0)
+
+
 class TestNormalTransformPixel(BaseTester):
     # normal_transform_pixel and normal_transform_pixel3d have no test class of their own in this
     # file -- their existing coverage lives in tests/geometry/transform/test_homography_warper.py.
@@ -3958,9 +4016,9 @@ class TestNormalizeHomography(BaseTester):
     # denormalize_homography now take an align_corners argument and forward it to
     # normal_transform_pixel, but it defaults to True, so the composition, direction, round-trip,
     # batching and 3-D pins here -- and the #3957 singleton pin -- still see the
-    # corner-aligned 2/(size - 1) constants they were written against. normalize_homography3d has no
-    # such argument at all, and neither has denormalize_homography3d. A change to that default, not
-    # the parameter, is what would flip them.
+    # corner-aligned 2/(size - 1) constants they were written against. normalize_homography3d and
+    # denormalize_homography3d take the same argument with the same default since #4503. A change to
+    # that default, not the parameter, is what would flip them.
     # They record current default behavior; none of them ratifies that choice as contract.
 
     def test_gradcheck(self, device):

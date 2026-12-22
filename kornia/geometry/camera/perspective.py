@@ -114,7 +114,8 @@ def unproject_points(
         point_2d: tensor containing the 2d points to be projected to
             the camera frame. The shape of the tensor can be ``(*, 2)``.
         depth: tensor containing the depth value of each 2d
-            points. The tensor shape must be equal to point2d ``(*, 1)``.
+            points, with a trailing dimension of size 1. Its leading dimensions broadcast against the
+            pixel rays. For example, use ``(B, 1, 1)`` for one depth per camera with ``(B, N, 2)`` pixels.
         camera_matrix: tensor containing the intrinsics camera
             matrix. The tensor shape must be ``(*, 3, 3)``.
         normalize: whether to normalize the pointcloud. This
@@ -122,7 +123,8 @@ def unproject_points(
             ray length from the camera position.
 
     Returns:
-        tensor of (x, y, z) camera coordinates with shape ``(*, 3)``.
+        tensor of (x, y, z) camera coordinates with shape ``(*, 3)``, where the leading dimensions
+        are the broadcast shape of the pixel rays and depths.
 
     See Also:
         - :func:`project_points`: the reverse, camera-frame points to pixels.

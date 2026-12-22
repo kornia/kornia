@@ -49,7 +49,7 @@
 - **编译与导出。** 几乎所有已探测的算子配置都可在 `torch.compile` 下运行，并与 eager 执行结果一致；超过 1,000 个配置可导出为 ONNX。每个算子的结果都列在[导出支持页面](https://kornia.readthedocs.io/en/latest/get-started/export-support.html)。
 - **在设计目标场景中速度快：GPU 上的批量张量。** 在已发布的 0.9.0 旗舰基准测试中（RTX 4090，批量大小 32），许多滤波器、图像变换、特征匹配步骤和图像指标在 eager 模式下，比 CPU 上逐张执行的 OpenCV 或 scikit-image 快约 10× 至 70×；使用 `torch.compile` 后，其中一些超过 100×。在同一 GPU 上与 torchvision 重叠的少量操作中，eager Kornia 较慢；编译后的 Kornia 在色调调整、颜色扰动和高斯模糊上较快，在翻转、裁剪和亮度调整上仍较慢。对于 CPU 上的单张 `uint8` 图像处理，OpenCV 更快。结果会随硬件和工作负载而变化；所有数值、优势和劣势都公开在[性能页面](https://kornia.readthedocs.io/en/latest/get-started/performance.html)。
 
-这些算子在输入所在的设备上运行，无需经由 NumPy 往返转换，且大多数可微分；鲁棒估计（`RANSAC`）以及 DeDoDe、XFeat 等学习型特征的提取方法不计算梯度。对于参数固定的单个操作，例如一次模糊或缩放，几行 PyTorch 或 torchvision 代码也同样合适。
+这些算子在输入所在的设备上运行，无需经由 NumPy 往返转换，且大多数可微分；鲁棒估计（`RANSAC`）不计算梯度。对于参数固定的单个操作，例如一次模糊或缩放，几行 PyTorch 或 torchvision 代码也同样合适。
 
 ## 主要组件
 
@@ -213,6 +213,8 @@ dslv_op.save("Kornia-enhanced.jpg")
 <details>
 <summary>使用 ONNXSequential 探索 Kornia ONNX 模型！</summary>
 
+运行示例前，请先安装 ONNX 可选依赖：`pip install "kornia[onnx]"`。
+
 ```python
 import numpy as np
 from kornia.onnx import ONNXSequential
@@ -229,33 +231,14 @@ outputs = onnx_seq(input_data)
 # Print the model outputs
 print(outputs)
 
-# Export a new ONNX model that chains up all three models together!
+# Export a new ONNX model that chains both models together
 onnx_seq.export("chained_model.onnx")
 ```
 </details>
 
 ## 征集贡献者
 
-如果 Kornia 对您有用，且您愿意提供帮助，我们欢迎各种形式的贡献：代码、错误报告、基准测试、文档、问题、解答和示例。维护者的时间有限，因此我们无法承诺审核或合并每一个提案或拉取请求。
-
-### 强化核心（优先事项）
-
-Kornia 的差异化价值在于其几何核心：图像变换与采样、单应性、相机、对极几何、旋转与李群，以及几何一致的增强。最具影响力的贡献能让这一核心更值得信赖——完整概览请参阅[路线图](ROADMAP.md)。可以从以下方面入手：
-
-- **来自您硬件的基准测试结果**：使用 `--contribute` 运行基准测试套件并发送 JSON——来自不同 GPU 的 CUDA 数据尤其有价值。
-- 为核心几何操作编写**锁定约定行为的测试和一致性测试向量**。
-- **有助于纠正问题的错误信息**：将简单的形状断言升级为说明错误之处、预期内容及适用约定的错误信息。
-- **已记录的 CUDA 和半精度失败**：根据[正确性策略](ROADMAP.md#correctness-and-backend-support)修复现有 CUDA 报告和未关闭的半精度议题中的问题，以及 [`float16`](testing/half_precision_xfails/cpu_float16.txt)/[`bfloat16`](testing/half_precision_xfails/cpu_bfloat16.txt) 已知失败清单中的条目。仅在有 CUDA 设备可用于复现和验证时开展 CUDA 修复；在验证修复后，移除相应的 xfail 或清单条目。
-
-更多项目背景请参阅[路线图中面向贡献者的领域](ROADMAP.md#areas-seeking-contributors)。
-
-### AI 模型
-
-在维护者的精力集中于核心期间，模型库目前**暂停扩展**。已发布的模型（LoFTR、LightGlue、DISK、DeDoDe、SAM 等）将保持可用并继续维护，而在暂停前获批的模型工作（Efficient LoFTR、SANDesc）将在其既有范围内完成。新的集成——包括 VLM/VLA 模型——必须由明确指定的维护者支持，并由其承担长期维护责任；仅有贡献者的实现不足以重新开放模型扩展。有关原因和重新开放条件，请参阅[路线图](ROADMAP.md#guiding-themes)。
-
-### 文档与教程优化
-
-Kornia 的基础在于其丰富的经典计算机视觉算子集合，为图像处理、特征提取和几何变换提供了强大的工具。我们持续寻找贡献者，帮助我们改进文档，并为用户提供优秀的教程。
+Kornia 正在成为可微几何与视觉的参考实现，因此最有价值的贡献是让其核心更值得信赖：一个可复现的例子，说明某个核心操作破坏了它应当保持的性质；对此类问题的修复；或来自您硬件的基准测试结果。我们需要哪些贡献，请参阅[路线图中面向贡献者的领域](ROADMAP.md#areas-seeking-contributors)；如何提出，请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 引用
 

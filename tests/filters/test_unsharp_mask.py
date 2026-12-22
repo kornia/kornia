@@ -103,8 +103,13 @@ class TestConventionsUnsharpMask(BaseTester):
     def test_convention_unsharp_mask_output_is_not_clamped(self, device, dtype):
         # The output is not clipped to the input range: a 0 | 1 step overshoots on both sides of the edge
         # (scikit-image clips by default, preserve_range=False).
-        # Snippet used to generate expected:
-        #   step = torch.zeros(1, 1, 7, 10); step[..., 5:] = 1; print(unsharp_mask(step, (5, 5), (1.5, 1.5))[0, 0, 3])
+        # All rows are identical, so the vertical blur preserves them. The step is constant within
+        # two pixels of either end, so extending it left and right gives the same values as reflection.
+        #   from math import exp
+        #   offsets = range(-2, 3)
+        #   weights = [exp(-dx**2 / (2 * 1.5**2)) for dx in offsets]
+        #   blurred = [sum(w for dx, w in zip(offsets, weights) if x + dx >= 5) / sum(weights) for x in range(10)]
+        #   expected = [round(2 * int(x >= 5) - value, 6) for x, value in enumerate(blurred)]
         if not supports_reflect_padding(device, dtype):
             pytest.skip(f"this torch build has no reflect padding kernel for {dtype} on {device.type}")
         step = torch.zeros(1, 1, 7, 10, device=device, dtype=dtype)

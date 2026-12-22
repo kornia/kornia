@@ -22,7 +22,57 @@ import kornia
 import kornia.augmentation as K
 
 from testing.augmentation.utils import assert_close, reproducibility_test
-from testing.base import autocast_for
+from testing.base import BaseTester, autocast_for
+
+
+class TestVideoChannelDropout(BaseTester):
+    @pytest.mark.parametrize("data_format", ["BTCHW", "BCTHW"])
+    @pytest.mark.parametrize("same_on_frame", [True, False])
+    @pytest.mark.parametrize("same_on_batch", [True, False])
+    def test_every_frame_drops_channels(self, data_format, same_on_frame, same_on_batch, device, dtype):
+        video = torch.ones(2, 4, 3, 5, 6, device=device, dtype=dtype)
+        if data_format == "BCTHW":
+            video = video.transpose(1, 2)
+        video.requires_grad_()
+        seq = K.VideoSequential(
+            K.RandomChannelDropout(num_drop_channels=2, p=1.0, same_on_batch=same_on_batch),
+            data_format=data_format,
+            same_on_frame=same_on_frame,
+        )
+
+        out = seq(video)
+        frames = out.transpose(1, 2) if data_format == "BCTHW" else out
+        # Two of the three channels must be zero in every frame, including later videos.
+        self.assert_close((frames == 0).all(dim=(-1, -2)).sum(-1), torch.full((2, 4), 2, device=device))
+        if same_on_frame:
+            self.assert_close(frames, frames[:, :1].expand_as(frames))
+        if same_on_batch:
+            self.assert_close(frames, frames[:1, :1].expand_as(frames))
+        self.assert_close(seq(video, params=seq._params), out)
+
+        out.sum().backward()
+        # The input is one everywhere: the output itself is the literal 0/1 derivative of channel replacement.
+        self.assert_close(video.grad, out)
+
+    @pytest.mark.parametrize("data_format", ["BTCHW", "BCTHW"])
+    @pytest.mark.parametrize("same_on_frame", [True, False])
+    @pytest.mark.parametrize("p", [0.0, 0.5])
+    def test_probability_selects_frames(self, data_format, same_on_frame, p, device, dtype):
+        video = torch.ones(3, 4, 3, 5, 6, device=device, dtype=dtype)
+        if data_format == "BCTHW":
+            video = video.transpose(1, 2)
+        seq = K.VideoSequential(K.RandomChannelDropout(p=p), data_format=data_format, same_on_frame=same_on_frame)
+
+        torch.manual_seed(0)
+        out = seq(video)
+        frames = out.transpose(1, 2) if data_format == "BCTHW" else out
+        selected = seq._params[0].data["batch_prob"].to(device=device).reshape(3, 4) > 0.5
+        # Unselected frames stay intact; each selected frame loses exactly one channel.
+        self.assert_close((frames == 0).all(dim=(-1, -2)).sum(-1), selected.long())
+        if p:
+            assert selected.any()
+            assert not selected.all()
+        self.assert_close(seq(video, params=seq._params), out)
 
 
 class TestVideoSequential:
@@ -333,11 +383,6 @@ class TestVideoSequential:
         return _boxes_to_padded_tensor(boxes, "vertices_plus")
 
     @staticmethod
-    def _legacy_boxes(boxes):
-        # A tensor under the bare "bbox" key keeps the legacy inclusive storage in the container (kornia#6710).
-        return kornia.geometry.boxes.Boxes._from_tensor(boxes, mode="vertices_plus", inclusive=True)
-
-    @staticmethod
     def _exclusive_video_boxes(boxes):
         # The VideoBoxes of the same regions as the inclusive (B, T, N, 4, 2) corners ``boxes``.
         from kornia.geometry.boxes import Boxes, VideoBoxes
@@ -363,9 +408,10 @@ class TestVideoSequential:
             applied = params["batch_prob"] > 0.5
             partial |= bool(applied.any()) and not bool(applied.all())
             for frame in range(frame_num):
-                assert_close(out[:, frame], mosaic(video[:, frame], params=params))
-                frame_boxes = self._legacy_boxes(boxes[:, frame])
-                expected = self._dense_boxes(mosaic.transform_boxes(frame_boxes, params, mosaic.flags))
+                image, expected = mosaic(
+                    video[:, frame], boxes[:, frame], params=params, data_keys=["input", "bbox_index"]
+                )
+                assert_close(out[:, frame], image)
                 assert out_boxes.shape == (batch_size, frame_num, *expected.shape[1:])
                 assert_close(out_boxes[:, frame], expected)
         assert partial == (p < 1.0)
@@ -379,7 +425,7 @@ class TestVideoSequential:
         video = torch.rand(batch_size, frame_num, 3, 8, 8, device=device, dtype=dtype)
         boxes = self._tagged_boxes(batch_size, frame_num, device, dtype)
         frames = video.reshape(-1, 3, 8, 8)
-        frame_boxes = self._legacy_boxes(boxes.flatten(0, 1))
+        frame_boxes = boxes.flatten(0, 1)
         partial = False
         for seed in range(6):
             torch.manual_seed(seed)
@@ -388,8 +434,8 @@ class TestVideoSequential:
             params = mosaic.forward_parameters(torch.Size((batch_size * frame_num, 3, 8, 8)))
             applied = params["batch_prob"] > 0.5
             partial |= bool(applied.any()) and not bool(applied.all())
-            assert_close(out, mosaic(frames, params=params).reshape(video.shape))
-            expected = self._dense_boxes(mosaic.transform_boxes(frame_boxes.clone(), params, mosaic.flags))
+            image, expected = mosaic(frames, frame_boxes, params=params, data_keys=["input", "bbox_index"])
+            assert_close(out, image.reshape(video.shape))
             assert_close(out_boxes, expected.reshape(batch_size, frame_num, *expected.shape[1:]))
         assert partial == (p < 1.0)
 
@@ -397,7 +443,7 @@ class TestVideoSequential:
         # A VideoBoxes input comes back as VideoBoxes. After a partial gate its frames hold 4 or 1 boxes, and
         # to_tensor() returns them as one padded (B, T, N, 4, 2) tensor, of the shape of the dense tensor input's
         # output and equal to the mosaic of each frame's exclusive Boxes. It differs from the dense output where a
-        # box lies beyond the far border: exclusive vertices clamp at the far edge W, the legacy storage at W - 1.
+        # box lies beyond the far border: edge coordinates clamp at W, pixel-centre coordinates at W - 0.5.
         from kornia.geometry.boxes import VideoBoxes
 
         batch_size, frame_num = 3, 2

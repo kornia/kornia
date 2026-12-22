@@ -376,18 +376,20 @@ def transform_points(trans_01: torch.Tensor, points_1: torch.Tensor) -> torch.Te
     if not trans_01.shape[-1] == (points_1.shape[-1] + 1):
         raise ValueError(f"Last input dimensions must differ by one unit. Got {trans_01.shape} and {points_1.shape}")
 
-    # No points to transform (e.g. an image chip with no annotations): transforming an empty set
-    # yields the same empty set. Return early — the reshape below cannot infer ``-1`` from a
-    # 0-element tensor, so this also avoids a spurious crash on valid empty inputs.
-    if points_1.shape[-2] == 0:
-        return points_1.to(out_dtype)
-
     # A matrix batch with several axes pairs with the points' leading batch axes in order (kornia#6473).
     if trans_01.ndim > 3 and not _matrix_batch_pairs_with_points(list(trans_01.shape[:-2]), list(points_1.shape[:-2])):
         raise ValueError(
             "A matrix batch with several axes must match the leading batch axes of the points, size-1 matrix axes "
             f"aside. Got {trans_01.shape} and {points_1.shape}"
         )
+
+    # No points to transform (e.g. an image chip with no annotations): transforming an empty set
+    # yields the same empty set. Return early — the reshape below cannot infer ``-1`` from a
+    # 0-element tensor, so this also avoids a spurious crash on valid empty inputs. This comes
+    # after the batch validation so that an incompatible batch fails the same way whether or not
+    # the point set happens to be empty.
+    if points_1.shape[-2] == 0:
+        return points_1.to(out_dtype)
 
     # We reshape to BxNxD in case we get more dimensions, e.g., MxBxNxD
     shape_inp = list(points_1.shape)

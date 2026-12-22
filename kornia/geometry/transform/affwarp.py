@@ -45,10 +45,10 @@ from typing import Optional, Tuple, Union
 import torch
 from torch import nn
 
-from kornia.core._compat import _emit_deprecation_warning
+from kornia.core._compat import _emit_deprecation_warning, torch_version_ge
 from kornia.core.check import KORNIA_CHECK_SHAPE
 from kornia.core.ops import _device_literal, eye_like
-from kornia.core.utils import _extract_device_dtype
+from kornia.core.utils import _extract_device_dtype, is_exporting
 from kornia.filters import gaussian_blur2d
 
 from .imgwarp import get_affine_matrix2d, get_projective_transform, get_rotation_matrix2d, warp_affine, warp_affine3d
@@ -277,10 +277,8 @@ def affine3d(
 
     ``out = affine3d(tensor, matrix)`` warps ``(C, D, H, W)`` or ``(B, C, D, H, W)`` volumes by ``(B, 3, 4)``
     source→destination voxel affine matrices and returns them at their own size, as :func:`warp_affine3d` with
-    ``dsize=(D, H, W)`` does; one matrix serves every volume of a batch. Pass ``align_corners=True``: at the default
-    ``False`` the warp mixes two voxel normalizations, so a translation of ``t`` voxels moves the volume
-    ``t * size / (size - 1)`` voxels along that axis (`#4503 <https://github.com/kornia/kornia/issues/4503>`_). For
-    images, use :func:`affine`.
+    ``dsize=(D, H, W)`` does; one matrix serves every volume of a batch. A translation of ``t`` voxels moves the
+    volume ``t`` voxels under either ``align_corners`` setting. For images, use :func:`affine`.
 
     Convention:
         - ``matrix`` is the source→destination **pixel** affine matrix ``(B, 3, 4)``
@@ -300,7 +298,7 @@ def affine3d(
         The warped image, with the shape of the input.
 
     See Also:
-        - :func:`affine`: the 2D warp of images, whose default ``align_corners=True`` is correct.
+        - :func:`affine`: the 2D warp of images, which defaults to ``align_corners=True``.
         - :func:`warp_affine3d`: the same warp with an explicit output size.
         - :func:`rotate3d`: rotate a volume about its centre without building the matrix.
 
@@ -449,10 +447,7 @@ def rotate3d(
     axis-angle vector ``(yaw, pitch, roll)`` in degrees, ``(B,)`` each, about ``center`` (``(B, 3)`` ``(x, y, z)``
     pixels, by default the volume centre), and returns them at their size. Positive angles follow the right-hand rule,
     so a positive ``roll``, about ``z``, turns clockwise on screen, the opposite of :func:`rotate`
-    (3D rotations are right-handed by design). Pass ``align_corners=True``: at the default ``False`` the
-    warp mixes two voxel normalizations, which changes the rotation unless it turns about the volume centre in a plane
-    whose two sizes are equal, as any rotation of a cube about its centre does
-    (`#4503 <https://github.com/kornia/kornia/issues/4503>`_).
+    (3D rotations are right-handed by design). Both ``align_corners`` settings give the same rotation.
 
     Convention:
         - ``center`` is ``(x, y, z)`` in pixels, origin at the top-left of the first depth
@@ -755,16 +750,70 @@ def shear(
     return affine(tensor, shear_matrix[..., :2, :3], mode, padding_mode, align_corners)
 
 
-def _side_to_image_size(side_size: int, aspect_ratio: float, side: str = "short") -> Tuple[int, int]:
+# From torch 2.8, min/max of symbolic sizes keep a dynamic-shape export valid for every orientation (export and Dynamo
+# trace them as torch.sym_min/sym_max). Up to 2.7, export resolves them from the example input and checks nothing at
+# run time, so the other orientation would silently get a wrong size; the ``^`` used there fails the export instead.
+_SYM_MIN_MAX_EXPORT = torch_version_ge(2, 8)
+
+
+def _side_to_image_size(side_size: int, height: int, width: int, side: str = "short") -> Tuple[int, int]:
     if side not in ("short", "long", "vert", "horz"):
         raise ValueError(f"side can be one of 'short', 'long', 'vert', and 'horz'. Got '{side}'")
-    if side == "vert":
-        return side_size, int(side_size * aspect_ratio)
-    if side == "horz":
-        return int(side_size / aspect_ratio), side_size
-    if (side == "short") ^ (aspect_ratio < 1.0):
-        return side_size, int(side_size * aspect_ratio)
-    return int(side_size / aspect_ratio), side_size
+    # Keep the ratio exact until truncation so an integral result cannot round down by one.
+    if _SYM_MIN_MAX_EXPORT and side in ("short", "long") and not torch.jit.is_tracing():
+        # Scaling both sides by the chosen one maps it exactly to ``side_size`` without comparing height and width, so
+        # a dynamic-shape export does not specialize on the orientation of its example input. Builtin min/max, not
+        # torch.sym_min/sym_max: torch 2.9's Dynamo cannot trace those on the plain ints of a static-shape compile.
+        # torch.jit.trace would record the example's orientation here, so it takes the branch below, which it rejects.
+        reference = min(height, width) if side == "short" else max(height, width)
+        return (side_size * height) // reference, (side_size * width) // reference
+    # ``^`` and not ``==``: up to torch 2.14, Dynamo mishandles ``bool == SymBool`` once the image shape changes between
+    # calls (a wrong size on 2.5 and 2.6, an error from 2.7). Up to 2.7, export rejects both on symbolic sizes.
+    resize_height = side == "vert" or (side in ("short", "long") and ((side == "short") ^ (height > width)))
+    if resize_height:
+        return side_size, (side_size * width) // height
+    return (side_size * height) // width, side_size
+
+
+def _integer_resize_sizes(
+    side_size: int, h: int, w: int, side: str, antialias: bool
+) -> Tuple[Tuple[int, int], Optional[Tuple[int, int]]]:
+    """Return the interpolation size and, when needed, the extent to keep after interpolation."""
+    if h <= 0 or w <= 0:
+        # A degenerate input has no aspect ratio from which to derive the other side.
+        raise ValueError(f"Input image size must be positive. Got height={h}, width={w}.")
+    size = _side_to_image_size(side_size, h, w, side)
+    if _SYM_MIN_MAX_EXPORT and side != "short" and not antialias and side_size > 0 and is_exporting():
+        # The derived side can truncate to zero. ONNX and torch.export on 2.8 drop the empty-output
+        # guard, so capturing that branch would expand zeros for every image (#6993). Keep a single
+        # interpolation and slice it to the requested extent until export preserves that guard.
+        # max(n, 2 - n) maps zero to two and leaves every positive size alone. Using one as the
+        # placeholder lets torch 2.8/2.9 specialize the nearest-exact index vector to length one.
+        return (max(size[0], 2 - size[0]), max(size[1], 2 - size[1])), size
+    return size, None
+
+
+def _require_fixed_spatial_size(input: torch.Tensor) -> None:
+    # ONNX drops the guards on the blur decision and kernel size. torch.export on 2.8 also accepts a
+    # downscale after an upscaling example and silently skips the blur (#6993). From 2.9 it checks the
+    # guard at runtime. Check the real export flag here since Dynamo also traces it as True in torch.compile.
+    unguarded_export = torch_version_ge(2, 8) and not torch_version_ge(2, 9) and is_exporting()
+    if (torch.onnx.is_in_onnx_export() or unguarded_export) and any(
+        isinstance(dim, torch.SymInt) for dim in input.shape[-2:]
+    ):
+        raise ValueError("Export with antialias=True requires a fixed input height and width on this backend.")
+
+
+@torch.jit.unused
+def _check_antialias_export(input: torch.Tensor) -> None:
+    # The strict ONNX retry traces is_in_onnx_export() as False and SymInt as int. Until Dynamo exposes
+    # both directly, inspect the fake tensor at capture time. Neither path adds ops to the graph.
+    from torch._dynamo.comptime import comptime
+
+    comptime(
+        lambda ctx: _require_fixed_spatial_size(ctx.get_local("input").as_fake()),
+        lambda: _require_fixed_spatial_size(input),
+    )
 
 
 def resize(
@@ -808,7 +857,8 @@ def resize(
         side: Corresponding side if ``size`` is an integer. Can be one of ``'short'``, ``'long'``, ``'vert'``,
             or ``'horz'``.
         antialias: if True, then image will be filtered with Gaussian before downscaling.
-            No effect for upscaling.
+            No effect for upscaling. With antialiasing, use a fixed input height and width for ONNX export
+            and for ``torch.export`` on PyTorch 2.8.
 
     Returns:
         The resized tensor with the shape as the specified size.
@@ -842,14 +892,12 @@ def resize(
     original_shape = input.shape
     h, w = input.shape[-2:]
 
+    if antialias and is_exporting():
+        _check_antialias_export(input)
+
+    requested_size: Optional[Tuple[int, int]] = None
     if isinstance(size, int):
-        if h <= 0 or w <= 0:
-            # An int size names one side and takes the other from the aspect ratio, which a
-            # degenerate input does not have. Reject it with the message the warping ops use,
-            # rather than letting the division below fail with a bare ZeroDivisionError.
-            raise ValueError(f"Input image size must be positive. Got height={h}, width={w}.")
-        aspect_ratio = w / h
-        size = _side_to_image_size(size, aspect_ratio, side)
+        size, requested_size = _integer_resize_sizes(size, h, w, side, antialias)
     if len(original_shape) == 2:
         # (H, W) -> (1, 1, H, W)
         input = input.unsqueeze(0).unsqueeze(0)
@@ -902,6 +950,9 @@ def resize(
         else:
             output = torch.nn.functional.interpolate(input, size=size, mode=interpolation, align_corners=align_corners)
 
+    if requested_size is not None:
+        size = requested_size
+        output = output[..., : size[0], : size[1]]
     if len(original_shape) == 2:
         output = output[0, 0]
     elif len(original_shape) == 3:

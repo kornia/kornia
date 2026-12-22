@@ -263,6 +263,30 @@ class TestTransformPoints(BaseTester):
         assert out.dtype == dtype
         assert out.shape == kgl.transform_points(single_trans, points).shape
 
+    @pytest.mark.parametrize("num_dims", [2, 3])
+    @pytest.mark.parametrize("num_points", [0, 1, 5])
+    def test_transform_points_incompatible_multi_axis_batch(self, num_dims, num_points, device, dtype):
+        # An incompatible multi-axis matrix batch must raise for an empty point set just as it
+        # does for a non-empty one; the early return for empty points used to skip the batch
+        # validation (kornia#6971).
+        trans = torch.eye(num_dims + 1, device=device, dtype=dtype).expand(2, 3, -1, -1)
+        points = torch.zeros(2, 4, num_points, num_dims, device=device, dtype=dtype)
+
+        with pytest.raises(ValueError, match="must match the leading batch axes"):
+            kgl.transform_points(trans, points)
+
+    @pytest.mark.parametrize("num_dims", [2, 3])
+    def test_transform_points_empty_with_matching_multi_axis_batch(self, num_dims, device, dtype):
+        # Moving the empty return after the batch validation must not reject an empty point set
+        # whose multi-axis transform batch does match (kornia#6971).
+        trans = torch.eye(num_dims + 1, device=device, dtype=dtype).expand(2, 4, -1, -1)
+        points = torch.zeros(2, 4, 0, num_dims, device=device, dtype=dtype)
+
+        out = kgl.transform_points(trans, points)
+
+        assert out.shape == points.shape
+        assert out.dtype == dtype
+
     @pytest.mark.parametrize("points_shape", [(2**16, 1, 2), (1, 2**16, 1, 2)])
     def test_flattened_batch_of_2_pow_16(self, points_shape, device, dtype):
         # The points are flattened to (2**16, 1, 2) and made homogeneous; on MPS (torch 2.5.1 and 2.14) a constant

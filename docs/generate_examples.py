@@ -134,7 +134,7 @@ def main():
     BASE_IMAGE_URL4: str = "https://raw.githubusercontent.com/kornia/data/main/baby_giraffe.png"  # morphology
     BASE_IMAGE_URL5: str = "https://raw.githubusercontent.com/kornia/data/main/persistencia_memoria.jpg"  # filters
     BASE_IMAGE_URL6: str = "https://raw.githubusercontent.com/kornia/data/main/delorean.png"  # geometry
-    hash1 = "fbd2207fe384be85897e105346ae3b85649adec2"
+    hash1 = "03fadefd3a50668a694a16bde125592d1062311a"
     BASE_IMAGEOUTDOOR_URL7: str = (  # image matching
         f"https://github.com/kornia/data_test/raw/{hash1}/knchurch_disk.safetensors"
     )
@@ -301,7 +301,7 @@ def main():
                     K.augmentation.RandomAffine(360, [0.1, 0.1], [0.7, 1.2], [30.0, 50.0], p=1.0),
                     K.augmentation.RandomPerspective(0.5, p=1.0),
                 ),
-                "data_keys": ["input", "bbox_xywh", "keypoints"],
+                "data_keys": ["input", "bbox_xywh", "keypoints_edge"],
             },
             (
                 torch.tensor([[[125, 5, 115, 80]]], dtype=torch.float32),  # bbox

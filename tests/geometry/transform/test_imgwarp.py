@@ -1416,6 +1416,46 @@ class TestFillValueChannels6021(BaseTester):
 
 
 class TestRemap(BaseTester):
+    @pytest.mark.parametrize("align_corners", [None, True, False])
+    def test_identity_reproduces_input(self, align_corners, device, dtype):
+        # A pixel map is normalized with the align_corners that reaches grid_sample, so the identity map returns
+        # the input under the default (None, resolved to False) and under either explicit setting.
+        height, width = 4, 4
+        image = torch.arange(16.0, device=device, dtype=dtype).view(1, 1, height, width)
+
+        pixel_grid = kornia.geometry.create_meshgrid(
+            height,
+            width,
+            normalized_coordinates=False,
+            device=device,
+            dtype=dtype,
+        )
+
+        actual = kornia.geometry.remap(
+            image,
+            pixel_grid[..., 0],
+            pixel_grid[..., 1],
+            align_corners=align_corners,
+        )
+
+        self.assert_close(actual, image)
+
+    @pytest.mark.parametrize("align_corners", [None, True, False])
+    def test_convention_one_pixel_shift_moves_one_pixel(self, align_corners, device, dtype):
+        # A pixel map offset by +1 in x reads the next column under every align_corners; the last column falls
+        # outside the image and reads the zero padding. Expected: arange(16).view(4, 4) shifted left by one column.
+        image = torch.arange(16.0, device=device, dtype=dtype).view(1, 1, 4, 4)
+        grid = kornia.geometry.create_meshgrid(4, 4, normalized_coordinates=False, device=device, dtype=dtype)
+
+        actual = kornia.geometry.remap(image, grid[..., 0] + 1.0, grid[..., 1], align_corners=align_corners)
+
+        expected = torch.tensor(
+            [[[[1.0, 2.0, 3.0, 0.0], [5.0, 6.0, 7.0, 0.0], [9.0, 10.0, 11.0, 0.0], [13.0, 14.0, 15.0, 0.0]]]],
+            device=device,
+            dtype=dtype,
+        )
+        self.assert_close(actual, expected)
+
     def test_smoke(self, device, dtype):
         height, width = 3, 4
         input_org = torch.ones(1, 1, height, width, device=device, dtype=dtype)
@@ -1432,15 +1472,6 @@ class TestRemap(BaseTester):
         actual = kornia.geometry.remap(image, pixel_grid[..., 0], pixel_grid[..., 1])
 
         self.assert_close(actual, image, atol=0.0, rtol=0.0)
-
-    def test_wart_remap_identity_pixel_map_resamples_at_default_4504(self, device, dtype):
-        # remap normalizes pixel maps with the align_corners=True mapping whatever flag it passes to
-        # grid_sample, so at the default (None, i.e. False) an identity map does not reproduce the
-        # input (#4504). Flips once the normalization follows align_corners.
-        image = torch.arange(16.0, device=device, dtype=dtype).view(1, 1, 4, 4)
-        grid = kornia.geometry.create_meshgrid(4, 4, normalized_coordinates=False, device=device, dtype=dtype)
-        self.assert_close(kornia.geometry.remap(image, grid[..., 0], grid[..., 1], align_corners=True), image)
-        assert not torch.allclose(kornia.geometry.remap(image, grid[..., 0], grid[..., 1]), image, atol=1.0)
 
     @pytest.mark.parametrize("source_empty", [False, True])
     def test_empty_maps_return_autograd_connected_output(self, source_empty, device, dtype):

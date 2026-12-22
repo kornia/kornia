@@ -308,6 +308,45 @@ class TestQuaternion(BaseTester):
         (q**t).data[0, 1].backward()
         self.assert_close(t.grad, torch.tensor(2.0**0.5 * math.log(2.0), device=device, dtype=dtype))
 
+    @pytest.mark.parametrize(
+        "exponent,expected",
+        [
+            (-1.0, [-math.pi, -math.pi / 2]),
+            (0.0, [math.pi, math.pi]),
+            (1.0, [-math.pi, -2 * math.pi]),
+            (2.0, [math.pi, 4 * math.pi]),
+        ],
+    )
+    @pytest.mark.parametrize("batched_exponent", [False, True])
+    def test_pow_integer_tensor_exponent_gradient(self, device, dtype, exponent, expected, batched_exponent):
+        # On the chosen e_x branch, x(t) = |q|**t sin(pi*t), so at an integer k:
+        # dx/dt = |q|**k pi (-1)**k, even though the forward vector is exactly zero.
+        q = Quaternion(torch.tensor([[-1.0, 0.0, 0.0, 0.0], [-2.0, 0.0, 0.0, 0.0]], device=device, dtype=dtype))
+        shape = (2, 1) if batched_exponent else ()
+        t = torch.full(shape, exponent, device=device, dtype=dtype, requires_grad=True)
+        result = q**t
+        assert torch.equal(result.vec, torch.zeros_like(result.vec))
+        result.vec[..., 0].sum().backward()
+        reference = torch.tensor(expected, device=device, dtype=dtype)
+        self.assert_close(t.grad, reference[:, None] if batched_exponent else reference.sum())
+
+    @pytest.mark.parametrize("exponent", [-1.0, 0.0, 1.0, 2.0])
+    def test_pow_integer_exponent_gradcheck(self, device, exponent):
+        q = Quaternion(torch.tensor([[-1.0, 0.0, 0.0, 0.0], [-2.0, 0.0, 0.0, 0.0]], device=device, dtype=torch.float64))
+        t = torch.full((2, 1), exponent, device=device, dtype=torch.float64, requires_grad=True)
+        self.gradcheck(lambda power: (q**power).data, (t,))
+
+    def test_dynamo_pow_integer_tensor_exponent_gradient(self, device, dtype, torch_optimizer):
+        def power(data, exponent):
+            # Explicit method dispatch avoids Dynamo treating q ** tensor as Tensor.pow.
+            return Quaternion(data).__pow__(exponent).data
+
+        data = torch.tensor([-1.0, 0.0, 0.0, 0.0], device=device, dtype=dtype)
+        t = torch.tensor(1.0, device=device, dtype=dtype, requires_grad=True)
+        result = torch_optimizer(power, fullgraph=True)(data, t)
+        result[1].backward()
+        self.assert_close(t.grad, torch.tensor(-math.pi, device=device, dtype=dtype))
+
     @pytest.mark.parametrize("t", [-1.0, 0.5, 2.0])
     def test_pow_gradcheck(self, device, t):
         # the first quaternion lies on the real axis, where the vector part has zero norm; the last is pure imaginary

@@ -523,8 +523,7 @@ class CLIDD(nn.Module):
         nn01 = log_prob.argmax(dim=1)
         nn10 = log_prob.argmax(dim=0)
         idx0 = torch.arange(log_prob.shape[0], device=log_prob.device)
-        mutual = nn10[nn01] == idx0
-        idx0, idx1 = idx0[mutual], nn01[mutual]
-        scores = log_prob[idx0, idx1].exp()
-        keep = scores > min_score
-        return scores[keep, None].to(desc0.dtype), torch.stack([idx0[keep], idx1[keep]], dim=-1)
+        # Combine mutuality and score filtering into one mask so one nonzero is the only wait for the device.
+        scores = log_prob[idx0, nn01].exp()
+        rows = torch.nonzero((nn10[nn01] == idx0) & (scores > min_score))[:, 0]
+        return scores[rows, None].to(desc0.dtype), torch.stack([rows, nn01[rows]], dim=-1)

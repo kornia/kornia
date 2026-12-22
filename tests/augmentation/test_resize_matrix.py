@@ -51,6 +51,15 @@ class TestResizeMatrix(BaseTester):
         aug.set_rng_device_and_dtype(device, torch.float64 if dtype == torch.float64 else torch.float32)
         return aug
 
+    def test_longest_side_resize_keeps_exact_ratio_in_replay(self, device, dtype):
+        image = torch.rand(1, 1, 704, 800, device=device, dtype=dtype)
+        resize = K.LongestMaxSize(400)
+        params = resize.forward_parameters(image.shape)
+        assert params["output_size"].tolist() == [[352, 400]]
+        expected = torch.nn.functional.interpolate(image, (352, 400), mode="bilinear", align_corners=True)
+        self.assert_close(resize(image), expected, atol=0, rtol=0)
+        self.assert_close(resize(image, params=params), expected, atol=0, rtol=0)
+
     @pytest.mark.parametrize("kind", ["resize", "longest", "smallest", "crop"])
     @pytest.mark.parametrize("size", [(10, 14), (3, 4), (5, 7), (5, 11)])
     @pytest.mark.parametrize("align_corners", [False, True])

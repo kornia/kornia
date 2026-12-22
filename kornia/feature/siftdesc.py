@@ -717,7 +717,9 @@ class DenseSIFTDescriptor(nn.Module):
             self.PoolingConv.dilation,
             self.PoolingConv.groups,
         )
-        out = _l2_normalize(out_no_norm, dim=1).clamp(0, float(self.clipval))
+        # Both bounds are floats: torch.onnx's dynamo exporter finds no aten.clamp overload for an int lower and a
+        # float upper bound (torch 2.15 and 2.17.0.dev20261204), so `clamp(0, clipval)` failed to export. Same values.
+        out = _l2_normalize(out_no_norm, dim=1).clamp(0.0, float(self.clipval))
         out = _l2_normalize(out, dim=1)
         if self.rootsift:
             out = _rootsift(out, self.eps)

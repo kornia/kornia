@@ -25,7 +25,7 @@ from kornia.core.exceptions import BaseError
 from kornia.feature import CLIDD, CLIDDModel
 from kornia.feature.clidd import clidd as clidd_module
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available
+from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, host_synchronizations
 
 _HAS_TRITON = importlib.util.find_spec("triton") is not None
 
@@ -563,3 +563,62 @@ class TestCLIDDMatch(BaseTester):
         assert scores.shape == (0, 1)
         assert idxs.shape == (0, 2)
         assert idxs.dtype == torch.long
+
+    def test_min_score_boundary_and_no_matches(self, device, dtype):
+        # A singleton pair has dual-softmax score 1.0; keeping scores strictly above min_score drops it at 1.0.
+        d = torch.tensor([[1.0, 0.0]], device=device, dtype=dtype)
+        scores, idxs = CLIDD.match(d, d, min_score=1.0)
+        assert scores.shape == (0, 1)
+        assert scores.dtype == dtype
+        assert idxs.shape == (0, 2)
+        assert idxs.dtype == torch.long
+
+        scores_kept, idxs_kept = CLIDD.match(d, d, min_score=0.99)
+        assert idxs_kept.tolist() == [[0, 0]]
+        self.assert_close(scores_kept, torch.ones(1, 1, device=device, dtype=dtype))
+
+    def test_match_backward(self, device, dtype):
+        gen = torch.Generator().manual_seed(0)
+        d0_cpu = F.normalize(torch.randn(12, 8, generator=gen), dim=-1)
+        d1_cpu = F.normalize(
+            torch.cat([d0_cpu[:8] + 0.05 * torch.randn(8, 8, generator=gen), torch.randn(6, 8, generator=gen)]),
+            dim=-1,
+        )
+        d0_base = d0_cpu.to(device=device, dtype=dtype)
+        d1_base = d1_cpu.to(device=device, dtype=dtype)
+        d0 = d0_base.detach().clone().requires_grad_(True)
+        d1 = d1_base.detach().clone().requires_grad_(True)
+        scores, idxs = CLIDD.match(d0, d1, min_score=0.01)
+        assert idxs.shape[0] > 0
+        scores.sum().backward()
+
+        d0_ref = d0_base.detach().clone().requires_grad_(True)
+        d1_ref = d1_base.detach().clone().requires_grad_(True)
+        wide = torch.promote_types(dtype, torch.float32)
+        logits = (d0_ref.to(wide) @ d1_ref.to(wide).t()) * 20.0
+        log_prob = logits.log_softmax(dim=-1) + logits.log_softmax(dim=-2)
+        ref_scores = log_prob[idxs[:, 0], idxs[:, 1]].exp().to(dtype)
+        ref_scores.sum().backward()
+
+        assert d0.grad is not None
+        assert d1.grad is not None
+        assert torch.isfinite(d0.grad).all()
+        assert torch.isfinite(d1.grad).all()
+        self.assert_close(d0.grad, d0_ref.grad)
+        self.assert_close(d1.grad, d1_ref.grad)
+
+    @pytest.mark.applies_to(devices=("cuda",), reason="Host synchronization is observable on CUDA only.")
+    @pytest.mark.parametrize("swap", [False, True])
+    @pytest.mark.parametrize("min_score", [0.01, 1.0])
+    def test_waits_for_the_device_once(self, device, swap, min_score):
+        gen = torch.Generator().manual_seed(0)
+        d0 = torch.randn(300, 32, generator=gen)
+        d1 = torch.cat([d0[:200] + 0.05 * torch.randn(200, 32, generator=gen), torch.randn(80, 32, generator=gen)])
+        d0, d1 = (F.normalize(d, dim=-1).to(device) for d in (d0, d1))
+        if swap:
+            d0, d1 = d1, d0
+
+        assert host_synchronizations(CLIDD.match, d0, d1, min_score=min_score) == 1
+        scores, idxs = CLIDD.match(d0, d1, min_score=min_score)
+        assert (idxs.shape[0] == 0) == (min_score == 1.0)
+        assert scores.shape == (idxs.shape[0], 1)

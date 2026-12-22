@@ -41,6 +41,7 @@ from testing.base import (
     DYNAMO_UNAVAILABLE_REASON,
     BaseTester,
     dynamo_is_available,
+    host_synchronizations,
     supports_reflect_padding,
     supports_replicate_padding,
 )
@@ -503,6 +504,69 @@ class TestSharedSIFTScaleSpace(BaseTester):
         assert bool(expected.abs().sum(dim=-1).gt(0).all())
         self.assert_close(actual, expected.to(dtype))
 
+    @pytest.mark.parametrize("upright", [False, True])
+    def test_descriptor_sparse_batches_and_octaves_match_per_image(self, device, dtype, upright):
+        gen = torch.Generator().manual_seed(0)
+        pyramid = [
+            torch.rand(3, 1, 4, 32, 32, generator=gen).to(device=device, dtype=dtype),
+            torch.rand(3, 1, 4, 16, 16, generator=gen).to(device=device, dtype=dtype),
+            torch.rand(3, 1, 4, 16, 16, generator=gen).to(device=device, dtype=dtype),
+        ]
+        # Batch 0 uses octaves 0 and 2 plus invalid/out-of-range slots; batch 1 has no valid LAFs;
+        # batch 2 uses octave 2 only, leaving octave 1 completely empty.
+        lafs = torch.zeros(3, 4, 2, 3, device=device, dtype=dtype)
+        lafs[0, 0] = torch.tensor([[6.0, 0.0, 8.0], [0.0, 6.0, 8.0]], device=device, dtype=dtype)
+        lafs[0, 1] = torch.tensor([[12.0, 0.0, 14.0], [0.0, 12.0, 12.0]], device=device, dtype=dtype)
+        lafs[0, 3] = torch.tensor([[6.0, 0.0, 8.0], [0.0, 6.0, 8.0]], device=device, dtype=dtype)
+        lafs[2, 1] = torch.tensor([[12.0, 0.0, 10.0], [0.0, 12.0, 14.0]], device=device, dtype=dtype)
+        octaves = torch.tensor([[0, 2, -1, 99], [0, -1, 2, -1], [-1, 2, -1, -1]], device=device, dtype=torch.long)
+        levels = torch.tensor([[1, 2, -1, 1], [1, -1, 2, -1], [-1, 3, -1, -1]], device=device, dtype=torch.long)
+
+        module = _SIFTScaleSpaceDescriptor()
+        oriented, desc = module(pyramid, lafs, octaves, levels, upright=upright)
+        for batch in range(3):
+            single_pyramid = [level[batch : batch + 1] for level in pyramid]
+            single_oriented, single_desc = module(
+                single_pyramid,
+                lafs[batch : batch + 1],
+                octaves[batch : batch + 1],
+                levels[batch : batch + 1],
+                upright=upright,
+            )
+            self.assert_close(oriented[batch : batch + 1], single_oriented)
+            self.assert_close(desc[batch : batch + 1], single_desc)
+        assert not desc[1].any()
+        assert not desc[0, 2].any()
+        assert not desc[0, 3].any()
+
+    @pytest.mark.applies_to(devices=("cuda",), reason="Host synchronization is observable on CUDA only.")
+    def test_descriptor_host_synchronizations(self, device):
+        gen = torch.Generator().manual_seed(0)
+        pyramid = [
+            torch.rand(3, 1, 4, 32, 32, generator=gen).to(device),
+            torch.rand(3, 1, 4, 16, 16, generator=gen).to(device),
+            torch.rand(3, 1, 4, 16, 16, generator=gen).to(device),
+        ]
+        lafs = torch.zeros(3, 4, 2, 3, device=device)
+        lafs[0, 0] = torch.tensor([[6.0, 0.0, 8.0], [0.0, 6.0, 8.0]], device=device)
+        lafs[0, 1] = torch.tensor([[12.0, 0.0, 14.0], [0.0, 12.0, 12.0]], device=device)
+        lafs[2, 1] = torch.tensor([[12.0, 0.0, 10.0], [0.0, 12.0, 14.0]], device=device)
+        octaves = torch.tensor([[0, 2, -1, -1], [-1, -1, -1, -1], [-1, 2, -1, -1]], device=device, dtype=torch.long)
+        levels = torch.tensor([[1, 2, -1, -1], [-1, -1, -1, -1], [-1, 3, -1, -1]], device=device, dtype=torch.long)
+
+        module = _SIFTScaleSpaceDescriptor()
+        # 1 per-(octave, batch) count transfer + 2 active octaves * (nonzero + unique) = 5;
+        # skips empty octave 1, per-batch nonzeros, and blocking orientation smoothing copies.
+        assert host_synchronizations(module, pyramid, lafs, octaves, levels) == 5
+
+        empty_lafs = torch.zeros_like(lafs)
+        neg_ids = torch.full_like(octaves, -1)
+        assert host_synchronizations(module, pyramid, empty_lafs, neg_ids, neg_ids) == 1
+
+        zero_lafs = torch.zeros(3, 0, 2, 3, device=device)
+        zero_ids = torch.zeros(3, 0, device=device, dtype=torch.long)
+        assert host_synchronizations(module, pyramid, zero_lafs, zero_ids, zero_ids) == 0
+
 
 class TestSIFTScalePyramid(BaseTester):
     def test_precise_double_grid(self, device, dtype):
@@ -907,6 +971,18 @@ class TestSIFTScaleSpaceDetector(BaseTester):
         lafs, responses = detector(torch.zeros(1, 1, 32, 32, device=device))
         (lafs.sum() + responses.sum()).backward()
         assert torch.isfinite(dog.grad).all()
+
+    @pytest.mark.applies_to(devices=("cuda",), reason="Host synchronization is observable on CUDA only.")
+    def test_detector_host_synchronizations(self, device):
+        image = torch.zeros(1, 1, 32, 32, device=device)
+        dog = _quadratic_dog(device, torch.float32)
+        detector = _SIFTScaleSpaceDetector(4, _FixedPyramid(dog)).to(device)
+        # Single-octave detection: candidates.nonzero + keep.nonzero + good.nonzero + dedup + batch select = 5
+        # (down from 23 when boolean masks and refinement/neighbourhood literals synchronized per tensor).
+        assert host_synchronizations(detector, image) == 5
+        lafs, responses = detector(image)
+        assert laf_is_filled(lafs)[0, 0]
+        assert responses[0, 0] > 0
 
 
 class TestConventionsSIFTFeatureScaleSpace(BaseTester):

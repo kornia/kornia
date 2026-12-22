@@ -177,10 +177,9 @@ class AdalamFilter:
             custom_config: dictionary overriding the default configuration. Missing parameters are kept as default.
                            See documentation of DEFAULT_CONFIG for specific explanations on the accepted parameters.
         """
+        self.config = get_adalam_default_config()
         if custom_config is not None:
-            self.config = custom_config
-        else:
-            self.config = get_adalam_default_config()
+            self.config.update(custom_config)
 
     def filter_matches(
         self,

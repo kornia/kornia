@@ -30,7 +30,7 @@ Git hook with `pixi run pre-commit-install`. Task definitions live in [pixi.toml
 
 `pixi run doctest` skips examples needing an uncached checkpoint. Use
 `pixi run doctest-weights` (or `KORNIA_DOCTEST_DOWNLOAD=1`) to exercise them with downloads
-(about 838 MB on a cold cache). PR CI uses the restored cache and skips misses; scheduled
+(about 950 MB on a cold cache). PR CI uses the restored cache and skips misses; scheduled
 runs on `main` at 00:23 and 12:23 UTC download and exercise those examples.
 
 ## Running Tests
@@ -520,6 +520,16 @@ delta and the replay result before manually replacing the checked-in manifest. T
 `pixi run test-half` remains the ordinary unseeded CPU sweep; it is useful for finding tests that accidentally depend
 on shared RNG state. A failure seen only there is a test-determinism bug to fix, never a reason to edit the seeded
 profile manifest.
+
+**Capping oneDNN on some Intel CPUs (local runs).** On CPUs where oneDNN's best ISA is `avx2_vnni_2` (for example
+Intel Core Ultra Lunar Lake and Arrow Lake), float16/bfloat16 convolution backward fails with
+`RuntimeError: DNNL does not support bf16/f16 backward on the platform with avx2_vnni_2`; forward passes work. This
+is a PyTorch limitation (pytorch/pytorch#148861), not a kornia defect. Cap oneDNN with `ONEDNN_MAX_CPU_ISA=AVX2_VNNI`,
+set before Python starts, so PyTorch uses its native kernels: `ONEDNN_MAX_CPU_ISA=AVX2_VNNI pytest ...` in bash, or
+`$env:ONEDNN_MAX_CPU_ISA = "AVX2_VNNI"` before `pytest ...` in PowerShell. CI's float16 job uses the same mechanism
+with `ONEDNN_MAX_CPU_ISA=AVX512_CORE_BF16` for a hang on AVX512-FP16 CPUs (#5493, capped in #5499); set that value
+locally if your half-precision run hangs on such a CPU. Remove the `avx2_vnni_2` note once kornia's minimum PyTorch
+includes the native fallback from pytorch/pytorch#200055.
 
 **See also.** `docs/source/get-started/precision.rst` for the per-module half-precision support table.
 

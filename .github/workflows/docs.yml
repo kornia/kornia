@@ -32,7 +32,7 @@ on:
           Let the doctests download pretrained model weights when the cache
           misses. Enabled for the scheduled/main-branch run so the model
           examples keep real coverage; left off for pull requests, where a
-          cold cache would mean an ~838 MB download.
+          cold cache would mean a ~950 MB download.
         required: false
         type: boolean
         default: false
@@ -63,7 +63,7 @@ jobs:
       # model-weights caches saved by the test workflows. A dozen doctests build
       # pretrained models, so a warm cache is what keeps them covered here: without
       # `download-weights` a cache miss skips those examples rather than downloading
-      # ~838 MB of checkpoints (see #4005).
+      # ~950 MB of checkpoints (see #4005).
       - name: Restore cache
         uses: actions/cache/restore@v6
         with:

@@ -27,8 +27,8 @@ jobs:
           python-version: '3.12'
 
       # Offline on pull requests: relative links and the email inventory
-      # only. This repo has ~195 external links, so probing them on every
-      # PR would be slow and would fail on unrelated third-party outages.
+      # only. Probing the external links takes minutes and would fail
+      # pull requests on unrelated third-party outages.
       - name: Check links (offline)
         if: github.event_name == 'pull_request'
         run: python3 .github/scripts/check_doc_links.py --offline

@@ -37,7 +37,7 @@ from torch import Size
 
 from kornia.core._compat import _emit_deprecation_warning
 from kornia.geometry import transform_points
-from kornia.geometry._coordinate import _cast_to_floating_point
+from kornia.geometry._coordinate import _cast_to_floating_point, _pixel_centre_matrix_to_edge_frame
 
 __all__ = ["Keypoints", "Keypoints3D"]
 
@@ -70,8 +70,9 @@ class Keypoints:
             it to ``float32``, or ``float64`` when that is the default dtype. Floating-point input keeps its dtype.
 
     Convention:
-        - A point is ``(x, y)`` in pixel coordinates (:ref:`Coordinates and sizes <coordinate-conventions>`), the
-          frame of the :class:`~kornia.geometry.boxes.Boxes` vertices.
+        - A point is ``(x, y)`` in the pixel-centre frame (:ref:`Coordinates and sizes <coordinate-conventions>`).
+          The first pixel centre is ``(0, 0)`` here and ``(0.5, 0.5)`` in the edge frame of
+          :class:`~kornia.geometry.boxes.Boxes`.
         - :meth:`transform_keypoints` maps a point to :math:`M [x, y, 1]^\top` and converts it back with
           :func:`~kornia.geometry.conversions.convert_points_from_homogeneous`. ``inplace=False`` returns a new
           :class:`Keypoints`; ``inplace=True`` and :meth:`transform_keypoints_` rebind ``self`` to the transformed
@@ -87,10 +88,13 @@ class Keypoints:
     See Also:
         - :class:`Keypoints3D`: ``(x, y, z)`` points, transformed by ``4 x 4`` matrices, with no padding.
         - :func:`~kornia.geometry.linalg.transform_points`: the point transform this class applies, on a plain tensor.
-        - :class:`~kornia.geometry.boxes.Boxes`: boxes in the same pixel frame, with matching pad, unpad and transform
-          methods.
+        - :class:`~kornia.geometry.boxes.Boxes`: edge-frame boxes with matching pad, unpad and transform methods.
 
     """
+
+    # Only the internal wrapper of a keypoints_edge tensor uses edges. A public object (including an
+    # older pickle without this attribute) always places pixel centres at integer coordinates.
+    _edge_frame = False
 
     def __init__(self, keypoints: torch.Tensor, raise_if_not_floating_point: bool = True) -> None:
         self._N: Optional[List[int]] = None
@@ -124,7 +128,9 @@ class Keypoints:
         if data.ndim == 1 and not isinstance(key, tuple):
             # an integer or 0-d integer tensor selects one point of unbatched keypoints: keep the point axis
             data = data.unsqueeze(0)
-        return type(self)(data, False)
+        out = type(self)(data, False)
+        out._edge_frame = self._edge_frame
+        return out
 
     def __setitem__(self, key: Union[slice, int, torch.torch.Tensor], value: "Keypoints") -> "Keypoints":
         self._data[key] = value._data
@@ -263,12 +269,18 @@ class Keypoints:
         if not 2 <= M.ndim <= 3 or M.shape[-2:] != (3, 3):
             raise ValueError(f"The transformation matrix shape must be (3, 3) or (B, 3, 3). Got {M.shape}.")
 
-        transformed_boxes = transform_points(M, self._data)
+        # Move the matrix to the point frame as for Boxes. Shifting points instead would round off the
+        # half pixel when transform_points casts them to a cached float16 or bfloat16 image matrix.
+        if self._edge_frame:
+            M = _pixel_centre_matrix_to_edge_frame(M, self._data.dtype)
+        transformed = transform_points(M, self._data)
         if inplace:
-            self._data = transformed_boxes
+            self._data = transformed
             return self
 
-        return Keypoints(transformed_boxes, False)
+        out = Keypoints(transformed, False)
+        out._edge_frame = self._edge_frame
+        return out
 
     def transform_keypoints_(self, M: torch.torch.Tensor) -> "Keypoints":
         """Inplace version of :func:`Keypoints.transform_keypoints`."""
@@ -308,7 +320,9 @@ class Keypoints:
 
     def clone(self) -> "Keypoints":
         """Create an independent copy of the 2D keypoints."""
-        return Keypoints(self._data.clone(), False)
+        out = Keypoints(self._data.clone(), False)
+        out._edge_frame = self._edge_frame
+        return out
 
     def type(self, dtype: torch.dtype) -> "Keypoints":
         """Cast stored keypoint coordinates to a target dtype.
@@ -384,6 +398,7 @@ class VideoKeypoints(Keypoints):
             selected = selected.unsqueeze(0)
         out = type(self)(selected.flatten(0, 1), False)
         out.temporal_channel_size = self.temporal_channel_size
+        out._edge_frame = self._edge_frame
         return out
 
     def __setitem__(self, key: Union[slice, int, torch.torch.Tensor], value: "Keypoints") -> "VideoKeypoints":
@@ -414,11 +429,13 @@ class VideoKeypoints(Keypoints):
             return self
         out = VideoKeypoints(out.data, False)
         out.temporal_channel_size = self.temporal_channel_size
+        out._edge_frame = self._edge_frame
         return out
 
     def clone(self) -> "VideoKeypoints":
         out = VideoKeypoints(self._data.clone(), False)
         out.temporal_channel_size = self.temporal_channel_size
+        out._edge_frame = self._edge_frame
         return out
 
 

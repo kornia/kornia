@@ -1287,6 +1287,66 @@ class TestDepthWarperConventions(BaseTester):
         self.assert_close(grid[0, 0, 0], torch.tensor([-1.0, -1.0], device=device, dtype=dtype))
         self.assert_close(grid[0, -1, -1], torch.tensor([1.0, 1.0], device=device, dtype=dtype))
 
+    def test_warp_grid_identity_align_corners_false(self, device, dtype):
+        # warp_grid normalizes with the warper's align_corners: at False the identity grid holds the half-pixel
+        # centres (2 * x + 1) / W - 1, and forward returns its input.
+        height, width = 4, 5
+        identity = _eye4(device, dtype)
+        depth_src = torch.ones(1, 1, height, width, device=device, dtype=dtype)
+
+        warper = self._warper(device, dtype, identity, identity)
+        warper.align_corners = False
+
+        grid = warper.warp_grid(depth_src)
+
+        x = torch.linspace(-1.0 + 1.0 / width, 1.0 - 1.0 / width, width, device=device, dtype=dtype)
+        y = torch.linspace(-1.0 + 1.0 / height, 1.0 - 1.0 / height, height, device=device, dtype=dtype)
+        yy, xx = torch.meshgrid(y, x, indexing="ij")
+        expected = torch.stack((xx, yy), dim=-1).unsqueeze(0)
+
+        self.assert_close(grid, expected)
+
+        patch = torch.arange(20.0, device=device, dtype=dtype).view(1, 1, height, width)
+        self.assert_close(warper(depth_src, patch), patch)
+
+    @pytest.mark.parametrize("align_corners", [True, False])
+    def test_convention_one_unit_translation_moves_one_pixel(self, align_corners, device, dtype):
+        # With unit focal lengths and unit depth, a +1 x translation of the destination camera samples one pixel
+        # to the right, out[u] = patch[u + 1], under either align_corners; the last column reads the zero padding.
+        identity = _eye4(device, dtype)
+        moving = self._warper(device, dtype, _tx_plus_one(device, dtype), identity)
+        moving.align_corners = align_corners
+        depth = torch.ones(1, 1, 4, 5, device=device, dtype=dtype)
+        patch = torch.arange(20.0, device=device, dtype=dtype).view(1, 1, 4, 5)
+        expected = torch.tensor(
+            [
+                [
+                    [
+                        [1.0, 2.0, 3.0, 4.0, 0.0],
+                        [6.0, 7.0, 8.0, 9.0, 0.0],
+                        [11.0, 12.0, 13.0, 14.0, 0.0],
+                        [16.0, 17.0, 18.0, 19.0, 0.0],
+                    ]
+                ]
+            ],
+            device=device,
+            dtype=dtype,
+        )
+
+        self.assert_close(moving(depth, patch), expected)
+        height, width = torch.tensor([4], device=device), torch.tensor([5], device=device)
+        intrinsics = _k44_warp(device, dtype)
+        by_function = kornia.geometry.depth.depth_warp(
+            PinholeCamera(intrinsics.clone(), _tx_plus_one(device, dtype), height, width),
+            PinholeCamera(intrinsics.clone(), identity.clone(), height, width),
+            depth,
+            patch,
+            4,
+            5,
+            align_corners=align_corners,
+        )
+        self.assert_close(by_function, expected)
+
     def test_convention_depth_warp_is_byte_identical_to_depth_warper(self, device, dtype):
         # depth_warp builds a DepthWarper, calls compute_projection_matrix and forwards, so the results are equal
         # bit for bit, on the integer ramp and on the seeded random camera pair; the warp does move the image.

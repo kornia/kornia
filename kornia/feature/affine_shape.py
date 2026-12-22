@@ -289,7 +289,9 @@ class LAFAffineShapeEstimator(nn.Module):
         )
         circular_shape = ellipse_shape.new_tensor([1.0, 0.0, 1.0])
         safe_ellipse_shape = torch.where(bad_shape[..., None], circular_shape, ellipse_shape)
-        ellipses = torch.cat([laf.view(-1, 2, 3)[..., 2].unsqueeze(1), safe_ellipse_shape], dim=2).view(B, N, 5)
+        # A feature slice can leave gaps between image batches. Reshape only the centers, copying them when needed.
+        centers = laf[..., 2].reshape(B * N, 1, 2)
+        ellipses = torch.cat([centers, safe_ellipse_shape], dim=2).view(B, N, 5)
         laf_out = _compose_with_frame(ellipse_to_laf(ellipses), frame)
         bad = bad_shape.view(B, N) | ~laf_is_valid(laf_out)
         return _finalize_laf(laf_out, laf, self.preserve_orientation, bad)

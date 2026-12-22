@@ -52,9 +52,13 @@ def _exact_in_float64(stored: Any, numbers: Optional[List[float]], device: torch
         return stored
     if stored.numel() != len(numbers):
         return stored
-    stored = stored.to(device)  # the input's device: MPS, where a module may live, has no float64
-    built = torch.tensor(numbers).to(device=device, dtype=stored.dtype).reshape(stored.shape)
-    exact = torch.tensor(numbers, dtype=torch.float64, device=device).reshape(stored.shape)
+    # The copies to a CUDA input do not wait for the GPU: ``Normalize`` keeps its statistics on the CPU, and a blocking
+    # copy would make every float64 call wait for all queued work. The numbers are built on the CPU, not on the default
+    # device, which can be MPS, where float64 does not exist.
+    stored = _to_device_nonblocking(stored, device)  # the input's device: MPS, where a module may live, has no float64
+    cpu = torch.device("cpu")
+    built = _to_device_nonblocking(torch.tensor(numbers, device=cpu), device, stored.dtype).reshape(stored.shape)
+    exact = _to_device_nonblocking(torch.tensor(numbers, dtype=torch.float64, device=cpu), device).reshape(stored.shape)
     stored64 = stored.to(torch.float64)
     # ``stored64 - stored64.detach()`` is zero, so the value stays exact while the gradient reaches ``stored``. It is
     # NaN for an infinite entry (``inf - inf``), so an infinite statistic, or a number beyond the float32 range
@@ -118,7 +122,7 @@ def _frame_boxes(boxes: VideoBoxes) -> Boxes:
     ``permutation``, a gate) index frames. ``VideoBoxes`` indexes whole videos, so a child given one would select
     videos with frame indices (#6173). The view shares the storage and the validity mask.
     """
-    frames = Boxes._wrap(boxes._data, boxes._mode, boxes._inclusive)
+    frames = Boxes._wrap(boxes._data, boxes._mode, boxes._inclusive, boxes._index_frame)
     frames._valid = boxes._valid
     if frames._data is not boxes._data:  # the constructor cast integer coordinates, into a copy
         frames._detach_masks()
@@ -133,7 +137,7 @@ def _video_boxes(frames: Boxes, temporal_channel_size: int) -> VideoBoxes:
     ``RandomMosaic`` gate pads a skipped frame with, is marked invalid instead; every export zeroes invalid rows and
     every indexed read or write carries them.
     """
-    boxes = VideoBoxes._wrap(frames._data, frames._mode, frames._inclusive)
+    boxes = VideoBoxes._wrap(frames._data, frames._mode, frames._inclusive, frames._index_frame)
     boxes._valid = frames._valid
     boxes._set_padding(frames._padding)
     boxes._is_batched = frames._is_batched
@@ -149,6 +153,7 @@ def _frame_keypoints(keypoints: VideoKeypoints) -> Keypoints:
     """
     frames = Keypoints(keypoints._data, False)
     frames._is_batched = keypoints._is_batched
+    frames._edge_frame = keypoints._edge_frame
     return frames
 
 
@@ -156,6 +161,7 @@ def _video_keypoints(frames: Keypoints, temporal_channel_size: int) -> VideoKeyp
     """Wrap frame-level :class:`Keypoints` back into :class:`VideoKeypoints` with ``temporal_channel_size`` frames."""
     keypoints = VideoKeypoints(frames._data, False)
     keypoints._is_batched = frames._is_batched
+    keypoints._edge_frame = frames._edge_frame
     keypoints.temporal_channel_size = temporal_channel_size
     return keypoints
 

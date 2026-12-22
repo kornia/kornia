@@ -134,7 +134,7 @@ class Resize(GeometricAugmentationBase2D):
             # which graph capture (torch.compile, torch.export) cannot do.
             # An empty batch has no row to read it from, and the generator returns no `output_size` for it (#4429).
             h, w = input.shape[-2:]
-            out_size = _side_to_image_size(int(flags["size"]), w / h, flags["side"])
+            out_size = _side_to_image_size(int(flags["size"]), h, w, flags["side"])
         else:
             out_size = tuple(params["output_size"][0].tolist())
         return resize(

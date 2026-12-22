@@ -120,22 +120,20 @@ class CameraModelBase:
     Convention:
         - :meth:`project` is ``distortion.distort(params, projection.project(points))`` and :meth:`unproject`
           ``projection.unproject(distortion.undistort(params, pixels), depth)``. ``depth`` is the camera-frame ``z``,
-          shaped ``(*,)`` where :func:`~kornia.geometry.camera.perspective.unproject_points` takes ``(*, 1)``. Pixel
-          centers are integers (see :class:`~kornia.geometry.camera.pinhole.PinholeCamera`).
+          shaped ``(*,)`` or ``(*, 1)``. Pixel centers are integers (see
+          :class:`~kornia.geometry.camera.pinhole.PinholeCamera`).
         - points and pixels are ``Vector3`` and ``Vector2``: wrap a tensor as ``Vector3(points)``. This type system is
           kept separate from :doc:`kornia.geometry.camera </geometry.camera>` by design
           (`#4274 <https://github.com/kornia/kornia/issues/4274>`_).
         - :meth:`matrix` and its alias :meth:`K` return the ``(*, 3, 3)`` ``K``, not the ``(B, 4, 4)``
           ``intrinsics`` that :class:`~kornia.geometry.camera.pinhole.PinholeCamera` stores.
+        - Batched ``(B, P)`` parameters apply per camera: camera ``b`` maps ``points[b]``, which may be ``(B, 3)`` or
+          ``(B, N, 3)``, as in :func:`~kornia.geometry.camera.perspective.project_points` and
+          :func:`~kornia.geometry.camera.perspective.unproject_points`. ``(P,)`` parameters apply to every point.
 
     .. warning::
-        Batched ``(B, 4)`` and ``(B, 8)`` parameters apply along the **last point axis**, not the camera axis: with
-        ``(B, N, 3)`` points and ``B > 1`` they silently pair with the wrong points when ``B == N``,
-        :meth:`project` broadcasts to a ``(B, B, 2)`` result when ``N == 1``, and other ``N`` raise, whereas the
-        geometry functions apply them per camera:
-        `#4274 <https://github.com/kornia/kornia/issues/4274>`_. Batched ``(B, 12)`` Brown-Conrady parameters pair
-        camera ``b`` with ``points[b]``. :meth:`project` divides by ``z`` with no guard, so ``z = 0`` gives
-        infinities where :func:`~kornia.geometry.camera.perspective.project_points` returns finite pixels:
+        :meth:`project` divides by ``z`` with no guard, so ``z = 0`` gives infinities where
+        :func:`~kornia.geometry.camera.perspective.project_points` returns finite pixels:
         `#4267 <https://github.com/kornia/kornia/issues/4267>`_.
 
     Args:
@@ -152,8 +150,8 @@ class CameraModelBase:
 
     See Also:
         - :class:`CameraModel`: a built-in model chosen by a :class:`CameraModelType`.
-        - :class:`~kornia.geometry.camera.pinhole.PinholeCamera`: plain tensors, ``(B, 4, 4)`` intrinsics next to
-          world-to-camera extrinsics, and batched cameras applied per camera.
+        - :class:`~kornia.geometry.camera.pinhole.PinholeCamera`: plain tensors, with ``(B, 4, 4)`` intrinsics next
+          to world-to-camera extrinsics.
 
     Example:
         >>> params = torch.Tensor([328., 328., 320., 240.])
@@ -268,7 +266,7 @@ class CameraModelBase:
 
         Args:
             points: ``Vector2`` of pixels.
-            depth: camera-frame ``z`` of each point, ``(*,)``.
+            depth: camera-frame ``z`` of each point, ``(*,)`` or ``(*, 1)``.
 
         Returns:
             ``Vector3`` of the camera-frame points.

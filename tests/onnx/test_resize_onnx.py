@@ -22,6 +22,8 @@ import numpy as np
 import pytest
 import torch
 
+from kornia.augmentation import LongestMaxSize, SmallestMaxSize
+from kornia.augmentation import Resize as AugmentationResize
 from kornia.core._compat import torch_version_lt
 from kornia.geometry.transform import Resize
 
@@ -132,3 +134,81 @@ def test_resize_export_nearest():
     finally:
         if os.path.exists(temp_path):
             os.unlink(temp_path)
+
+
+@pytest.mark.skipif(torch_version_lt(2, 8, 0), reason="export resolves min/max of symbolic sizes statically before 2.8")
+@pytest.mark.parametrize(
+    "make",
+    [lambda: Resize(16), lambda: Resize(16, side="long"), lambda: SmallestMaxSize(16), lambda: LongestMaxSize(16)],
+    ids=["short", "long", "SmallestMaxSize", "LongestMaxSize"],
+)
+def test_resize_export_integer_size_dynamic_height_width(make):
+    """One model sizes every input from its own shape.
+
+    The exporter drops the guards of ``torch.export``, so a size that depended on the example's orientation would give
+    a wrong shape for the portrait input and no error.
+    """
+    model = make().eval()
+    dims = {2: torch.export.Dim("h", min=8, max=128), 3: torch.export.Dim("w", min=8, max=128)}
+    program = torch.onnx.export(model, (torch.rand(1, 3, 24, 40),), dynamo=True, dynamic_shapes=(dims,), verbose=False)
+    session = ort.InferenceSession(program.model_proto.SerializeToString(), providers=["CPUExecutionProvider"])
+    for height, width in [(24, 40), (40, 24), (21, 21)]:
+        x = torch.rand(1, 3, height, width)
+        (out,) = session.run(None, {session.get_inputs()[0].name: x.numpy()})
+        expected = model(x).numpy()
+        assert out.shape == expected.shape
+        np.testing.assert_allclose(out, expected, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.skipif(torch_version_lt(2, 8, 0), reason="dynamic integer resize needs torch >= 2.8")
+@pytest.mark.parametrize("example_h,interpolation", [(8, "bilinear"), (8, "nearest-exact"), (24, "bilinear")])
+def test_resize_export_empty_and_nonempty_outputs(example_h, interpolation):
+    # 4 * 8 // 40 == 0. Capturing only the empty branch expands zeros for later nonempty outputs.
+    # Capturing only interpolation with a 24x40 example asks ONNX Resize for a zero extent on 8x40.
+    model = Resize(4, side="long", interpolation=interpolation).eval()
+    dims = {2: torch.export.Dim("h", min=8, max=128), 3: torch.export.Dim("w", min=8, max=128)}
+    example = torch.ones(1, 3, example_h, 40)
+    program = torch.onnx.export(model, (example,), dynamo=True, dynamic_shapes=(dims,), verbose=False)
+    session = ort.InferenceSession(program.model_proto.SerializeToString(), providers=["CPUExecutionProvider"])
+    cases = [(24, 40, (2, 4)), (40, 24, (4, 2)), (10, 32, (1, 4)), (8, 40, (0, 4)), (40, 8, (4, 0))]
+    for height, width, expected in cases:
+        x = np.ones((1, 3, height, width), dtype=np.float32)
+        (out,) = session.run(None, {session.get_inputs()[0].name: x})
+        # Both interpolation modes preserve a constant image.
+        np.testing.assert_array_equal(out, np.ones((1, 3, *expected), dtype=np.float32))
+
+    # Each output row samples the midpoint of 12 input rows. Check the sampling grid as well as the shape.
+    ramp = np.broadcast_to(np.arange(24, dtype=np.float32)[:, None], (1, 3, 24, 40))
+    (out,) = session.run(None, {session.get_inputs()[0].name: ramp})
+    rows = [5.5, 17.5] if interpolation == "bilinear" else [6, 18]
+    np.testing.assert_allclose(out, np.broadcast_to(np.array(rows)[:, None], (1, 3, 2, 4)))
+
+
+@pytest.mark.skipif(torch_version_lt(2, 8, 0), reason="dynamic integer resize needs torch >= 2.8")
+@pytest.mark.parametrize("resize_cls", [Resize, AugmentationResize], ids=["geometry", "augmentation"])
+@pytest.mark.parametrize("auto", [False, True], ids=["bounded", "auto"])
+def test_resize_export_antialias_rejects_dynamic_spatial_size(resize_cls, auto):
+    # Upscaling 10x14 skips the blur. On torch 2.8 and 2.9 the resulting graph also accepted an 80x100
+    # checkerboard and returned 0 at the top left instead of the downscaled, blurred value of about 0.5.
+    model = resize_cls(16, antialias=True).eval()
+    dim = torch.export.Dim
+    dims = {2: dim.AUTO, 3: dim.AUTO} if auto else {2: dim("h", min=8, max=128), 3: dim("w", min=8, max=128)}
+    with pytest.raises(torch.onnx.OnnxExporterError, match="antialias"):
+        torch.onnx.export(model, (torch.zeros(1, 3, 10, 14),), dynamo=True, dynamic_shapes=(dims,), verbose=False)
+
+
+@pytest.mark.skipif(torch_version_lt(2, 8, 0), reason="dynamic integer resize needs torch >= 2.8")
+@pytest.mark.parametrize("resize_cls", [Resize, AugmentationResize], ids=["geometry", "augmentation"])
+@pytest.mark.parametrize("height,width", [(10, 14), (80, 100)])
+def test_resize_export_antialias_fixed_spatial_size(resize_cls, height, width):
+    model = resize_cls(16, antialias=True).eval()
+    checkerboard = (torch.arange(height)[:, None] + torch.arange(width)[None, :]) % 2
+    x = checkerboard.float()[None, None]
+    program = torch.onnx.export(model, (x,), dynamo=True, verbose=False)
+    session = ort.InferenceSession(program.model_proto.SerializeToString(), providers=["CPUExecutionProvider"])
+    (out,) = session.run(None, {session.get_inputs()[0].name: x.numpy()})
+    np.testing.assert_allclose(out, model(x).numpy(), rtol=1e-4, atol=1e-4)
+    if height == 80:
+        # A factor of five samples only black or white without the blur. The Gaussian mixes both equally
+        # to within 0.001 (sigma 2, weights exp(-i**2 / 8) for i in -4..4, normalized on each axis).
+        np.testing.assert_allclose(out[0, 0, 0, 0], 0.5, atol=1e-3)

@@ -22,6 +22,7 @@ import math
 import re
 import sys
 import types
+import warnings
 from contextlib import contextmanager
 from functools import cache
 from typing import Any, Callable, Iterator, Optional, Sequence, Union
@@ -128,6 +129,25 @@ def raises_value_check(
     if device.type == "cuda":
         return raises_cuda_device_assert(match, capfd)
     return pytest.raises(expected_exception, match=match)
+
+
+def host_synchronizations(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> int:
+    """Count the CUDA host synchronizations of one call to ``fn(*args, **kwargs)``, after a warm-up call.
+
+    Counts the warnings of ``torch.cuda.set_sync_debug_mode("warn")``, which misses some synchronizations (see
+    ROADMAP.md, "Fewer host synchronizations"). The previous debug mode is restored even when ``fn`` raises.
+    """
+    fn(*args, **kwargs)
+    torch.cuda.synchronize()
+    previous = torch.cuda.get_sync_debug_mode()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        torch.cuda.set_sync_debug_mode("warn")
+        try:
+            fn(*args, **kwargs)
+        finally:
+            torch.cuda.set_sync_debug_mode(previous)
+    return sum("called a synchronizing CUDA operation" in str(warning.message) for warning in caught)
 
 
 def skip_unsupported_autocast(device: torch.device, autocast_dtype: str) -> None:

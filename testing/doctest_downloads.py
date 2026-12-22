@@ -19,7 +19,7 @@
 
 ``pytest --doctest-modules kornia/`` executes the examples in every public
 docstring, and a dozen of those construct pretrained models. On a cold cache
-that turns the nominal documentation check into an ~838 MB download.
+that turns the nominal documentation check into a ~950 MB download.
 
 This module patches the download *primitives* -- the functions that run only
 when a weight file is missing from the cache -- so that a doctest which would
