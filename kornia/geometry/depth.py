@@ -676,7 +676,8 @@ class DepthWarper(nn.Module):
         src_extrinsics, dst_extrinsics, dst_intrinsics = _reconcile_under_autocast(
             pinhole_src.extrinsics, self._pinhole_dst.extrinsics, self._pinhole_dst.camera_matrix
         )
-        _check_invertible_dtype(src_extrinsics, dst_extrinsics, dst_intrinsics)
+        # The source intrinsics are inverted later, by warp_grid. An integer dtype is refused before the pair is stored.
+        _check_invertible_dtype(src_extrinsics, dst_extrinsics, dst_intrinsics, pinhole_src.camera_matrix)
         # Half cameras compose in float32: the product's rounding moves a warp's pixels by a large part of a pixel.
         # Cameras of different dtypes are rejected outside a region, as before.
         if _samples_half_in_float32(src_extrinsics) and all(
