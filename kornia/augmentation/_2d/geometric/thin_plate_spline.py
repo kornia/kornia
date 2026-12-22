@@ -222,7 +222,9 @@ class RandomThinPlateSpline(AugmentationBase2D):
         points = data.to(_normalize_to_float32_or_float64(data.dtype))
         size = _to_device_nonblocking(params["forward_input_shape"][-2:].flip(0), points.device, points.dtype)
         points = points if points.ndim == 3 else points.unsqueeze(0)
-        warped = _warp_annotations(points, params, flags["align_corners"], size)
+        # Both explicit keypoint frames describe the same pixel centres.
+        edge_shift = 0.5 if input._edge_frame else 0.0
+        warped = _warp_annotations(points - edge_shift, params, flags["align_corners"], size) + edge_shift
         output = input.clone()
         output._data = warped.reshape(data.shape).to(data.dtype)
         return output
@@ -238,8 +240,8 @@ class RandomThinPlateSpline(AugmentationBase2D):
         data = input.data
         points = data.to(_normalize_to_float32_or_float64(data.dtype))
         size = _to_device_nonblocking(params["forward_input_shape"][-2:].flip(0), points.device, points.dtype)
-        # Exclusive vertices are in the pixel-edge frame; the spline acts in pixel-centre coordinates.
-        edge_shift = 0.0 if input._inclusive else 0.5
+        # Explicit index boxes can store continuous, exclusive bounds without using the edge frame.
+        edge_shift = 0.0 if input._inclusive or input._index_frame else 0.5
         points = (points.unsqueeze(0) if points.ndim == 3 else points) - edge_shift
         # Use the starting corner and seven interior points per edge. In a 480 x 640 comparison at the default scale,
         # the largest measured side difference versus 256 samples per edge was 0.43 px (1.7 px with four points).
@@ -247,9 +249,11 @@ class RandomThinPlateSpline(AugmentationBase2D):
         perimeter = torch.lerp(points.unsqueeze(-2), points.roll(-1, dims=-2).unsqueeze(-2), t)
         warped = _warp_annotations(perimeter.flatten(1, 3), params, flags["align_corners"], size)
         warped = warped.reshape(*points.shape[:2], 32, 2) + edge_shift
-        limit = size - 1 if input._inclusive else size
-        lower = warped.amin(dim=-2).clamp_min(0).minimum(limit)
-        upper = warped.amax(dim=-2).clamp_min(0).minimum(limit)
+        # Inclusive index bounds cover pixel centres; exclusive index bounds cover the full pixel extent.
+        minimum = -0.5 if input._index_frame and not input._inclusive else 0.0
+        limit = size - 1 if input._inclusive else size + minimum
+        lower = warped.amin(dim=-2).clamp_min(minimum).minimum(limit)
+        upper = warped.amax(dim=-2).clamp_min(minimum).minimum(limit)
         xmin, ymin = lower.unbind(-1)
         xmax, ymax = upper.unbind(-1)
         corners = torch.stack((xmin, ymin, xmax, ymin, xmax, ymax, xmin, ymax), dim=-1).reshape(data.shape)

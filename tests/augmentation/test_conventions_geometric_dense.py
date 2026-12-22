@@ -147,6 +147,47 @@ class TestDenseGeometricConventions(BaseTester):
         self.assert_close(replay[0], moved)
         self.assert_close(replay[1], enclosed)
 
+    @pytest.mark.applies_to(dtypes=("float64",), reason="checks subpixel agreement without coordinate rounding")
+    @pytest.mark.parametrize("align_corners", [False, True])
+    def test_tps_equivalent_annotation_frames(self, device, dtype, align_corners):
+        image = torch.zeros(2, 1, 128, 128, device=device, dtype=dtype)
+        points = image.new_tensor([[[30, 40], [70, 80]], [[28, 41], [80, 90]]])
+        edge_boxes = image.new_tensor([[[30, 40, 80, 90]], [[2, 20, 50, 70]]])
+        seq = K.AugmentationSequential(
+            K.RandomThinPlateSpline(p=1, align_corners=align_corners),
+            data_keys=["input", "keypoints", "bbox_xyxy_index"],
+        )
+        for seed in range(4):
+            torch.manual_seed(seed)
+            params = seq.forward_parameters(image.shape)
+            _, moved, index = seq(image, points, edge_boxes - 0.5, params=params)
+            _, moved_edge, edge = seq(
+                image,
+                points + 0.5,
+                edge_boxes,
+                data_keys=["input", "keypoints_edge", "bbox_xyxy_edge"],
+                params=params,
+            )
+            self.assert_close(moved_edge - 0.5, moved, atol=1e-9, rtol=0)
+            self.assert_close(edge - 0.5, index, atol=1e-9, rtol=0)
+
+        # Force a left-border crossing under a shared translation, then check the exact continuous bounds.
+        params = seq.forward_parameters(image.shape)
+        sampled = params[0].data
+        span = 127 if align_corners else 128
+        sampled["dst"] = sampled["src"] - sampled["src"].new_tensor([12 / span, 0])
+        _, _, index = seq(image, points, edge_boxes - 0.5, params=params)
+        _, _, edge = seq(
+            image,
+            points + 0.5,
+            edge_boxes,
+            data_keys=["input", "keypoints_edge", "bbox_xyxy_edge"],
+            params=params,
+        )
+        self.assert_close(edge - 0.5, index, atol=1e-9, rtol=0)
+        self.assert_close(edge[1, 0, 0], edge.new_tensor(0.0), atol=1e-9, rtol=0)
+        self.assert_close(index[1, 0, 0], index.new_tensor(-0.5), atol=1e-9, rtol=0)
+
     @pytest.mark.parametrize("nested", [False, True])
     @pytest.mark.parametrize("probability", [0.5, 1.0])
     def test_tps_annotations_use_image_batch_prob_override(self, device, dtype, nested, probability):
