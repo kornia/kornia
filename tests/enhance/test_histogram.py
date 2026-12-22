@@ -554,6 +554,17 @@ class TestHistogram2d(BaseTester):
 class TestHistogram(BaseTester):
     fcn = kornia.enhance.histogram
 
+    def test_epsilon_applies_to_each_row_after_averaging(self, device, dtype):
+        # Each exact match weighs 1 and exp(-512) is negligible. The two rows have mean
+        # weights [1, 0] and [0.5, 0.5]. Adding 1 to each row's divisor halves these weights.
+        samples = torch.tensor([[0.0, 0.0], [0.0, 1.0]], device=device, dtype=dtype)
+        bins = torch.tensor([0.0, 1.0], device=device, dtype=dtype)
+        bandwidth = torch.tensor(1.0 / 32, device=device, dtype=dtype)
+        expected = torch.tensor([[0.5, 0.0], [0.25, 0.25]], device=device, dtype=dtype)
+
+        actual = TestHistogram.fcn(samples, bins, bandwidth, epsilon=1.0)
+        self.assert_close(actual, expected)
+
     @pytest.mark.parametrize("bandwidth_dtype", ["input", "float32"])
     def test_gradient_of_65536_samples_matches_float64(self, device, dtype, bandwidth_dtype):
         # The gradient reaches the samples through per-bin kernel terms that scale like 1 / N and fall below the

@@ -208,3 +208,56 @@ class TestVisionTransformer(BaseTester):
         assert torch.equal(spectral_norm._v, v)
         assert conv.training
         assert spectral_norm.training
+
+    @pytest.mark.applies_to(
+        when=lambda p: not (p["device_name"] == "mps" and p["dtype_name"] == "float64"),
+        reason="MPS does not support float64",
+    )
+    def test_backbone_probe_matches_device_and_dtype(self, device, dtype):
+        backbone = nn.Conv2d(3, 64, 16, 16).to(device=device, dtype=dtype)
+        vit = VisionTransformer(image_size=32, patch_size=16, embed_dim=64, depth=1, num_heads=2, backbone=backbone)
+        vit = vit.to(device=device, dtype=dtype)
+        out = vit(torch.rand(1, 3, 32, 32, device=device, dtype=dtype))
+        assert out.shape == (1, 5, 64)
+
+    @pytest.mark.device_agnostic
+    def test_backbone_probe_meta_and_buffer_only(self):
+        meta_backbone = nn.Conv2d(3, 64, 16, 16, device="meta")
+        vit_meta = VisionTransformer(
+            image_size=32, patch_size=16, embed_dim=64, depth=1, num_heads=2, backbone=meta_backbone
+        )
+        assert vit_meta.patch_embedding.out_channels == 64
+        assert vit_meta.patch_embedding.grid_size == (2, 2)
+
+        class BufferOnlyBackbone(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("scale", torch.ones(1, 4, 1, 1, dtype=torch.float64))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                if x.dtype != self.scale.dtype:
+                    raise TypeError(f"Expected {self.scale.dtype}, got {x.dtype}")
+                return x.mean(dim=(-3, -2, -1), keepdim=True).expand(-1, 4, 2, 2) * self.scale
+
+        vit_buf = VisionTransformer(
+            image_size=32, patch_size=16, embed_dim=4, depth=1, num_heads=2, backbone=BufferOnlyBackbone()
+        )
+        assert vit_buf.patch_embedding.out_channels == 4
+        assert vit_buf.patch_embedding.grid_size == (2, 2)
+
+    @pytest.mark.device_agnostic
+    def test_backbone_probe_mixed_dtype_fallback(self):
+        class MixedDtypeBackbone(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.scale = nn.Parameter(torch.ones(1, dtype=torch.float64))
+                self.conv = nn.Conv2d(3, 8, 16, 16)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.conv(x) * self.scale.to(dtype=x.dtype)
+
+        vit = VisionTransformer(
+            image_size=32, patch_size=16, embed_dim=8, depth=1, num_heads=2, backbone=MixedDtypeBackbone()
+        )
+        assert vit.patch_embedding.out_channels == 8
+        assert vit.patch_embedding.grid_size == (2, 2)
