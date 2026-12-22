@@ -125,6 +125,7 @@ class TestNormalizeOnnx(BaseTester):
             ((2, 1, 4, 4), (1, 3, 1, 1)),
             ((2, 3, 4, 4), (1, 3, 2, 4)),
             ((2, 3, 4, 4), (1, 3, 1, 1, 1)),
+            ((2, 3, 4, 5), (1, 4, 5)),
         ],
     )
     def test_mismatched_statistics_rejected_on_onnx_export(self, module_name, wrong, data_shape, bad_shape):
@@ -758,6 +759,7 @@ class TestNormalizeStatisticsBroadcastAndValidation(BaseTester):
             ((2, 3, 4, 5), (2, 3, 1, 1)),
             ((2, 3, 4, 5), (2, 1)),
             ((2, 3, 4, 5), (2, 1, 1, 1)),
+            ((2, 3, 4, 5), (1, 3, 4)),
             ((2, 3, 4, 5), (1, 3, 4, 5)),
             ((2, 3, 4, 5), (2, 3, 4, 5)),
             ((2, 3, 2, 4, 5), (1, 3, 1, 1)),
@@ -826,6 +828,8 @@ class TestNormalizeStatisticsBroadcastAndValidation(BaseTester):
             ((2, 3, 1, 1), (1, 3, 4, 4)),
             ((2, 3, 4, 4), (1, 3, 2, 4)),
             ((2, 3, 4, 4), (1, 3, 1, 1, 1)),
+            ((2, 3, 4, 5), (3, 1, 1)),
+            ((2, 3, 4, 5), (1, 4, 5)),
             ((2, 3), (1, 3, 1)),
             ((0, 3, 4, 4), (2, 3)),
         ],

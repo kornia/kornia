@@ -41,7 +41,7 @@ def _promote_integer_data(data: torch.Tensor) -> torch.Tensor:
 
 
 def _validate_statistic_shape(data: torch.Tensor, stat: torch.Tensor, name: str) -> None:
-    """Check that ``stat`` broadcasts onto ``data`` without changing ``data``'s shape."""
+    """Check that ``stat`` matches ``(1,)``/``(C,)`` or aligns to ``data``'s leading axes without expanding it."""
     if stat.dim() == 1:
         if stat.shape[0] not in (1, data.shape[1]):
             raise ValueError(f"{name} length and number of channels do not match. Got {stat.shape} and {data.shape}.")
@@ -203,9 +203,12 @@ def normalize(data: torch.Tensor, mean: Union[torch.Tensor, float], std: Union[t
 
     Args:
         data: image or video with shape ``(B, C, *)``.
-        mean: mean of each channel: a number, a 0-d tensor, or a tensor with shape ``(C,)``, ``(1, C)``, ``(B, C)``,
-            or any shape of rank at most ``data.ndim`` that broadcasts onto ``data`` without expanding its shape (such
-            as ``(1, C, 1, 1)`` or ``(B, C, 1, 1)``). A list raises.
+        mean: mean of each channel: a number, a 0-d tensor, a 1-d tensor with shape ``(1,)`` or ``(C,)`` (aligned to
+            the channel axis), or a tensor of rank ``2`` to ``data.ndim`` whose axes match the leading axes of ``data``
+            (each axis ``i`` has size ``1`` or ``data.shape[i]``, with trailing singleton dimensions appended to reach
+            ``data.ndim``, such as ``(1, C)``, ``(B, C)``, ``(1, C, 1, 1)``, or ``(B, C, 1, 1)``). Unlike PyTorch
+            trailing-axis broadcasting, rank-2+ statistics align from axis ``0`` (for example, ``(3, 1, 1)`` is
+            rejected for ``(2, 3, 4, 5)`` input). A list raises.
         std: standard deviation of each channel, in the same forms.
 
     Returns:
@@ -338,9 +341,12 @@ def denormalize(data: torch.Tensor, mean: Union[torch.Tensor, float], std: Union
 
     Args:
         data: image or video with shape ``(B, C, *)``.
-        mean: mean of each channel: a number, a 0-d tensor, or a tensor with shape ``(C,)``, ``(1, C)``, ``(B, C)``,
-            or any shape of rank at most ``data.ndim`` that broadcasts onto ``data`` without expanding its shape (such
-            as ``(1, C, 1, 1)`` or ``(B, C, 1, 1)``).
+        mean: mean of each channel: a number, a 0-d tensor, a 1-d tensor with shape ``(1,)`` or ``(C,)`` (aligned to
+            the channel axis), or a tensor of rank ``2`` to ``data.ndim`` whose axes match the leading axes of ``data``
+            (each axis ``i`` has size ``1`` or ``data.shape[i]``, with trailing singleton dimensions appended to reach
+            ``data.ndim``, such as ``(1, C)``, ``(B, C)``, ``(1, C, 1, 1)``, or ``(B, C, 1, 1)``). Unlike PyTorch
+            trailing-axis broadcasting, rank-2+ statistics align from axis ``0`` (for example, ``(3, 1, 1)`` is
+            rejected for ``(2, 3, 4, 5)`` input).
         std: standard deviation of each channel, in the same forms.
 
     Returns:
