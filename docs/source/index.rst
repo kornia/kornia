@@ -124,8 +124,8 @@ Kornia: Differentiable Computer Vision for PyTorch
                  </div>
                </div>
 
-            **Registration by pure gradient descent.** Gradients flow through every operator, so vision ops
-            can sit inside your model or your loss — no labels, no training data.
+            **Registration by pure gradient descent.** Differentiable warps can sit inside your model
+            or your loss — no labels, no training data.
 
             :doc:`See details <get-started/differentiability>` :octicon:`arrow-right`
 
@@ -226,8 +226,8 @@ models. Six places to start below; the full map is the :doc:`API reference <api>
       :link: filters
       :link-type: doc
 
-      Canny, Sobel, Gaussian, bilateral and morphology, batched and differentiable — usable as a layer
-      or inside a loss.
+      Sobel, Gaussian, bilateral and morphology, batched and differentiable — usable as a layer or
+      inside a loss. Canny's magnitude keeps a gradient; its thresholded edge map does not.
 
       +++
       |count-filters| operators · ``kornia.filters`` :octicon:`arrow-right`
@@ -269,6 +269,35 @@ Prefer to learn by example? :doc:`Image matching <applications/image_matching>`,
 :doc:`denoising <applications/image_denoising>`, :doc:`face detection <applications/face_detection>` and
 :doc:`visual prompting <applications/visual_prompting>` each walk through one task end to end — and
 :doc:`Conventions & pitfalls <get-started/conventions>` is the one page to read before writing code.
+
+When to use Kornia
+------------------
+
+.. rst-class:: kornia-section-lead
+
+Kornia pays off where a hand-written version gets long or fragile, or where the alternatives leave the GPU.
+
+- **Breadth** — |count-operators-floor|\ + operators, most with no torchvision equivalent: camera and epipolar
+  geometry, solvers, feature detection and matching, edges, morphology, Lab and Bayer color, losses and metrics.
+- **Per-sample parameters in one batched call** — a different blur ``sigma``, rotation angle, warp matrix or
+  brightness factor for every image, in one call; torchvision's functional ops apply one parameter per call.
+- **Batched minimal solvers and robust estimation** — 7- and 8-point fundamental, 5-point essential, DLT homography
+  and PnP solvers over whole batches of samples, and a ``RANSAC`` that samples and scores on the device (the whole
+  estimation with ``compile=True``, PyTorch ≥ 2.14).
+- **Differentiable geometry** — depth to 3D and back, camera models with lens distortion and Lie groups, with
+  gradients through depth, pose and camera parameters.
+- **Annotated augmentation** — one sampled transform for images, masks, boxes and keypoints in 2D, and its inverse;
+  on CUDA, with no avoidable host synchronization.
+- **Local features on the GPU** — SIFT, HardNet, DISK, ALIKED, XFeat, DeDoDe, LoFTR and LightGlue.
+- **Compiles and exports** — nearly all probed operator configurations run under ``torch.compile``; see
+  :doc:`get-started/export-support`.
+- **Fast on batched GPU tensors** — in the published 0.9.1 and 0.9.2 benchmarks (RTX 4090, batch 32), many filters,
+  warps, matching steps and metrics run about 10× to 70× faster in eager mode than per-image CPU OpenCV or
+  scikit-image, and more under ``torch.compile``. Results vary with hardware and workload; :doc:`get-started/performance` shows every
+  win and loss, including the small overlap with torchvision.
+
+For a single fixed-parameter operation, such as one blur or one resize, a few lines of PyTorch or torchvision are
+just as good.
 
 .. raw:: html
 

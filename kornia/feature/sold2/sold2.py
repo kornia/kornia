@@ -16,54 +16,70 @@
 #
 
 import copy
-from typing import Any, Dict, Optional, Tuple, cast
+from typing import Any, Dict, Optional, Tuple, Union, cast
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
 from kornia.core.check import KORNIA_CHECK_SHAPE
-from kornia.core.download import hf_url, load_state_dict_from_url
+from kornia.core.download import load_state_dict_from_url
 from kornia.core.utils import dataclass_to_dict, dict_to_dataclass
 from kornia.feature.sold2.structures import DetectorCfg, LineMatcherCfg
 
 from .backbones import SOLD2Net
-from .sold2_detector import LineSegmentDetectionModule, line_map_to_segments, prob_to_junctions
-
-urls: Dict[str, str | list[str]] = {}
-urls["wireframe"] = [
-    hf_url("sold2", "sold2_wireframe.pth"),
-    "https://cmp.felk.cvut.cz/~mishkdmy/models/sold2_wireframe.pth",
-]
+from .sold2_detector import LineSegmentDetectionModule, line_map_to_segments, prob_to_junctions, urls
 
 
 class SOLD2(nn.Module):
-    r"""nn.Module, which detects and describe line segments in an image.
+    r"""Detect, describe and match line segments in grayscale images with SOLD2.
 
-    This is based on the original code from the paper "SOLD²: Self-supervised
-    Occlusion-aware Line Detector and Descriptor". See :cite:`SOLD22021` for more details.
+    ``sold2 = SOLD2()`` builds the network with its pretrained weights, in eval mode, and ``outputs = sold2(images)``
+    takes grayscale images ``(B, 1, H, W)`` in :math:`[0, 1]`, with ``H`` and ``W`` multiples of 8, and returns a dict:
+    ``"line_segments"``, one ``(N, 2, 2)`` tensor of ``(row, col)`` endpoints in pixels per image, the
+    ``"junction_heatmap"`` and ``"line_heatmap"``, ``(B, H, W)`` each, and the ``"dense_desc"`` map
+    ``(B, 128, H / 4, W / 4)``. ``matches = sold2.match(line_seg1, line_seg2, desc1, desc2)`` then matches the
+    segments of two images by their descriptors sampled along each segment, with ``desc1`` and ``desc2`` the
+    ``(1, 128, H / 4, W / 4)`` maps of one image each, and returns for each segment of ``line_seg1`` the index of its
+    match in ``line_seg2``, or ``-1``. To detect segments only, use :class:`SOLD2_detector` instead, which builds no
+    descriptor head. This is based on the original code from the paper "SOLD²: Self-supervised Occlusion-aware Line
+    Detector and Descriptor". See :cite:`SOLD22021` for more details.
 
     Convention:
         - :meth:`forward` takes the input and returns the heatmaps and the ``(row, col)`` line segments of
           :class:`~kornia.feature.SOLD2_detector`, whose Convention block gives their frame and order, and also
-          ``dense_desc``, :math:`(B, 128, H / 4, W / 4)`, which is not normalized.
+          ``dense_desc``, ``(B, 128, H / 4, W / 4)``, which is not normalized.
         - ``match`` takes segments as :meth:`forward` returns them and the descriptor map of one image each. It
-          returns an int64 tensor :math:`(N_1,)`: for each segment of ``line_seg1``, the index of its match in
+          returns an int64 tensor ``(N_1,)``: for each segment of ``line_seg1``, the index of its match in
           ``line_seg2``, or ``-1``. It is int64 also when either set of segments is empty: an empty tensor when
           ``line_seg1`` is, ``-1`` for every segment of ``line_seg1`` when ``line_seg2`` is.
+        - After a float16 conversion (``.half()`` or ``.to(torch.float16)``), the BatchNorm that ends each hourglass
+          stack keeps its running statistics in float32 and normalizes in float32 with float32 copies of its weight
+          and bias: the pretrained running variances exceed float16's range. Global module hooks, such as those of
+          ``torch.utils.flop_counter.FlopCounterMode``, do not see these two BatchNorms on that path. Convert the
+          model to float16 before tracing, scripting or exporting it; a trace or export taken from the float16 model
+          cannot be converted to another dtype, and on torch 2.5 a non-strict ``torch.export`` of it raises. In the
+          float16 model, forward or backward hooks or ``torch.nn.utils.prune`` on these two BatchNorms,
+          ``torch.nn.SyncBatchNorm.convert_sync_batchnorm``, ``fuse_modules_qat`` and wrapping either BatchNorm in
+          FSDP on its own make the next forward raise on CPU; on MPS the hooks, pruning and the two conversions abort
+          the process.
         - Known defects: on CPU, ``match`` passes float16 and bfloat16 descriptor maps to torch's ``grid_sample``
           without an upcast: the half-precision kernel can return wrong values, NaN or overflow, and where torch has
           none the call raises (`#5810 <https://github.com/kornia/kornia/issues/5810>`_).
 
     Args:
-        config: :class:`~kornia.feature.sold2.structures.DetectorCfg`, or a dict of its fields, specifying
-            parameters. None will load the default parameters, which are tuned for images in the range 400~800 px.
+        pretrained: If True, download and set pretrained weights to the model, and return it in eval mode; otherwise
+            the weights are random and the model is in training mode.
+        config: a ``kornia.feature.sold2.structures.DetectorCfg``, or a dict of its fields, specifying parameters.
+            None will load the default parameters, which are tuned for images in the range 400~800 px.
             The model works on a copy with ``use_descriptor`` set to True; the object passed in is not modified.
-        pretrained: If True, download and set pretrained weights to the model.
 
     Returns:
         The raw junction and line heatmaps, the semi-dense descriptor map,
         as well as the list of detected line segments (ij coordinates convention).
+
+    See Also:
+        - :class:`SOLD2_detector`: the same line detection, without the descriptor map or matching.
 
     Example:
         >>> images = torch.rand(2, 1, 64, 64)
@@ -77,7 +93,7 @@ class SOLD2(nn.Module):
 
     """
 
-    def __init__(self, pretrained: bool = True, config: Optional[DetectorCfg] = None) -> None:
+    def __init__(self, pretrained: bool = True, config: Optional[Union[DetectorCfg, Dict[str, Any]]] = None) -> None:
         if isinstance(config, dict):
             config = dict_to_dataclass(cast(Dict[str, Any], config), DetectorCfg)
         super().__init__()
@@ -108,13 +124,13 @@ class SOLD2(nn.Module):
         """Run forward.
 
         Args:
-            img: batched images with shape :math:`(B, 1, H, W)`.
+            img: batched images with shape ``(B, 1, H, W)``.
 
         Returns:
-            line_segments: list of N line segments in each of the B images :math:`List[(N, 2, 2)]`.
-            junction_heatmap: raw junction heatmap of shape :math:`(B, H, W)`.
-            line_heatmap: raw line heatmap of shape :math:`(B, H, W)`.
-            dense_desc: the semi-dense descriptor map of shape :math:`(B, 128, H/4, W/4)`.
+            line_segments: a list of ``B`` tensors ``(N, 2, 2)``, the N line segments of each image.
+            junction_heatmap: raw junction heatmap of shape ``(B, H, W)``.
+            line_heatmap: raw line heatmap of shape ``(B, H, W)``.
+            dense_desc: the semi-dense descriptor map of shape ``(B, 128, H/4, W/4)``.
 
         """
         KORNIA_CHECK_SHAPE(img, ["B", "1", "H", "W"])
@@ -359,7 +375,7 @@ def keypoints_to_grid(keypoints: torch.Tensor, img_size: Tuple[int, int]) -> tor
     It is also not the half-pixel mapping ``(2p + 1) / S - 1``, from which it differs by a constant
     half image pixel at every ``p``. Changing either the formula or the ``align_corners`` of the
     sampler would break compatibility with the pretrained weights (compare
-    :meth:`kornia.feature.xfeat.XFeat` and its ``normgrid``, which keep their own trained pairing).
+    :class:`~kornia.feature.XFeat` and its ``normgrid``, which keep their own trained pairing).
 
     Args:
         keypoints: a torch.Tensor [N, 2] of N keypoints (ij coordinates convention).
@@ -372,7 +388,7 @@ def keypoints_to_grid(keypoints: torch.Tensor, img_size: Tuple[int, int]) -> tor
 
 
 def batched_linspace(start: torch.Tensor, end: torch.Tensor, step: int, dim: int) -> torch.Tensor:
-    """Batch version of torch.F.normalize (similar to the numpy one)."""
+    """Batch version of torch.linspace (similar to the numpy one)."""
     intervals = ((end - start) / (step - 1)).unsqueeze(dim)
     broadcast_size = [1] * len(intervals.shape)
     broadcast_size[dim] = step

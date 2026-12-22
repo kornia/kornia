@@ -1,0 +1,1 @@
+`Normalize`, `Denormalize` and `RandomChannelDropout` no longer make the host wait for the GPU on every call with a float64 CUDA input. Since 0.9.1 they copied their statistics to the GPU with blocking copies, three per statistic.

@@ -15,52 +15,199 @@
 # limitations under the License.
 #
 
+import copy
+import warnings
+
 import pytest
 import torch
 import torch.nn.functional as F
+from torch.utils.flop_counter import FlopCounterMode
 
 from kornia.core.check import ShapeError
+from kornia.feature._normalization import _Float32BatchNormSequential
 from kornia.feature.sold2 import SOLD2, SOLD2_detector
 from kornia.feature.sold2.sold2 import WunschLineMatcher, keypoints_to_grid
 from kornia.feature.sold2.sold2_detector import LineSegmentDetectionModule, line_map_to_segments, prob_to_junctions
 from kornia.feature.sold2.structures import DetectorCfg, LineDetectorCfg
 
-from testing.base import BaseTester
+from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, skip_unsupported_autocast
+
+
+class TestLocalHeatmapRefinement(BaseTester):
+    @pytest.mark.applies_to(dtypes=("float32", "float64"), reason="Reference literals use unrounded input values")
+    def test_mixed_blocks_match_reference(self, device, dtype):
+        """Different block sizes preserve strict thresholds and the rounded-up top fraction."""
+        # Four overlapping blocks have rows 0:3/2:4 and cols 0:4/2:6. Three scales are
+        # (0.9 + 0.8 + 0.7) / 3, (0.7 + 0.6 + 0.6) / 3 and (0.65 + 0.55) / 2.
+        # The last block peaks exactly at the threshold and stays unrefined. Literals from
+        # the per-block loop at 5cc9c44ed with num_blocks=2, overlap=.5, ratio=.3, threshold=.125.
+        heatmap = torch.tensor(
+            [
+                [0.9, 0.2, 0.5, 0.7, 0.3, 0.6],
+                [0.4, 0.8, 0.1, 0.6, 0.35, 0.45],
+                [0.3, 0.55, 0.125, 0.0625, 0.125, 0.03125],
+                [0.65, 0.15, 0.125, 0.0, 0.0625, 0.125],
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        expected = torch.tensor(
+            [
+                [1.0, 0.25, 0.7072368264, 0.9375, 0.4736842215, 0.9473684430],
+                [0.5, 1.0, 0.1414473653, 0.8486841917, 0.5526315570, 0.7105262876],
+                [0.4375, 0.8020833135, 0.1717379391, 0.0858689696, 0.1611842215, 0.0402960554],
+                [1.0, 0.25, 0.1666666567, 0.0, 0.0625, 0.125],
+            ],
+            device=device,
+            dtype=torch.float32,
+        )
+        actual = LineSegmentDetectionModule().refine_heatmap_local(
+            heatmap, num_blocks=2, overlap_ratio=0.5, ratio=0.3, valid_thresh=0.125
+        )
+        self.assert_close(actual, expected)
+
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="Gradcheck uses float64")
+    def test_gradcheck_with_inactive_block(self, device):
+        """Inactive blocks pass values and finite gradients through unchanged."""
+        heatmap = torch.tensor(
+            [
+                [0.91, 0.23, 0.52, 0.74, 0.31, 0.63],
+                [0.42, 0.85, 0.17, 0.66, 0.37, 0.48],
+                [0.33, 0.57, 0.011, 0.023, 0.034, 0.041],
+                [0.69, 0.13, 0.017, 0.029, 0.037, 0.044],
+            ],
+            device=device,
+            dtype=torch.float64,
+        )
+        self.gradcheck(
+            lambda x: LineSegmentDetectionModule().refine_heatmap_local(
+                x, num_blocks=2, overlap_ratio=0.5, ratio=0.3, valid_thresh=0.05
+            ),
+            (heatmap,),
+            eps=1e-3,
+            atol=1e-4,
+            rtol=1e-3,
+        )
+
+    def test_top_fraction_and_strict_threshold(self, device, dtype):
+        heatmap = torch.tensor([[0, 0.125, 0.25, 0.5], [0.75, 1, 0.0625, 0.125]], device=device, dtype=dtype)
+        actual = LineSegmentDetectionModule().refine_heatmap_local(heatmap, num_blocks=1, ratio=0.5, valid_thresh=0.125)
+        # Four pixels exceed 1/8, so the top half has mean (3/4 + 1) / 2 = 7/8.
+        expected = torch.tensor(
+            [[0, 1 / 7, 2 / 7, 4 / 7], [6 / 7, 1, 1 / 14, 1 / 7]], device=device, dtype=dtype
+        ).float()
+        self.assert_close(actual, expected)
+
+    @pytest.mark.parametrize("shape", [(64, 80), (72, 64), (32, 64), (64, 32)])
+    @pytest.mark.parametrize("num_blocks, overlap_ratio", [(1, 0.5), (5, 0.0), (20, 0.5), (20, 0.75)])
+    @pytest.mark.parametrize("value", [0.0, 0.0005, 0.5])
+    def test_overlapping_blocks_and_inactive_blocks(self, device, dtype, shape, num_blocks, overlap_ratio, value):
+        heatmap = torch.full(shape, value, device=device, dtype=dtype)
+        actual = LineSegmentDetectionModule().refine_heatmap_local(
+            heatmap, num_blocks=num_blocks, overlap_ratio=overlap_ratio, valid_thresh=0.001
+        )
+        expected = torch.ones_like(actual) if value > 0.001 else heatmap.float()
+        self.assert_close(actual, expected)
+        self.assert_close(heatmap, torch.full_like(heatmap, value))
+
+    @pytest.mark.parametrize("kind", ["dense", "sparse", "empty"])
+    def test_does_not_read_block_scalars_or_compact_pixels(self, device, dtype, kind):
+        torch.manual_seed(42)
+        heatmap = torch.rand(64, 80).to(device=device, dtype=dtype)
+        if kind == "sparse":
+            heatmap = torch.where(heatmap > 0.99, heatmap, 0)
+        elif kind == "empty":
+            heatmap.zero_()
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+            LineSegmentDetectionModule().refine_heatmap_local(heatmap, num_blocks=20)
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+        events = {event.key: event.count for event in profile.key_averages()}
+        assert events.get("aten::_local_scalar_dense", 0) == 0
+        assert events.get("aten::nonzero", 0) == 0
+        assert events.get("aten::sort", 0) == 0
+        if kind == "empty":
+            assert events.get("aten::topk", 0) == 0
+
+    def test_gradcheck(self, device):
+        heatmap = torch.tensor([[0.11, 0.23, 0.37, 0.49], [0.61, 0.73, 0.87, 0.97]], device=device, dtype=torch.float64)
+        # Local refinement aggregates in float32, so finite differences need a step above float32 rounding.
+        self.gradcheck(
+            lambda x: LineSegmentDetectionModule().refine_heatmap_local(x, num_blocks=1, valid_thresh=0.05),
+            (heatmap,),
+            eps=1e-3,
+            atol=1e-4,
+            rtol=1e-3,
+        )
 
 
 class TestSOLD2_detector(BaseTester):
-    @pytest.mark.slow
-    @pytest.mark.parametrize("batch_size", [1, 2])
-    def test_shape(self, device, batch_size, dtype):
-        inp = torch.ones(batch_size, 1, 64, 64, device=device, dtype=dtype)
-        sold2 = SOLD2_detector(pretrained=False).to(device, dtype).eval()
-        out = sold2(inp)
-        assert out["junction_heatmap"].shape == (batch_size, 64, 64)
-        assert out["line_heatmap"].shape == (batch_size, 64, 64)
+    def test_has_no_descriptor_head(self, device, dtype):
+        # SOLD2_detector returns no descriptors, so its network neither builds nor runs the descriptor head; SOLD2 does
+        detector = SOLD2_detector(pretrained=False).to(device, dtype).eval()
+        assert detector.model.descriptor_decoder is None
+        assert not any("descriptor_decoder" in key for key in detector.state_dict())
+        assert SOLD2(pretrained=False).model.descriptor_decoder is not None
+        with torch.no_grad():
+            outputs = detector.model(torch.rand(1, 1, 64, 64, device=device, dtype=dtype))
+        assert set(outputs) == {"junctions", "heatmap"}
 
-    @pytest.mark.skip("Takes ages to run")
-    def test_gradcheck(self, device):
-        img = torch.rand(2, 1, 128, 128, device=device, dtype=torch.float64)
-        sold2 = SOLD2_detector(pretrained=False).to(img.device, img.dtype).eval()
-
-        def proxy_forward(x):
-            return sold2.forward(x)["junction_heatmap"]
-
-        self.gradcheck(proxy_forward, (img,), eps=1e-4, atol=1e-4)
-
-    @pytest.mark.skip("Does not like recursive definition of Hourglass in backbones.py l.134.")
-    def test_jit(self, device, dtype):
-        B, C, H, W = 2, 1, 128, 128
-        img = torch.ones(B, C, H, W, device=device, dtype=dtype)
-        # pretrained=False: scripting does not need the weights, and the CI cache
-        # deliberately does not carry ``sold2_wireframe.tar`` -- see
-        # ``NOT_PREFETCHED`` in tests/core/test_weights_prefetch.py.
-        model = SOLD2_detector(pretrained=False).to(img.device, img.dtype).eval()
-        model_jit = torch.jit.script(model)
-        self.assert_close(model(img), model_jit(img))
+    def test_loads_weights_with_a_descriptor_head_and_detects_as_sold2(self, device, dtype):
+        # the pretrained checkpoint, and state dicts saved from a detector that built the head, carry the head's weights
+        torch.manual_seed(0)
+        sold2 = SOLD2(pretrained=False).to(device, dtype).eval()
+        detector = SOLD2_detector(pretrained=False).to(device, dtype).eval()
+        weights = sold2.model.state_dict()
+        detector.model.load_state_dict(weights)
+        assert any(key.startswith("descriptor_decoder.") for key in weights)  # the caller's dict is left as it was
+        # two images: SOLD2_detector.forward is separate from SOLD2.forward, and must keep every image of the batch
+        img = torch.rand(2, 1, 64, 64, device=device, dtype=dtype)
+        with torch.no_grad():
+            expected, actual = sold2(img), detector(img)
+        assert actual["junction_heatmap"].shape == actual["line_heatmap"].shape == (2, 64, 64)
+        assert len(actual["line_segments"]) == 2
+        self.assert_close(actual["junction_heatmap"], expected["junction_heatmap"])
+        self.assert_close(actual["line_heatmap"], expected["line_heatmap"])
+        assert len(actual["line_segments"]) == len(expected["line_segments"])
+        for segments, expected_segments in zip(actual["line_segments"], expected["line_segments"]):
+            self.assert_close(segments, expected_segments)
 
 
 class TestJunctionsAndSegments(BaseTester):
+    def test_bilinear_integer_coordinates(self, device, dtype):
+        detector = LineSegmentDetectionModule()
+        heatmap = torch.arange(20, device=device, dtype=dtype).reshape(4, 5)
+        rows = torch.tensor([[0.0, 1.0, 1.5, 2.0, 3.0, 3.0]], device=device, dtype=dtype)
+        cols = torch.tensor([[0.0, 2.5, 2.0, 3.0, 2.5, 4.0]], device=device, dtype=dtype)
+        expected = torch.tensor([[0.0, 7.5, 9.5, 13.0, 17.5, 19.0]], device=device, dtype=dtype)
+        self.assert_close(detector.detect_bilinear(heatmap, rows, cols), expected, atol=0, rtol=0)
+
+    @pytest.mark.parametrize("transpose", [False, True], ids=["horizontal", "vertical"])
+    def test_refinement_keeps_integer_line(self, device, dtype, transpose):
+        heatmap = torch.zeros(32, 96, device=device, dtype=dtype)
+        heatmap[16, 16:80] = 1
+        junctions = torch.tensor([[16.0, 16.0], [16.0, 79.0]], device=device, dtype=dtype)
+        if transpose:
+            heatmap = heatmap.t()
+            junctions = junctions.flip(-1)
+        config = LineDetectorCfg(use_heatmap_refinement=False, use_candidate_suppression=False)
+        line_map, refined, _ = LineSegmentDetectionModule(config).detect(junctions, heatmap)
+        segments = line_map_to_segments(refined, line_map)
+        assert segments.shape == (1, 2, 2)
+        axis = 1 if transpose else 0
+        self.assert_close(segments[..., axis], torch.full_like(segments[..., axis], 16.0), atol=0, rtol=0)
+        # Candidates may shorten a constant-strength line by one pixel without changing its score.
+        self.assert_close(segments, junctions[None].to(segments.dtype), atol=1.0, rtol=0)
+
+    def test_bilinear_integer_coordinate_gradient(self, device, dtype):
+        detector = LineSegmentDetectionModule()
+        heatmap = torch.arange(20, device=device, dtype=dtype).reshape(4, 5)
+        rows = torch.tensor([[1.0, 1.5]], device=device, dtype=dtype, requires_grad=True)
+        cols = torch.tensor([[2.0, 2.5]], device=device, dtype=dtype, requires_grad=True)
+        row_grad, col_grad = torch.autograd.grad(detector.detect_bilinear(heatmap, rows, cols).sum(), (rows, cols))
+        self.assert_close(row_grad, torch.full_like(rows, 5.0), atol=0, rtol=0)
+        self.assert_close(col_grad, torch.ones_like(cols), atol=0, rtol=0)
+
     @staticmethod
     def _junction_map(points, device, dtype, shape=(96, 128)):
         prob = torch.zeros(shape, device=device, dtype=dtype)
@@ -152,32 +299,6 @@ class TestJunctionsAndSegments(BaseTester):
 
 
 class TestSOLD2(BaseTester):
-    @pytest.mark.slow
-    @pytest.mark.parametrize("batch_size", [1, 2])
-    def test_shape(self, device, batch_size, dtype):
-        inp = torch.ones(batch_size, 1, 64, 64, device=device, dtype=dtype)
-        sold2 = SOLD2(pretrained=False).to(device, dtype).eval()
-        out = sold2(inp)
-        assert out["dense_desc"].shape == (batch_size, 128, 16, 16)
-
-    @pytest.mark.skip("Takes ages to run")
-    def test_gradcheck(self, device):
-        img = torch.rand(2, 1, 256, 256, device=device, dtype=torch.float64)
-        sold2 = SOLD2(pretrained=False).to(img.device, img.dtype).eval()
-
-        def proxy_forward(x):
-            return sold2.forward(x)["dense_desc"]
-
-        self.gradcheck(proxy_forward, (img,), eps=1e-4, atol=1e-4)
-
-    @pytest.mark.skip("Does not like recursive definition of Hourglass in backbones.py l.134.")
-    def test_jit(self, device, dtype):
-        B, C, H, W = 2, 1, 256, 256
-        img = torch.ones(B, C, H, W, device=device, dtype=dtype)
-        model = SOLD2().to(img.device, img.dtype).eval()
-        model_jit = torch.jit.script(model)
-        self.assert_close(model(img), model_jit(img))
-
     def test_config_is_not_modified_5722(self):
         cfg = DetectorCfg()
         assert cfg.use_descriptor is False
@@ -197,6 +318,16 @@ class TestSOLD2(BaseTester):
         cfg = DetectorCfg()
         detector = SOLD2_detector(pretrained=False, config=cfg)
         assert cfg.use_descriptor is False
+        assert detector.config.use_descriptor is False
+
+    def test_detector_config_dict_is_accepted_without_a_warning(self):
+        # SOLD2 takes a dict of DetectorCfg fields silently; its detector-only sibling takes one the same way.
+        cfg = {"grid_size": 4}
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            detector = SOLD2_detector(pretrained=False, config=cfg)
+        assert cfg == {"grid_size": 4}
+        assert detector.config.grid_size == 4
         assert detector.config.use_descriptor is False
 
     def test_match_keeps_torch_diag_5722(self, device, dtype):
@@ -236,9 +367,8 @@ class TestWunschLineMatcher(BaseTester):
             torch.diag(torch.ones(3, device=device, dtype=dtype)), torch.eye(3, device=device, dtype=dtype)
         )
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS does not support float64")
     def test_needleman_wunsch_float64_matches_float32_5722(self, device):
-        if torch.device(device).type == "mps":
-            pytest.skip("MPS does not support float64")
         scores = torch.rand(2, 3, 5, device=device, dtype=torch.float32)
         out32 = WunschLineMatcher().needleman_wunsch(scores)
         out64 = WunschLineMatcher().needleman_wunsch(scores.double())
@@ -443,3 +573,275 @@ class TestConventionsSOLD2(BaseTester):
         # two non-empty sets give int64 as well (float32 maps: torch 2.5.1 has no CPU half grid_sample)
         matches = model.match(segments, segments, maps[0].float(), maps[1].float())
         assert matches.dtype == torch.int64
+
+
+def _block(
+    weight: list[float], bias: list[float], mean: list[float], var: float, identity: bool = False, momentum: float = 0.1
+) -> list[torch.nn.Module]:
+    """A float32 ``_Float32BatchNormSequential`` and a plain ``nn.Sequential`` copy of it."""
+    norm = torch.nn.BatchNorm2d(len(weight), momentum=momentum)
+    conv = torch.nn.Conv2d(len(weight), len(weight), 1)
+    with torch.no_grad():
+        norm.weight.copy_(torch.tensor(weight))
+        norm.bias.copy_(torch.tensor(bias))
+        norm.running_mean.copy_(torch.tensor(mean))
+        norm.running_var.fill_(var)
+        if identity:  # exact in float16 too, so a float16 block and a float32 reference see the same input
+            conv.weight.copy_(torch.eye(len(weight)).reshape(len(weight), len(weight), 1, 1))
+            conv.bias.zero_()
+        else:  # fixed, so every run checks the same numbers
+            conv.weight.copy_(torch.tensor([[0.7, -0.3], [0.2, 1.1]]).reshape(2, 2, 1, 1))
+            conv.bias.copy_(torch.tensor([0.05, -0.1]))
+    block = _Float32BatchNormSequential(conv, norm, torch.nn.ReLU())
+    plain = torch.nn.Sequential(*copy.deepcopy(list(block)))
+    return [block, plain]
+
+
+_X = [256.1, -512.3, 1024.7, -2048.9]
+
+
+class TestFloat16HourglassBatchNorm(BaseTester):
+    @pytest.mark.parametrize("convert", ["half", "to", "type"])
+    @pytest.mark.parametrize("model_cls", [SOLD2, SOLD2_detector])
+    def test_half_keeps_the_hourglass_statistics_in_float32(self, device, model_cls, convert):
+        # The pretrained running variances of these two BatchNorms reach 2.6e6, beyond float16's 65504. Converted to
+        # float16 they became inf, those channels normalized to 0 and the heatmaps held no lines. The statistics stay
+        # in float32 (0.1 is not a float16 number, so nothing is rounded through float16), and every parameter
+        # converts as usual, so the model keeps one parameter dtype.
+        model = model_cls(pretrained=False).to(device).eval()
+        norms = [fc[1] for fc in model.model.backbone_net.net.fc]
+        assert len(norms) == 2
+        assert all(type(norm) is torch.nn.BatchNorm2d for norm in norms)
+        with torch.no_grad():
+            for norm in norms:
+                norm.running_mean.fill_(0.1)
+                norm.running_var.fill_(2.6e6)
+        reference = copy.deepcopy(norms)
+        if convert == "half":
+            model.half()
+        elif convert == "to":
+            model.to(torch.float16)
+        else:
+            model.type(torch.float16)
+        model.to(device)
+        assert {parameter.dtype for parameter in model.parameters()} == {torch.float16}
+        for norm, ref in zip(norms, reference):
+            for name in ("running_mean", "running_var"):
+                assert getattr(norm, name).dtype == torch.float32
+                self.assert_close(getattr(norm, name), getattr(ref, name), rtol=0.0, atol=0.0)
+
+    @pytest.mark.parametrize("momentum", [0.1, None])
+    @pytest.mark.parametrize("training", [True, False])
+    def test_float16_block_normalizes_in_float32(self, device, training, momentum):
+        block, plain = _block([0.1, -2.3], [0.3, 0.7], [0.1, -0.2], 2.6e6, identity=True, momentum=momentum)
+        block, plain = block.to(device).train(training), plain.to(device).train(training)
+        block.half().to(device)
+        with torch.no_grad():  # the reference has the float16 parameters and the exact float32 statistics
+            for parameter in plain.parameters():
+                parameter.copy_(parameter.half().float())
+        x = torch.tensor(_X, device=device).repeat(4).reshape(2, 2, 2, 2).half().requires_grad_()
+        ref_x = x.detach().float().requires_grad_()
+        for _ in range(2):
+            actual = block(x)
+            expected = plain(ref_x).half()
+            assert actual.dtype == torch.float16
+            self.assert_close(actual, expected, rtol=0.0, atol=0.0)
+        actual.sum().backward()
+        expected.float().sum().backward()
+        self.assert_close(x.grad, ref_x.grad.half(), rtol=0.0, atol=0.0)
+        for name in ("weight", "bias"):
+            self.assert_close(getattr(block[1], name).grad, getattr(plain[1], name).grad.half(), rtol=0.0, atol=0.0)
+        for name in ("running_mean", "running_var", "num_batches_tracked"):
+            self.assert_close(getattr(block[1], name), getattr(plain[1], name), rtol=0.0, atol=0.0)
+
+    @pytest.mark.parametrize("track_running_stats", [True, False])
+    def test_float16_block_keeps_the_batchnorm_settings(self, device, track_running_stats):
+        # eps and a later track_running_stats=False reach the float32 normalization as they reach the BatchNorm.
+        block, plain = _block([0.1, -2.3], [0.3, 0.7], [0.1, -0.2], 2.6e6, identity=True)
+        for norm in (block[1], plain[1]):
+            norm.eps = 1e-3
+            norm.track_running_stats = track_running_stats
+        block, plain = block.to(device).train(), plain.to(device).train()
+        block.half().to(device)
+        with torch.no_grad():
+            for parameter in plain.parameters():
+                parameter.copy_(parameter.half().float())
+        x = torch.tensor([0.75, -0.5, 1.25, -1.5], device=device).repeat(4).reshape(2, 2, 2, 2).half()
+        self.assert_close(block(x), plain(x.float()).half(), rtol=0.0, atol=0.0)
+        for name in ("running_mean", "running_var", "num_batches_tracked"):
+            self.assert_close(getattr(block[1], name), getattr(plain[1], name), rtol=0.0, atol=0.0)
+
+    def test_half_with_gradients_keeps_one_parameter_dtype(self, device):
+        # Tools that need one dtype across the parameters keep working: optimizers, parameters_to_vector.
+        block, _ = _block([0.1, -2.3], [0.3, 0.7], [0.1, -0.2], 2.6e6)
+        block = block.to(device).train()
+        x = torch.tensor(_X, device=device).repeat(4).reshape(2, 2, 2, 2)
+        block(x).sum().backward()
+        optimizer = torch.optim.Adam(block.parameters())
+        block.half()
+        assert {p.dtype for p in block.parameters()} == {torch.float16}
+        assert {p.grad.dtype for p in block.parameters()} == {torch.float16}
+        optimizer.step()
+        vector = torch.nn.utils.parameters_to_vector(block.parameters())
+        torch.nn.utils.vector_to_parameters(vector, block.parameters())
+        assert block(x.half()).dtype == torch.float16
+
+    def test_weight_held_as_a_plain_tensor(self, device):
+        # FSDP and DataParallel replicas hold the BatchNorm's weight and bias as plain tensors instead of parameters.
+        block, plain = _block([0.1, -2.3], [0.3, 0.7], [0.1, -0.2], 2.6e6, identity=True)
+        block, plain = block.to(device).eval().half(), plain.to(device).eval()
+        for name in ("weight", "bias"):
+            setattr(block[1], name, block[1]._parameters.pop(name).detach())
+        assert not list(block[1].parameters())
+        with torch.no_grad():
+            for parameter in plain.parameters():
+                parameter.copy_(parameter.half().float())
+        x = torch.tensor(_X, device=device).repeat(4).reshape(2, 2, 2, 2).half()
+        self.assert_close(block(x), plain(x.float()).half(), rtol=0.0, atol=0.0)
+
+    def test_subclassed_batchnorm_runs_its_own_forward(self, device):
+        # A wrapper or subclass of the BatchNorm, such as an FSDP-wrapped layer, is called as it is.
+        class Counting(torch.nn.BatchNorm2d):
+            calls = 0
+
+            def forward(self, input: torch.Tensor) -> torch.Tensor:
+                Counting.calls += 1
+                return input
+
+        block, _ = _block([0.1, -2.3], [0.3, 0.7], [0.1, -0.2], 2.6e6, identity=True)
+        block = block.to(device).eval().half()
+        block[1].__class__ = Counting
+        x = torch.tensor(_X, device=device).repeat(4).reshape(2, 2, 2, 2).half()
+        self.assert_close(block(x), torch.relu(x), rtol=0.0, atol=0.0)
+        assert Counting.calls == 1
+
+    @pytest.mark.parametrize("kind", ["forward_pre", "forward", "full_backward_pre", "full_backward"])
+    def test_batchnorm_with_its_own_hooks_runs_as_a_module(self, device, kind, monkeypatch):
+        # The BatchNorm is called as a module, so that its own hooks run; in the float16 model that call raises on
+        # CPU, as the Convention block of SOLD2 states. A stand-in forward keeps this test to the routing.
+        calls = []
+        monkeypatch.setattr(torch.nn.BatchNorm2d, "forward", lambda module, input: calls.append("forward") or input)
+        block, _ = _block([0.1, -2.3], [0.3, 0.7], [0.1, -0.2], 2.6e6)
+        block = block.to(device).train().half()
+        getattr(block[1], f"register_{kind}_hook")(lambda module, *args: calls.append(kind))
+        x = torch.tensor(_X, device=device).repeat(4).reshape(2, 2, 2, 2).half()
+        block(x).float().sum().backward()
+        assert sorted(calls) == sorted(["forward", kind])
+
+    def test_global_hooks_keep_the_float32_path(self, device):
+        # Global module hooks, such as those of FlopCounterMode, do not see the BatchNorm, which keeps normalizing in
+        # float32.
+        block, plain = _block([0.1, -2.3], [0.3, 0.7], [0.1, -0.2], 2.6e6, identity=True)
+        block, plain = block.to(device).eval().half(), plain.to(device).eval()
+        with torch.no_grad():
+            for parameter in plain.parameters():
+                parameter.copy_(parameter.half().float())
+        x = torch.tensor(_X, device=device).repeat(4).reshape(2, 2, 2, 2).half()
+        expected = plain(x.float()).half()
+        seen = []
+        handle = torch.nn.modules.module.register_module_forward_hook(lambda module, args, output: seen.append(module))
+        try:
+            self.assert_close(block(x), expected, rtol=0.0, atol=0.0)
+        finally:
+            handle.remove()
+        assert block[1] not in seen
+        with FlopCounterMode(display=False):
+            self.assert_close(block(x), expected, rtol=0.0, atol=0.0)
+
+    def test_batchnorm_made_float16_again_runs_as_a_plain_sequential(self, device):
+        # A BatchNorm converted to float16 by its own call after the block's conversion runs in float16, as before.
+        block, plain = _block([0.5, -2.0], [0.25, 1.0], [0.5, -0.25], 2.0)
+        block, plain = block.to(device).eval().half(), plain.to(device).eval().half()
+        block[1].half()
+        x = torch.tensor([0.75, -0.5, 1.25, -1.5], device=device).repeat(4).reshape(2, 2, 2, 2).half()
+        self.assert_close(block(x), plain(x), rtol=0.0, atol=0.0)
+
+    @pytest.mark.parametrize("target", [torch.bfloat16, torch.float64])
+    def test_other_dtypes_convert_as_a_plain_sequential(self, device, target):
+        if device.type == "mps" and target == torch.float64:
+            pytest.skip("MPS does not support float64")
+        block, plain = _block([0.1, -2.3], [0.3, 0.7], [0.1, -0.2], 2.6e6)
+        block, plain = block.to(device, target).eval(), plain.to(device, target).eval()
+        for (name, value), (_, ref) in zip(block.state_dict().items(), plain.state_dict().items()):
+            assert value.dtype == ref.dtype, name
+            self.assert_close(value, ref, rtol=0.0, atol=0.0)
+        x = torch.tensor(_X, device=device).repeat(4).reshape(2, 2, 2, 2).to(target)
+        self.assert_close(block(x), plain(x), rtol=0.0, atol=0.0)
+
+    @pytest.mark.parametrize("target", [torch.bfloat16, torch.float64])
+    def test_conversion_back_from_float16_runs_as_a_plain_sequential(self, device, target):
+        # With statistics float16 can hold, a block converted to float16 and then to another dtype matches a plain
+        # Sequential converted the same way.
+        if device.type == "mps" and target == torch.float64:
+            pytest.skip("MPS does not support float64")
+        block, plain = _block([0.5, -2.0], [0.25, 1.0], [0.5, -0.25], 2.0)
+        block, plain = block.to(device).eval().half().to(target), plain.to(device).eval().half().to(target)
+        x = torch.tensor([0.75, -0.5, 1.25, -1.5], device=device).repeat(4).reshape(2, 2, 2, 2).to(target)
+        self.assert_close(block(x), plain(x), rtol=0.0, atol=0.0)
+
+    @pytest.mark.parametrize("training", [True, False])
+    @pytest.mark.parametrize("autocast_dtype", ["float16", "bfloat16"])
+    def test_autocast_runs_as_a_plain_sequential(self, device, training, autocast_dtype):
+        # A float32 block under autocast was never converted to float16: its BatchNorm runs exactly as before.
+        skip_unsupported_autocast(device, autocast_dtype)
+        block, plain = _block([0.1, -2.3], [0.3, 0.7], [0.1, -0.2], 2.6e6)
+        block, plain = block.to(device).train(training), plain.to(device).train(training)
+        x = torch.tensor(_X, device=device).repeat(4).reshape(2, 2, 2, 2)
+        x, ref_x = x.clone().requires_grad_(), x.clone().requires_grad_()
+        with torch.autocast(device.type, dtype=getattr(torch, autocast_dtype)):
+            actual, expected = block(x), plain(ref_x)
+        self.assert_close(actual, expected, rtol=0.0, atol=0.0)
+        actual.float().sum().backward()
+        expected.float().sum().backward()
+        self.assert_close(x.grad, ref_x.grad, rtol=0.0, atol=0.0)
+        self.assert_close(block[1].weight.grad, plain[1].weight.grad, rtol=0.0, atol=0.0)
+        self.assert_close(block[1].running_var, plain[1].running_var, rtol=0.0, atol=0.0)
+
+    @pytest.mark.applies_to(devices=("cpu",), reason="graph capture is checked once on CPU")
+    @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+    @pytest.mark.parametrize("target", [torch.float32, torch.float16])
+    def test_captured_as_one_graph(self, device, target):
+        # The Dynamo of torch 2.5 to 2.8 cannot trace next() with a default.
+        block, _ = _block([0.1, -2.3], [0.3, 0.7], [0.1, -0.2], 2.6e6)
+        block = block.to(device, target).eval()
+        x = torch.tensor(_X, device=device).repeat(4).reshape(2, 2, 2, 2).to(target)
+        expected = block(x)
+        torch._dynamo.reset()
+        self.assert_close(torch.compile(block, backend="eager", fullgraph=True)(x), expected, rtol=0.0, atol=0.0)
+        exported = torch.export.export(block, (x,), strict=True)
+        self.assert_close(exported.module()(x), expected, rtol=0.0, atol=0.0)
+
+    def test_fx_fusion_and_scripting_see_a_plain_batchnorm(self, device):
+        model = SOLD2_detector(pretrained=False).to(device).eval()
+        x = torch.rand(1, 1, 64, 64, device=device)
+        traced = torch.fx.symbolic_trace(model.model)
+        expected, actual = model.model(x), traced(x)
+        for key in ("junctions", "heatmap"):
+            self.assert_close(actual[key], expected[key], rtol=0.0, atol=0.0)
+        block = model.model.backbone_net.net.fc[0]
+        features = torch.rand(1, 256, 8, 8, device=device)
+        self.assert_close(torch.jit.script(block)(features), block(features), rtol=0.0, atol=0.0)
+        fused = torch.ao.quantization.fuse_modules(block, [["0", "1", "2"]], inplace=False)
+        self.assert_close(torch.jit.script(fused)(features), fused(features), rtol=0.0, atol=0.0)
+        block16 = copy.deepcopy(block).half()
+        self.assert_close(torch.jit.script(block16)(features.half()), block16(features.half()), rtol=0.0, atol=0.0)
+        model16 = copy.deepcopy(model).half()
+        traced16 = torch.fx.symbolic_trace(model16.model)
+        expected, actual = model16.model(x.half()), traced16(x.half())
+        for key in ("junctions", "heatmap"):
+            self.assert_close(actual[key], expected[key], rtol=0.0, atol=0.0)
+
+    @pytest.mark.slow
+    @pytest.mark.parametrize("data", ["loftr_homo"], indirect=True)
+    def test_pretrained_half_detects_lines(self, device, data):
+        img = data["image0"][..., :448, :576].to(device)
+        sold2 = SOLD2(pretrained=True).to(device).eval()
+        with torch.no_grad():
+            out32 = sold2(img)
+            out16 = sold2.half()(img.half())
+        n32, n16 = len(out32["line_segments"][0]), len(out16["line_segments"][0])
+        # On macOS arm64 with torch 2.14: 80 segments in float32, 80 (CPU) or 81 (MPS) in float16, and the line
+        # heatmaps differ by at most 0.007. Float16 used to find no segment, with a line heatmap below 0.007.
+        assert n32 > 0
+        assert 0.75 * n32 <= n16 <= 1.25 * n32
+        self.assert_close(out16["line_heatmap"].float(), out32["line_heatmap"], rtol=0.0, atol=0.05)

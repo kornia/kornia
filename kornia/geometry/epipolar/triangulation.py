@@ -15,7 +15,7 @@
 # limitations under the License.
 #
 
-"""Module with the functionalities for triangulation."""
+"""Triangulate 3D points from two views by the DLT."""
 
 from __future__ import annotations
 
@@ -25,10 +25,9 @@ from kornia.core.check import KORNIA_CHECK_SHAPE
 from kornia.core.utils import (
     _autocast_disabled,
     _normalize_to_float32_or_float64,
-    _torch_svd_cast,
+    _torch_svd_in_work_dtype,
     is_mps_tensor_safe,
 )
-from kornia.geometry.conversions import convert_points_from_homogeneous
 
 # https://github.com/opencv/opencv_contrib/blob/master/modules/sfm/src/triangulation.cpp#L68
 
@@ -98,6 +97,25 @@ def _sub_system_null_vectors(A: torch.Tensor) -> torch.Tensor:
     return h.flatten(-3, -2)
 
 
+def _midpoint_frame(P1: torch.Tensor, P2: torch.Tensor, eps: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """Midpoint ``c`` ``(*, 3, 1)`` and baseline ``s`` ``(*, 1, 1)`` of camera centres; ``(0, 1)`` if undefined."""
+    work = torch.float32 if is_mps_tensor_safe(P1) else torch.float64
+    P = torch.stack(torch.broadcast_tensors(P1, P2), dim=0).to(work)
+    M, p = P[..., :3], P[..., 3:]
+    # Rows of adj(M)^T are r1 x r2, r2 x r0 and r0 x r1, so the centre -M^-1 p is -adj(M) p / det(M).
+    adj_t = torch.linalg.cross(M.roll(-1, -2), M.roll(-2, -2), dim=-1)
+    det = (M[..., :1, :] * adj_t[..., :1, :]).sum(-1, keepdim=True)
+    centre = -(adj_t.mT @ p) / torch.where(det != 0, det, torch.ones_like(det))
+    C1, C2 = centre.unbind(0)
+    b_sq = (C2 - C1).square().sum(-2, keepdim=True)
+    # A singular M, or a zero or roundoff-level baseline, leaves main's world frame in place.
+    ok = (det != 0).all(0) & torch.isfinite(centre).all(0).all(-2, keepdim=True)
+    ok = ok & (b_sq > (4.0 * eps) ** 2 * centre.square().sum((0, -2)).unsqueeze(-1))
+    c = torch.where(ok, 0.5 * (C1 + C2), torch.zeros_like(C1))
+    s = torch.where(ok, b_sq, torch.ones_like(b_sq)).sqrt()
+    return c, s
+
+
 def triangulate_points(
     P1: torch.Tensor,
     P2: torch.Tensor,
@@ -105,37 +123,48 @@ def triangulate_points(
     points2: torch.Tensor,
     solver: str = "eigh",
 ) -> torch.Tensor:
-    r"""Reconstructs a bunch of points by triangulation.
+    r"""Triangulate 3D points from their projections in two views by the linear DLT.
 
-    Triangulates the 3d position of 2d correspondences between two images.
-    Reference: the ``"svd"`` and ``"eigh"`` solvers use the DLT formulation from Hartley/Zisserman 12.2 pag.312.
-
-    The input points are assumed to be inlier correspondences. The method does not perform any robust
-    estimation.
+    ``points3d = triangulate_points(P1, P2, points1, points2)`` takes the projection matrices ``(*, 3, 4)`` of two
+    cameras and matched points ``(*, N, 2)`` in their image coordinates and returns the Euclidean 3D points
+    ``(*, N, 3)`` in the frame that ``P1`` and ``P2`` map from: the world frame for ``P = K [R | t]`` from
+    :func:`projection_from_KRt`, and the frame of camera 1 for ``P1 = K1 [I | 0]``. Each point is the least-squares
+    null vector of its four DLT equations (Hartley and Zisserman, 12.2, p. 312) with ``solver="svd"`` or ``"eigh"``,
+    and its approximation by one step of inverse iteration with ``"cofactor"``. The correspondences are assumed to be
+    inliers: there is no robust estimation and no cheirality check. For the relative pose of two calibrated cameras
+    together with the points, use :func:`motion_from_essential_choose_solution`.
 
     Convention:
         - ``P1`` pairs with ``points1`` and ``P2`` with ``points2``. Input and output points are Euclidean;
           :ref:`Two-view geometry <two-view-conventions>` maps this onto OpenCV. The leading
           dimensions of ``P1`` and ``P2`` broadcast against those of the points.
+        - Internally centers the world frame at the camera-centre midpoint ``0.5 * (C1 + C2)`` and scales by the
+          baseline ``||C2 - C1||`` in working precision (``float64`` on CPU/CUDA, ``float32`` on MPS) before
+          solving, keeping noisy and noise-free reconstructions consistent across world translations, unit changes,
+          and view swaps ``(P1, P2, points1, points2) <-> (P2, P1, points2, points1)``. Cameras with singular left
+          :math:`3 \times 3` blocks or zero/roundoff-level baselines keep the input world frame (so derivatives with
+          respect to the camera matrices across an exact zero baseline are not smooth).
         - Cheirality and baseline are not checked: a point behind a camera is returned with negative depth, and with
           zero baseline the depth is undefined: ``"svd"`` and ``"eigh"`` return an arbitrary point on the line of
           sight, possibly behind the camera or at infinity (NaN), and ``"cofactor"`` returns NaN.
         - A correspondence at infinity, whose homogeneous ``w`` is at the roundoff of the input and compute dtypes,
-          returns NaN. In float16 and bfloat16 that roundoff also covers a point a few tens of units away in the
-          scale of ``t``. Mask those rows before a loss (``out[~out.isnan().any(-1)]``); the gradients with respect
-          to the cameras and the other points stay finite.
-        - ``"svd"`` and ``"eigh"`` solve in float64, or in float32 for float16 and bfloat16 input and on MPS;
-          ``"cofactor"`` solves in float32, or in float64 for float64 input. All return the input dtype;
-          ``solver`` below compares their accuracy.
+          returns NaN. In float16 and bfloat16 that roundoff also covers points far from the camera midpoint: beyond
+          about 340 baselines in float16 and about 43 baselines in bfloat16 (or in the scale of ``t`` when falling
+          back to the input world frame). Mask those rows before a loss (``out[~out.isnan().any(-1)]``); the
+          gradients with respect to the cameras and the other points stay finite.
+        - All solvers form the DLT equations in at least float32 and return the input dtype.
+          ``"eigh"`` solves in float64 where available because it squares the DLT matrix's condition number.
+          ``"svd"`` solves in float64 for float32 or float64 input, and in float32 for half-precision inputs.
+          Both solve in float32 on MPS. ``"cofactor"`` solves in float32, or in float64 for float64 input.
         - A caller's autocast region does not change the result.
 
     Args:
-        P1: The projection matrix for the first camera with shape :math:`(*, 3, 4)`.
-        P2: The projection matrix for the second camera with shape :math:`(*, 3, 4)`.
+        P1: The projection matrix for the first camera with shape ``(*, 3, 4)``.
+        P2: The projection matrix for the second camera with shape ``(*, 3, 4)``.
         points1: The set of points seen from the first camera, in the image coordinates of ``P1`` (pixels
-          for ``P1 = K [R | t]``), with shape :math:`(*, N, 2)`.
+          for ``P1 = K [R | t]``), with shape ``(*, N, 2)``.
         points2: The set of points seen from the second camera, in the image coordinates of ``P2`` (pixels
-          for ``P2 = K [R | t]``), with shape :math:`(*, N, 2)`.
+          for ``P2 = K [R | t]``), with shape ``(*, N, 2)``.
         solver: Back-end used to find the null vector of the :math:`4 \times 4` DLT
           constraint matrix. One of:
 
@@ -160,7 +189,13 @@ def triangulate_points(
             rank-deficient (zero baseline). Fastest option for large batches.
 
     Returns:
-        The reconstructed 3d points in the world frame with shape :math:`(*, N, 3)`.
+        The reconstructed 3d points in the world frame with shape ``(*, N, 3)``.
+
+    See Also:
+        - :func:`motion_from_essential_choose_solution`: the relative pose from an essential matrix, with the points
+          triangulated in the frame of camera 1.
+        - :func:`projection_from_KRt`: the projection matrices to pass, from intrinsics and poses.
+        - :func:`~kornia.geometry.solvers.null_vector_3x4`: the cofactor null vector that ``"cofactor"`` builds on.
 
     Example:
         >>> P1 = torch.eye(3, 4)[None]   # 1x3x4
@@ -186,31 +221,54 @@ def triangulate_points(
 def _triangulate_points(
     P1: torch.Tensor, P2: torch.Tensor, points1: torch.Tensor, points2: torch.Tensor, solver: str
 ) -> torch.Tensor:
+    dtype1 = torch.promote_types(P1.dtype, points1.dtype)
+    dtype2 = torch.promote_types(P2.dtype, points2.dtype)
+    p1_dtype = P1.dtype if P1.dtype.is_floating_point else (dtype1 if dtype1.is_floating_point else torch.float32)
+    p2_dtype = P2.dtype if P2.dtype.is_floating_point else (dtype2 if dtype2.is_floating_point else torch.float32)
+    in_eps = max(torch.finfo(p1_dtype).eps, torch.finfo(p2_dtype).eps)
+    c_mid, s_base = _midpoint_frame(P1, P2, in_eps)
+
+    half_dtypes = (torch.float16, torch.bfloat16)
+    # A half product u * P[2] can overflow or round before subtraction, even when the constraint row is in range.
+    # Form the rows in float32 and retain the original dtype for the output and infinity test.
+    if dtype1 in half_dtypes:
+        points1 = points1.float()
+    if dtype2 in half_dtypes:
+        points2 = points2.float()
+
+    # Translate to the camera midpoint and scale by the baseline in c_mid.dtype before casting back to P's dtype
+    # (or float32 for half inputs) so large -M @ C offsets cancel cleanly before constructing DLT rows.
+    P1_w, P2_w = torch.broadcast_tensors(P1.to(c_mid.dtype), P2.to(c_mid.dtype))
+    P1_loc = torch.cat([P1_w[..., :3], (P1_w[..., :3] @ c_mid + P1_w[..., 3:]) / s_base], dim=-1).to(
+        torch.float32 if p1_dtype in half_dtypes else p1_dtype
+    )
+    P2_loc = torch.cat([P2_w[..., :3], (P2_w[..., :3] @ c_mid + P2_w[..., 3:]) / s_base], dim=-1).to(
+        torch.float32 if p2_dtype in half_dtypes else p2_dtype
+    )
+
     # Build the four DLT constraint rows (each (*, N, 4)) via vectorized broadcasting.
     # P[..., r:r+1, :] broadcasts with points[..., c:c+1] → (*, N, 4).
-    row0 = points1[..., 0:1] * P1[..., 2:3, :] - P1[..., 0:1, :]  # (*, N1, 4)
-    row1 = points1[..., 1:2] * P1[..., 2:3, :] - P1[..., 1:2, :]  # (*, N1, 4)
-    row2 = points2[..., 0:1] * P2[..., 2:3, :] - P2[..., 0:1, :]  # (*, N2, 4)
-    row3 = points2[..., 1:2] * P2[..., 2:3, :] - P2[..., 1:2, :]  # (*, N2, 4)
+    row0 = points1[..., 0:1] * P1_loc[..., 2:3, :] - P1_loc[..., 0:1, :]  # (*, N1, 4)
+    row1 = points1[..., 1:2] * P1_loc[..., 2:3, :] - P1_loc[..., 1:2, :]  # (*, N1, 4)
+    row2 = points2[..., 0:1] * P2_loc[..., 2:3, :] - P2_loc[..., 0:1, :]  # (*, N2, 4)
+    row3 = points2[..., 1:2] * P2_loc[..., 2:3, :] - P2_loc[..., 1:2, :]  # (*, N2, 4)
     # Unify N1 and N2: one may be 1 when points1/points2 are broadcast-compatible.
     row0, row1, row2, row3 = torch.broadcast_tensors(row0, row1, row2, row3)
 
-    # svd and eigh mirror _torch_svd_cast's promotion: fp32 -> fp64 for stability, fp16/bf16 -> fp32, fp64
-    # stays, MPS capped at fp32 (no fp64 support there). cofactor uses arithmetic only and keeps fp32.
+    out_dtype = dtype1 if solver == "cofactor" else torch.promote_types(dtype1, dtype2)
     if is_mps_tensor_safe(row0):
         compute_dtype = torch.float32
-    elif row0.dtype == torch.float32:
+    elif solver == "eigh" or dtype1 == torch.float32:
+        # Even float32 rows from half inputs can lose the solution in X^T X.
         compute_dtype = torch.float64
     else:
-        compute_dtype = _normalize_to_float32_or_float64(row0.dtype)
+        compute_dtype = _normalize_to_float32_or_float64(dtype1)
 
+    full_rank: torch.Tensor | None = None
     if solver == "svd":
         X = torch.stack([row0, row1, row2, row3], dim=-2)  # (*, N, 4, 4)
         # SVD: last right singular vector minimises ||Ax|| s.t. ||x||=1.
-        # _torch_svd_cast promotes to fp64 for numerical stability and returns V
-        # with singular vectors as columns; the last column corresponds to the
-        # smallest singular value.
-        _, _, V = _torch_svd_cast(X)
+        _, _, V = _torch_svd_in_work_dtype(X, work_dtype=torch.float32 if out_dtype in half_dtypes else None)
         points3d_h = V[..., -1]  # (*, N, 4)
 
     elif solver == "eigh":
@@ -227,7 +285,7 @@ def _triangulate_points(
         X_cast = X.to(compute_dtype)
         XTX = X_cast.mT @ X_cast  # (*, N, 4, 4) symmetric PSD
         flat = XTX.flatten(0, -3)  # (M, 4, 4)
-        v_flat = _eigh_smallest_vec(flat).to(X.dtype)  # (M, 4)
+        v_flat = _eigh_smallest_vec(flat)  # (M, 4)
         points3d_h = v_flat.reshape(*batch_shape, 4)  # (*, N, 4)
 
     elif solver == "cofactor":
@@ -241,7 +299,7 @@ def _triangulate_points(
         # svd solution without a LAPACK call, still defined at rank 3, where A^-1 is not.
         # The minors use only arithmetic ops, so promote fp16/bf16 -> fp32 and stay there until the null vector
         # is normalised: the unnormalised minors of pixel-scale rows overflow float16.
-        compute_dtype = _normalize_to_float32_or_float64(row0.dtype)
+        compute_dtype = _normalize_to_float32_or_float64(dtype1)
         tiny = torch.finfo(compute_dtype).tiny
         A = torch.stack([row0, row1, row2, row3], dim=-2).to(compute_dtype)  # (*, N, 4, 4)
         # A common scale of the rows leaves the solution unchanged and keeps the cubic minors in range.
@@ -255,23 +313,26 @@ def _triangulate_points(
         sub_row_norms = row_norms.prod(dim=-1, keepdim=True) / row_norms.flip(-1).clamp_min(tiny)
         full_rank = (h_norms > 8.0 * torch.finfo(compute_dtype).eps * sub_row_norms).any(dim=-1, keepdim=True)
         longest = h_norms.argmax(dim=-1, keepdim=True)[..., None].expand(*H.shape[:-2], 1, 4)
-        c = H.gather(-2, longest).squeeze(-2) / h_norms.amax(dim=-1, keepdim=True).clamp_min(tiny)
-        w = (H @ c[..., None]).squeeze(-1)  # adj(A)^T c, up to the signs of its entries
+        c_vec = H.gather(-2, longest).squeeze(-2) / h_norms.amax(dim=-1, keepdim=True).clamp_min(tiny)
+        w = (H @ c_vec[..., None]).squeeze(-1)  # adj(A)^T c, up to the signs of its entries
         w = w / w.norm(dim=-1, keepdim=True).clamp_min(tiny)
         v = (H.mT @ w[..., None]).squeeze(-1)  # adj(A) adj(A)^T c: the signs cancel
         v = v / v.norm(dim=-1, keepdim=True).clamp_min(tiny)
-        points3d_h = torch.where(full_rank, v, torch.full_like(v, float("nan"))).to(row0.dtype)
+        points3d_h = v
 
     else:
         raise NotImplementedError(f"Unknown solver '{solver}'. Choose from: 'svd', 'eigh', 'cofactor'.")
 
-    # A correspondence at infinity (parallel rays) has w = 0 up to roundoff: the rows carry the input dtype's
-    # roundoff and the solver the compute dtype's, which eigh amplifies by squaring the conditioning (about 25
-    # epsilons on the two-view fixture against 2 for svd). Flag it as NaN instead of dividing by that roundoff.
+    # A correspondence at infinity (parallel rays) has w = 0 up to roundoff; in baseline-normalized local coords
+    # (||t_hat|| = 1), 3 * eps(out_dtype) catches parallel half-precision rays while keeping unit-baseline Z/b = 32
+    # finite in bfloat16. Unscale before masking NaNs so invalid rows leave finite gradients wrt cameras.
     w_scale = 128.0 if solver == "eigh" else 16.0
-    w_tol = w_scale * torch.finfo(compute_dtype).eps + 4.0 * torch.finfo(points3d_h.dtype).eps
-    at_infinity = points3d_h[..., 3:].abs() <= w_tol * points3d_h.norm(dim=-1, keepdim=True)
-    points3d_h = torch.where(at_infinity, torch.full_like(points3d_h, float("nan")), points3d_h)
+    w_tol = w_scale * torch.finfo(compute_dtype).eps + 3.0 * torch.finfo(out_dtype).eps
+    invalid = points3d_h[..., 3:].abs() <= w_tol * points3d_h.norm(dim=-1, keepdim=True)
+    if full_rank is not None:
+        invalid = invalid | ~full_rank
 
-    points3d: torch.Tensor = convert_points_from_homogeneous(points3d_h)
-    return points3d
+    w = torch.where(invalid, torch.ones_like(points3d_h[..., 3:]), points3d_h[..., 3:])
+    points3d = points3d_h[..., :3] / w * s_base.to(points3d_h.dtype) + c_mid.to(points3d_h.dtype).mT
+    points3d = torch.where(invalid, torch.full_like(points3d, float("nan")), points3d)
+    return points3d.to(out_dtype)

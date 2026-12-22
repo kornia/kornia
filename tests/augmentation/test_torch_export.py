@@ -41,6 +41,7 @@ import torch
 from torch.export.graph_signature import InputKind
 
 import kornia.augmentation as K
+from kornia.core._compat import torch_version_ge
 
 from testing.base import DYNAMO_UNAVAILABLE_REASON, dynamo_is_available
 
@@ -48,12 +49,17 @@ _HAS_TORCH_EXPORT_TRACKING = hasattr(torch, "compiler") and hasattr(torch.compil
 _TORCH_EXPORT_TRACKING_REASON = "torch.export tracking requires torch.compiler.is_exporting (torch>=2.7)"
 
 
+# A zero mean and a unit std are the identity, which an exported program that dropped the op would also reproduce.
+_MEAN = (0.1, -0.2, 0.3)
+_STD = (0.5, 2.0, 0.25)
+
+
 def _normalize() -> torch.nn.Module:
-    return K.Normalize(mean=torch.zeros(3), std=torch.ones(3))
+    return K.Normalize(mean=torch.tensor(_MEAN), std=torch.tensor(_STD))
 
 
 def _denormalize() -> torch.nn.Module:
-    return K.Denormalize(mean=torch.zeros(3), std=torch.ones(3))
+    return K.Denormalize(mean=torch.tensor(_MEAN), std=torch.tensor(_STD))
 
 
 def _resize() -> torch.nn.Module:
@@ -83,7 +89,6 @@ TORCH_EXPORT_DETERMINISTIC: list[Tuple[str, Callable[[], torch.nn.Module]]] = [
 ]
 
 
-@pytest.mark.skipif(not hasattr(torch, "export"), reason="torch.export requires torch>=2.1")
 @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
 @pytest.mark.skipif(not _HAS_TORCH_EXPORT_TRACKING, reason=_TORCH_EXPORT_TRACKING_REASON)
 @pytest.mark.parametrize("name,factory", TORCH_EXPORT_DETERMINISTIC, ids=[n for n, _ in TORCH_EXPORT_DETERMINISTIC])
@@ -137,7 +142,6 @@ TORCH_EXPORT_CONTAINERS: list[Tuple[str, Callable[[], torch.nn.Module]]] = [
 ]
 
 
-@pytest.mark.skipif(not hasattr(torch, "export"), reason="torch.export requires torch>=2.1")
 @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
 @pytest.mark.skipif(not _HAS_TORCH_EXPORT_TRACKING, reason=_TORCH_EXPORT_TRACKING_REASON)
 @pytest.mark.parametrize("name,factory", TORCH_EXPORT_CONTAINERS, ids=[n for n, _ in TORCH_EXPORT_CONTAINERS])
@@ -173,7 +177,6 @@ INT_SIZE_RESIZES: list[Tuple[str, Callable[[], torch.nn.Module]]] = [
 ]
 
 
-@pytest.mark.skipif(not hasattr(torch, "export"), reason="torch.export requires torch>=2.1")
 @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
 @pytest.mark.skipif(not _HAS_TORCH_EXPORT_TRACKING, reason=_TORCH_EXPORT_TRACKING_REASON)
 @pytest.mark.parametrize("name,factory", INT_SIZE_RESIZES, ids=[n for n, _ in INT_SIZE_RESIZES])
@@ -196,6 +199,35 @@ def test_torch_export_container_int_size_resize_6024(
     torch.testing.assert_close(out, eager, atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+@pytest.mark.skipif(
+    not torch_version_ge(2, 8), reason="export resolves min/max of symbolic sizes statically before 2.8"
+)
+@pytest.mark.parametrize("name,factory", INT_SIZE_RESIZES, ids=[n for n, _ in INT_SIZE_RESIZES])
+@pytest.mark.parametrize("in_sequential", [False, True], ids=["module", "sequential"])
+@pytest.mark.device_agnostic
+def test_torch_export_int_size_resize_dynamic_hw(
+    name: str, factory: Callable[[], torch.nn.Module], in_sequential: bool
+) -> None:
+    """With dynamic H and W, an exported integer-size resize sizes every input from its own shape.
+
+    The example is landscape; portrait and square inputs must not hit a guard on the orientation.
+    """
+    if in_sequential and torch_version_ge(2, 9) and not torch_version_ge(2, 10):
+        pytest.skip("torch 2.9's exported guard function raises NameError: name 'L' is not defined")
+    torch.manual_seed(0)
+    aug = K.AugmentationSequential(factory(), data_keys=["input"]) if in_sequential else factory()
+    dims = {2: torch.export.Dim("h", min=8, max=128), 3: torch.export.Dim("w", min=8, max=128)}
+    dynamic_shapes = {"args": (dims,)} if in_sequential else {"input": dims}
+    exported = torch.export.export(aug, (torch.randn(1, 3, 24, 40),), dynamic_shapes=dynamic_shapes, strict=False)
+    for shape in [(24, 40), (30, 32), (40, 24), (21, 21)]:
+        x = torch.randn(1, 3, *shape)
+        expected = aug(x)
+        out = exported.module()(x)
+        assert out.shape == expected.shape, f"{name} {shape}: shape {tuple(out.shape)} vs {tuple(expected.shape)}"
+        torch.testing.assert_close(out, expected)
+
+
 PAD_TO_FOLLOWERS: list[Tuple[str, Callable[[], list[torch.nn.Module]]]] = [
     ("Resize", lambda: [K.Resize(16)]),
     ("CenterCrop-resample", lambda: [K.CenterCrop(8, cropping_mode="resample")]),
@@ -203,7 +235,6 @@ PAD_TO_FOLLOWERS: list[Tuple[str, Callable[[], list[torch.nn.Module]]]] = [
 ]
 
 
-@pytest.mark.skipif(not hasattr(torch, "export"), reason="torch.export requires torch>=2.1")
 @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
 @pytest.mark.skipif(not _HAS_TORCH_EXPORT_TRACKING, reason=_TORCH_EXPORT_TRACKING_REASON)
 @pytest.mark.parametrize("name,factory", PAD_TO_FOLLOWERS, ids=[n for n, _ in PAD_TO_FOLLOWERS])
@@ -239,7 +270,6 @@ def _mask_export_case(case: str) -> Tuple[torch.nn.Module, tuple, Callable[[obje
     return seq, (image, mask), lambda out: out[1], mask.flip(-1)
 
 
-@pytest.mark.skipif(not hasattr(torch, "export"), reason="torch.export requires torch>=2.1")
 @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
 @pytest.mark.skipif(not _HAS_TORCH_EXPORT_TRACKING, reason=_TORCH_EXPORT_TRACKING_REASON)
 @pytest.mark.parametrize("case", ["fresh", "after_float16_call", "dict_mask_first"])
@@ -265,7 +295,6 @@ def test_torch_export_mask_uses_the_call_image_dtype_4478(case: str) -> None:
     assert torch.equal(mask, expected), f"{case}: {mask.flatten().tolist()} vs {expected.flatten().tolist()}"
 
 
-@pytest.mark.skipif(not hasattr(torch, "export"), reason="torch.export requires torch>=2.1")
 @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
 @pytest.mark.skipif(not _HAS_TORCH_EXPORT_TRACKING, reason=_TORCH_EXPORT_TRACKING_REASON)
 @pytest.mark.parametrize("image_dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
@@ -297,7 +326,6 @@ class _ReplayWithConstantParams(torch.nn.Module):
         return self.seq(*args, params=self.params)
 
 
-@pytest.mark.skipif(not hasattr(torch, "export"), reason="torch.export requires torch>=2.1")
 @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
 @pytest.mark.skipif(not _HAS_TORCH_EXPORT_TRACKING, reason=_TORCH_EXPORT_TRACKING_REASON)
 @pytest.mark.parametrize("data_key", ["mask", "keypoints", "bbox_xyxy"])

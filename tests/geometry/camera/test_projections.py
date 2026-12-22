@@ -243,14 +243,31 @@ class TestProjectionZ1(BaseTester):
         )
         self.gradcheck(project_points_z1, (points,), eps=1e-10)
 
-    def test_convention_dx_project_points_z1_matches_autograd(self, device, dtype):
+    @pytest.mark.parametrize(
+        "point", [(1.0, 2.0, 3.0), (0.0, 0.0, 0.001), (0.0001, 0.0002, 0.001), (1000.0, 2000.0, 10000.0)]
+    )
+    def test_convention_dx_project_points_z1_matches_autograd(self, device, dtype, point):
         # The (..., 2, 3) Jacobian d(u, v) / d(x, y, z), rows indexed by the output; checked against autograd at
-        # an off-axis point where all six entries differ.
-        points = torch.tensor([1.0, 2.0, 3.0], device=device, dtype=dtype)
+        # ordinary camera coordinates, including metre and millimetre scales whose inverse-depth square
+        # overflows or underflows float16 even though the Jacobian itself is representable.
+        points = torch.tensor(point, device=device, dtype=dtype)
         analytic = dx_project_points_z1(points)
         numeric = torch.autograd.functional.jacobian(project_points_z1, points)
         assert analytic.shape == (2, 3)
-        self.assert_close(analytic, numeric)
+        self.assert_close(analytic, numeric, rtol=4 * torch.finfo(dtype).eps, atol=0)
+
+    def test_dx_project_gradcheck(self, device):
+        points = torch.tensor([[0.5, -0.25, 2.0], [1.0, 2.0, 3.0]], device=device, dtype=torch.float64)
+        self.gradcheck(dx_project_points_z1, (points,))
+
+    @pytest.mark.applies_to(
+        when=lambda p: p.get("optimizer_backend") not in (None, "", "jit"), reason="fullgraph requires torch.compile"
+    )
+    def test_dynamo_dx_project_scaled_points(self, device, dtype, torch_optimizer):
+        points = torch.tensor([[0.0, 0.0, 0.001], [1000.0, 2000.0, 10000.0]], device=device, dtype=dtype)
+        expected = torch.stack([torch.autograd.functional.jacobian(project_points_z1, point) for point in points])
+        actual = torch_optimizer(dx_project_points_z1, fullgraph=True)(points)
+        self.assert_close(actual, expected, rtol=4 * torch.finfo(dtype).eps, atol=0)
 
 
 class TestProjectionOrthographic(BaseTester):
@@ -313,6 +330,20 @@ class TestProjectionOrthographic(BaseTester):
         extension = torch.tensor([2.0], device=device, dtype=dtype)
         with pytest.raises(ShapeError):
             unproject_points_orthographic(points, extension)
+
+    def test_exception_extension_trailing_size_not_1(self, device, dtype) -> None:
+        # The extension is the z column, (..., 1) or (...,): one of the same rank with a trailing size other
+        # than 1 used to be concatenated whole and returned more than three coordinates.
+        from kornia.core.exceptions import ShapeError
+
+        points = torch.ones(5, 2, device=device, dtype=dtype)
+        for extension in (torch.ones(5, 2, device=device, dtype=dtype), torch.ones(5, 3, device=device, dtype=dtype)):
+            with pytest.raises(ShapeError):
+                unproject_points_orthographic(points, extension)
+        with pytest.raises(ShapeError):
+            unproject_points_orthographic(
+                torch.ones(2, device=device, dtype=dtype), torch.ones(2, device=device, dtype=dtype)
+            )
 
     def test_convention_dx_orthographic_is_the_scalar_du_dx_not_the_full_jacobian(self, device, dtype):
         # dx_project_points_orthographic returns the scalar du/dx = 1 with shape (..., 1), not the (2, 3)

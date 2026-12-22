@@ -91,29 +91,29 @@ class DETRPostProcessor(nn.Module):
         """Post-process outputs from DETR.
 
         Args:
-            logits: tensor with shape :math:`(N, Q, K)`, where :math:`N` is the batch size, :math:`Q` is the number of
+            logits: tensor with shape ``(N, Q, K)``, where :math:`N` is the batch size, :math:`Q` is the number of
                 queries, :math:`K` is the number of classes.
-            boxes: tensor with shape :math:`(N, Q, 4)`, where :math:`N` is the batch size, :math:`Q` is the number of
+            boxes: tensor with shape ``(N, Q, 4)``, where :math:`N` is the batch size, :math:`Q` is the number of
                 queries.
-            original_sizes: tensor with shape :math:`(N, 2)`, where :math:`N` is the batch size and each element
+            original_sizes: tensor with shape ``(N, 2)``, where :math:`N` is the batch size and each element
                 represents the image size of (img_height, img_width).
 
         Returns:
             Processed detections, each a row (class_id, confidence_score, x, y, w, h). A tensor of shape
-            :math:`(N, T, 6)`, :math:`T` = ``num_top_queries``, when ``confidence_filtering`` is ``False`` or
+            ``(N, T, 6)``, :math:`T` = ``num_top_queries``, when ``confidence_filtering`` is ``False`` or
             ``confidence_threshold`` is 0; with ``filter_as_zero``, the same tensor with the detections at or below the
-            threshold set to zero. Otherwise a list of :math:`N` tensors of shape :math:`(D, 6)`, where :math:`D` is the
+            threshold set to zero. Otherwise a list of :math:`N` tensors of shape ``(D, 6)``, where :math:`D` is the
             number of detections above the threshold in that image.
 
         """
-        # NOTE: consider using kornia BoundingBox
         # NOTE: consider having a separate function to convert the detections to a list of bounding boxes
 
         # https://github.com/PaddlePaddle/PaddleDetection/blob/5d1f888362241790000950e2b63115dc8d1c6019/ppdet/modeling/post_process.py#L446
         # box format is cxcywh
         # convert to xywh
         # bboxes[..., :2] -= bboxes[..., 2:] * 0.5  # in-place operation is not torch.compile()-friendly
-        # TODO: replace using kornia BoundingBox
+        # Not through kornia.geometry.boxes.Boxes: it stores corners, so half-precision widths and heights round and
+        # a small bfloat16 box raises, and its validation rejects a query of zero width (#3530).
         cxcy, wh = boxes[..., :2], boxes[..., 2:]
         boxes_xy = torch.cat([cxcy - wh * 0.5, wh], -1)
 
