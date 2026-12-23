@@ -18,6 +18,7 @@
 import pytest
 import torch
 import torch.nn.functional as F
+from torch.overrides import TorchFunctionMode
 
 import kornia
 from kornia.core.exceptions import BaseError, TypeCheckError
@@ -551,6 +552,25 @@ class TestDiceLoss(BaseTester):
         assert torch.count_nonzero(logits.grad[..., mid:]) == 0
 
         self.assert_close(logits.grad[..., :mid], reference.grad)
+
+    @pytest.mark.applies_to(devices=("cpu",), dtypes=("float32", "float64"), reason="the path without a one-hot target")
+    @pytest.mark.parametrize("average", ["micro", "macro"])
+    def test_copies_the_logits_only_when_a_pixel_is_ignored(self, device, dtype, average):
+        class CountFills(TorchFunctionMode):
+            fills = 0
+
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                self.fills += func is torch.Tensor.masked_fill and args[0].ndim == 4  # the logits
+                return func(*args, **(kwargs or {}))
+
+        logits = torch.rand((2, 3, 128, 128), device=device, dtype=dtype)
+        target = torch.randint(0, 3, (2, 128, 128), device=device)
+        for ignored, expected in ((False, 0), (True, 1)):
+            if ignored:
+                target[:, :4] = -100
+            with CountFills() as mode:
+                kornia.losses.dice_loss(logits, target, average=average)
+            assert mode.fills == expected
 
 
 class TestConventionsDiceLoss(BaseTester):

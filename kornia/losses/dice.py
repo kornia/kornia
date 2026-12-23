@@ -116,7 +116,10 @@ def _dice_loss_cpu(
     if weight is not None:
         _check_weight(pred, weight)
 
-    if target_mask is not None:
+    # Ignored logits can be NaN or Inf, which the softmax would spread to the loss and its gradient. The filled copy is
+    # full size, so eager code skips it when no pixel is ignored: 1.4x at batch 32, forward + backward, micro. This
+    # function only sees CPU tensors, so reading the mask does not wait for a device.
+    if target_mask is not None and (is_compiling() or not bool(target_mask.all())):
         pred = pred.masked_fill(~target_mask.unsqueeze(1), 0.0)
 
     pred_soft = pred.softmax(1)
