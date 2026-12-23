@@ -54,6 +54,8 @@ class _MaskList:
             for step in self.steps:
                 value = step(i, value)
             result.append(value.to(original[i].dtype))
+            # Free this working copy before the next sample's is allocated.
+            del value
         return result
 
 

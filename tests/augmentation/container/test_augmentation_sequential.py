@@ -22,6 +22,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 import torch
+from torch.overrides import TorchFunctionMode
 
 import kornia
 import kornia.augmentation as K
@@ -1528,11 +1529,29 @@ class TestConventionAugmentationSequential(BaseTester):
 
             return record, refs
 
+        results = []
+        transform_vertical = vertical.transform_masks
+
+        def keep_result(mask, *args, **kwargs):
+            out = transform_vertical(mask, *args, **kwargs)
+            results.append(weakref.ref(out))
+            return out
+
+        class ReleaseBeforePromotion(TorchFunctionMode):
+            # The last child's result must be gone before the next sample is converted.
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                if func is torch.Tensor.to and any(args[0] is mask for mask in masks) and results:
+                    assert results[-1]() is None
+                return func(*args, **(kwargs or {}))
+
         forward, forward_refs = observe(horizontal.transform_masks)
         inverse, inverse_refs = observe(vertical.inverse_masks)
         monkeypatch.setattr(horizontal, "transform_masks", forward)
         monkeypatch.setattr(vertical, "inverse_masks", inverse)
-        out_image, out = seq(image, masks, params=params)
+        monkeypatch.setattr(vertical, "transform_masks", keep_result)
+        with ReleaseBeforePromotion():
+            out_image, out = seq(image, masks, params=params)
+        assert len(results) == len(masks)
         self.assert_close(horizontal._params["batch_prob"], params[0].data["batch_prob"])
         self.assert_close(out[0], masks[0].flip((-2, -1)))
         self.assert_close(out[1], masks[1].flip(-2))
