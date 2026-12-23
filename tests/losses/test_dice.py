@@ -18,6 +18,7 @@
 import pytest
 import torch
 import torch.nn.functional as F
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.overrides import TorchFunctionMode
 
 import kornia
@@ -576,6 +577,17 @@ class TestDiceLoss(BaseTester):
         assert fills() == 0
         logits[0, 1, 2, 3] = float("nan")
         assert fills() == 1
+
+    @pytest.mark.parametrize("average", ["micro", "macro"])
+    def test_fake_tensors(self, device, dtype, average):
+        # Shape propagation runs the eager code on tensors without values: the loss must not read one to decide on
+        # the fill.
+        with FakeTensorMode():
+            logits = torch.rand((2, 3, 128, 128), device=device, dtype=dtype)
+            target = torch.zeros((2, 128, 128), device=device, dtype=torch.int64)
+            loss = kornia.losses.dice_loss(logits, target, average=average)
+        assert loss.shape == ()
+        assert loss.dtype == dtype
 
 
 class TestConventionsDiceLoss(BaseTester):

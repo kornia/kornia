@@ -77,6 +77,19 @@ def _check_weight(pred: torch.Tensor, weight: torch.Tensor) -> None:
     )
 
 
+def _may_need_fill(pred: torch.Tensor, target_mask: torch.Tensor) -> bool:
+    """Tell whether an ignored pixel can hold a NaN or Inf logit.
+
+    Filling the ignored logits is a full-size copy with a full-size backward (1.4x the micro loss at batch 32), and it
+    changes nothing for finite logits. Eager code therefore reads two values first: whether a pixel is ignored, and the
+    sum over all logits, which is NaN or Inf if any logit is. Only CPU tensors get here, so this waits for no device.
+    A captured graph and a fake tensor have no values to read, and they always fill.
+    """
+    if is_compiling() or type(pred) is not torch.Tensor or torch._C._len_torch_dispatch_stack() > 0:
+        return True
+    return not (bool(target_mask.all()) or bool(pred.detach().sum().isfinite()))
+
+
 def _target_probability(pred_soft: torch.Tensor, target: torch.Tensor, fused: bool) -> torch.Tensor:
     """The probability ``(B, H, W)`` of each pixel's target class.
 
@@ -116,13 +129,8 @@ def _dice_loss_cpu(
     if weight is not None:
         _check_weight(pred, weight)
 
-    # Ignored logits can be NaN or Inf, which the softmax would spread to the loss and its gradient. Filling them is a
-    # full-size copy with a full-size backward (1.4x the micro loss at batch 32) and changes nothing for finite logits,
-    # so eager code fills only when a pixel is ignored and the sum over all logits, NaN or Inf if any logit is, says
-    # that one may need it. This function only sees CPU tensors, so reading the two values does not wait for a device.
-    if target_mask is not None and (
-        is_compiling() or not (bool(target_mask.all()) or bool(pred.detach().sum().isfinite()))
-    ):
+    # Ignored logits can be NaN or Inf, which the softmax would spread to the loss and its gradient.
+    if target_mask is not None and _may_need_fill(pred, target_mask):
         pred = pred.masked_fill(~target_mask.unsqueeze(1), 0.0)
 
     pred_soft = pred.softmax(1)
