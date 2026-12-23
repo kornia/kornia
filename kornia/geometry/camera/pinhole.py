@@ -36,6 +36,27 @@ def _embed_intrinsics(camera_matrix: torch.Tensor) -> torch.Tensor:
     return intrinsics
 
 
+def _skip_divide_after_intrinsics(
+    projected: torch.Tensor, camera_matrix: torch.Tensor, divided: torch.Tensor
+) -> torch.Tensor:
+    r"""Apply the masked divide of :func:`~kornia.geometry.camera.perspective.project_points` after ``K``.
+
+    ``projected`` is ``K p`` for camera-frame points ``p`` and the ``(*, 3, 3)`` ``camera_matrix`` ``K``, whose
+    third row is ``(0, 0, 1)``, so the third component of ``projected`` is the camera-frame ``z``. ``divided`` is the
+    caller's divide of ``projected``; it is returned wherever ``~(abs(z) <= 1e-8)``, so a ``nan`` depth stays ``nan``
+    and a regular depth keeps the caller's arithmetic bit for bit. Where ``abs(z) <= 1e-8`` the divide is skipped and
+    ``K`` is applied to the undivided ``(x, y)``: by linearity ``K (x, y, 1) = K p + K[:, 2] (1 - z)``.
+    """
+    if projected.shape[-2] == 0:  # no points: as transform_points, return before broadcasting against K
+        return divided
+    z = projected[..., 2:3]
+    principal_point = camera_matrix[..., :2, 2].to(projected.dtype)
+    while principal_point.dim() < projected.dim():
+        principal_point = principal_point.unsqueeze(-2)
+    undivided = projected[..., :2] + principal_point * (1 - z)
+    return torch.where(torch.abs(z) <= 1e-8, undivided, divided)
+
+
 class PinholeCamera:
     r"""Model a batch of pinhole cameras with extrinsics: world points to pixels and back.
 
@@ -421,12 +442,14 @@ class PinholeCamera:
         Convention:
             - ``point_3d`` must be at least rank 2. An unbatched ``(3,)`` point raises :class:`ValueError`.
               An empty point set returns an empty result.
-            - a point whose **camera-frame** ``z`` is 0 does not raise: ``K`` is applied first and the
-              perspective divide is then skipped, so the result is the undivided ``K (R X + t)``.
+            - where the **camera-frame** ``z`` satisfies ``abs(z) <= 1e-8`` the perspective divide is skipped and
+              ``K`` is then applied to the undivided ``(x, y)``, the same rule as
+              :func:`~kornia.geometry.camera.perspective.project_points`; elsewhere the divide is exact, and a
+              ``nan`` ``z`` gives ``nan``.
 
         .. warning::
-            This ``z = 0`` answer differs from :func:`~kornia.geometry.camera.perspective.project_points`, which
-            applies ``K`` after the skipped divide: `#4267 <https://github.com/kornia/kornia/issues/4267>`_.
+            The skipped-divide result is a finite placeholder, not a valid pixel. Neither it nor a point behind
+            the camera is flagged as invalid: `#4555 <https://github.com/kornia/kornia/issues/4555>`_.
 
         Args:
             point_3d: torch.Tensor containing the 3d points to be projected
@@ -450,8 +473,10 @@ class PinholeCamera:
         """
         if len(point_3d.shape) < 2:
             raise ValueError(f"Input must be at least a 2D tensor. Got {point_3d.shape}")
-        P = self._projection_matrix()
-        return convert_points_from_homogeneous(transform_points(P, point_3d))
+        projected = transform_points(self._projection_matrix(), point_3d)
+        return _skip_divide_after_intrinsics(
+            projected, self._intrinsics[..., :3, :3], convert_points_from_homogeneous(projected)
+        )
 
     def unproject(self, point_2d: torch.Tensor, depth: torch.Tensor) -> torch.Tensor:
         r"""Unproject a 2d point in 3d.
@@ -727,6 +752,9 @@ def cam2pixel(cam_coords_src: torch.Tensor, dst_proj_src: torch.Tensor, eps: flo
           :class:`~kornia.geometry.camera.pinhole.PinholeCamera` layout, not a ``3x3`` ``K``), and the result is
           ``(u, v)`` pixel coordinates in the destination frame, with integer pixel centres; see the Convention
           block on :class:`~kornia.geometry.camera.pinhole.PinholeCamera`.
+        - the perspective divide is by the projected ``z`` and is skipped where ``abs(z) <= 1e-8``, as in
+          :func:`~kornia.geometry.camera.perspective.project_points`; elsewhere it is exact, with no epsilon
+          added, and a ``nan`` ``z`` gives ``nan``.
         - the batch of ``dst_proj_src`` is that of ``cam_coords_src`` or 1. A point behind the camera is divided
           like any other and is not flagged.
         - ``float16`` and ``bfloat16`` points return their dtype. Half-precision points and matrices are
@@ -734,17 +762,24 @@ def cam2pixel(cam_coords_src: torch.Tensor, dst_proj_src: torch.Tensor, eps: flo
           beyond the ``float16`` range does not overflow.
 
     .. warning::
-        The perspective division is ``x / (z + eps)`` rather than a guarded divide, so ``z = 0`` gives
-        ``x / eps``, huge for a nonzero ``x`` (``inf`` where ``eps`` underflows), and ``eps`` biases every small
-        depth:
-        `#4267 <https://github.com/kornia/kornia/issues/4267>`_.
+        ``dst_proj_src`` already contains ``K``, so where the divide is skipped the result is the undivided
+        projected point: the placeholder pixel at ``z = 0`` lacks the principal point that
+        :func:`~kornia.geometry.camera.perspective.project_points` adds after its skipped divide. A caller that
+        needs the exact rule applies the mask before ``K``, as :class:`~kornia.geometry.depth.DepthWarper` does.
+        The skipped-divide result is a finite placeholder, not a valid pixel:
+        `#4555 <https://github.com/kornia/kornia/issues/4555>`_.
+
+    .. deprecated:: 0.9.3
+        ``eps`` is ignored: it used to be added to the depth, and the divide is now skipped where
+        ``abs(z) <= 1e-8``. Passing a non-default value warns in eager mode; the parameter will be removed in a
+        future release.
 
     Args:
         cam_coords_src: (x, y, z) coordinates defined in the first camera coordinates system. Shape must be
             ``(B, H, W, 3)``.
         dst_proj_src: the projection matrix between the
           reference and the non reference camera frame. Shape must be ``(B, 4, 4)``.
-        eps: small value to avoid division by zero error.
+        eps: deprecated compatibility parameter. It is ignored.
 
     Returns:
         torch.Tensor of shape ``(B, H, W, 2)`` with (u, v) pixel coordinates.
@@ -753,16 +788,23 @@ def cam2pixel(cam_coords_src: torch.Tensor, dst_proj_src: torch.Tensor, eps: flo
         - :func:`pixel2cam`: the first half of the warp, a depth map to camera-frame points.
         - :class:`PinholeCamera`: the camera model whose ``(B, 4, 4)`` matrices compose ``dst_proj_src``.
         - :func:`~kornia.geometry.camera.perspective.project_points`: camera-frame points to pixels with a
-          ``3x3`` ``K``, skipping the divide at ``z = 0`` instead of adding ``eps``.
+          ``3x3`` ``K``, applied after the masked divide.
 
     """
     if not (len(cam_coords_src.shape) == 4 and cam_coords_src.shape[3] == 3):
         raise ValueError(f"Input cam_coords_src has to be in the shape of BxHxWx3. Got {cam_coords_src.shape}")
     if not (len(dst_proj_src.shape) == 3 and dst_proj_src.shape[-2:] == (4, 4)):
         raise ValueError(f"Input dst_proj_src has to be in the shape of Bx4x4. Got {dst_proj_src.shape}")
+    if not torch.jit.is_scripting() and not torch.jit.is_tracing() and not is_compiling() and eps != 1e-12:
+        warnings.warn(
+            "`eps` is deprecated since kornia 0.9.3 and ignored by `cam2pixel`: the divide is skipped where "
+            "abs(z) <= 1e-8, as in `project_points`. It will be removed in a future release.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
     # The homogeneous numerators ``fx * x + cx * z`` overflow float16 long before the pixels do (a 500 px focal
-    # length at a depth of 132 reaches 65504), and ``eps`` underflows to 0 there. Half-precision points and matrices
-    # are therefore projected and divided in float32, and the pixels rounded once to the points' dtype.
+    # length at a depth of 132 reaches 65504). Half-precision points and matrices are therefore projected and divided
+    # in float32, and the pixels rounded once to the points' dtype.
     out_dtype = cam_coords_src.dtype
     if out_dtype in (torch.float16, torch.bfloat16):
         cam_coords_src = cam_coords_src.float()
@@ -770,16 +812,11 @@ def cam2pixel(cam_coords_src: torch.Tensor, dst_proj_src: torch.Tensor, eps: flo
         dst_proj_src = dst_proj_src.float()
     # apply projection matrix to points
     point_coords: torch.Tensor = transform_points(dst_proj_src[:, None], cam_coords_src)
-    x_coord: torch.Tensor = point_coords[..., 0]
-    y_coord: torch.Tensor = point_coords[..., 1]
-    z_coord: torch.Tensor = point_coords[..., 2]
-
-    # compute pixel coordinates
-    u_coord: torch.Tensor = x_coord / (z_coord + eps)
-    v_coord: torch.Tensor = y_coord / (z_coord + eps)
-
-    # torch.stack and return the coordinates, that's the actual flow
-    pixel_coords_dst: torch.Tensor = torch.stack([u_coord, v_coord], dim=-1)
+    z_coord: torch.Tensor = point_coords[..., 2:3]
+    # `~(abs <= eps)` rather than `abs > eps` so that a nan depth takes the divide and stays nan
+    pixel_coords_dst: torch.Tensor = point_coords[..., :2] / torch.where(
+        ~(torch.abs(z_coord) <= 1e-8), z_coord, torch.ones_like(z_coord)
+    )
     # only half-precision points are rounded back; integer points keep the floating result
     if out_dtype in (torch.float16, torch.bfloat16):
         pixel_coords_dst = pixel_coords_dst.to(out_dtype)
