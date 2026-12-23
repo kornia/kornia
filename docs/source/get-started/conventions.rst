@@ -420,6 +420,12 @@ Bounding boxes
   ``to_tensor('vertices_plus')`` to the shape and mask helpers of
   ``kornia.geometry.bbox``, and ``to_tensor('xyxy')`` to its
   :func:`~kornia.geometry.bbox.nms`.
+- Annotation masks use the centres of pixels or voxels. ``Boxes.to_mask``,
+  ``VideoBoxes.to_mask`` and ``Boxes3D.to_mask`` include a centre when it lies
+  inside the half-open axis-aligned bounds. For example, ``[0.5, 1.5)`` includes
+  pixel 0 and excludes pixel 1. The slice endpoints are ``ceil(bound - 0.5)``.
+  The inclusive crop helpers keep their own rules. ``bbox_to_mask`` compares
+  pixel indices directly and ``bbox_to_mask3d`` truncates the bounds.
 - :meth:`kornia.geometry.boxes.Boxes.transform_boxes` reads its matrix on pixel
   centres, as kornia's image matrices are, and applies it to the exclusive corners
   as ``e' = M (e - 1/2) + 1/2``: a flip of a ``W``-wide image maps ``x' = W - x``
@@ -438,9 +444,11 @@ Bounding boxes
   positive half-precision width or height rounds to zero. Import such boxes in
   float32. This also applies to inclusive corners under video ``"bbox_xywh"``.
 - :class:`kornia.augmentation.container.AugmentationSequential` accepts three box
-  formats via ``data_keys``: ``"bbox"`` (4-corner), ``"bbox_xyxy"``, and
-  ``"bbox_xywh"``. Keypoints are ``"keypoints"``, ``(B, N, 2)`` in
-  ``(x, y)``.
+  formats via ``data_keys``: 4-corner ``(B, N, 4, 2)`` (``"bbox_edge"``,
+  ``"bbox_index"``), ``xyxy`` (``"bbox_xyxy_edge"``, ``"bbox_xyxy_index"``) and
+  ``"bbox_xywh"``. Keypoints are ``"keypoints"`` or ``"keypoints_edge"``,
+  ``(B, N, 2)`` in ``(x, y)``. The ``_edge`` and ``_index`` suffixes name the
+  frame; see *Augmentation containers* below.
 
 .. _color-conventions:
 
@@ -583,15 +591,70 @@ Augmentations
   Each entry is ``(H, W)``, ``(C, H, W)`` or ``(1, C, H, W)`` with the image's
   spatial size. Invalid lengths or shapes raise ``ValueError``. Use separate
   ``mask`` keys for multiple full-batch masks.
-- A tensor under the bare ``"bbox"`` or ``"bbox_xyxy"`` key holds corners on
-  pixel centres, as keypoints do, and keeps the numbers of the releases before
-  `#6710 <https://github.com/kornia/kornia/issues/6710>`_: flips map
-  ``x' = W - 1 - x`` and a 2x resize ``x' = 2 x + 1/2``. A
-  :class:`kornia.geometry.boxes.Boxes` object under any key, and a tensor under
-  ``"bbox_xywh"``, holds exclusive boxes, transformed as in *Bounding boxes*
-  above: ``x' = W - x`` and ``x' = 2 x``. A ``"bbox_xywh"`` row with zero width
-  or height is no box: it is accepted and every output gives an all-zero row for
-  it, as for a box that ``RandomMosaic`` clips away.
+- Box and keypoint keys name their frame
+  (`#6710 <https://github.com/kornia/kornia/issues/6710>`_). The edge-frame keys
+  ``"bbox_xyxy_edge"``, ``"bbox_edge"``, ``"bbox_xywh"`` and ``"keypoints_edge"``
+  read COCO and torchvision coordinates, pixel ``i`` spanning ``[i, i + 1)``,
+  so ``(0, 0, W, H)`` under ``"bbox_xywh"`` covers the whole image. In the
+  pixel-centre frame of ``"bbox_xyxy_index"``, ``"bbox_index"`` and ``"keypoints"``,
+  pixel centres are at integer coordinates. Fractional coordinates are valid in
+  both frames. A :class:`kornia.geometry.boxes.Boxes` object always uses edges
+  and a :class:`kornia.geometry.keypoints.Keypoints` object uses pixel centres.
+
+  The following examples use a 64-pixel image and ``align_corners=False`` for resize.
+
+  ==========================  =======================  ====================
+  Box ``[10, 30)``, 64 px     ``"bbox_xyxy_edge"``     ``"bbox_xyxy_index"``
+  ==========================  =======================  ====================
+  ``RandomHorizontalFlip``    ``[34, 54)``             ``[33, 53)``
+  ``Resize`` 2x               ``[20, 60)``             ``[20.5, 60.5)``
+  ``RandomMosaic`` window     ``[0, W]``               ``[-0.5, W - 0.5]``
+  ==========================  =======================  ====================
+
+  Edge keypoints use the same matrix conversion as boxes. Integer box tensors
+  and integer ``"keypoints_edge"`` tensors return floating-point coordinates
+  even under autocast. For precise
+  large-image transforms, use float32 images and annotations. A bfloat16
+  image of width 640 already rounds the flip matrix's translation from 639
+  to 640 before the container applies it to annotations.
+
+  For padded tensors, use a frame-named key. A zero width or height marks a
+  missing annotation and every transform returns zeros for that row. This also
+  applies to non-video ``"bbox_xywh"`` tensors in the container. Standalone
+  Mosaic keeps the older ``"bbox_xywh"`` import and can return a skipped
+  zero-width row unchanged. For padded video corners, use ``"bbox_edge"`` or
+  ``"bbox_index"``. Video ``"bbox_xywh"`` reads inclusive corners, so an all-zero
+  row denotes a pixel at the origin. Bare keys also read zeros as coordinates.
+- Migrating bare box keys in ``AugmentationSequential`` and ``RandomMosaic``
+
+  - In the container, ``"bbox_xyxy"`` and ``"bbox"`` use the frame and region
+    rules of ``"bbox_xyxy_index"`` and ``"bbox_index"``. If you already subtract
+    0.5 from edge coordinates before the container and add it back afterwards,
+    keep those shifts with the index keys or remove both shifts with the edge keys.
+  - Standalone ``RandomMosaic`` keeps the historical edge frame for bare keys.
+    Use ``"bbox_xyxy_edge"`` or ``"bbox_edge"`` to keep that frame when moving the
+    operation into a container. Both entry points agree on the four frame-named
+    box keys. Selected tensor boxes with zero width or height after clipping
+    export as zeros, even if they already had zero extent inside the window.
+  - :class:`~kornia.augmentation.BoxFrameWarning` warns once per bare key and
+    separately about mixed frames. Keep mixed keys when the inputs really do
+    use different coordinates. If your points share the edge frame of your
+    boxes, use ``"keypoints_edge"``.
+  - A four-corner tensor keeps its shape, but its output is the axis-aligned
+    enclosure. Pass a ``Boxes`` object to preserve a rotated quadrilateral.
+
+  .. code-block:: python
+
+     import torch
+     import kornia.augmentation as K
+
+     image = torch.zeros(1, 3, 64, 64)
+     box = torch.tensor([[[10., 12., 30., 40.]]])
+     flip = K.RandomHorizontalFlip(p=1.)
+     index = K.AugmentationSequential(flip, data_keys=["input", "bbox_xyxy_index"])
+     edge = K.AugmentationSequential(flip, data_keys=["input", "bbox_xyxy_edge"])
+     torch.testing.assert_close(index(image, box - 0.5)[1] + 0.5, edge(image, box)[1])
+
 - Nested ``AugmentationSequential`` children contribute matrices from the
   current call under their own matrix mode. Plain ``ImageSequential`` children
   contribute their geometric operations in ``silent`` mode, including repeated
@@ -600,6 +663,13 @@ Augmentations
 - Dictionary keys match a data-key name exactly or before an ``_``/``-``
   suffix, the longest match winning. Unrecognized keys are returned unchanged
   as metadata, and the caller's dictionary is not modified.
+
+  When upgrading, check field names that used ``_edge`` or ``_index`` as a
+  label. The new names take precedence even with another suffix. For example,
+  ``bbox_xyxy_edge-left`` used to match ``bbox_xyxy`` and now matches
+  ``bbox_xyxy_edge``. To keep pixel-centre coordinates, rename the field to
+  ``bbox_xyxy_index-left``. For points, use ``keypoints-left`` to keep
+  pixel-centre coordinates.
 - A positive ``degrees`` turns the displayed image counter-clockwise with
   :class:`kornia.augmentation.RandomRotation`, matching
   :func:`kornia.geometry.transform.rotate`, and clockwise with
@@ -1447,8 +1517,9 @@ Quick self-review for generated code, most common first:
 12. Quaternions constructed in XYZW order — Kornia uses WXYZ.
 13. Expecting hue in ``[0, 360]`` or ``[0, 1]`` — ``rgb_to_hsv`` returns
     radians ``[0, 2π)``.
-14. Wrong ``data_keys`` box format — ``"bbox"`` means 4-corner ``(B, N, 4, 2)``;
-    use ``"bbox_xyxy"``/``"bbox_xywh"`` for coordinate formats.
+14. Wrong ``data_keys`` box format or frame — the ``"bbox"`` keys mean 4-corner
+    ``(B, N, 4, 2)``; COCO and torchvision boxes go under ``"bbox_xyxy_edge"`` or
+    ``"bbox_xywh"``, and keypoints of the same file under ``"keypoints_edge"``.
 15. Assuming one rotation direction across the augmentations — a positive
     ``degrees`` on ``RandomAffine`` turns the image clockwise, on
     ``RandomRotation`` counter-clockwise.

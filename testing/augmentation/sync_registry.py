@@ -223,6 +223,7 @@ def _geometric_cases() -> list[AugCase]:
         # the forward cases only.
         _aug(K.RandomElasticTransform, p=1.0, cases=FORWARD_P),
         _aug(K.RandomFisheye, **fisheye, p=1.0, cases=FORWARD_P),
+        _aug(K.RandomGridDistortion, p=1.0, cases=FORWARD_P),
         _aug(K.RandomHorizontalFlip, p=1.0, cases=GEOMETRIC_2D),
         _aug(K.RandomPerspective, 0.5, p=1.0, cases=GEOMETRIC_2D),
         _aug(K.RandomResizedCrop, (16, 16), p=1.0, cases=GEOMETRIC_2D),

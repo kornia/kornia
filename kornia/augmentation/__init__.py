@@ -34,6 +34,7 @@ Pipelines and policies:
     - ``ManyToOneAugmentationDispather``: produce several augmented views of one input bundle.
     - ``auto``: AutoAugment, RandAugment, TrivialAugment and their policy operations.
     - ``container``: pipeline classes and their parameter records.
+    - ``BoxFrameWarning``: the warning category of a box or keypoint key that does not name its frame.
 
 Image size and geometry:
     - ``Resize``: resize to a target size; ``LongestMaxSize`` and ``SmallestMaxSize`` select the controlling side.
@@ -46,6 +47,7 @@ Image size and geometry:
     - ``RandomShear`` and ``RandomTranslate``: sample only shear or translation.
     - ``RandomPerspective``: perturb the four image corners for a projective warp.
     - ``RandomElasticTransform``: warp with a smoothed random displacement field.
+    - ``RandomGridDistortion``: stretch or squeeze cells on a coarse coordinate grid.
     - ``RandomThinPlateSpline``: warp with displaced control points.
     - ``RandomFisheye``: apply a radial distortion around a sampled center.
 
@@ -140,6 +142,7 @@ from kornia.augmentation._2d import (
     RandomGaussianIllumination,
     RandomGaussianNoise,
     RandomGrayscale,
+    RandomGridDistortion,
     RandomHorizontalFlip,
     RandomHue,
     RandomInvert,
@@ -203,11 +206,13 @@ from kornia.augmentation.container import (
     PatchSequential,
     VideoSequential,
 )
+from kornia.augmentation.utils.box_frames import BoxFrameWarning
 
 __all__ = [
     "AugmentationBase2D",
     "AugmentationBase3D",
     "AugmentationSequential",
+    "BoxFrameWarning",
     "CenterCrop",
     "CenterCrop3D",
     "ColorJiggle",
@@ -250,6 +255,7 @@ __all__ = [
     "RandomGaussianIllumination",
     "RandomGaussianNoise",
     "RandomGrayscale",
+    "RandomGridDistortion",
     "RandomHorizontalFlip",
     "RandomHorizontalFlip3D",
     "RandomHue",

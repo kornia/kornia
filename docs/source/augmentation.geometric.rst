@@ -22,6 +22,7 @@ rotates by multiples of 90 degrees.
 .. autoclass:: RandomElasticTransform
 .. autoclass:: RandomErasing
 .. autoclass:: RandomFisheye
+.. autoclass:: RandomGridDistortion
 .. autoclass:: RandomHorizontalFlip
 .. autoclass:: RandomPerspective
 .. autoclass:: RandomResizedCrop

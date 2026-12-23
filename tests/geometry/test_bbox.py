@@ -372,7 +372,7 @@ class TestBbox2D(BaseTester):
         # Wart pin for kornia#4015: the fractional box [1.4, 3.0] x [2.0, 2.6] covers the integer
         # columns 2..3 of row 2 under inclusive raw-float comparison, so the integer edges x=3 and
         # y=2 are inside. The [1.4, 3.6] x [1.4, 2.6] box in test_boxes.py covers two pixels here
-        # and twelve under Boxes.to_mask's rounding of the exclusive export.
+        # and six when interpreted as an annotation by Boxes.to_mask.
         boxes = torch.tensor([[[1.4, 2.0], [3.0, 2.0], [3.0, 2.6], [1.4, 2.6]]], device=device, dtype=dtype)
         expected = torch.zeros(1, 5, 6, device=device, dtype=dtype)
         expected[0, 2, 2:4] = 1.0
