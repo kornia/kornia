@@ -165,12 +165,14 @@ class Resize(GeometricAugmentationBase2D):
             # ``nearest-exact``, so invert a resize with the same interpolation rule.
             return resize(input, size, interpolation="nearest-exact")
 
+        padding_mode = "border" if flags["resample"] == Resample.BILINEAR and not flags["align_corners"] else "zeros"
+
         return crop_by_transform_mat(
             input,
             transform[:, :2, :],
             size,
             flags["resample"].name.lower(),
-            "zeros",
+            padding_mode,
             flags["align_corners"],
         )
 

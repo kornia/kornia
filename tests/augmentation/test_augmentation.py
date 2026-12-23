@@ -5496,6 +5496,30 @@ class TestResize:
         torch.testing.assert_close(aug.transform_matrix, expected.to(device, dtype))
         assert torch.isfinite(aug.inverse(out)).all()
 
+    def test_inverse_bilinear_align_corners_false_preserves_constant_image(self, device, dtype):
+        input = torch.ones(1, 1, 4, 4, device=device, dtype=dtype)
+
+        op = Resize((2, 2), align_corners=False)
+        resized = op(input)
+        restored = op.inverse(resized)
+
+        torch.testing.assert_close(restored, torch.ones_like(input))
+
+    def test_inverse_bilinear_align_corners_false_matches_interpolate(self, device, dtype):
+        input = torch.arange(35, device=device, dtype=dtype).reshape(1, 1, 5, 7)
+
+        op = Resize((3, 4), align_corners=False)
+        resized = op(input)
+        restored = op.inverse(resized)
+
+        expected = torch.nn.functional.interpolate(
+            resized,
+            size=(5, 7),
+            mode="bilinear",
+            align_corners=False,
+        )
+        torch.testing.assert_close(restored, expected)
+
 
 class TestSmallestMaxSize:
     def test_smoke(self, device, dtype):
