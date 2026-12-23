@@ -108,6 +108,17 @@ class TestSe3(BaseTester):
         v = torch.tensor([[1.0, 2.0, 3.0, 0.3, -0.4, 0.5]], device=device, dtype=torch.float64)
         self.gradcheck(lambda x: Se3.exp(x).matrix(), (v,))
 
+    def test_exp_translation_third_derivative_at_zero_rotation(self, device, dtype):
+        # A unit x translation and a rotation z about the z axis give t_y = (1 - cos(z)) / z
+        # = z / 2 - z**3 / 24 + ... . The cubic term survives three derivatives at zero.
+        z = torch.zeros((), device=device, dtype=dtype, requires_grad=True)
+        zero = torch.zeros_like(z)
+        twist = torch.stack((torch.ones_like(z), zero, zero, zero, zero, z))
+        value = Se3.exp(twist).t[1]
+        for _ in range(3):
+            value = torch.autograd.grad(value, z, create_graph=True)[0]
+        self.assert_close(value, z.new_tensor(-0.25))
+
     def test_gradient_is_finite_at_the_identity_4404(self, device, dtype):
         # #4404: at omega = 0 autograd walks V, whose sqrt has an unbounded derivative there and
         # whose closed-form terms divide by theta**2 and theta**3.
