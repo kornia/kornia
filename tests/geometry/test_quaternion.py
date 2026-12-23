@@ -931,6 +931,14 @@ class TestQuaternionAverage(BaseTester):
         # Should still be a valid unit quaternion
         self.assert_close(q.norm(), torch.tensor(1.0, device=device, dtype=dtype), rtol=1e-6, atol=1e-6)
 
+    def test_weight_sum_exceeds_half_range(self, device):
+        # 128 pose estimates with 600 inliers each. The counts fit in float16 but their sum does not.
+        members = torch.full((128, 4), 0.5, device=device, dtype=torch.float16)
+        weights = torch.full((128,), 600.0, device=device, dtype=torch.float16)
+        mean = average_quaternions(Quaternion(members), weights).data
+        # Identical rotations must average to themselves, up to a global sign.
+        self.assert_close(_align_sign(mean[0], members[0]), members[0])
+
     def test_invalid_weights_raise(self, device, dtype):
         """Mismatched number of weights should raise"""
         Q = Quaternion.random(3, device=device, dtype=dtype)
