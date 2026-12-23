@@ -55,13 +55,16 @@ def _squared_distance_transform(cost: torch.Tensor) -> torch.Tensor:
     # Eager execution reuses a single scratch buffer across tiles and axes: 2**21 elements (8 MiB in
     # float32) on CPU with 64 queries keeps inputs in L2 and candidates in L3 below glibc's mmap threshold;
     # CUDA uses 2**23 (32 MiB) and other backends/compilers use 2**24 (64 MiB) with up to 1024 queries.
+    # Compiled CUDA code uses 2**26: Inductor fuses each tile into its reduction, so a tile allocates nothing and every
+    # extra one is another kernel to launch and compile. 2**24 was 1.4x slower on 32 x 256 x 256 masks. Compilers that
+    # do not fuse it (torch 2.5) or run it eagerly allocate a 256 MiB tile, which is why it is not larger still.
     # Inference uses SIMD-friendly amin without int64 index tracking; autograd detaches the tiled argmin
     # search and attaches gradients once per axis via gather (O(N) scatter_add backward instead of O(N*L)).
     use_scratch = _use_eager_scratch(cost)
     need_grad = _needs_grad(cost)
     dev_type = cost.device.type
     if torch.compiler.is_compiling():
-        budget = 2**24
+        budget = 2**26 if dev_type == "cuda" else 2**24
         max_queries = 1024
     elif dev_type == "cpu":
         budget = 2**21
