@@ -78,14 +78,21 @@ def _check_weight(pred: torch.Tensor, weight: torch.Tensor) -> None:
 
 
 def _may_need_fill(pred: torch.Tensor, target_mask: torch.Tensor) -> bool:
-    """Tell whether an ignored pixel can hold a NaN or Inf logit.
+    """Tell whether an ignored pixel can hold a NaN or Inf logit or forward-mode tangent.
 
     Filling the ignored logits is a full-size copy with a full-size backward (1.4x the micro loss at batch 32), and it
     changes nothing for finite logits. Eager code therefore reads two values first: whether a pixel is ignored, and the
     sum over all logits, which is NaN or Inf if any logit is. Only CPU tensors get here, so this waits for no device.
-    A captured graph and a fake tensor have no values to read, and they always fill.
+    A captured graph and a fake tensor have no values to read, and they always fill. So does a logit with a tangent: a
+    finite logit can have an infinite one, such as that of ``sqrt`` at 0.
     """
-    if is_compiling() or type(pred) is not torch.Tensor or torch._C._len_torch_dispatch_stack() > 0:
+    if (
+        is_compiling()
+        or type(pred) is not torch.Tensor
+        or type(target_mask) is not torch.Tensor
+        or torch._C._len_torch_dispatch_stack() > 0
+        or torch.autograd.forward_ad.unpack_dual(pred).tangent is not None
+    ):
         return True
     return not (bool(target_mask.all()) or bool(pred.detach().sum().isfinite()))
 

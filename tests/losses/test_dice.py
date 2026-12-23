@@ -19,6 +19,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.autograd import forward_ad
 from torch.overrides import TorchFunctionMode
 
 import kornia
@@ -588,6 +589,27 @@ class TestDiceLoss(BaseTester):
             loss = kornia.losses.dice_loss(logits, target, average=average)
         assert loss.shape == ()
         assert loss.dtype == dtype
+
+    @pytest.mark.parametrize("average", ["micro", "macro"])
+    def test_fake_target_with_real_logits(self, device, dtype, average):
+        logits = torch.rand((2, 3, 128, 128), device=device, dtype=dtype)
+        target = torch.zeros((2, 128, 128), device=device, dtype=torch.int64)
+        fake_target = FakeTensorMode(allow_non_fake_inputs=True).from_tensor(target)
+        assert kornia.losses.dice_loss(logits, fake_target, average=average).shape == ()
+
+    @pytest.mark.parametrize("tangent", [float("inf"), float("nan")])
+    @pytest.mark.parametrize("average", ["micro", "macro"])
+    def test_ignore_index_nonfinite_tangent(self, device, dtype, average, tangent):
+        # The logits are finite; only the derivative at the ignored pixel is not, and the loss does not depend on it.
+        logits = torch.rand((1, 2, 128, 128), device=device, dtype=dtype)
+        target = torch.zeros((1, 128, 128), device=device, dtype=torch.int64)
+        target[0, 0, 0] = -100
+        tangents = torch.zeros_like(logits)
+        tangents[0, 0, 0, 0] = tangent
+        with forward_ad.dual_level():
+            loss = kornia.losses.dice_loss(forward_ad.make_dual(logits, tangents), target, average=average)
+            derivative = forward_ad.unpack_dual(loss).tangent
+        self.assert_close(derivative, torch.zeros_like(derivative))
 
 
 class TestConventionsDiceLoss(BaseTester):
