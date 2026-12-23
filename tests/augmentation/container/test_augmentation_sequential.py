@@ -24,6 +24,7 @@ import torch
 
 import kornia
 import kornia.augmentation as K
+from kornia.augmentation.container.augment import _NON_RIGID_WARPS
 from kornia.augmentation.container.base import ParamItem
 from kornia.constants import BorderType, DataKey, Resample
 from kornia.core._compat import torch_version_lt
@@ -31,8 +32,8 @@ from kornia.geometry.bbox import bbox_to_mask
 from kornia.geometry.boxes import Boxes
 from kornia.geometry.transform import resize
 
-from testing.augmentation.utils import reproducibility_test
-from testing.base import BaseTester, assert_close, supports_bilinear_2d_grid_sample
+from testing.augmentation.utils import oversized_random_crop_params, reproducibility_test
+from testing.base import BaseTester, assert_close, autocast_for, supports_bilinear_2d_grid_sample
 
 
 class TestAugmentationSequential:
@@ -60,16 +61,16 @@ class TestAugmentationSequential:
     @pytest.mark.parametrize(
         "data_keys,error_type,match",
         [
-            ("input", KeyError, "I"),
-            ("image", KeyError, "I"),
+            ("input", KeyError, "'i' is not a valid DataKey"),
+            ("image", KeyError, "'i' is not a valid DataKey"),
             (["mask", "input"], NotImplementedError, "first input must be DataKey.IMAGE"),
-            (["input", "bbox_yxyx"], KeyError, "BBOX_YXYX"),
-            ([0, 10], ValueError, "10 is not a valid DataKey"),
+            (["input", "bbox_yxyx"], KeyError, "'bbox_yxyx' is not a valid DataKey"),
+            ([0, 99], ValueError, "99 is not a valid DataKey"),
             ([BorderType.REFLECT], TypeError, "DataKey"),
         ],
     )
     @pytest.mark.parametrize("augmentation_list", [K.ColorJiggle(0.1, 0.1, 0.1, 0.1, p=1.0)])
-    def test_exception(self, augmentation_list, data_keys, error_type, match, device, dtype):
+    def test_exception(self, augmentation_list, data_keys, error_type, match):
         with pytest.raises(error_type, match=match):
             K.AugmentationSequential(augmentation_list, data_keys=data_keys)
 
@@ -181,6 +182,8 @@ class TestAugmentationSequential:
             ((3, 8, 9), (1, 1, 8, 10), 1),
             ((2, 3, 8, 9), (9, 9), 2),
             ((3, 8, 9), (8, 10), 1),
+            ((8, 9), (1, 1, 8, 10), 1),
+            ((8, 9), (2, 1, 8, 9), 1),
         ],
     )
     def test_mask_with_incompatible_shape_raises(self, image_shape, mask_shape, batch):
@@ -654,7 +657,7 @@ class TestAugmentationSequential:
 
         with pytest.raises(
             RuntimeError,
-            match=r"3D augmentations in AugmentationSequential expect input shape",
+            match=r"Input size must have a shape of either \(D, H, W\) or \(B, C, D, H, W\)",
         ):
             aug_list(input)
 
@@ -669,7 +672,7 @@ class TestAugmentationSequential:
 
         with pytest.raises(
             RuntimeError,
-            match=r"3D augmentations in AugmentationSequential expect input shape",
+            match=r"Input size must have a shape of either \(D, H, W\) or \(B, C, D, H, W\)",
         ):
             aug_list(input_4d, params=params)
 
@@ -685,12 +688,14 @@ class TestAugmentationSequential:
         expected = torch.eye(4, device=device, dtype=dtype).expand(2, -1, -1)
         assert_close(matrix, expected)
 
+    @pytest.mark.applies_to(
+        when=lambda p: not (p["device_name"] == "mps" and p["image_dtype"] == torch.float64),
+        reason="MPS does not support float64",
+    )
     @pytest.mark.parametrize("image_dtype", [torch.float16, torch.float32, torch.float64, torch.bfloat16])
     def test_mixed_image_bbox_dtypes(self, device, image_dtype):
         # Regression test for https://github.com/kornia/kornia/issues/3705 and #3706:
         # bbox stays in fp32 while the image uses a half/double compute dtype.
-        if device.type == "mps" and image_dtype == torch.float64:
-            pytest.skip("MPS does not support float64")
         if device.type == "cpu" and image_dtype in (torch.float16, torch.bfloat16) and torch_version_lt(2, 6, 0):
             pytest.skip("PyTorch <2.6 has no CPU Half/BFloat16 grid_sample kernel")
         torch.manual_seed(0)
@@ -856,7 +861,10 @@ class TestAugmentationSequential:
 
     def test_random_erasing(self, device, dtype):
         fill_value = 0.5
-        input = torch.randn(3, 3, 100, 100, device=device, dtype=dtype)
+        # Values below the fill value, so that ``out[0] == fill_value`` marks only erased pixels: a half-precision
+        # ``randn`` holds 0.5 itself in a few of these 90000 pixels. The bound is 0.25, not 0.5, because
+        # half-precision torch.rand on MPS can return exactly 1.0 (#4553).
+        input = 0.25 * torch.rand(3, 3, 100, 100, device=device, dtype=dtype)
         aug = K.AugmentationSequential(K.RandomErasing(p=1.0, value=fill_value), data_keys=["image", "mask"])
 
         reproducibility_test((input, input), aug)
@@ -918,21 +926,34 @@ class TestAugmentationSequential:
             [[[0.0, -1.0], [1.0, 0.0]], [[0.0, 0.0], [1.0, 1.0]], [[-1.0, 1.0], [0.0, 2.0]]], device=device, dtype=dtype
         )
 
+        # The 360 degree rotation is the identity only up to rounding. That moves the bilinear image samples off the
+        # nearest mask samples, and the boxes and points off their expected positions, by a few eps in every dtype:
+        # over 50 seeds, up to 8 eps (float32) and 9.8 eps (float16) of the largest input for the image after the
+        # inverse, and 5 eps (float32) and 4 eps (float16) of a pixel for the coordinates. The fixed tolerances leave
+        # float32 room to spare; a half dtype needs the eps-scaled ones.
+        if dtype in (torch.float16, torch.bfloat16):
+            eps = torch.finfo(dtype).eps
+            image_tol = {"atol": 16 * eps * float(input.abs().max()), "rtol": 0.0}
+            box_tol = point_tol = {"atol": 8 * eps, "rtol": 0.0}
+        else:
+            image_tol = point_tol = {"atol": 1e-4, "rtol": 1e-4}
+            box_tol = {"atol": 1e-3, "rtol": 1e-3}
+
         out = aug(input, input, bbox, points, params=_params)
         assert out[0].shape == (3, 3, 3, 3)
-        assert_close(out[0], out[1], atol=1e-4, rtol=1e-4)
+        assert_close(out[0], out[1], **image_tol)
         assert out[2].shape == bbox.shape
-        assert_close(out[2], expected_out_bbox, atol=1e-3, rtol=1e-3)
+        assert_close(out[2], expected_out_bbox, **box_tol)
         assert out[3].shape == points.shape
-        assert_close(out[3], expected_out_points, atol=1e-4, rtol=1e-4)
+        assert_close(out[3], expected_out_points, **point_tol)
 
         out_inv = aug.inverse(*out)
         assert out_inv[0].shape == input.shape
-        assert_close(out_inv[0], out_inv[1], atol=1e-4, rtol=1e-4)
+        assert_close(out_inv[0], out_inv[1], **image_tol)
         assert out_inv[2].shape == bbox.shape
-        assert_close(out_inv[2], bbox, atol=1e-3, rtol=1e-3)
+        assert_close(out_inv[2], bbox, **box_tol)
         assert out_inv[3].shape == points.shape
-        assert_close(out_inv[3], points, atol=1e-4, rtol=1e-4)
+        assert_close(out_inv[3], points, **point_tol)
 
     def test_random_resized_crop(self, device, dtype):
         size = 50
@@ -959,7 +980,8 @@ class TestAugmentationSequential:
         ],
     )
     @pytest.mark.parametrize(
-        "augmentation", [K.RandomCrop((30, 30), padding=1, cropping_mode="resample", fill=0), K.Resize((30, 30))]
+        "augmentation",
+        [K.RandomCrop((30, 30), padding=1, pad_if_needed=True, cropping_mode="resample", fill=0), K.Resize((30, 30))],
     )
     def test_bbox(self, bbox, augmentation, device, dtype):
         img = torch.rand((3, 3, 10, 10), device=device, dtype=dtype)
@@ -982,7 +1004,7 @@ class TestAugmentationSequential:
         for i in range(len(bbox)):
             assert len(bboxes_transformed[i]) == len(bbox[i])
 
-    def test_class(self, device, dtype):
+    def test_class(self):
         img = torch.zeros((5, 1, 5, 5))
         labels = torch.randint(0, 10, size=(5, 1))
         aug = K.AugmentationSequential(K.RandomCrop((3, 3), pad_if_needed=True), data_keys=["input", "class"])
@@ -997,7 +1019,7 @@ class TestAugmentationSequential:
         bbox = torch.tensor([[[355, 10], [660, 10], [660, 250], [355, 250]]], device=device, dtype=dtype)
         keypoints = torch.tensor([[[465, 115], [545, 116]]], device=device, dtype=dtype)
         mask = bbox_to_mask(
-            torch.tensor([[[155, 0], [900, 0], [900, 400], [155, 400]]], device=device, dtype=dtype), 500, 1000
+            torch.tensor([[[155, 0], [900, 0], [900, 400], [155, 400]]], device=device, dtype=dtype), size=(1000, 500)
         )[:, None]
         aug = K.AugmentationSequential(
             K.ImageSequential(K.ColorJiggle(0.1, 0.1, 0.1, 0.1, p=1.0), K.RandomAffine(360, p=1.0)),
@@ -1035,7 +1057,7 @@ class TestAugmentationSequential:
         bbox = torch.tensor([[[[355, 10], [660, 10], [660, 250], [355, 250]]]], device=device, dtype=dtype)
         keypoints = torch.tensor([[[465, 115], [545, 116]]], device=device, dtype=dtype)
         mask = bbox_to_mask(
-            torch.tensor([[[155, 0], [900, 0], [900, 400], [155, 400]]], device=device, dtype=dtype), 500, 1000
+            torch.tensor([[[155, 0], [900, 0], [900, 400], [155, 400]]], device=device, dtype=dtype), size=(1000, 500)
         )[:, None]
         crop_size = (200, 200)
 
@@ -1080,7 +1102,7 @@ class TestAugmentationSequential:
         bbox = torch.tensor([[[355, 10], [660, 10], [660, 250], [355, 250]]], device=device, dtype=dtype)
         keypoints = torch.tensor([[[465, 115], [545, 116]]], device=device, dtype=dtype)
         mask = bbox_to_mask(
-            torch.tensor([[[155, 0], [900, 0], [900, 400], [155, 400]]], device=device, dtype=dtype), 500, 1000
+            torch.tensor([[[155, 0], [900, 0], [900, 400], [155, 400]]], device=device, dtype=dtype), size=(1000, 500)
         )[:, None]
         aug = K.AugmentationSequential(
             K.ImageSequential(K.ColorJiggle(0.1, 0.1, 0.1, 0.1, p=1.0), K.RandomAffine(360, p=1.0)),
@@ -1125,7 +1147,7 @@ class TestAugmentationSequential:
         ]
         keypoints = torch.tensor([[[465, 115], [545, 116]]], device=device, dtype=dtype)
         mask = bbox_to_mask(
-            torch.tensor([[[155, 0], [900, 0], [900, 400], [155, 400]]], device=device, dtype=dtype), 500, 1000
+            torch.tensor([[[155, 0], [900, 0], [900, 400], [155, 400]]], device=device, dtype=dtype), size=(1000, 500)
         )[:, None]
         aug = K.AugmentationSequential(
             K.ImageSequential(K.ColorJiggle(0.1, 0.1, 0.1, 0.1, p=1.0), K.RandomAffine(360, p=1.0)),
@@ -1147,21 +1169,9 @@ class TestAugmentationSequential:
         if random_apply is False:
             reproducibility_test((inp, mask, bbox, keypoints, bbox_2, bbox_wh, bbox_wh_2), aug)
 
-    @pytest.mark.skip(reason="turn off due to Union Type")
-    def test_jit(self, device, dtype):
-        B, C, H, W = 2, 3, 4, 4
-        img = torch.ones(B, C, H, W, device=device, dtype=dtype)
-        op = K.AugmentationSequential(
-            K.ColorJiggle(0.1, 0.1, 0.1, 0.1, p=1.0), K.RandomAffine(360, p=1.0), same_on_batch=True
-        )
-        op_jit = torch.jit.script(op)
-        assert_close(op(img), op_jit(img))
-
     @pytest.mark.parametrize("batch_prob", [[True, True], [False, True], [False, False]])
     @pytest.mark.parametrize("box", ["bbox", "bbox_xyxy", "bbox_xywh"])
     def test_autocast(self, batch_prob, box, device, dtype):
-        if not hasattr(torch, "autocast"):
-            pytest.skip("PyTorch version without autocast support")
 
         def mock_forward_parameters_sequential(batch_shape, cls, batch_prob):
             named_modules = cls.get_forward_sequence()
@@ -1200,7 +1210,7 @@ class TestAugmentationSequential:
         with patch.object(aug, "forward_parameters", fwd_params):
             params = aug.forward_parameters(imgs.shape)
 
-        with torch.autocast(device.type):
+        with autocast_for(device, dtype):
             outputs = aug(imgs, msk, bb, points, params=params)
 
         assert outputs[0].dtype == dtype, "Output image dtype should match the input dtype"
@@ -1209,9 +1219,72 @@ class TestAugmentationSequential:
         assert outputs[3].dtype == dtype, "Output keypoints dtype should match the input dtype"
 
 
+class _FailingInverseCrop(K.RandomResizedCrop):
+    # A crop whose image and mask inverse raises, to check what an exception inside inverse leaves behind.
+    def inverse_transform(self, *args, **kwargs):
+        raise NotImplementedError("inverse_transform failed")
+
+
 @pytest.mark.usefixtures("restore_torch_rng")
 class TestConventionAugmentationSequential(BaseTester):
     """Convention checks and pins for documented `AugmentationSequential` limitations."""
+
+    @pytest.mark.parametrize("num_points", [0, 2])
+    def test_video_keypoints_noncontiguous_and_empty(self, num_points, device, dtype):
+        image = torch.arange(36, device=device, dtype=dtype).reshape(1, 1, 1, 6, 6).expand(2, 3, -1, -1, -1)
+        points = torch.arange(3 * 2 * num_points * 2, device=device, dtype=dtype).reshape(3, 2, num_points, 2)
+        points = (points % 6).transpose(0, 1)
+        expected = points.clone()
+        expected[..., 0] = 5 - expected[..., 0]
+        aug = K.AugmentationSequential(
+            K.VideoSequential(K.RandomHorizontalFlip(p=1.0), data_format="BTCHW"),
+            data_keys=["input", "keypoints"],
+        )
+
+        out_image, out_points = aug(image, points)
+        self.assert_close(out_image, image.flip(-1))
+        assert out_points.shape == points.shape
+        self.assert_close(out_points, expected)
+        _, restored = aug.inverse(out_image, out_points)
+        self.assert_close(restored, points)
+
+    @pytest.mark.parametrize("num_boxes", [0, 2])
+    def test_video_boxes_noncontiguous_and_empty(self, num_boxes, device, dtype):
+        image = torch.arange(36, device=device, dtype=dtype).reshape(1, 1, 1, 6, 6).expand(2, 3, -1, -1, -1)
+        corners = torch.tensor([[1.0, 1.0], [3.0, 1.0], [3.0, 4.0], [1.0, 4.0]], device=device, dtype=dtype)
+        shift = torch.arange(6, device=device, dtype=dtype).reshape(3, 2, 1, 1, 1) * 0.25
+        boxes = (corners + shift).expand(3, 2, num_boxes, 4, 2).transpose(0, 1)
+        expected = boxes.clone()
+        expected[..., 0] = 5 - expected[..., 0]
+        expected = expected[..., [1, 0, 3, 2], :]
+        aug = K.AugmentationSequential(
+            K.VideoSequential(K.RandomHorizontalFlip(p=1.0), data_format="BTCHW"),
+            data_keys=["input", "bbox"],
+        )
+
+        out_image, out_boxes = aug(image, boxes)
+        assert out_boxes.shape == boxes.shape
+        self.assert_close(out_boxes, expected)
+        _, restored = aug.inverse(out_image, out_boxes)
+        self.assert_close(restored, boxes)
+
+    def test_video_boxes_inverse_with_partial_gate_5871(self, device, dtype):
+        torch.manual_seed(0)
+        corners = torch.tensor([[1.0, 1.0], [3.0, 1.0], [3.0, 4.0], [1.0, 4.0]], device=device, dtype=dtype)
+        boxes = corners.expand(4, 3, 2, 4, 2).clone()
+        aug = K.AugmentationSequential(
+            K.VideoSequential(K.RandomHorizontalFlip(p=0.5), data_format="BTCHW"),
+            data_keys=["input", "bbox"],
+        )
+
+        image, out_boxes = aug(torch.rand(4, 3, 1, 6, 6, device=device, dtype=dtype), boxes)
+        # The gate must mix applied and skipped frames, otherwise the round-trip proves nothing.
+        flipped = (out_boxes.data.view(4, 3, 2, 4, 2) - boxes).abs().sum(dim=(-1, -2, -3)) > 0
+        assert bool(flipped.any()), flipped.tolist()
+        assert not bool(flipped.all()), flipped.tolist()
+
+        _, restored = aug.inverse(image, out_boxes)
+        self.assert_close(restored, boxes)
 
     @pytest.mark.parametrize("batch_size", [2, 3])
     @pytest.mark.parametrize("keepdim,child_keepdim", [(True, False), (None, True), (False, True)])
@@ -1300,15 +1373,15 @@ class TestConventionAugmentationSequential(BaseTester):
     def test_inverse_mask_exception_preserves_next_image_5290(self, mask_first, device, dtype):
         image = torch.arange(16 * 20, device=device, dtype=dtype).reshape(1, 1, 16, 20) / 320
         mask = (image > 0.5).to(dtype)
-        seq = K.AugmentationSequential(K.RandomResizedCrop((12, 14), p=1.0), data_keys=["input", "mask"])
-        reference = K.AugmentationSequential(K.RandomResizedCrop((12, 14), p=1.0), data_keys=["input", "mask"])
+        seq = K.AugmentationSequential(_FailingInverseCrop((12, 14), p=1.0), data_keys=["input", "mask"])
+        reference = K.AugmentationSequential(_FailingInverseCrop((12, 14), p=1.0), data_keys=["input", "mask"])
         out_image, out_mask = seq(image, mask)
         params = seq._params
         original_flags = dict(seq[0].flags)
         inverse_args = (out_mask, out_image) if mask_first else (out_mask,)
         inverse_keys = ["mask", "input"] if mask_first else ["mask"]
 
-        with pytest.raises(NotImplementedError, match=r"resample cropping mode\. Got slice\."):
+        with pytest.raises(NotImplementedError, match="inverse_transform failed"):
             seq.inverse(*inverse_args, data_keys=inverse_keys)
 
         # Explicit keys keep this independent of the container's separate data_keys restoration bug.
@@ -1320,12 +1393,12 @@ class TestConventionAugmentationSequential(BaseTester):
     @pytest.mark.parametrize("align_corners", [None, False, True])
     @pytest.mark.parametrize("shared_flags", [True, False])
     def test_direct_inverse_mask_exception_preserves_flags_5290(self, align_corners, shared_flags, device, dtype):
-        aug = K.RandomResizedCrop((4, 6), align_corners=True, p=1.0)
+        aug = _FailingInverseCrop((4, 6), align_corners=True, p=1.0)
         mask = aug(torch.ones(1, 1, 6, 8, device=device, dtype=dtype))
         flags = aug.flags if shared_flags else dict(aug.flags)
         original_flags = dict(flags)
 
-        with pytest.raises(NotImplementedError, match=r"resample cropping mode\. Got slice\."):
+        with pytest.raises(NotImplementedError, match="inverse_transform failed"):
             aug.inverse_masks(mask, aug._params, flags, transform=aug.transform_matrix, align_corners=align_corners)
 
         assert flags["align_corners"] == original_flags["align_corners"]
@@ -1430,10 +1503,9 @@ class TestConventionAugmentationSequential(BaseTester):
         out = aug(img, torch.rand(1, 3, 4, device=device, dtype=dtype))
         assert out[1].shape == (1, 1, 3, 4)
 
-    def test_wart_mask_lists_desynchronize_mixed_probability_batches_4477(self, device, dtype):
-        # A list entry selects one sample's gate, even when that entry contains the whole batch.
+    def test_per_sample_mask_lists_follow_mixed_gates_4477(self, device, dtype):
         image = torch.arange(24, device=device, dtype=dtype).reshape(2, 1, 3, 4)
-        masks = [image.clone(), image.expand(-1, 2, -1, -1).clone()]
+        masks = [image[:1].clone(), image[1:].expand(-1, 2, -1, -1).clone()]
         seq = K.AugmentationSequential(K.RandomHorizontalFlip(p=0.5), data_keys=["input", "mask"])
         params = [
             ParamItem(
@@ -1442,32 +1514,21 @@ class TestConventionAugmentationSequential(BaseTester):
             )
         ]
         out_image, out_masks = seq(image, masks, params=params)
-        self.assert_close(out_image, torch.stack((image[0].flip(-1), image[1])))
-        self.assert_close(out_masks[0], masks[0].flip(-1))
-        self.assert_close(out_masks[1], masks[1])
-        assert not torch.equal(out_masks[0][1], out_image[1])
-        assert not torch.equal(out_masks[1][0, :1], out_image[0])
+        self.assert_close(out_masks[0], out_image[:1])
+        self.assert_close(out_masks[1], out_image[1:].expand(-1, 2, -1, -1))
+        _, restored = seq.inverse(out_image, out_masks, params=params)
+        for actual, expected in zip(restored, masks):
+            self.assert_close(actual, expected)
 
-        # Separate tensor mask keys preserve the per-sample gates for both channel counts.
-        aligned = K.AugmentationSequential(K.RandomHorizontalFlip(p=0.5), data_keys=["input", "mask", "mask"])
-        out_image, first, second = aligned(image, *masks, params=params)
-        self.assert_close(first, out_image)
-        self.assert_close(second, out_image.expand(-1, 2, -1, -1))
-
-        # Keep a deliberate invalid-index probe on CPU to avoid accelerator context poisoning.
-        cpu_image = image.cpu()
-        with pytest.raises(IndexError):
-            seq(cpu_image, [cpu_image.clone() for _ in range(3)], params=params)
-
-    def test_wart_per_sample_mask_lists_fail_warps_and_reuse_crop_window_4477(self, device, dtype):
+    @pytest.mark.parametrize("cropping_mode", ["slice", "resample"])
+    def test_per_sample_mask_lists_use_own_crop_window_4477(self, cropping_mode, device, dtype):
+        if cropping_mode == "resample" and not supports_bilinear_2d_grid_sample(device, dtype):
+            pytest.skip("The image crop path requires grid_sample for the selected dtype.")
         image = torch.arange(16, device=device, dtype=dtype).reshape(1, 1, 4, 4).repeat(2, 1, 1, 1)
-        masks = [image[:1].clone(), image[1:].clone()]
-        warp = K.AugmentationSequential(K.RandomAffine((30.0, 30.0), p=1.0), data_keys=["input", "mask"])
-        with pytest.raises(RuntimeError):
-            warp(image, masks)
-        # Control: full-batch list entries warp, so the failure above is the per-sample entries.
-        assert [mask.shape for mask in warp(image, [image.clone(), image.clone()])[1]] == [(2, 1, 4, 4)] * 2
-        crop = K.AugmentationSequential(K.RandomCrop((2, 2), p=1.0), data_keys=["input", "mask"])
+        masks = [image[:1].clone(), image[1:].expand(-1, 2, -1, -1).clone()]
+        crop = K.AugmentationSequential(
+            K.RandomCrop((2, 2), p=1.0, cropping_mode=cropping_mode, resample="nearest"), data_keys=["input", "mask"]
+        )
         params = crop.forward_parameters(image.shape)
         params[0].data["src"] = torch.tensor(
             [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], [[2.0, 2.0], [3.0, 2.0], [3.0, 3.0], [2.0, 3.0]]],
@@ -1478,8 +1539,386 @@ class TestConventionAugmentationSequential(BaseTester):
         self.assert_close(output[0], image[0, :, :2, :2])
         self.assert_close(output[1], image[1, :, 2:, 2:])
         self.assert_close(out_masks[0], output[:1])
-        self.assert_close(out_masks[1], output[:1])
-        assert not torch.equal(out_masks[1], output[1:])
+        self.assert_close(out_masks[1], output[1:].expand(-1, 2, -1, -1))
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_per_sample_mask_lists_warp_replay_and_inverse_4477(self, nested, device, dtype):
+        if not supports_bilinear_2d_grid_sample(device, dtype):
+            pytest.skip("The image warp path requires grid_sample for the selected dtype.")
+        image = torch.arange(3 * 8 * 8, device=device, dtype=dtype).reshape(3, 1, 8, 8)
+        masks = [image[i : i + 1].expand(-1, i + 1, -1, -1).clone() for i in range(3)]
+        rotation = K.RandomRotation((-90.0, 90.0), p=0.5, resample="nearest")
+        child = K.ImageSequential(rotation) if nested else rotation
+        seq = K.AugmentationSequential(child, data_keys=["input", "mask"])
+        params = seq.forward_parameters(image.shape)
+        draw = params[0].data[0].data if nested else params[0].data
+        draw["degrees"] = torch.tensor([-90.0, 90.0, 90.0], device=device, dtype=dtype)
+        draw["batch_prob"] = torch.tensor([1.0, 0.0, 1.0], device=device, dtype=dtype)
+        output, out_masks = seq(image, masks, params=params)
+        for i, mask in enumerate(out_masks):
+            self.assert_close(mask, output[i : i + 1].expand(-1, i + 1, -1, -1))
+        # A later image draw must not change replay or inverse of these saved params.
+        seq(image, data_keys=["input"])
+        replay_image, replay_masks = seq(image, masks, params=params)
+        self.assert_close(replay_image, output)
+        for actual, expected in zip(replay_masks, out_masks):
+            self.assert_close(actual, expected)
+        _, restored = seq.inverse(output, out_masks, params=params)
+        for actual, expected in zip(restored, masks):
+            self.assert_close(actual, expected)
+
+    @pytest.mark.parametrize("rank", [2, 3, 4])
+    @pytest.mark.parametrize("keepdim", [False, True])
+    def test_per_sample_mask_list_ranks_4477(self, rank, keepdim, device, dtype):
+        image = torch.arange(24, device=device, dtype=dtype).reshape(2, 1, 3, 4)
+        entries = [image[i : i + 1].clone() for i in range(2)]
+        if rank < 4:
+            entries = [m.squeeze(0) for m in entries]
+        if rank == 2:
+            entries = [m.squeeze(0) for m in entries]
+        seq = K.AugmentationSequential(K.RandomHorizontalFlip(p=1.0), data_keys=["input", "mask"], keepdim=keepdim)
+        output, masks = seq(image, entries)
+        for i, mask in enumerate(masks):
+            assert mask.ndim == (rank if keepdim else 4)
+            self.assert_close(mask.reshape(1, 1, 3, 4), output[i : i + 1])
+
+    @pytest.mark.parametrize("padding", [0, 1])
+    def test_mask_list_crop_inverse_matches_tensor_masks_4477(self, padding, device, dtype):
+        if not supports_bilinear_2d_grid_sample(device, dtype):
+            pytest.skip("The image crop path requires grid_sample for the selected dtype.")
+        image = torch.arange(2 * 6 * 8, device=device, dtype=dtype).reshape(2, 1, 6, 8)
+        entries = [image[:1].clone(), image[1:].expand(-1, 2, -1, -1).clone()]
+        seq = K.AugmentationSequential(
+            K.RandomCrop((4, 4), padding=padding, p=1.0, cropping_mode="resample", resample="nearest"),
+            data_keys=["input", "mask"],
+        )
+        output, masks = seq(image, entries)
+        params = seq._params
+        _, tensor_mask = seq(image, image.clone(), params=params)
+        for i, mask in enumerate(masks):
+            self.assert_close(mask, tensor_mask[i : i + 1].expand(-1, i + 1, -1, -1))
+        _, inverse_list = seq.inverse(output, masks, params=params)
+        _, inverse_tensor = seq.inverse(output, tensor_mask, params=params)
+        for i, mask in enumerate(inverse_list):
+            self.assert_close(mask, inverse_tensor[i : i + 1].expand(-1, i + 1, -1, -1))
+
+    def test_empty_mask_list_4477(self, device, dtype):
+        image = torch.rand(0, 1, 4, 6, device=device, dtype=dtype)
+        seq = K.AugmentationSequential(K.RandomHorizontalFlip(p=1.0), data_keys=["input", "mask"])
+        output, masks = seq(image, [])
+        assert output.shape == image.shape
+        assert masks == []
+        restored, masks = seq.inverse(output, masks)
+        assert restored.shape == image.shape
+        assert masks == []
+
+    @pytest.mark.parametrize("layout", ["short", "long", "full_batch", "spatial", "rank1", "rank5"])
+    def test_invalid_mask_list_layout_4477(self, layout, device, dtype):
+        image = torch.rand(2, 1, 4, 6, device=device, dtype=dtype)
+        entries = [image[:1].clone(), image[1:].clone()]
+        if layout == "short":
+            entries = entries[:1]
+        elif layout == "long":
+            entries.append(image[:1].clone())
+        elif layout == "full_batch":
+            entries = [image.clone(), image.clone()]
+        elif layout == "rank1":
+            entries[1] = entries[1].flatten()
+        elif layout == "rank5":
+            entries[1] = entries[1][None]
+        else:
+            entries[1] = entries[1][..., :2, :]
+        seq = K.AugmentationSequential(K.RandomHorizontalFlip(p=1.0), data_keys=["input", "mask"])
+        with pytest.raises(ValueError, match="Mask list"):
+            seq(image, entries)
+
+    @pytest.mark.parametrize("entry", [None, 1, "mask", [1]])
+    def test_invalid_mask_list_entry_type_4477(self, entry, device, dtype):
+        image = torch.rand(2, 1, 4, 6, device=device, dtype=dtype)
+        seq = K.AugmentationSequential(K.RandomHorizontalFlip(p=1.0), data_keys=["input", "mask"])
+        with pytest.raises(ValueError, match=r"Mask list entry 1 must be a torch\.Tensor"):
+            seq(image, [image[:1].clone(), entry])
+
+    @pytest.mark.parametrize("use_cached_params", [False, True])
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("layout", ["short", "long", "full_batch", "non_tensor"])
+    def test_invalid_mask_list_image_less_inverse_4477(self, layout, nested, use_cached_params, device, dtype):
+        image = torch.arange(48, device=device, dtype=dtype).reshape(2, 1, 4, 6)
+        flip = K.RandomHorizontalFlip(p=1.0)
+        seq = K.AugmentationSequential(K.ImageSequential(flip) if nested else flip, data_keys=["input", "mask"])
+        _, masks = seq(image, [image[:1].clone(), image[1:].clone()])
+        params = seq._params
+        if layout == "short":
+            masks = masks[:1]
+        elif layout == "long":
+            masks.append(masks[0].clone())
+        elif layout == "full_batch":
+            masks = [image.clone(), image.clone()]
+        else:
+            masks[1] = None
+        with pytest.raises(ValueError, match="Mask list"):
+            seq.inverse(masks, params=None if use_cached_params else params, data_keys=["mask"])
+        assert seq.transform_op.data_keys == seq.data_keys
+
+    @pytest.mark.parametrize("use_cached_params", [False, True])
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("batch_size", [0, 2])
+    def test_mask_list_image_less_inverse_4477(self, batch_size, nested, use_cached_params, device, dtype):
+        image = torch.arange(batch_size * 24, device=device, dtype=dtype).reshape(batch_size, 1, 4, 6)
+        entries = [image[i : i + 1].expand(-1, i + 1, -1, -1).clone() for i in range(batch_size)]
+        flip = K.RandomHorizontalFlip(p=1.0)
+        seq = K.AugmentationSequential(
+            K.ImageSequential(flip) if nested else flip, K.RandomVerticalFlip(p=1.0), data_keys=["input", "mask"]
+        )
+        _, masks = seq(image, entries)
+        params = seq._params
+        if not use_cached_params:
+            # Explicit parameters must win over the metadata of a later call with another batch size.
+            seq(torch.zeros(3, 1, 4, 6, device=device, dtype=dtype), data_keys=["input"])
+        restored = seq.inverse(masks, params=None if use_cached_params else params, data_keys=["mask"])
+        assert len(restored) == batch_size
+        for actual, expected in zip(restored, entries):
+            self.assert_close(actual, expected, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("layout", ["short", "long", "full_batch", "non_tensor", "spatial", "rank1", "rank5"])
+    def test_mask_list_beside_rank2_image_validates_before_children_4477(self, layout, device, dtype):
+        image = torch.zeros(4, 6, device=device, dtype=dtype)
+        masks = [image.clone()]
+        if layout == "short":
+            masks = []
+        elif layout == "long":
+            masks.append(image.clone())
+        elif layout == "full_batch":
+            masks = [image.expand(2, 1, 4, 6).clone()]
+        elif layout == "non_tensor":
+            masks = [None]
+        elif layout == "spatial":
+            masks = [image[:2].clone()]
+        elif layout == "rank1":
+            masks = [image.flatten()]
+        else:
+            masks = [image.reshape(1, 1, 1, 4, 6)]
+        child = K.RandomHorizontalFlip(p=1.0)
+        seq = K.AugmentationSequential(child, data_keys=["input", "mask"])
+        with (
+            patch.object(child, "forward", side_effect=AssertionError("Child must not run before validation")),
+            pytest.raises(ValueError, match="Mask list"),
+        ):
+            seq(image, masks)
+
+    def test_mask_list_beside_rank2_image_matches_tensor_mask_4477(self, device, dtype):
+        image = torch.arange(24, device=device, dtype=dtype).reshape(4, 6)
+        seq = K.AugmentationSequential(K.RandomHorizontalFlip(p=1.0), data_keys=["input", "mask"])
+        output, tensor_mask = seq(image, image.clone())
+        list_output, masks = seq(image, [image.clone()], params=seq._params)
+        self.assert_close(list_output, output)
+        assert len(masks) == 1
+        self.assert_close(masks[0], tensor_mask)
+
+    def test_mask_list_nested_inverse_runs_children_in_reverse_4477(self, device, dtype):
+        # A quarter turn and a flip do not commute, so the inverse order is visible.
+        image = torch.arange(2 * 36, device=device, dtype=dtype).reshape(2, 1, 6, 6)
+        entries = [image[:1].clone(), image[1:].expand(-1, 2, -1, -1).clone()]
+        seq = K.AugmentationSequential(
+            K.ImageSequential(K.RandomRotation90((1, 1), p=1.0), K.RandomHorizontalFlip(p=1.0)),
+            data_keys=["input", "mask"],
+        )
+        output, masks = seq(image, entries)
+        _, restored = seq.inverse(output, masks)
+        for actual, expected in zip(restored, entries):
+            self.assert_close(actual, expected)
+
+    def test_mask_list_uses_mask_fill_for_per_channel_image_fill_4477(self, device, dtype):
+        image = torch.arange(2 * 3 * 4 * 6, device=device, dtype=dtype).reshape(2, 3, 4, 6)
+        mask = torch.arange(2 * 4 * 6, device=device, dtype=dtype).reshape(2, 1, 4, 6) + 1
+        seq = K.AugmentationSequential(
+            K.RandomCrop((4, 6), padding=2, fill=(7.0, 8.0, 9.0), p=1.0), data_keys=["input", "mask"]
+        )
+        _, tensor_mask = seq(image, mask)
+        _, masks = seq(image, [mask[:1].clone(), mask[1:].clone()], params=seq._params)
+        for i, entry in enumerate(masks):
+            self.assert_close(entry, tensor_mask[i : i + 1])
+
+    @pytest.mark.parametrize(
+        ("fill_value", "mask_override", "mask_padding"),
+        [
+            ((0.2, 0.5, 0.9), None, 0.0),  # a per-channel image fill pads the mask with background
+            ((0.2, 0.5, 0.9), 0.5, 0.5),  # unless the mask sets its own fill_value
+            (0.7, None, 0.7),  # a scalar fill applies to both, as before
+        ],
+    )
+    def test_random_affine_mask_fill_follows_the_mask_rule_6021(
+        self, fill_value, mask_override, mask_padding, device, dtype
+    ):
+        # The mask rule read only ``flags["fill"]``; RandomAffine stores ``fill_value``, so a per-channel image
+        # fill turned a one-channel mask into three channels holding the image colours.
+        if not supports_bilinear_2d_grid_sample(device, dtype):
+            pytest.skip("The image warp path requires grid_sample for the selected dtype.")
+        image = torch.rand(2, 3, 8, 10, device=device, dtype=dtype)
+        mask = torch.ones(2, 1, 8, 10, device=device, dtype=dtype)
+        fill = torch.tensor(fill_value, device=device, dtype=dtype)
+        extra_args = None if mask_override is None else {DataKey.MASK: {"fill_value": torch.tensor(mask_override)}}
+        seq = K.AugmentationSequential(
+            K.RandomAffine((30.0, 30.0), padding_mode="fill", fill_value=fill, p=1.0),
+            data_keys=["input", "mask"],
+            extra_args=extra_args,
+        )
+
+        out_image, out_mask = seq(image, mask)
+
+        assert out_image.shape == image.shape
+        assert out_mask.shape == mask.shape
+        padding = out_mask != 1.0
+        assert padding.any()
+        self.assert_close(out_mask[padding], torch.full_like(out_mask[padding], mask_padding))
+
+    @pytest.mark.parametrize("as_list", [False, True])
+    def test_random_affine_mask_fill_rule_on_inverse_6021(self, as_list, device, dtype):
+        # The inverse warps masks with the module's flags as well, so the rule must hold there too: a per-channel
+        # image fill would turn a one-channel mask into three channels, or fail the fill_value channel check.
+        if not supports_bilinear_2d_grid_sample(device, dtype):
+            pytest.skip("The image warp path requires grid_sample for the selected dtype.")
+        image = torch.rand(2, 3, 8, 10, device=device, dtype=dtype)
+        mask = torch.ones(2, 1, 8, 10, device=device, dtype=dtype)
+        fill = torch.tensor([0.2, 0.5, 0.9], device=device, dtype=dtype)
+        seq = K.AugmentationSequential(
+            K.RandomAffine((30.0, 30.0), padding_mode="fill", fill_value=fill, p=1.0), data_keys=["input", "mask"]
+        )
+
+        out_image, out_mask = seq(image, list(mask) if as_list else mask)
+        _, inv_mask = seq.inverse(out_image, out_mask)
+
+        inv_mask = torch.cat(inv_mask) if as_list else inv_mask
+        assert inv_mask.shape == mask.shape
+        padding = inv_mask != 1.0
+        assert padding.any()
+        self.assert_close(inv_mask[padding], torch.zeros_like(inv_mask[padding]))
+
+    def test_mask_list_replay_keeps_the_saved_draw_4477(self, device, dtype):
+        if not supports_bilinear_2d_grid_sample(device, dtype):
+            pytest.skip("The image warp path requires grid_sample for the selected dtype.")
+        image = torch.arange(2 * 64, device=device, dtype=dtype).reshape(2, 1, 8, 8)
+        entries = [image[:1].clone(), image[1:].clone()]
+        seq = K.AugmentationSequential(K.RandomRotation((90.0, 90.0), p=1.0), data_keys=["input", "mask"])
+        output, masks = seq(image, entries)
+        params = seq._params
+        assert params[0].data["forward_input_shape"].tolist() == list(image.shape)
+        assert seq[0]._params["batch_prob"].shape == (2,)
+        _, expected = seq.inverse(output, masks, params=params)
+        assert seq[0]._params["batch_prob"].shape == (2,)
+        seq(image, data_keys=["input"])  # a newer draw: the inverse below recomputes the saved matrix
+        keypoints = torch.zeros(2, 1, 2, device=device, dtype=dtype)
+        restored, _ = seq.inverse(masks, keypoints, params=params, data_keys=["mask", "keypoints"])
+        for actual, wanted in zip(restored, expected):
+            self.assert_close(actual, wanted)
+
+    @pytest.mark.parametrize("children", [1, 2])
+    def test_mask_list_as_the_only_data_key_4477(self, children, device, dtype):
+        image = torch.arange(2 * 24, device=device, dtype=dtype).reshape(2, 1, 4, 6)
+        entries = [image[:1].clone(), image[1:].expand(-1, 2, -1, -1).clone()]
+        modules = [K.RandomHorizontalFlip(p=1.0), K.RandomVerticalFlip(p=1.0)][:children]
+        seq = K.AugmentationSequential(*modules, data_keys=["input", "mask"])
+        _, masks = seq(image, entries)
+        replayed = seq(entries, data_keys=["mask"], params=seq._params)
+        assert isinstance(replayed, list)
+        assert len(replayed) == 2
+        for actual, expected in zip(replayed, masks):
+            self.assert_close(actual, expected)
+        restored = seq.inverse(masks, data_keys=["mask"])
+        assert isinstance(restored, list)
+        assert len(restored) == 2
+        for actual, expected in zip(restored, entries):
+            self.assert_close(actual, expected)
+
+    def test_mask_list_inverse_without_image_validates_layout_4477(self, device, dtype):
+        image = torch.rand(2, 1, 4, 6, device=device, dtype=dtype)
+        seq = K.AugmentationSequential(K.RandomHorizontalFlip(p=1.0), data_keys=["input", "mask"])
+        _, masks = seq(image, [image[:1].clone(), image[1:].clone()])
+        keypoints = torch.zeros(2, 1, 2, device=device, dtype=dtype)
+        with pytest.raises(ValueError, match="Mask list"):
+            seq.inverse([*masks, masks[0]], keypoints, data_keys=["mask", "keypoints"])
+
+    @pytest.mark.parametrize("policy_name", ["trivial", "rand", "auto"])
+    def test_mask_list_under_auto_operations_matches_tensor_masks_4477(self, policy_name, device, dtype):
+        if not supports_bilinear_2d_grid_sample(device, dtype):
+            pytest.skip("The image warp path requires grid_sample for the selected dtype.")
+        torch.manual_seed(0)
+        image = torch.rand(2, 3, 8, 8).to(device, dtype)  # CPU draw: the policy angle below is device-independent
+        mask = torch.arange(2 * 64, device=device, dtype=dtype).reshape(2, 1, 8, 8)
+        if policy_name == "trivial":
+            policy = K.auto.TrivialAugment(policy=[[("rotate", -30.0, 30.0)]])
+        elif policy_name == "rand":
+            policy = K.auto.RandAugment(1, 15, policy=[[("rotate", -30.0, 30.0)]])
+        else:
+            policy = K.auto.AutoAugment(policy=[[("rotate", 1.0, 9)]])
+        seq = K.AugmentationSequential(policy, data_keys=["input", "mask"])
+        output, tensor_mask = seq(image, mask)
+        params = seq._params
+        _, masks = seq(image, [mask[:1].clone(), mask[1:].clone()], params=params)
+        _, restored_tensor = seq.inverse(output, tensor_mask, params=params)
+        _, restored = seq.inverse(output, masks, params=params)
+        assert not torch.equal(tensor_mask, mask)
+        for i in range(2):
+            self.assert_close(masks[i], tensor_mask[i : i + 1])
+            self.assert_close(restored[i], restored_tensor[i : i + 1])
+
+    @pytest.mark.parametrize("child", ["video", "mix", "cutmix", "mosaic", "jigsaw", "patch", "3d"])
+    def test_mask_list_unsupported_children_raise_4477(self, child, device, dtype):
+        image = torch.rand(2, 3, 4, 4, device=device, dtype=dtype)
+        entries = [torch.zeros(1, 1, 4, 4, device=device, dtype=dtype) for _ in range(2)]
+        if child == "video":
+            image = torch.rand(2, 2, 3, 4, 4, device=device, dtype=dtype)
+            module = K.VideoSequential(K.RandomHorizontalFlip(p=1.0), data_format="BTCHW")
+        elif child == "mix":
+            module = K.RandomMixUpV2(p=1.0)
+        elif child == "cutmix":
+            module = K.RandomCutMixV2(p=1.0)
+        elif child == "mosaic":
+            module = K.RandomMosaic(p=1.0)
+        elif child == "jigsaw":
+            module = K.RandomJigsaw((2, 2), p=1.0)
+        elif child == "patch":
+            module = K.PatchSequential(K.RandomHorizontalFlip(p=1.0), grid_size=(2, 2), random_apply=True)
+        else:
+            image = torch.rand(2, 1, 2, 4, 4, device=device, dtype=dtype)
+            entries = [torch.zeros(1, 1, 2, 4, 4, device=device, dtype=dtype) for _ in range(2)]
+            module = K.RandomHorizontalFlip3D(p=1.0)
+        seq = K.AugmentationSequential(module, data_keys=["input", "mask"])
+        with pytest.raises(NotImplementedError):
+            seq(image, entries)
+        output = seq(image, data_keys=["input"])
+        if child not in ("mix", "cutmix", "mosaic", "jigsaw"):
+            with pytest.raises(NotImplementedError):
+                seq.inverse(output, entries, data_keys=["input", "mask"])
+        with pytest.raises(NotImplementedError):
+            seq.inverse(entries, data_keys=["mask"])
+
+    @pytest.mark.parametrize("mask_only", [False, True])
+    def test_mask_list_transplantation_rejected_before_parameter_calculation_4477(self, mask_only, device, dtype):
+        image = torch.arange(2 * 16, device=device, dtype=dtype).reshape(2, 1, 4, 4)
+        mask = torch.zeros(2, 1, 4, 4, device=device, dtype=torch.long)
+        mask[:, :, :2, :2] = 1
+        seq = K.AugmentationSequential(K.RandomTransplantation(p=1.0), data_keys=["input", "mask"])
+        # Tensor masks remain supported, and provide a saved draw for mask-only replay.
+        output, tensor_mask = seq(image.clone(), mask.clone())
+        assert output.shape == image.shape
+        assert tensor_mask.shape == mask.shape
+        entries = [mask[:1].clone(), mask[1:].clone()]
+        args = (entries,) if mask_only else (image, entries)
+        kwargs = {"params": seq._params, "data_keys": ["mask"]} if mask_only else {}
+        with pytest.raises(NotImplementedError, match="RandomTransplantation does not support mask lists"):
+            seq(*args, **kwargs)
+
+    def test_mask_list_passes_through_intensity_patch_sequential_4477(self, device, dtype):
+        image = torch.rand(2, 3, 4, 4, device=device, dtype=dtype)
+        entries = [torch.rand(1, 1, 4, 4, device=device, dtype=dtype) for _ in range(2)]
+        patch = K.PatchSequential(K.RandomGaussianBlur((3, 3), (0.5, 0.5), p=1.0), grid_size=(2, 2), random_apply=True)
+        seq = K.AugmentationSequential(patch, data_keys=["input", "mask"])
+        output, masks = seq(image, entries)
+        _, restored = seq.inverse(output, masks)
+        for actual, restored_entry, expected in zip(masks, restored, entries):
+            self.assert_close(actual, expected)
+            self.assert_close(restored_entry, expected)
 
     def test_mix_augmentation_inverse_raises_4693(self, device, dtype):
         image = torch.stack([torch.full((2, 4, 6), float(i + 1), device=device, dtype=dtype) for i in range(3)])
@@ -1523,9 +1962,8 @@ class TestConventionAugmentationSequential(BaseTester):
 
     def test_mix_children_dispatch_annotation_keys_4493(self, device, dtype):
         # #4493: the container dispatches a mix child's annotation keys to the child's own handlers: RandomMosaic
-        # transforms boxes (container xyxy_plus path), and unsupported keys raise NotImplementedError as a direct
-        # call does. A class key raises from the container.
-        from kornia.geometry.boxes import Boxes
+        # transforms boxes, and unsupported keys raise NotImplementedError as a direct call does.
+        # A class key raises from the container.
 
         image = torch.rand(2, 3, 16, 16, device=device, dtype=dtype)
         boxes = torch.tensor([[[0.0, 0.0, 2.0, 2.0]], [[1.0, 1.0, 3.0, 3.0]]], device=device, dtype=dtype)
@@ -1539,10 +1977,10 @@ class TestConventionAugmentationSequential(BaseTester):
         assert not torch.equal(out_image, image)
         assert not torch.equal(out_boxes, boxes)
         params = seq._params[0].data
-        mosaic = K.RandomMosaic(p=1.0)
-        expected = mosaic.transform_boxes(Boxes.from_tensor(boxes, mode="xyxy_plus"), params, mosaic.flags).to_tensor(
-            mode="xyxy_plus"
-        )
+        # Replay the same draw in the frame used by the bare container key. Standalone bare keys
+        # use image edges, and inclusive pickles use a different clipping rule altogether.
+        mosaic = K.RandomMosaic(p=1.0, data_keys=["input", "bbox_xyxy_index"])
+        expected = mosaic(image, boxes, params=params)[1]
         self.assert_close(out_boxes, expected, rtol=0, atol=0)
 
         # Unsupported annotation keys raise, matching a direct call (no silent passthrough).
@@ -1576,6 +2014,28 @@ class TestConventionAugmentationSequential(BaseTester):
         assert early_output.dtype == torch.float64
         assert torch.equal(early_output, expected)
         assert torch.equal(image_first({"image": image, "mask": mask})["mask"], expected)
+
+    @pytest.mark.parametrize("input_kind", ["pil", "path", "numpy"])
+    def test_dictionary_image_accepts_pil_path_and_numpy_5852(self, input_kind, tmp_path):
+        import numpy as np
+        from PIL import Image as PILImage
+
+        image = PILImage.new("RGB", (5, 4), color=(200, 100, 25))
+        path = tmp_path / "image.png"
+        image.save(path)
+        value = {"pil": image, "path": str(path), "numpy": np.array(image)}[input_kind]
+
+        positional = K.AugmentationSequential(K.RandomHorizontalFlip(p=0.0), data_keys=["input"])(value)
+        dictionary = K.AugmentationSequential(K.RandomHorizontalFlip(p=0.0), data_keys=None)({"input": value})
+
+        assert torch.equal(dictionary["input"], positional)
+
+    @pytest.mark.parametrize("key", ["input", "image"])
+    def test_dictionary_image_missing_path_raises_5852(self, key, tmp_path):
+        # The key marks the string as an image path, so a missing file is reported as such.
+        aug = K.AugmentationSequential(K.RandomHorizontalFlip(p=0.0), data_keys=None)
+        with pytest.raises(FileNotFoundError):
+            aug({key: str(tmp_path / "missing.png")})
 
     @pytest.mark.parametrize("mask_dtypes", [(torch.int64, torch.bool), (torch.bool, torch.int64)])
     def test_convention_each_mask_keeps_its_own_dtype_4478(self, mask_dtypes, device, dtype):
@@ -1613,7 +2073,7 @@ class TestConventionAugmentationSequential(BaseTester):
         # entry comes back in its own dtype, as in the forward pass (#4478).
         image = torch.arange(48, device=device, dtype=dtype).reshape(2, 1, 4, 6)
         labels = torch.arange(24, device=device).reshape(1, 1, 4, 6).expand(2, 1, -1, -1) % 5
-        masks = [labels.clone(), (labels > 2)]
+        masks = [labels[:1].clone(), (labels[1:] > 2)]
         seq = K.AugmentationSequential(K.RandomHorizontalFlip(p=1.0), data_keys=["input", "mask"])
         out_image, out_masks = seq(image, masks)
         restored_image, restored = seq.inverse(out_image, out_masks)
@@ -1625,10 +2085,10 @@ class TestConventionAugmentationSequential(BaseTester):
             assert torch.equal(entry, original)
 
     def test_list_mask_inverse_uses_each_entrys_forward_gate_4716(self, device, dtype):
-        # The forward pass gives list entry i the gate of sample i (the #4477 wart). The inverse has to
+        # The forward pass gives list entry i the gate of sample i. The inverse has to
         # reuse that same gate, or a mixed-probability batch would come back half re-flipped.
         image = torch.arange(24, device=device, dtype=dtype).reshape(2, 1, 3, 4)
-        masks = [image.clone(), image.expand(-1, 2, -1, -1).clone()]
+        masks = [image[:1].clone(), image[1:].expand(-1, 2, -1, -1).clone()]
         seq = K.AugmentationSequential(K.RandomHorizontalFlip(p=0.5), data_keys=["input", "mask"])
         params = [
             ParamItem(
@@ -1642,14 +2102,14 @@ class TestConventionAugmentationSequential(BaseTester):
         self.assert_close(restored[1], masks[1])
 
     def test_list_mask_inverse_through_a_nested_sequential_4716(self, device, dtype):
-        image = torch.arange(24, device=device, dtype=dtype).reshape(1, 1, 4, 6)
-        masks = [image.clone(), image.clone() * 2]
+        image = torch.arange(24, device=device, dtype=dtype).reshape(1, 1, 4, 6).repeat(2, 1, 1, 1)
+        masks = [image[:1].clone(), image[1:].clone() * 2]
         seq = K.AugmentationSequential(
             K.ImageSequential(K.RandomHorizontalFlip(p=1.0), K.RandomVerticalFlip(p=1.0)),
             data_keys=["input", "mask"],
         )
         out_image, out_masks = seq(image, masks)
-        self.assert_close(out_masks[0], image.flip(-1).flip(-2))
+        self.assert_close(out_masks[0], image[:1].flip(-1).flip(-2))
         _, restored = seq.inverse(out_image, out_masks)
         for entry, original in zip(restored, masks):
             self.assert_close(entry, original)
@@ -1659,7 +2119,7 @@ class TestConventionAugmentationSequential(BaseTester):
         # A quarter turn can: applying the forward matrix again gives a half turn instead of the identity.
         image = torch.rand(2, 1, 8, 8, device=device, dtype=dtype)
         labels = torch.arange(64, device=device).reshape(1, 1, 8, 8).expand(2, 1, -1, -1) % 7
-        masks = [labels.clone(), labels > 3]
+        masks = [labels[:1].clone(), labels[1:] > 3]
         seq = K.AugmentationSequential(K.RandomRotation(degrees=(90.0, 90.0), p=1.0), data_keys=["input", "mask"])
         out_image, out_masks = seq(image, masks)
         assert not torch.equal(out_masks[0], labels)
@@ -1779,24 +2239,169 @@ class TestConventionAugmentationSequential(BaseTester):
         self.assert_close(out_mask, expected)
         assert not torch.equal(out_mask, without_antialias)
 
-    def test_convention_boxes_follow_the_xyxy_plus_convention(self, device, dtype):
-        # Convention pin: the container's box arithmetic is `Boxes`' inclusive `xyxy_plus` mode, for a scaling
-        # op as well as for a flip - `Boxes.from_tensor(..., mode="xyxy_plus").transform_boxes_(M)` reproduces
-        # the container's output exactly, while `mode="xyxy"` (exclusive) does not.
-        # Two asymmetric boxes on a 6x8 image, resized to (3, 4) => M = diag(3/7, 2/5) in xyxy_plus space.
-        # Snippet used to generate expected: this body. Container
-        # [[0.0, 0.0, 1.2857143, 0.8]], [[0.85714293, 0.4, 2.1428573, 1.6]] == xyxy_plus;
-        # xyxy gives [[0.0, 0.0, 1.8571429, 1.4]], [[0.85714293, 0.4, 2.7142859, 2.2]].
+    @pytest.mark.parametrize(
+        ("aug", "corners", "edges"),
+        [
+            # x from 10 to 30 in a 64-pixel image: a flip mirrors the pixel centres, x' = 63 - x.
+            (K.RandomHorizontalFlip(p=1.0), [33.0, 12.0, 53.0, 40.0], [34.0, 12.0, 54.0, 40.0]),
+            # A 2x resize with align_corners=False maps pixel centres as x' = 2 x + 1/2 and edges as e' = 2 e.
+            (K.Resize((128, 128), align_corners=False), [20.5, 24.5, 60.5, 80.5], [20.0, 24.0, 60.0, 80.0]),
+        ],
+    )
+    def test_convention_box_paths_6710(self, aug, corners, edges, device, dtype):
+        # Revision 4 of kornia#6710, the box [10, 12, 30, 40]: a tensor under the bare "bbox_xyxy" or "bbox" key is
+        # read as plain corners and keeps its numbers, as keypoints do; a Boxes object under any key and a tensor
+        # under "bbox_xywh" are exclusive and take the frame conversion. An all-zero row under the bare key still
+        # passes and moves as a point.
+        image = torch.rand(1, 3, 64, 64, device=device, dtype=dtype)
+        xyxy = torch.tensor([[[10.0, 12.0, 30.0, 40.0], [0.0, 0.0, 0.0, 0.0]]], device=device, dtype=dtype)
+        vertices = torch.tensor(
+            [[[[10.0, 12.0], [30.0, 12.0], [30.0, 40.0], [10.0, 40.0]]]], device=device, dtype=dtype
+        )
+        xywh = torch.tensor([[[10.0, 12.0, 20.0, 28.0]]], device=device, dtype=dtype)
+        keypoints = torch.tensor([[[10.0, 12.0], [30.0, 40.0]]], device=device, dtype=dtype)
+        keys = ["input", "bbox_xyxy", "bbox", "bbox_xywh", "keypoints"]
+        seq = K.AugmentationSequential(aug, data_keys=keys)
+        _, out_xyxy, out_vertices, out_xywh, out_keypoints = seq(image, xyxy, vertices, xywh, keypoints)
+
+        corners = torch.tensor(corners, device=device, dtype=dtype)
+        edges = torch.tensor(edges, device=device, dtype=dtype)
+        self.assert_close(out_xyxy[0, 0], corners, atol=0.0, rtol=0.0)
+        self.assert_close(out_vertices[0, 0, 0], corners[:2], atol=0.0, rtol=0.0)
+        self.assert_close(out_vertices[0, 0, 2], corners[2:], atol=0.0, rtol=0.0)
+        self.assert_close(out_keypoints[0].sort(dim=0).values, corners.view(2, 2), atol=0.0, rtol=0.0)
+        point = seq.transform_matrix[0, :2, 2]  # where the origin goes
+        self.assert_close(out_xyxy[0, 1], point.repeat(2), atol=0.0, rtol=0.0)
+
+        self.assert_close(out_xywh[0, 0, :2], edges[:2], atol=0.0, rtol=0.0)
+        self.assert_close(out_xywh[0, 0, 2:], edges[2:] - edges[:2], atol=0.0, rtol=0.0)
+        box_object = seq(image, Boxes.from_tensor(xyxy[:, :1]), data_keys=["input", "bbox_xyxy"], params=seq._params)
+        self.assert_close(box_object[1].to_tensor("xyxy")[0, 0], edges, atol=0.0, rtol=0.0)
+
+    @pytest.mark.parametrize(
+        ("aug", "corners", "edges"),
+        [
+            # Inclusive corners x 10..30, y 12..40 in a 64-pixel frame. A flip mirrors pixel centres, x' = 63 - x, so
+            # both paths cover pixels 33..53.
+            (K.RandomHorizontalFlip(p=1.0), [33.0, 12.0, 53.0, 40.0], [33.0, 12.0, 54.0, 41.0]),
+            # A 2x resize with align_corners=False maps pixel centres as x' = 2 x + 1/2 and edges as e' = 2 e: the
+            # corners move to 20.5..60.5 and the region [10, 31) to [20, 62).
+            (K.Resize((128, 128), align_corners=False), [20.5, 24.5, 60.5, 80.5], [20.0, 24.0, 62.0, 82.0]),
+        ],
+    )
+    def test_convention_video_box_paths_6710(self, aug, corners, edges, device, dtype):
+        # The video form of test_convention_box_paths_6710. A pipeline with VideoSequential takes (B, T, N, 4, 2)
+        # inclusive corners under every box key. Under the bare "bbox" and "bbox_xyxy" keys they keep the legacy
+        # storage and their numbers; under "bbox_xywh" they become the exclusive region [10, 31) x [12, 41) and take
+        # the frame conversion, as a VideoBoxes object does.
+        from kornia.geometry.boxes import VideoBoxes
+
+        video = torch.rand(1, 2, 3, 64, 64, device=device, dtype=dtype)
+        inclusive = torch.tensor([[10.0, 12.0], [30.0, 12.0], [30.0, 40.0], [10.0, 40.0]], device=device, dtype=dtype)
+        inclusive = inclusive.expand(1, 2, 1, 4, 2).clone()
+        seq = K.AugmentationSequential(K.VideoSequential(aug), data_keys=["input", "bbox", "bbox_xyxy", "bbox_xywh"])
+        _, out_vertices, out_xyxy, out_xywh = seq(video, inclusive.clone(), inclusive.clone(), inclusive.clone())
+
+        corners = torch.tensor(corners, device=device, dtype=dtype)
+        edges = torch.tensor(edges, device=device, dtype=dtype)
+        for frame in range(2):
+            self.assert_close(out_vertices[0, frame, 0, 0], corners[:2], atol=0.0, rtol=0.0)
+            self.assert_close(out_vertices[0, frame, 0, 2], corners[2:], atol=0.0, rtol=0.0)
+            self.assert_close(out_xyxy[0, frame, 0], corners, atol=0.0, rtol=0.0)
+            self.assert_close(out_xywh[0, frame, 0, :2], edges[:2], atol=0.0, rtol=0.0)
+            self.assert_close(out_xywh[0, frame, 0, 2:], edges[2:] - edges[:2], atol=0.0, rtol=0.0)
+
+        exclusive = Boxes.from_tensor(inclusive.flatten(0, 1), mode="vertices_plus").data.unflatten(0, (1, 2))
+        box_object = seq(video, VideoBoxes.from_tensor(exclusive), data_keys=["input", "bbox"], params=seq._params)
+        self.assert_close(box_object[1].to_tensor("xyxy")[0, :, 0], edges.expand(2, 4), atol=0.0, rtol=0.0)
+
+    @pytest.mark.applies_to(
+        dtypes=("float16", "bfloat16"), reason="only half precision rounds this one-pixel extent to zero"
+    )
+    def test_convention_video_bbox_xywh_rejects_rounded_zero_extent_6710(self, device, dtype):
+        x = 2048 if dtype == torch.float16 else 256
+        video = torch.zeros(1, 1, 1, 4, x + 16, device=device)
+        corners = torch.tensor([[x, 1], [x, 1], [x, 2], [x, 2]], device=device, dtype=dtype).view(1, 1, 1, 4, 2)
+        seq = K.AugmentationSequential(
+            K.VideoSequential(K.RandomHorizontalFlip(p=1.0)), data_keys=["input", "bbox_xywh"]
+        )
+        with pytest.raises(ValueError, match="positive extent that rounds to 0"):
+            seq(video, corners)
+
+        # The inclusive centres x..x cover the pixel [x, x+1). Mirrored in a width-(x+16) frame it covers [15, 16).
+        expected = torch.tensor([[[[15.0, 1.0, 1.0, 2.0]]]], device=device)
+        self.assert_close(seq(video, corners.float())[1], expected, atol=0.0, rtol=0.0)
+        # The bare key still moves inclusive centres directly, so the same box is representable in half precision.
+        expected_legacy = torch.tensor([[[[15.0, 1.0, 15.0, 2.0]]]], device=device, dtype=dtype)
+        legacy = seq(video, corners, data_keys=["input", "bbox_xyxy"], params=seq._params)[1]
+        self.assert_close(legacy, expected_legacy, atol=0.0, rtol=0.0)
+
+    def test_convention_mosaic_clamp_follows_the_key_frame_6710(self, device, dtype):
+        # kornia#6710: Mosaic clamps boxes to its output window in the frame of the key. For a 20-pixel output that is
+        # [0, 20] in the edge frame of a Boxes object, "bbox_xyxy_edge" and "bbox_xywh", and [-0.5, 19.5] in the
+        # pixel-centre frame of "bbox_xyxy_index" and its alias, the bare "bbox_xyxy".
+        image = torch.rand(2, 3, 20, 20, device=device, dtype=dtype)
+        full = torch.tensor([[[0.0, 0.0, 20.0, 20.0]]], device=device, dtype=dtype).repeat(2, 1, 1)
+        seq = K.AugmentationSequential(K.RandomMosaic((20, 20), p=1.0), data_keys=["input", "bbox_xyxy"])
+        torch.manual_seed(0)
+        bare = seq(image, full)[1]
+        assert bare.amax().item() == 19.5
+        box_object = seq(image, Boxes.from_tensor(full), params=seq._params)[1].to_tensor("xyxy")
+        assert box_object.amax().item() == 20.0
+        for key, far in (("bbox_xyxy_index", 19.5), ("bbox_xyxy_edge", 20.0)):
+            key_seq = K.AugmentationSequential(K.RandomMosaic((20, 20), p=1.0), data_keys=["input", key])
+            assert key_seq(image, full, params=seq._params)[1].amax().item() == far
+        xywh_seq = K.AugmentationSequential(K.RandomMosaic((20, 20), p=1.0), data_keys=["input", "bbox_xywh"])
+        xywh = xywh_seq(image, full, params=seq._params)[1]
+        assert (xywh[..., :2] + xywh[..., 2:]).amax().item() == 20.0
+
+    @pytest.mark.parametrize("box_dtype", [torch.float16, torch.bfloat16])
+    def test_convention_mosaic_area_threshold_meets_the_float32_area_6710(self, box_dtype, device):
+        # kornia#6710: min_bbox_size meets the float32 area of half-precision boxes, 49 * 51 = 2499 here, and removes
+        # the box, under every key. The bare key compared the area in its own dtype until the frame-named keys: float16
+        # rounded it to 2500, and bfloat16 rounded the area and the threshold to 2496, so the box survived.
+        image = torch.rand(1, 3, 64, 64, device=device)
+        box = torch.tensor([[[0.0, 0.0, 49.0, 51.0]]], device=device, dtype=box_dtype)
+        mosaic = K.RandomMosaic((64, 64), mosaic_grid=(1, 1), start_ratio_range=(0.0, 0.0), min_bbox_size=2500, p=1.0)
+        for key in ("bbox_xyxy", "bbox_xyxy_index", "bbox_xyxy_edge"):
+            seq = K.AugmentationSequential(mosaic, data_keys=["input", key])
+            assert not seq(image, box)[1].any()
+        box_object = seq(image, Boxes.from_tensor(box), params=seq._params)[1]
+        assert not box_object.to_tensor("xyxy").any()
+
+    def test_convention_mixed_dtype_list_follows_the_box_storage_6710(self, device):
+        # A list under the bare "bbox_xyxy" key keeps the legacy storage: every sample comes back in the first sample's
+        # dtype, as before kornia#6710, so the float32 1.0001 rounds to 1 in float16. Under "bbox_xywh" the samples
+        # are built in their promoted dtype, float32, and keep their coordinates.
+        image = torch.rand(2, 3, 16, 16, device=device)
+        first = torch.tensor([[1.0, 1.0, 4.0, 4.0]], device=device, dtype=torch.float16)
+        second = torch.tensor([[1.0001, 2.0, 5.0, 5.0]], device=device)
+        for key, dtype in (("bbox_xyxy", torch.float16), ("bbox_xywh", torch.float32)):
+            seq = K.AugmentationSequential(K.RandomHorizontalFlip(p=0.0), data_keys=["input", key])
+            out = seq(image, [first, second])[1]
+            assert [sample.dtype for sample in out] == [dtype, dtype]
+            self.assert_close(out[0], first.to(dtype), atol=0.0, rtol=0.0)
+            self.assert_close(out[1], second.to(dtype), atol=0.0, rtol=0.0)
+
+    def test_convention_bare_xyxy_key_moves_corners_and_boxes_objects_take_the_edge_frame_6710(self, device, dtype):
+        # Convention pin (kornia#6710): a tensor under the bare "bbox_xyxy" key keeps its numbers, the corners
+        # moved by the image matrix as they are, as before the exclusive storage. A Boxes object is exclusive and
+        # the pixel-centre matrix is applied in the edge frame, e' = M (e - 1/2) + 1/2.
+        # Two asymmetric boxes on a 6x8 image, resized to (3, 4): M = diag(3/7, 2/5) on pixel centres.
         boxes = torch.tensor([[[0.0, 0.0, 3.0, 2.0]], [[2.0, 1.0, 5.0, 4.0]]], device=device, dtype=dtype)
+        image = torch.rand(2, 3, 6, 8, device=device, dtype=dtype)
         aug = K.AugmentationSequential(K.Resize((3, 4)), data_keys=["input", "bbox_xyxy"])
-        out_boxes = aug(torch.rand(2, 3, 6, 8, device=device, dtype=dtype), boxes.clone())[1]
-        matrix = aug.transform_matrix
-        inclusive = Boxes.from_tensor(boxes.clone(), mode="xyxy_plus")
-        inclusive.transform_boxes_(matrix)
-        self.assert_close(out_boxes, inclusive.to_tensor(mode="xyxy_plus"))
-        exclusive = Boxes.from_tensor(boxes.clone(), mode="xyxy")
-        exclusive.transform_boxes_(matrix)
-        assert not torch.allclose(out_boxes, exclusive.to_tensor(mode="xyxy"))
+        out_boxes = aug(image, boxes.clone())[1]
+        corners = torch.tensor(
+            [[[0.0, 0.0, 9 / 7, 0.8]], [[6 / 7, 0.4, 15 / 7, 1.6]]], device=device, dtype=dtype
+        )  # x * 3/7, y * 2/5
+        self.assert_close(out_boxes, corners)
+
+        out_object = aug(image, Boxes.from_tensor(boxes.clone(), mode="xyxy"), params=aug._params)[1]
+        edges = torch.tensor(
+            [[[2 / 7, 0.3, 11 / 7, 1.1]], [[8 / 7, 0.7, 17 / 7, 1.9]]], device=device, dtype=dtype
+        )  # (x - 1/2) * 3/7 + 1/2, (y - 1/2) * 2/5 + 1/2
+        self.assert_close(out_object.to_tensor("xyxy"), edges)
 
     def test_convention_inverse_restores_keypoints_and_loses_rotated_box_corners(self, device, dtype):
         # Convention pin: `.inverse()` restores keypoints moved by the geometric chain, while non-axis-aligned
@@ -1861,9 +2466,12 @@ class TestConventionAugmentationSequential(BaseTester):
             (K.RandomRotation((90.0, 90.0), p=1.0), [[[0.0, 1.0]], [[1.0, 2.0]]]),
         ],
     )
-    def test_nested_container_matrix_matches_keypoints_4476(self, outer_augmentation, expected_points, device, dtype):
-        inner = K.AugmentationSequential(K.RandomVerticalFlip(p=1.0))
-        nested = K.AugmentationSequential(inner)
+    @pytest.mark.parametrize("nested_cls", [K.AugmentationSequential, K.ImageSequential])
+    def test_nested_container_matrix_matches_keypoints_4476(
+        self, outer_augmentation, expected_points, nested_cls, device, dtype
+    ):
+        inner = nested_cls(K.RandomVerticalFlip(p=1.0))
+        nested = nested_cls(inner)
         outer = K.AugmentationSequential(outer_augmentation, nested, data_keys=["input", "keypoints"])
         image = torch.rand(2, 1, 6, 6, device=device, dtype=dtype)
         points = torch.tensor([[[1.0, 0.0]], [[2.0, 1.0]]], device=device, dtype=dtype)
@@ -1904,6 +2512,156 @@ class TestConventionAugmentationSequential(BaseTester):
         output = outer(image)
         self.assert_close(nested.inverse(output), image.flip(-1))
 
+    @pytest.mark.parametrize("nested_first", [False, True])
+    @pytest.mark.parametrize("mode", ["silent", "silence"])
+    def test_nested_image_sequence_matrix_4476(self, nested_first, mode, device, dtype):
+        nested = K.ImageSequential(K.RandomVerticalFlip(p=1.0))
+        horizontal = K.RandomHorizontalFlip(p=1.0)
+        children = [nested, horizontal] if nested_first else [horizontal, nested]
+        outer = K.AugmentationSequential(*children, data_keys=["input", "keypoints"], transformation_matrix_mode=mode)
+        for batch, height, width in [(2, 8, 10), (1, 4, 6)]:
+            image = torch.arange(batch * height * width, device=device, dtype=dtype).reshape(batch, 1, height, width)
+            points = torch.tensor([[[1.0, 0.0]]], device=device, dtype=dtype).expand(batch, -1, -1)
+            output, moved = outer(image, points)
+            params = outer._params
+            expected = torch.tensor([[[width - 2.0, height - 1.0]]], device=device, dtype=dtype).expand(batch, -1, -1)
+            self.assert_close(output, image.flip((-2, -1)))
+            self.assert_close(moved, expected)
+            homogeneous = torch.cat((points, torch.ones_like(points[..., :1])), dim=-1)
+            self.assert_close((homogeneous @ outer.transform_matrix.transpose(-2, -1))[..., :2], expected)
+            replay = outer(image, points, params=params)
+            self.assert_close(replay[0], output)
+            self.assert_close(replay[1], moved)
+            self.assert_close(outer.inverse(*replay, params=params)[1], points)
+
+    @pytest.mark.parametrize("nested_container", [False, True])
+    def test_repeated_nested_image_member_matrix_4476(self, nested_container, device, dtype):
+        image = torch.arange(24, device=device, dtype=dtype).reshape(1, 1, 4, 6)
+        horizontal = K.RandomHorizontalFlip(p=0.5)
+        child = K.AugmentationSequential(horizontal) if nested_container else horizontal
+        nested = K.ImageSequential(child, random_apply=2)
+        outer = K.AugmentationSequential(nested)
+        first = horizontal.forward_parameters(image.shape)
+        first["batch_prob"].fill_(1.0)
+        second = horizontal.forward_parameters(image.shape)
+        second["batch_prob"].zero_()
+        calls = [
+            ParamItem("AugmentationSequential_0", [ParamItem("RandomHorizontalFlip_0", p)])
+            if nested_container
+            else ParamItem("RandomHorizontalFlip_0", p)
+            for p in (first, second)
+        ]
+        params = [ParamItem("ImageSequential_0", calls)]
+        output = outer(image, params=params)
+        self.assert_close(output, image.flip(-1))
+        expected = torch.tensor([[[-1.0, 0.0, 5.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]], device=device, dtype=dtype)
+        self.assert_close(outer.transform_matrix, expected)
+        self.assert_close(outer(image, params=params), output)
+        self.assert_close(outer.transform_matrix, expected)
+
+    @pytest.mark.parametrize("repeated_plain", [False, True])
+    @pytest.mark.parametrize("override", [False, True])
+    def test_repeated_nested_subclass_matrix_4476(self, repeated_plain, override, device, dtype):
+        class CustomSequential(K.AugmentationSequential):
+            def transform_inputs(self, input, params, extra_args=None):
+                output = super().transform_inputs(input, params, extra_args)
+                if override:
+                    vertical = input.new_tensor([[[1.0, 0.0, 0.0], [0.0, -1.0, 3.0], [0.0, 0.0, 1.0]]])
+                    self._transform_matrix = vertical @ self.transform_matrix
+                    output = output.flip(-2)
+                return output
+
+        image = torch.arange(24, device=device, dtype=dtype).reshape(1, 1, 4, 6)
+        horizontal = K.RandomHorizontalFlip(p=0.5)
+        child = CustomSequential(horizontal)
+        nested = K.ImageSequential(child, random_apply=2)
+        if repeated_plain:
+            nested = K.ImageSequential(K.ImageSequential(child), random_apply=2)
+        outer = K.AugmentationSequential(nested)
+        first = horizontal.forward_parameters(image.shape)
+        first["batch_prob"].fill_(1.0)
+        second = horizontal.forward_parameters(image.shape)
+        second["batch_prob"].zero_()
+        for draws in ((first, second), (second, first)):
+            calls = [ParamItem("CustomSequential_0", [ParamItem("RandomHorizontalFlip_0", p)]) for p in draws]
+            if repeated_plain:
+                calls = [ParamItem("ImageSequential_0", [call]) for call in calls]
+            params = [ParamItem("ImageSequential_0", calls)]
+            expected = image.new_tensor([[[-1.0, 0.0, 5.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]])
+            for _ in range(2):
+                rng = torch.get_rng_state()
+                self.assert_close(outer(image, params=params), image.flip(-1))
+                self.assert_close(outer.transform_matrix, expected)
+                self.assert_close(torch.get_rng_state(), rng, rtol=0, atol=0)
+
+    def test_nested_image_annotation_only_replay_4476(self, device, dtype):
+        horizontal = K.RandomHorizontalFlip(p=1.0)
+        outer = K.AugmentationSequential(K.ImageSequential(horizontal))
+        draw = horizontal.forward_parameters(torch.Size((1, 1, 4, 6)))
+        params = [ParamItem("ImageSequential_0", [ParamItem("RandomHorizontalFlip_0", draw)])]
+        points = torch.tensor([[[1.0, 0.0]]], device=device, dtype=dtype)
+        expected = points.new_tensor([[[-1.0, 0.0, 5.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]])
+        for _ in range(2):
+            self.assert_close(outer(points, params=params, data_keys=["keypoints"]), points.new_tensor([[[4.0, 0.0]]]))
+            self.assert_close(outer.transform_matrix, expected)
+
+    @pytest.mark.parametrize("mode", ["silent", "skip"])
+    def test_nested_image_sequence_modes_4476(self, mode, device, dtype):
+        nested = K.ImageSequential(K.RandomVerticalFlip(p=1.0), K.RandomThinPlateSpline(p=0.0))
+        outer = K.AugmentationSequential(nested, K.RandomHorizontalFlip(p=1.0), transformation_matrix_mode=mode)
+        image = torch.arange(24, device=device, dtype=dtype).reshape(1, 1, 4, 6)
+        self.assert_close(outer(image), image.flip((-2, -1)))
+        if mode == "skip":
+            assert outer.transform_matrix is None
+        else:
+            expected = torch.tensor([[[-1.0, 0.0, 5.0], [0.0, -1.0, 3.0], [0.0, 0.0, 1.0]]], device=device, dtype=dtype)
+            self.assert_close(outer.transform_matrix, expected)
+
+    def test_nested_image_sequence_keeps_mix_labels_4476(self, device, dtype):
+        outer = K.AugmentationSequential(K.ImageSequential(K.RandomMixUpV2(p=1.0)), data_keys=["input", "class"])
+        image = torch.rand(2, 1, 4, 6, device=device, dtype=dtype)
+        labels = torch.tensor([0, 1], device=device)
+        _, result = outer(image, labels)
+        self.assert_close(result, labels, rtol=0, atol=0)
+
+    def test_nested_image_sequence_keeps_inner_skip_mode_4476(self, device, dtype):
+        nested = K.ImageSequential(
+            K.AugmentationSequential(K.RandomVerticalFlip(p=1.0), transformation_matrix_mode="skip"),
+            K.RandomHorizontalFlip(p=1.0),
+        )
+        outer = K.AugmentationSequential(nested)
+        image = torch.rand(1, 1, 4, 6, device=device, dtype=dtype)
+        self.assert_close(outer(image), image.flip((-2, -1)))
+        expected = torch.tensor([[[-1.0, 0.0, 5.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]], device=device, dtype=dtype)
+        self.assert_close(outer.transform_matrix, expected)
+        # An annotation-only replay reads the matrix from the parameters and keeps the inner skip mode too.
+        points = torch.tensor([[[1.0, 0.0]]], device=device, dtype=dtype)
+        self.assert_close(
+            outer(points, params=outer._params, data_keys=["keypoints"]), points.new_tensor([[[4.0, 3.0]]])
+        )
+        self.assert_close(outer.transform_matrix, expected)
+
+    def test_nested_image_sequence_3d_matrix_4476(self, device, dtype):
+        outer = K.AugmentationSequential(
+            K.RandomVerticalFlip3D(p=1.0), K.ImageSequential(K.RandomHorizontalFlip3D(p=1.0))
+        )
+        image = torch.rand(1, 1, 3, 4, 6, device=device, dtype=dtype)
+        self.assert_close(outer(image), image.flip((-2, -1)))
+        expected = torch.tensor(
+            [[[-1.0, 0.0, 0.0, 5.0], [0.0, -1.0, 0.0, 3.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]],
+            device=device,
+            dtype=dtype,
+        )
+        self.assert_close(outer.transform_matrix, expected)
+
+    def test_repeated_nested_resize_keeps_input_overrides_4476(self, device, dtype):
+        nested = K.ImageSequential(K.Resize((4, 6)), random_apply=2)
+        outer = K.AugmentationSequential(nested, extra_args={DataKey.INPUT: {"align_corners": False}})
+        image = torch.rand(1, 1, 8, 10, device=device, dtype=dtype)
+        outer(image)
+        expected = torch.tensor([[[0.6, 0.0, -0.2], [0.0, 0.5, -0.25], [0.0, 0.0, 1.0]]], device=device, dtype=dtype)
+        self.assert_close(outer.transform_matrix, expected)
+
     def test_convention_nested_rigid_container_checks_its_children_4476(self, device, dtype):
         # A nested container records its matrix in its own mode, so ``rigid`` rejects a non-rigid child as a direct
         # call does.
@@ -1913,11 +2671,16 @@ class TestConventionAugmentationSequential(BaseTester):
             outer(torch.rand(1, 1, 6, 8, device=device, dtype=dtype))
 
     @pytest.mark.parametrize("crop_cls", [K.CenterCrop, K.RandomCrop, K.RandomResizedCrop])
-    def test_convention_slice_crop_inverse_raises(self, crop_cls, device, dtype):
+    def test_convention_slice_crop_inverse_restores_the_canvas(self, crop_cls, device, dtype):
+        # Slice-mode crops invert like resample-mode ones: the output is warped back onto the input canvas.
         seq = K.AugmentationSequential(crop_cls((4, 6), p=1.0), data_keys=["input"])
-        out = seq(torch.rand(1, 3, 6, 8, device=device, dtype=dtype))
-        with pytest.raises(NotImplementedError, match="resample cropping mode"):
-            seq.inverse(out)
+        image = torch.rand(1, 3, 6, 8, device=device, dtype=dtype)
+        out = seq(image)
+        restored = seq.inverse(out)
+        assert restored.shape == image.shape
+        if crop_cls is not K.RandomResizedCrop:
+            left, top = seq[0]._params["src"][0, 0].long().tolist()
+            self.assert_close(restored[..., top : top + 4, left : left + 6], out)
 
     def test_convention_3d_inverse_raises_for_geometry_and_skips_intensity(self, device, dtype):
         # Enough voxels in two populated histogram bins force an actual equalization in every dtype.
@@ -1988,7 +2751,7 @@ class TestConventionAugmentationSequential(BaseTester):
         labels = [0, 1, 2] if mask_dtype in (torch.bool, torch.uint8) else [257, -2049, 26001]
         mask = torch.tensor(labels, device=device, dtype=mask_dtype).reshape(1, 1, 1, 3).repeat(2, 1, 2, 1)
         image = torch.ones(2, 1, 2, 3, device=device, dtype=dtype)
-        seq = K.AugmentationSequential(K.RandomHorizontalFlip(p=1.0), data_keys=["input", "mask"])
+        seq = K.AugmentationSequential(K.RandomHorizontalFlip(p=0.5), data_keys=["input", "mask"])
         seq(image, mask)
         params = seq._params
         params[0].data["batch_prob"] = torch.tensor([1.0, 0.0], device=device, dtype=dtype)
@@ -2093,13 +2856,14 @@ class TestConventionAugmentationSequential(BaseTester):
     )
     @pytest.mark.parametrize("p", [0.5, 1.0])
     def test_empty_batch_mask_round_trip_follows_image_4429(self, make_op, p, device, dtype):
-        # The mask takes the image's canvas under every gate, and the inverse restores both. With p < 1 the empty
-        # image keeps its input size (the blend fallback tracked in #4429), so only the parity is pinned here.
+        # An empty batch takes the configured size under every gate (#4429): the mask follows the image onto that
+        # canvas, and the inverse restores both.
         image = torch.empty(0, 3, 8, 10, device=device, dtype=dtype)
         mask = torch.empty(0, 1, 8, 10, device=device, dtype=torch.int64)
         seq = K.AugmentationSequential(make_op(p), data_keys=["input", "mask"])
         out_image, out_mask = seq(image, mask)
-        assert out_mask.shape == (0, 1, *out_image.shape[-2:])
+        assert out_image.shape == (0, 3, 4, 5)
+        assert out_mask.shape == (0, 1, 4, 5)
         restored_image, restored_mask = seq.inverse(out_image, out_mask)
         assert restored_image.shape == image.shape
         assert restored_mask.shape == mask.shape
@@ -2360,30 +3124,129 @@ class TestConventionAugmentationSequential(BaseTester):
         assert bool(((out == 0) | (out == 1)).all())
         assert aug.flags["resample"] == Resample.BILINEAR
 
-    def test_wart_non_rigid_augmentation_desynchronizes_the_data_keys_4420(self, device, dtype):
-        # Wart pin (#4420): the container promises that one call applies the same sampled transform to every
-        # registered data type, but a non-rigid augmentation has no transform matrix, so the coordinate keys
-        # pass through untouched instead of raising: `RandomElasticTransform` warps the image *and* the mask
-        # - it carries its own mask path, which resamples the mask through the very same displacement field,
-        # nearest - while the keypoints and the boxes stay exactly where they were, and
-        # `RandomThinPlateSpline` / `RandomFisheye` raise a bare `NotImplementedError` (no message) on a mask
-        # key.
+    @pytest.mark.parametrize("augmentation", ["RandomThinPlateSpline", "RandomFisheye"])
+    @pytest.mark.parametrize("p", [0.0, 1.0])
+    def test_unsupported_non_rigid_mask_reports_augmentation_4420(self, augmentation, p, device, dtype):
+        if augmentation == "RandomThinPlateSpline":
+            aug = K.RandomThinPlateSpline(p=p)
+        else:
+            aug = K.RandomFisheye(
+                torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
+                torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
+                torch.tensor([0.9, 1.0], device=device, dtype=dtype),
+                p=p,
+            )
+        image = torch.rand(2, 3, 6, 8, device=device, dtype=dtype)
+        mask = torch.zeros(2, 1, 6, 8, device=device, dtype=dtype)
+        with pytest.raises(NotImplementedError, match=rf"{augmentation}.*mask.*4420"):
+            K.AugmentationSequential(aug, data_keys=["input", "mask"])(image, mask)
+
+    @pytest.mark.parametrize("augmentation", ["RandomThinPlateSpline", "RandomFisheye"])
+    @pytest.mark.parametrize("method", ["apply_transform_mask", "apply_non_transform_mask"])
+    def test_unsupported_non_rigid_mask_hooks_report_augmentation_4420(self, augmentation, method, device, dtype):
+        # The container calls the transform hook first even at p=0, so exercise the skipped-input hook directly.
+        if augmentation == "RandomThinPlateSpline":
+            aug = K.RandomThinPlateSpline()
+        else:
+            aug = K.RandomFisheye(
+                torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
+                torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
+                torch.tensor([0.9, 1.0], device=device, dtype=dtype),
+            )
+        mask = torch.zeros(2, 1, 6, 8, device=device, dtype=dtype)
+        with pytest.raises(NotImplementedError, match=rf"{augmentation}.*mask.*4420"):
+            getattr(aug, method)(mask, {}, aug.flags)
+
+    @staticmethod
+    def _non_rigid_warp(augmentation, p, device, dtype):
+        if augmentation == "RandomElasticTransform":
+            return K.RandomElasticTransform(p=p)
+        if augmentation == "RandomThinPlateSpline":
+            return K.RandomThinPlateSpline(p=p)
+        return K.RandomFisheye(
+            torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
+            torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
+            torch.tensor([0.9, 1.0], device=device, dtype=dtype),
+            p=p,
+        )
+
+    @pytest.mark.parametrize("augmentation", ["RandomElasticTransform", "RandomThinPlateSpline", "RandomFisheye"])
+    @pytest.mark.parametrize("data_key", ["keypoints", "bbox", "bbox_xyxy", "bbox_xywh"])
+    @pytest.mark.parametrize("p", [0.0, 1.0])
+    def test_non_rigid_augmentation_refuses_keypoints_and_boxes_4420(self, augmentation, data_key, p, device, dtype):
+        # A non-rigid warp has no transformation matrix, so keypoints and boxes used to come back unchanged while the
+        # image moved. The container refuses them instead, at any `p`, until the warp moves them too.
+        image = torch.rand(2, 3, 6, 8, device=device, dtype=dtype)
+        if data_key == "keypoints":
+            coordinates = torch.tensor([[[1.0, 2.0]], [[3.0, 4.0]]], device=device, dtype=dtype)
+        elif data_key == "bbox":
+            corners = torch.tensor([[0.0, 0.0], [3.0, 0.0], [3.0, 2.0], [0.0, 2.0]], device=device, dtype=dtype)
+            coordinates = corners.expand(2, 1, 4, 2).clone()
+        else:
+            coordinates = torch.tensor([[[0.0, 0.0, 3.0, 2.0]], [[2.0, 1.0, 3.0, 3.0]]], device=device, dtype=dtype)
+        aug = K.AugmentationSequential(
+            self._non_rigid_warp(augmentation, p, device, dtype), data_keys=["input", data_key]
+        )
+        with pytest.raises(NotImplementedError, match=rf"{augmentation} does not support {data_key} inputs.*4420"):
+            aug(image, coordinates)
+
+    @pytest.mark.parametrize("arrangement", ["random_apply", "nested", "video"])
+    def test_non_rigid_refusal_reads_the_pipeline_not_the_draw_4420(self, arrangement, device, dtype):
+        # The refusal does not depend on which children a call draws: a `random_apply` weight of zero never draws
+        # the warp, yet the call raises, so a pipeline cannot pass on some batches and fail on others. A warp one
+        # container down, or applied frame by frame, is refused too.
+        flip = K.RandomHorizontalFlip(p=1.0)
+        warp = K.RandomElasticTransform(p=1.0)
+        image = torch.rand(2, 3, 6, 8, device=device, dtype=dtype)
+        keypoints = torch.tensor([[[1.0, 2.0]], [[3.0, 4.0]]], device=device, dtype=dtype)
+        if arrangement == "random_apply":
+            aug = K.AugmentationSequential(
+                flip, warp, data_keys=["input", "keypoints"], random_apply=1, random_apply_weights=[1.0, 0.0]
+            )
+        elif arrangement == "nested":
+            aug = K.AugmentationSequential(flip, K.ImageSequential(warp), data_keys=["input", "keypoints"])
+        else:
+            aug = K.AugmentationSequential(K.VideoSequential(flip, warp), data_keys=["input", "keypoints"])
+            image = torch.rand(2, 3, 3, 6, 8, device=device, dtype=dtype)
+            keypoints = keypoints.unsqueeze(1).expand(2, 3, 1, 2).clone()
+        with pytest.raises(NotImplementedError, match=r"RandomElasticTransform does not support keypoints.*4420"):
+            aug(image, keypoints)
+
+    def test_non_rigid_refusal_lists_every_unhandled_augmentation_4420(self):
+        # The container moves keypoints and boxes through rigid, intensity and mix children only; a shipped 2D
+        # augmentation outside them would return the coordinates unchanged, so it must be refused.
+        handled = (K.RigidAffineAugmentationBase2D, K.IntensityAugmentationBase2D, K.MixAugmentationBaseV2)
+        unhandled = {
+            cls
+            for cls in vars(K).values()
+            if isinstance(cls, type)
+            and issubclass(cls, K.AugmentationBase2D)
+            and cls is not K.AugmentationBase2D
+            and not issubclass(cls, handled)
+        }
+        assert unhandled == set(_NON_RIGID_WARPS)
+
+    def test_elastic_box_hook_refuses_boxes_4420(self, device, dtype):
+        # A direct call reaches the hook that used to return the boxes unchanged.
+        aug = K.RandomElasticTransform(p=1.0)
+        boxes = Boxes.from_tensor(torch.tensor([[[0.0, 0.0, 3.0, 2.0]]], device=device, dtype=dtype))
+        with pytest.raises(NotImplementedError, match=r"RandomElasticTransform does not support box inputs.*4420"):
+            aug.apply_transform_box(boxes, {}, aug.flags)
+
+    def test_convention_non_rigid_augmentation_masks_4420(self, device, dtype):
+        # Masks are untouched by the keypoint and box refusal: `RandomElasticTransform` resamples a mask through
+        # the image's displacement field (nearest), and `RandomThinPlateSpline` / `RandomFisheye` raise on one.
         # Seed zero and a checkerboard with a stronger displacement expose both the image and mask warp.
         torch.manual_seed(0)
         aug = K.AugmentationSequential(
-            K.RandomElasticTransform(p=1.0, alpha=(5.0, 5.0), sigma=(4.0, 4.0)),
-            data_keys=["input", "keypoints", "mask", "bbox_xyxy"],
+            K.RandomElasticTransform(p=1.0, alpha=(5.0, 5.0), sigma=(4.0, 4.0)), data_keys=["input", "mask"]
         )
         img = torch.rand(2, 3, 6, 8, device=device, dtype=dtype)
-        kpts = torch.tensor([[[1.0, 2.0]], [[3.0, 4.0]]], device=device, dtype=dtype)
         yy, xx = torch.meshgrid(torch.arange(6, device=device), torch.arange(8, device=device), indexing="ij")
         mask = ((yy + xx) % 2).to(dtype).expand(2, 1, 6, 8).clone()
-        boxes = torch.tensor([[[0.0, 0.0, 3.0, 2.0]], [[2.0, 1.0, 5.0, 4.0]]], device=device, dtype=dtype)
-        out_img, out_kpts, out_mask, out_boxes = aug(img, kpts, mask, boxes)
+        out_img, out_mask = aug(img, mask)
         assert (out_img - img).abs().max().item() > 0.1  # the image really moved
         assert (out_mask != mask).sum().item() > 0  # and so did the mask, through the same displacement field
-        self.assert_close(out_kpts, kpts)  # the wart: the coordinate keys did not follow
-        self.assert_close(out_boxes, boxes)
         for factory in (
             lambda: K.RandomThinPlateSpline(p=1.0),
             lambda: K.RandomFisheye(
@@ -2455,6 +3318,69 @@ class TestConventionAugmentationSequential(BaseTester):
 
 
 class TestAugmentationSequentialReplay:
+    @pytest.mark.parametrize("edit_in_place", [False, True])
+    def test_annotation_replay_uses_edited_params(self, device, dtype, edit_in_place):
+        with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+            torch.manual_seed(0)
+            image = torch.rand(2, 1, 16, 16, device=device, dtype=dtype)
+            keypoints = torch.tensor([[[3.0, 4.0]], [[3.0, 4.0]]], device=device, dtype=dtype)
+            aug = K.AugmentationSequential(K.RandomAffine(30.0, p=0.5), data_keys=["input", "keypoints"])
+            params = aug.forward_parameters(image.shape)
+            first_gate = torch.tensor([True, False], device=device)
+            second_gate = torch.tensor([False, True], device=device)
+            params[0].data["batch_prob"] = first_gate.clone()
+            aug(image, keypoints, params=params)
+
+            if edit_in_place:
+                params[0].data["batch_prob"][:] = second_gate
+            else:
+                params[0].data["batch_prob"] = second_gate
+
+            replayed = aug(keypoints, params=params, data_keys=["keypoints"])
+            moved = [(replayed[i] - keypoints[i]).abs().max() > 1e-4 for i in range(2)]
+            assert [bool(value) for value in moved] == [False, True]
+
+    def test_annotation_replay_after_repeated_replacements(self, device, dtype):
+        # Each replacement frees the previous tensor, and the next one can take its address, so a cache keyed by
+        # ``id()`` would see the tensor recorded by the image call again. Repeat to make an address reuse likely.
+        image = torch.rand(2, 1, 16, 16, device=device, dtype=dtype)
+        keypoints = torch.tensor([[[3.0, 4.0]], [[9.0, 12.0]]], device=device, dtype=dtype)
+        aug = K.AugmentationSequential(K.RandomAffine(30.0, p=1.0), data_keys=["input", "keypoints"])
+        for _ in range(10):
+            params = aug.forward_parameters(image.shape)
+            aug(image, keypoints, params=params)
+            params[0].data["angle"] = params[0].data["angle"] * 0
+            params[0].data["angle"] = params[0].data["angle"] + 10.0
+            replayed = aug(keypoints, params=params, data_keys=["keypoints"])
+            _, expected = aug(image, keypoints, params=params)
+            assert_close(replayed, expected)
+
+    def test_annotation_replay_with_inference_tensors(self, monkeypatch):
+        # Inference tensors have no version counter: a replaced value is still seen, and the annotations of one call
+        # still share the image's matrix instead of recomputing one each.
+        calls = []
+        generate = K.RandomAffine.generate_transformation_matrix
+
+        def counted(self, *args, **kwargs):
+            calls.append(None)
+            return generate(self, *args, **kwargs)
+
+        monkeypatch.setattr(K.RandomAffine, "generate_transformation_matrix", counted)
+        with torch.inference_mode():
+            image = torch.rand(2, 1, 16, 16)
+            keypoints = torch.tensor([[[3.0, 4.0]], [[3.0, 4.0]]])
+            boxes = torch.tensor([[[2.0, 4.0, 6.0, 8.0]]]).expand(2, -1, -1)
+            data_keys = ["input", "mask", "bbox_xyxy", "keypoints"]
+            aug = K.AugmentationSequential(K.RandomAffine(30.0, p=0.5), data_keys=data_keys)
+            params = aug.forward_parameters(image.shape)
+            params[0].data["batch_prob"] = torch.tensor([True, False])
+            aug(image, image, boxes, keypoints, params=params)
+            assert len(calls) == 1
+            params[0].data["batch_prob"] = torch.tensor([False, True])
+            replayed = aug(keypoints, params=params, data_keys=["keypoints"])
+            moved = [(replayed[i] - keypoints[i]).abs().max() > 1e-4 for i in range(2)]
+            assert [bool(value) for value in moved] == [False, True]
+
     def test_annotation_replay_uses_matrices_from_params(self, device, dtype):
         with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
             torch.manual_seed(0)
@@ -2531,8 +3457,185 @@ class TestAugmentationSequentialReplay:
             image = torch.rand(2, 1, 16, 16, device=device, dtype=dtype)
             keypoints = torch.tensor([[[3.0, 5.0], [9.0, 12.0]]], device=device, dtype=dtype).expand(2, -1, -1)
             aug = K.AugmentationSequential(K.RandomCrop((20, 22), padding=1, p=1.0), data_keys=["input", "keypoints"])
-            _, expected = aug(image, keypoints)
-            params = aug._params
-            aug(torch.rand(3, 1, 15, 17, device=device, dtype=dtype), keypoints[:1].expand(3, -1, -1))
+
+            # A forward call rejects the oversized crop (#4414), so draw its parameters for replay.
+            def oversized_params(shape):
+                return [
+                    ParamItem(name, oversized_random_crop_params(crop, shape)) for name, crop in aug.named_children()
+                ]
+
+            params = oversized_params(image.shape)
+            _, expected = aug(image, keypoints, params=params)
+            other = torch.rand(3, 1, 15, 17, device=device, dtype=dtype)
+            aug(other, keypoints[:1].expand(3, -1, -1), params=oversized_params(other.shape))
             replayed = aug(keypoints, params=params, data_keys=["keypoints"])
             assert_close(replayed, expected)
+
+
+class TestCrop3DShapePropagation(BaseTester):
+    @pytest.mark.parametrize("batch", [0, 1, 2])
+    @pytest.mark.parametrize(
+        "first_type,nested", [(K.CenterCrop3D, False), (K.RandomCrop3D, False), (K.CenterCrop3D, True)]
+    )
+    @pytest.mark.parametrize("second_type", [K.CenterCrop3D, K.RandomCrop3D])
+    @pytest.mark.parametrize("p", [0.0, 1.0])
+    def test_downstream_canvas_and_replay(self, batch, first_type, nested, second_type, p, device, dtype):
+        from copy import deepcopy
+
+        from testing.base import supports_bilinear_3d_grid_sample
+
+        if batch and not supports_bilinear_3d_grid_sample(device, dtype):
+            pytest.skip("3D grid sampling is unsupported for this device/dtype.")
+        image = torch.arange(batch * 8 * 10 * 12, device=device, dtype=dtype).reshape(batch, 1, 8, 10, 12)
+
+        def make_seq():
+            first = first_type((4, 5, 6), p=p)
+            return K.AugmentationSequential(
+                K.AugmentationSequential(first) if nested else first, second_type((2, 3, 4))
+            )
+
+        torch.manual_seed(17)
+        expected = second_type((2, 3, 4))(first_type((4, 5, 6), p=p)(image))
+        seq = make_seq()
+        seen = []
+        handle = seq[1].register_forward_pre_hook(lambda module, args: seen.append(args[0].shape))
+        torch.manual_seed(17)
+        actual = seq(image)
+        handle.remove()
+        self.assert_close(actual, expected)
+        saved = deepcopy(seq._params)
+        # A skipped crop keeps its input canvas; an empty batch has no sample to skip (#4429).
+        canvas = (4, 5, 6) if p == 1.0 or batch == 0 else (8, 10, 12)
+        assert seen == [torch.Size((batch, 1, *canvas))]
+        assert tuple(saved[1].data["forward_input_shape"]) == seen[0]
+        assert saved[1].data["output_size"].shape == (batch, 3)
+        src = saved[1].data["src"]
+        assert (src >= 0).all()
+        assert (src < src.new_tensor(canvas[::-1])).all()
+        seq(image)
+        self.assert_close(seq(image, params=deepcopy(saved)), actual)
+        self.assert_close(make_seq()(image, params=deepcopy(saved)), actual)
+
+    @pytest.mark.parametrize("batch", [0, 2])
+    def test_dynamo(self, batch, device, dtype, torch_optimizer):
+        from testing.base import supports_bilinear_3d_grid_sample
+
+        if batch and not supports_bilinear_3d_grid_sample(device, dtype):
+            pytest.skip("3D grid sampling is unsupported for this device/dtype.")
+        image = torch.arange(batch * 8 * 10 * 12, device=device, dtype=dtype).reshape(batch, 1, 8, 10, 12)
+        first, second = K.CenterCrop3D((4, 5, 6)), K.CenterCrop3D((2, 3, 4))
+        expected = second(first(image))
+        seq = K.AugmentationSequential(first, second)
+        self.assert_close(torch_optimizer(seq)(image), expected)
+
+    def test_static_shape_does_not_read_scalars(self, device):
+        from kornia.augmentation.container.image import _get_new_batch_shape
+
+        shape = torch.Size((2, 1, 8, 10, 12))
+        for op in (K.CenterCrop3D((4, 5, 6)), K.RandomCrop3D((4, 5, 6))):
+            params = {key: value.to(device) for key, value in op.forward_parameters(shape).items()}
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profiler:
+                actual = _get_new_batch_shape(ParamItem("crop", params), shape, op)
+            assert actual == (2, 1, 4, 5, 6)
+            assert not any(event.key == "aten::_local_scalar_dense" for event in profiler.key_averages())
+
+    @pytest.mark.parametrize("p", [0.0, 1.0])
+    def test_export_shape_respects_static_crop_gate(self, p):
+        from kornia.augmentation.container.image import _get_new_batch_shape
+
+        shape = torch.Size((2, 1, 8, 10, 12))
+        for crop in (K.CenterCrop3D, K.RandomCrop3D):
+            op = crop((4, 5, 6), p=p)
+            params = ParamItem("crop", op.forward_parameters(shape))
+            with patch("kornia.augmentation.container.image.is_exporting", return_value=True):
+                actual = _get_new_batch_shape(params, shape, op)
+            assert actual == (shape if p == 0.0 else torch.Size((2, 1, 4, 5, 6)))
+
+    @pytest.mark.parametrize("first_type", [K.CenterCrop3D, K.RandomCrop3D])
+    @pytest.mark.parametrize("second_type", [K.CenterCrop3D, K.RandomCrop3D])
+    def test_intermediate_probability_follows_gate(self, first_type, second_type, device, dtype):
+        from testing.base import supports_bilinear_3d_grid_sample
+
+        if not supports_bilinear_3d_grid_sample(device, dtype):
+            pytest.skip("3D grid sampling is unsupported for this device/dtype.")
+        image = torch.arange(2 * 8 * 10 * 12, device=device, dtype=dtype).reshape(2, 1, 8, 10, 12)
+        canvases = set()
+        for seed in range(6):
+            torch.manual_seed(seed)
+            expected = second_type((2, 3, 4))(first_type((4, 5, 6), p=0.5)(image))
+            seq = K.AugmentationSequential(first_type((4, 5, 6), p=0.5), second_type((2, 3, 4)))
+            torch.manual_seed(seed)
+            self.assert_close(seq(image), expected)
+            canvases.add(tuple(seq._params[1].data["forward_input_shape"].tolist()))
+        # p < 1 reads the sampled gate; both outcomes must occur and each must set the next crop's canvas.
+        assert canvases == {(2, 1, 4, 5, 6), (2, 1, 8, 10, 12)}
+
+    @pytest.mark.parametrize("batch", [0, 2])
+    def test_numpy_integer_size(self, batch, device, dtype):
+        from kornia.augmentation.container.image import _get_new_batch_shape
+
+        from testing.base import supports_bilinear_3d_grid_sample
+
+        if batch and not supports_bilinear_3d_grid_sample(device, dtype):
+            pytest.skip("3D grid sampling is unsupported for this device/dtype.")
+        # The 3D crops accept NumPy integer sizes; the tracked shape must hold Python ints for the next generator.
+        size = (np.int64(4), np.int64(5), np.int64(6))
+        image = torch.arange(batch * 8 * 10 * 12, device=device, dtype=dtype).reshape(batch, 1, 8, 10, 12)
+        for first_type in (K.CenterCrop3D, K.RandomCrop3D):
+            torch.manual_seed(17)
+            expected = K.RandomCrop3D((2, 3, 4))(first_type(size)(image))
+            seq = K.AugmentationSequential(first_type(size), K.RandomCrop3D((2, 3, 4)))
+            torch.manual_seed(17)
+            self.assert_close(seq(image), expected)
+            assert tuple(seq._params[1].data["forward_input_shape"].tolist()) == (batch, 1, 4, 5, 6)
+            op = first_type(size)
+            params = ParamItem("crop", op.forward_parameters(image.shape))
+            with patch("kornia.augmentation.container.image.is_exporting", return_value=True):
+                actual = _get_new_batch_shape(params, image.shape, op)
+            assert [type(dim) for dim in actual] == [int] * 5
+            assert actual == (batch, 1, 4, 5, 6)
+
+
+class TestPadToMosaicShapePropagation(BaseTester):
+    @pytest.mark.parametrize(
+        "make_first",
+        [
+            lambda: K.PadTo((40, 48)),
+            lambda: K.PadTo((16, 48), crop_if_exceeds=False),  # keeps the larger input height, pads the width
+            lambda: K.RandomMosaic(output_size=(20, 30), p=1.0),
+        ],
+        ids=["PadTo", "PadTo-no-crop", "RandomMosaic"],
+    )
+    @pytest.mark.parametrize(
+        "make_second",
+        [lambda: K.Resize(16), lambda: K.CenterCrop(8, cropping_mode="resample")],
+        ids=["Resize-int", "CenterCrop-resample"],
+    )
+    def test_next_child_sees_the_new_canvas_6043(self, make_first, make_second, device, dtype):
+        if not supports_bilinear_2d_grid_sample(device, dtype):
+            pytest.skip("2D bilinear grid sampling is unsupported for this device/dtype.")
+        image = torch.rand(2, 3, 24, 40).to(device, dtype)
+        seq = K.AugmentationSequential(make_first(), make_second())
+        actual = seq(image)
+        canvas = seq[0](image, params=seq._params[0].data)
+        assert tuple(seq._params[1].data["forward_input_shape"].tolist()) == tuple(canvas.shape)
+        self.assert_close(actual, make_second()(canvas))
+
+    @pytest.mark.parametrize("batch", [0, 2])
+    @pytest.mark.parametrize("exporting", [False, True])
+    def test_tracked_size_6043(self, batch, exporting):
+        from kornia.augmentation.container.image import _get_new_batch_shape
+
+        shape = torch.Size((batch, 3, 24, 40))
+        # RandomMosaic resizes to ``output_size`` also when the mosaic is skipped, and keeps the size without one.
+        cases = [
+            (K.PadTo((40, 48)), (40, 48)),
+            (K.PadTo((16, 48)), (16, 48)),  # a target below the input height crops it
+            (K.PadTo((16, 48), crop_if_exceeds=False), (24, 48)),  # keeps the larger input height
+            (K.RandomMosaic(output_size=(20, 30), p=0.0), (20, 30)),
+            (K.RandomMosaic(p=1.0), (24, 40)),
+        ]
+        for op, size in cases:
+            params = ParamItem("op", op.forward_parameters(shape))
+            with patch("kornia.augmentation.container.image.is_exporting", return_value=exporting):
+                assert _get_new_batch_shape(params, shape, op) == (batch, 3, *size)

@@ -26,7 +26,10 @@ from kornia.filters.kernels import _check_kernel_size, _unpack_2d_ks
 
 
 class RandomMedianBlur(IntensityAugmentationBase2D):
-    """Add random blur with a median filter to an image tensor.
+    """Blur images with a median filter, applied per sample with probability ``p`` (default 0.5).
+
+    ``output = RandomMedianBlur(kernel_size, ...)(input)`` replaces pixels in selected ``(B, C, H, W)`` images by
+    local medians.
 
     .. image:: _static/img/RandomMedianBlur.png
 
@@ -35,11 +38,12 @@ class RandomMedianBlur(IntensityAugmentationBase2D):
     Args:
         kernel_size: the blurring kernel size.
         same_on_batch: apply the same transformation across the batch.
-        p: probability of applying the transformation.
+        p: probability of applying the transformation to each sample.
         keepdim: whether to keep the output shape the same as input (True) or broadcast it
                  to the batch form (False).
 
     Convention:
+        - this operation is range-independent: it does not clamp the input into ``[0, 1]``.
         - ``kernel_size`` is ``(kH, kW)``: rows, then columns, as in :func:`kornia.filters.median_blur`. An
           even entry is rejected at construction with that function's odd-size error.
         - the output is not clamped. The window is reflect-padded by :func:`kornia.filters.median_blur` by
@@ -52,6 +56,9 @@ class RandomMedianBlur(IntensityAugmentationBase2D):
 
     .. note::
         This function internally uses :func:`kornia.filters.median_blur`.
+
+    See Also:
+        - :class:`RandomGaussianBlur`: uses a weighted average rather than the median.
 
     Examples:
         >>> img = torch.ones(1, 1, 4, 4)

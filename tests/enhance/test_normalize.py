@@ -15,12 +15,54 @@
 # limitations under the License.
 #
 
+import io
+
 import pytest
 import torch
 
 import kornia
 
 from testing.base import BaseTester
+
+
+class TestNormalizeOnnx(BaseTester):
+    @pytest.mark.device_agnostic
+    @pytest.mark.parametrize("module_name", ["Normalize", "Denormalize"])
+    @pytest.mark.parametrize("stat_dtype", [torch.float32, torch.float64])
+    @pytest.mark.parametrize("scalar_mean,scalar_std", [(True, True), (True, False), (False, True), (False, False)])
+    def test_scalar_tensor_statistics_onnx(self, module_name, stat_dtype, scalar_mean, scalar_std):
+        """Export scalar or per-channel statistics and run the graph on another batch and spatial size."""
+        onnx = pytest.importorskip("onnx")
+        ort = pytest.importorskip("onnxruntime")
+        mean = torch.tensor(0.5 if scalar_mean else [0.25, 0.5, 0.75], dtype=stat_dtype)
+        std = torch.tensor(0.25 if scalar_std else [0.25, 0.5, 1.0], dtype=stat_dtype)
+        module = getattr(kornia.enhance, module_name)(mean, std)
+        image = torch.linspace(0, 1, 180).reshape(2, 3, 5, 6)
+        buffer = io.BytesIO()
+        torch.onnx.export(
+            module,
+            (image,),
+            buffer,
+            dynamo=False,
+            opset_version=17,
+            input_names=["image"],
+            output_names=["output"],
+            dynamic_axes={name: {0: "batch", 2: "height", 3: "width"} for name in ("image", "output")},
+        )
+        onnx.checker.check_model(buffer.getvalue())
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 1
+        session = ort.InferenceSession(buffer.getvalue(), options, providers=["CPUExecutionProvider"])
+        for data in (image, torch.linspace(0, 1, 84).reshape(1, 3, 4, 7)):
+            broadcast_mean = mean.to(data).reshape(1, -1, 1, 1)
+            broadcast_std = std.to(data).reshape(1, -1, 1, 1)
+            expected = (
+                (data - broadcast_mean) / broadcast_std
+                if module_name == "Normalize"
+                else data * broadcast_std + broadcast_mean
+            )
+            actual = torch.from_numpy(session.run(None, {"image": data.numpy()})[0])
+            self.assert_close(actual, expected)
 
 
 class TestNormalize(BaseTester):
@@ -42,7 +84,7 @@ class TestNormalize(BaseTester):
         std = torch.tensor([0.5, 2.0], device=device, dtype=torch.float64)
         self.gradcheck(kornia.enhance.Normalize(mean, std), (data,))
 
-    def test_smoke(self, device, dtype):
+    def test_smoke(self):
         mean = [0.5]
         std = [0.1]
         repr = "Normalize(mean=[0.5], std=[0.1])"
@@ -155,18 +197,6 @@ class TestNormalize(BaseTester):
         f = kornia.enhance.Normalize(mean, std)
         self.assert_close(f(data), expected)
 
-    @pytest.mark.skip(reason="union type not supported")
-    def test_jit(self, device, dtype):
-        data = torch.ones(2, 3, 1, 1, device=device, dtype=dtype)
-        mean = torch.tensor([0.5, 1.0, 2.0], device=device, dtype=dtype).repeat(2, 1)
-        std = torch.tensor([2.0, 2.0, 2.0], device=device, dtype=dtype).repeat(2, 1)
-        inputs = (data, mean, std)
-
-        op = kornia.enhance.normalize
-        op_script = torch.jit.script(op)
-
-        self.assert_close(op(*inputs), op_script(*inputs))
-
     def test_gradcheck(self, device):
         # prepare input data
         data = torch.ones(2, 3, 1, 1, device=device, dtype=torch.float64)
@@ -216,14 +246,6 @@ class TestNormalize(BaseTester):
         with pytest.raises((ValueError, RuntimeError)):
             f(inputs)
 
-    @pytest.mark.skip(reason="not implemented yet")
-    def test_cardinality(self, device, dtype):
-        pass
-
-    @pytest.mark.skip(reason="not implemented yet")
-    def test_exception(self, device, dtype):
-        pass
-
 
 class TestNormalizeConstantsAreBuffers(BaseTester):
     """Tensor arguments move with the module; Python constants follow the input."""
@@ -236,7 +258,7 @@ class TestNormalizeConstantsAreBuffers(BaseTester):
             "Rescale": kornia.enhance.Rescale(torch.tensor(2.0)),
         }
 
-    def test_constants_are_registered_buffers(self, device, dtype):
+    def test_constants_are_registered_buffers(self):
         for name, module in self._modules().items():
             assert list(module.buffers()), f"{name} registered no buffers"
 
@@ -248,7 +270,7 @@ class TestNormalizeConstantsAreBuffers(BaseTester):
             ("Rescale", ("factor",)),
         ],
     )
-    def test_to_moves_the_constants(self, name, attrs, device, dtype):
+    def test_to_moves_the_constants(self, name, attrs):
         """dtype stands in for device, so the check runs on CPU-only CI.
 
         Asserted on the attributes by name rather than by iterating buffers:
@@ -261,7 +283,7 @@ class TestNormalizeConstantsAreBuffers(BaseTester):
             assert isinstance(value, torch.Tensor), f"{name}.{attr} is not a tensor"
             assert value.dtype == torch.float64, f"{name}.{attr} stayed {value.dtype} after .to(float64)"
 
-    def test_the_constants_stay_out_of_the_state_dict(self, device, dtype):
+    def test_the_constants_stay_out_of_the_state_dict(self):
         """They are constructor arguments, not learned state.
 
         Registering them persistently would make every existing checkpoint
@@ -270,7 +292,7 @@ class TestNormalizeConstantsAreBuffers(BaseTester):
         for name, module in self._modules().items():
             assert module.state_dict() == {}, f"{name} state_dict is not empty"
 
-    def test_denormalize_coerces_scalars(self, device, dtype):
+    def test_denormalize_coerces_scalars(self):
         """Scalar arguments stay as Python values and are materialized per input."""
         module = kornia.enhance.Denormalize(0.0, 255.0)
         assert module.mean == 0.0
@@ -328,27 +350,67 @@ class TestNormalizeConstantsAreBuffers(BaseTester):
         )
         self.assert_close(kornia.enhance.Rescale(2.0)(x), x * 2.0)
 
-    def test_smoke(self, device, dtype):
-        pass
 
-    def test_cardinality(self, device, dtype):
-        pass
+@pytest.mark.parametrize(
+    "module_name,parameter_name",
+    [
+        ("Normalize", "mean"),
+        ("Normalize", "std"),
+        ("Denormalize", "mean"),
+        ("Denormalize", "std"),
+        ("Rescale", "factor"),
+    ],
+)
+class TestEnhanceConstructorParameters(BaseTester):
+    @staticmethod
+    def _module(module_name, parameter_name, device, dtype, requires_grad=True):
+        if module_name == "Rescale":
+            kwargs = {"factor": torch.tensor(2.0, device=device, dtype=dtype)}
+        else:
+            kwargs = {
+                "mean": torch.tensor([0.5], device=device, dtype=dtype),
+                "std": torch.tensor([2.0], device=device, dtype=dtype),
+            }
+        parameter = torch.nn.Parameter(kwargs[parameter_name], requires_grad=requires_grad)
+        kwargs[parameter_name] = parameter
+        return getattr(kornia.enhance, module_name)(**kwargs), parameter
 
-    def test_exception(self, device, dtype):
-        pass
+    def test_optimizer_updates_constructor_parameter(self, module_name, parameter_name, device, dtype):
+        module, parameter = self._module(module_name, parameter_name, device, dtype)
+        assert dict(module.named_parameters()) == {parameter_name: parameter}
 
-    def test_gradcheck(self, device):
-        pass
+        optimizer = torch.optim.SGD(module.parameters(), lr=0.125)
+        before = parameter.detach().clone()
+        module(torch.ones(1, 1, 2, 2, device=device, dtype=dtype)).sum().backward()
+        gradient = {("Normalize", "mean"): -2.0, ("Normalize", "std"): -0.5}.get((module_name, parameter_name), 4.0)
+        self.assert_close(parameter.grad, torch.full_like(parameter, gradient))
+        optimizer.step()
+        self.assert_close(parameter, before - 0.125 * gradient)
 
-    def test_module(self, device, dtype):
-        pass
+    @pytest.mark.parametrize("requires_grad", [False, True])
+    def test_constructor_parameter_moves_and_round_trips(
+        self, module_name, parameter_name, requires_grad, device, dtype
+    ):
+        module, parameter = self._module(module_name, parameter_name, device, dtype, requires_grad)
+        assert dict(module.named_parameters())[parameter_name] is parameter
+        target_dtype = torch.float32 if device.type == "mps" else torch.float64
+        module = module.to(dtype=target_dtype)
+        moved = dict(module.named_parameters())[parameter_name]
+        assert isinstance(moved, torch.nn.Parameter)
+        assert moved.requires_grad == requires_grad
+        assert moved.dtype == target_dtype
 
-    def test_dynamo(self, device, dtype, torch_optimizer):
-        pass
+        restored, _ = self._module(module_name, parameter_name, device, target_dtype, requires_grad)
+        with torch.no_grad():
+            getattr(restored, parameter_name).zero_()
+        restored.load_state_dict(module.state_dict(), strict=True)
+        self.assert_close(getattr(restored, parameter_name), moved)
+        data = torch.ones(1, 1, 2, 2, device=device, dtype=target_dtype)
+        self.assert_close(restored(data), module(data))
 
 
 class TestDenormalize(BaseTester):
-    def test_smoke(self, device, dtype):
+    def test_smoke(self):
         mean = [0.5]
         std = [0.1]
         repr = "Denormalize(mean=[0.5], std=[0.1])"
@@ -407,18 +469,6 @@ class TestDenormalize(BaseTester):
         f = kornia.enhance.Denormalize(mean, std)
         self.assert_close(f(data), expected)
 
-    @pytest.mark.skip(reason="union type not supported")
-    def test_jit(self, device, dtype):
-        data = torch.ones(2, 3, 1, 1, device=device, dtype=dtype)
-        mean = torch.tensor([0.5, 1.0, 2.0], device=device, dtype=dtype).repeat(2, 1)
-        std = torch.tensor([2.0, 2.0, 2.0], device=device, dtype=dtype).repeat(2, 1)
-        inputs = (data, mean, std)
-
-        op = kornia.enhance.denormalize
-        op_script = torch.jit.script(op)
-
-        self.assert_close(op(*inputs), op_script(*inputs))
-
     def test_gradcheck(self, device):
         # prepare input data
         data = torch.ones(2, 3, 1, 1, device=device, dtype=torch.float64)
@@ -450,13 +500,45 @@ class TestDenormalize(BaseTester):
 
         self.assert_close(op(*inputs), op_module(data))
 
-    @pytest.mark.skip(reason="not implemented yet")
-    def test_cardinality(self, device, dtype):
-        pass
 
-    @pytest.mark.skip(reason="not implemented yet")
-    def test_exception(self, device, dtype):
-        pass
+class TestNormalizeIntegerStatistics(BaseTester):
+    """A Python ``int`` ``mean`` or ``std`` is handled like the equal ``float`` (#6060).
+
+    The functions wrapped only a ``float`` statistic into a tensor, so an ``int`` reached ``mean.shape`` and raised
+    ``AttributeError``, although ``Normalize(0, 255)`` and ``Denormalize(0, 255)`` accepted the same values.
+    """
+
+    @pytest.mark.parametrize("fn", ["normalize", "denormalize"])
+    @pytest.mark.parametrize("mean, std", [(0, 255), (0.0, 255), (0, 255.0), (1, 2)])
+    def test_int_statistics_match_the_float_ones_6060(self, device, dtype, fn, mean, std):
+        op = getattr(kornia.enhance, fn)
+        g = torch.Generator().manual_seed(0)
+        img = torch.rand(2, 3, 4, 5, generator=g).to(device, dtype)
+
+        out = op(img, mean, std)
+
+        assert out.dtype == dtype
+        assert out.shape == img.shape
+        assert torch.equal(out, op(img, float(mean), float(std)))
+
+    @pytest.mark.parametrize("fn", ["normalize", "denormalize"])
+    def test_int_statistics_on_integer_input_6060(self, device, fn):
+        op = getattr(kornia.enhance, fn)
+        img = torch.tensor([[[[0, 128, 255]]]], device=device, dtype=torch.uint8)
+
+        out = op(img, 0, 255) if fn == "normalize" else op(img, 1, 2)
+
+        expected = [0.0, 128.0 / 255.0, 1.0] if fn == "normalize" else [1.0, 257.0, 511.0]
+        self.assert_close(out, torch.tensor([[[expected]]], device=device))
+
+    @pytest.mark.parametrize("module, fn", [("Normalize", "normalize"), ("Denormalize", "denormalize")])
+    def test_modules_and_functions_agree_on_int_statistics_6060(self, device, dtype, module, fn):
+        g = torch.Generator().manual_seed(0)
+        img = torch.rand(2, 3, 4, 5, generator=g).to(device, dtype)
+
+        out = getattr(kornia.enhance, fn)(img, 0, 255)
+
+        assert torch.equal(out, getattr(kornia.enhance, module)(0, 255).to(device)(img))
 
 
 class TestNormalizeIntegerInput(BaseTester):
@@ -542,10 +624,9 @@ class TestNormalizeIntegerInput(BaseTester):
         assert normalized.abs().max() < 3.0
         self.assert_close(kornia.enhance.denormalize(normalized, mean, std), img.to(normalized.dtype))
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS does not support float64")
     def test_integer_input_follows_the_default_dtype_5403(self, device):
         # The promotion target is torch's default floating dtype, the same as `x * 0.5`, not a hardcoded float32.
-        if device.type == "mps":
-            pytest.skip("MPS does not support float64")
         img = self._image(device, torch.uint8)
         previous = torch.get_default_dtype()
         torch.set_default_dtype(torch.float64)
@@ -575,6 +656,76 @@ class TestNormalizeIntegerInput(BaseTester):
 
 
 class TestNormalizeMinMax(BaseTester):
+    @pytest.mark.parametrize("input_dtype", [torch.int8, torch.int16, torch.int32, torch.int64])
+    @pytest.mark.parametrize("shape", [(2, 3), (2, 2, 3), (2, 2, 2, 3), (2, 2, 2, 2, 3)])
+    def test_signed_integer_range(self, device, input_dtype, shape):
+        """Promote integer pixels before subtracting, so a span wider than the signed range does not wrap."""
+        limits = torch.iinfo(input_dtype)
+        pixels = torch.tensor([limits.min, 0, limits.max], device=device, dtype=input_dtype)
+        image = pixels.repeat(torch.Size(shape).numel() // 3).reshape(shape).transpose(-1, -2)
+        expected_row = [-1.0, 1.0 / (limits.max - limits.min), 1.0]
+        expected = torch.tensor(expected_row, device=device).repeat(torch.Size(shape).numel() // 3)
+        expected = expected.reshape(shape).transpose(-1, -2)
+
+        actual = kornia.enhance.normalize_min_max(image, min_val=-1.0, max_val=1.0)
+
+        assert actual.dtype == torch.get_default_dtype()
+        assert actual.shape == image.shape
+        assert actual.device == image.device
+        self.assert_close(actual, expected)
+
+    @pytest.mark.parametrize(
+        "input_dtype", [torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64, torch.bool]
+    )
+    def test_integer_and_bool_values(self, device, input_dtype):
+        """Integer and boolean planes normalize to the same pixel values as their floating equivalents."""
+        values = [0, 0, 1] if input_dtype == torch.bool else [1, 2, 3]
+        image = torch.tensor(values, device=device, dtype=input_dtype).reshape(1, 1, 1, 3)
+        expected = torch.tensor([0.0, 0.0, 1.0] if input_dtype == torch.bool else [0.0, 0.5, 1.0], device=device)
+        actual = kornia.enhance.normalize_min_max(image)
+        self.assert_close(actual.flatten(), expected)
+
+    @pytest.mark.parametrize(
+        "input_dtype", [torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64, torch.bool]
+    )
+    def test_constant_integer_plane(self, device, input_dtype):
+        """Constant integer planes map to min_val, including a one-pixel boolean mask."""
+        image = torch.ones(2, 3, 1, 1, device=device, dtype=input_dtype)
+        actual = kornia.enhance.normalize_min_max(image, min_val=-2.0, max_val=3.0)
+        self.assert_close(actual, torch.full(image.shape, -2.0, device=device))
+
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS does not support float64")
+    @pytest.mark.parametrize("scripted", [False, True])
+    def test_integer_follows_default_dtype(self, device, scripted):
+        """The integer promotion follows normalize/denormalize and torch's default floating dtype."""
+        image = torch.tensor([-128, 0, 127], device=device, dtype=torch.int8).reshape(1, 3)
+        previous = torch.get_default_dtype()
+        try:
+            torch.set_default_dtype(torch.float64)
+            op = kornia.enhance.normalize_min_max
+            actual = (torch.jit.script(op) if scripted else op)(image)
+            expected = torch.tensor([[0.0, 128.0 / (255.0 + 1e-6), 255.0 / (255.0 + 1e-6)]], device=device)
+            assert actual.dtype == torch.float64
+            self.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
+        finally:
+            torch.set_default_dtype(previous)
+
+    @pytest.mark.parametrize("input_dtype", [torch.int8, torch.bool])
+    def test_integer_jit(self, device, input_dtype):
+        """Scripted min-max normalization uses the same integer promotion as eager execution."""
+        values = [-128, 0, 127] if input_dtype == torch.int8 else [0, 1, 0]
+        image = torch.tensor(values, device=device, dtype=input_dtype).reshape(1, 3)
+        op = kornia.enhance.normalize_min_max
+        self.assert_close(torch.jit.script(op)(image), op(image.to(torch.get_default_dtype())))
+
+    @pytest.mark.parametrize("input_dtype", [torch.int8, torch.bool])
+    def test_integer_dynamo(self, device, input_dtype, torch_optimizer):
+        """Compiled min-max normalization keeps integer promotion inside the captured operation."""
+        values = [-128, 0, 127] if input_dtype == torch.int8 else [0, 1, 0]
+        image = torch.tensor(values, device=device, dtype=input_dtype).reshape(1, 3)
+        op = kornia.enhance.normalize_min_max
+        self.assert_close(torch_optimizer(op)(image), op(image.to(torch.get_default_dtype())))
+
     @pytest.mark.parametrize("shape", [(2, 3, 6, 8), (0, 3, 6, 8), (2, 0, 3, 6, 8)])
     def test_dynamo(self, shape, device, dtype, torch_optimizer):
         data = torch.rand(shape, device=device, dtype=dtype)
@@ -639,11 +790,6 @@ class TestNormalizeMinMax(BaseTester):
     def test_noncontiguous_gradcheck(self, device):
         data = torch.arange(12, device=device, dtype=torch.float64).reshape(1, 1, 3, 4).transpose(-1, -2)
         self.gradcheck(kornia.enhance.normalize_min_max, (data,))
-
-    def test_smoke(self, device, dtype):
-        x = torch.ones(1, 1, 1, 1, device=device, dtype=dtype)
-        assert kornia.enhance.normalize_min_max(x) is not None
-        assert kornia.enhance.normalize_min_max(x) is not None
 
     def test_exception(self, device, dtype):
         x = torch.ones(1, 1, 3, 4, device=device, dtype=dtype)

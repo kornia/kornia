@@ -27,10 +27,6 @@ from testing.parametrized_tester import parametrized_test
 
 
 @parametrized_test(
-    smoke_inputs=lambda device, dtype: (
-        torch.rand(1, 3, 4, 4, device=device, dtype=dtype),
-        torch.ones((3, 3), device=device, dtype=dtype),
-    ),
     cardinality_tests=[
         {
             "inputs": lambda device, dtype: (
@@ -61,14 +57,16 @@ from testing.parametrized_tester import parametrized_test
             "expected_shape": torch.Size([3, 2, 5, 5]),
         },
     ],
-    gradcheck_inputs=lambda device: (
-        torch.rand(2, 3, 4, 4, requires_grad=True, device=device, dtype=torch.float64),
-        torch.rand(3, 3, requires_grad=True, device=device, dtype=torch.float64),
-    ),
 )
 class TestErode(BaseTester):
     def setup_method(self) -> None:
         self.func = erosion
+
+    def test_gradcheck(self, device):
+        tensor = torch.rand(2, 3, 4, 4, device=device, dtype=torch.float64)
+        # The kernel is a discrete membership mask, not a differentiable input.
+        kernel = torch.ones(3, 3, device=device, dtype=torch.float64)
+        self.gradcheck(lambda image: self.func(image, kernel), (tensor,))
 
     def test_kernel(self, device, dtype):
         tensor = torch.tensor([[0.5, 1.0, 0.3], [0.7, 0.3, 0.8], [0.4, 0.9, 0.2]], device=device, dtype=dtype)[
@@ -111,18 +109,6 @@ class TestErode(BaseTester):
             rtol=1e-3,
         )
 
-    def test_flip(self, device, dtype):
-        tensor = torch.tensor([[0.5, 1.0, 0.3], [0.7, 0.3, 0.8], [0.4, 0.9, 0.2]], device=device, dtype=dtype)[
-            None, None, :, :
-        ]
-        kernel = torch.tensor([[0.0, 1.0, 1.0], [0.0, 1.0, 1.0], [0.0, 1.0, 1.0]], device=device, dtype=dtype)
-        expected = torch.tensor([[0.3, 0.3, 0.3], [0.3, 0.2, 0.2], [0.3, 0.2, 0.2]], device=device, dtype=dtype)[
-            None, None, :, :
-        ]
-        assert_close(erosion(tensor, kernel, engine="unfold"), expected, atol=1e-4, rtol=1e-4)
-        # The convolution and unfold engines agree within the test tolerance.
-        assert_close(erosion(tensor, kernel, engine="convolution"), expected, atol=1e-3, rtol=1e-3)
-
     def test_exception(self, device, dtype):
         tensor = torch.ones(1, 1, 3, 4, device=device, dtype=dtype)
         kernel = torch.ones(3, 3, device=device, dtype=dtype)
@@ -159,16 +145,46 @@ class TestErode(BaseTester):
         assert actual.dtype == expected.dtype
         assert torch.equal(actual, expected)
 
-    @pytest.mark.parametrize("border_type", ["geodesic", "constant", "reflect", "replicate", "circular"])
-    def test_accepted_border_types(self, device, dtype, border_type):
-        # Every documented border_type must pass the validation (#4736).
-        if border_type == "reflect" and not supports_reflect_padding(device, dtype):
-            pytest.skip("reflection_pad2d is unavailable for this device/dtype")
-        if border_type == "replicate" and not supports_replicate_padding(device, dtype):
-            pytest.skip("replication_pad2d is unavailable for this device/dtype")
-        tensor = torch.rand(1, 2, 5, 6, device=device, dtype=dtype)
+    @pytest.mark.parametrize("se_dtype", [torch.bool, torch.uint8, torch.int8, torch.int64])
+    @pytest.mark.parametrize("engine", ["unfold", "shift", "convolution", "auto"])
+    def test_non_float_structuring_element_matches_float(self, device, dtype, se_dtype, engine):
+        # Every engine subtracts a bool or integer structuring element in the compute dtype, so it gives the
+        # float structuring element's result. ``shift`` used to negate it in its own dtype, which wrapped
+        # ``-uint8(2)`` to 254 and ``-int8(-128)`` to -128 and raised for bool, as ``unfold`` also did.
+        tensor = torch.rand(2, 3, 6, 7, device=device, dtype=dtype)
         kernel = torch.ones(3, 3, device=device, dtype=dtype)
-        assert erosion(tensor, kernel, border_type=border_type).shape == tensor.shape
+        values = [[0, 1, 0], [1, 2, 1], [0, 1, 0]]
+        if se_dtype in (torch.int8, torch.int64):
+            values[0][0] = -128
+        structuring_element = torch.tensor(values, device=device).to(se_dtype)
+
+        expected = erosion(tensor, kernel, structuring_element=structuring_element.to(dtype), engine=engine)
+        actual = erosion(tensor, kernel, structuring_element=structuring_element, engine=engine)
+
+        assert actual.dtype == tensor.dtype
+        assert torch.equal(actual, expected)
+
+    @pytest.mark.parametrize("engine", ["unfold", "shift", "convolution"])
+    @pytest.mark.parametrize("non_flat", [False, True])
+    def test_non_contiguous_kernel(self, device, dtype, engine, non_flat):
+        # A transposed kernel or structuring element is a strided view, which every engine must read by its
+        # values. ``convolution`` flattened the kernel with ``view`` and raised on one.
+        tensor = torch.rand(2, 3, 6, 7, device=device, dtype=dtype)
+        kernel = torch.tensor([[1.0, 0.0, 0.0], [1.0, 1.0, 1.0]], device=device, dtype=dtype).T
+        structuring_element = None
+        if non_flat:
+            structuring_element = torch.tensor([[0.0, 1.0, 0.0], [2.0, 0.0, 3.0]], device=device, dtype=dtype).T
+        assert not kernel.is_contiguous()
+
+        expected = erosion(
+            tensor,
+            kernel.contiguous(),
+            structuring_element=structuring_element.contiguous() if structuring_element is not None else None,
+            engine=engine,
+        )
+        actual = erosion(tensor, kernel, structuring_element=structuring_element, engine=engine)
+
+        assert torch.equal(actual, expected)
 
     def test_jit(self, device, dtype):
         op = erosion
@@ -452,13 +468,14 @@ class TestErode(BaseTester):
 
         assert torch.equal(forward, safe)
 
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"), reason="half-precision sums tie, and tied tangents differ between engines"
+    )
     @pytest.mark.parametrize("operand", ["image", "structuring_element"])
     def test_shift_engine_forward_ad(self, device, dtype, operand):
         # ``out=`` ops have no forward-mode AD formula, so a tangent on either operand must keep the
         # out-of-place reduction. ``make_dual`` is used because ``torch.func.jvp`` is a functorch transform,
         # which the in-place gate declines before it looks at the tangents.
-        if dtype not in (torch.float32, torch.float64):
-            pytest.skip("half-precision sums tie, and tied tangents differ between engines")
 
         tensor = torch.rand(1, 1, 9, 11, device=device, dtype=dtype)
         kernel = torch.ones(3, 3, device=device, dtype=dtype)
@@ -489,7 +506,7 @@ class TestErode(BaseTester):
 
         assert torch.equal(actual, expected)
 
-    def test_shift_engine_jit_save(self, device, dtype):
+    def test_shift_engine_jit_save(self):
         import io
 
         scripted = torch.jit.script(erosion)
@@ -497,11 +514,10 @@ class TestErode(BaseTester):
         torch.jit.save(scripted, buffer)
         assert buffer.getbuffer().nbytes > 0
 
+    @pytest.mark.applies_to(devices=("cpu",), reason="the TorchScript-based ONNX export is checked on CPU")
     def test_shift_engine_onnx_trace(self, device, dtype):
         import io
 
-        if device.type != "cpu":
-            pytest.skip("the TorchScript-based ONNX export is checked on CPU")
         pytest.importorskip("onnx")
 
         class Morphology(torch.nn.Module):
@@ -550,6 +566,58 @@ class TestErode(BaseTester):
         kernel = torch.ones(3, 3, device=device, dtype=dtype)
 
         assert torch.equal(op_script(tensor, kernel, engine="shift"), erosion(tensor, kernel, engine="shift"))
+
+    @pytest.mark.parametrize("kernel_shape", [(3, 3), (3, 4), (5, 5)])
+    @pytest.mark.parametrize("partial", [False, True])
+    @pytest.mark.parametrize("border_type", ["geodesic", "constant", "replicate"])
+    def test_unfold_engine_forward_only_matches_autograd_path(self, device, dtype, kernel_shape, partial, border_type):
+        if border_type == "replicate" and not supports_replicate_padding(device, dtype):
+            pytest.skip("replication_pad2d is unavailable for this device/dtype")
+        # Without a backward graph a flat ``unfold`` reduction takes ``amin``; it must return the values of the
+        # ``torch.min`` path. A window tying ``+0.0`` with ``-0.0`` may return either zero, as on every engine.
+        nan, inf = float("nan"), float("inf")
+        tensor = torch.rand(2, 3, 9, 11, device=device, dtype=dtype)
+        tensor[0, 0, 2, 3] = nan
+        tensor[0, 1, 4, 5] = inf
+        tensor[1, 2, 0, 0] = -inf
+        tensor[1, 0, ::2] = -0.0
+        tensor[1, 0, 1::2] = 0.0
+        kernel = torch.ones(kernel_shape, device=device, dtype=dtype)
+        if partial:
+            kernel[0, 0] = 0.0
+            kernel[-1, 1] = 0.0
+
+        forward = erosion(tensor, kernel, border_type=border_type, engine="unfold")
+        recorded = erosion(tensor.clone().requires_grad_(True), kernel, border_type=border_type, engine="unfold")
+
+        torch.testing.assert_close(forward, recorded.detach(), rtol=0.0, atol=0.0, equal_nan=True)
+        assert forward.dtype == recorded.dtype
+
+    def test_unfold_engine_reduces_values_only_without_derivatives(self, device, dtype, monkeypatch):
+        calls = []
+        original = morphology_module._unfold_reduces_values_only
+
+        def wrapped(*args, **kwargs):
+            calls.append(original(*args, **kwargs))
+            return calls[-1]
+
+        monkeypatch.setattr(morphology_module, "_unfold_reduces_values_only", wrapped)
+
+        tensor = torch.rand(1, 1, 9, 11, device=device, dtype=dtype)
+        kernel = torch.ones(3, 3, device=device, dtype=dtype)
+
+        erosion(tensor, kernel, engine="unfold")
+        erosion(tensor, kernel, structuring_element=torch.zeros_like(kernel), engine="unfold")
+        with torch.enable_grad():
+            erosion(tensor.clone().requires_grad_(True), kernel, engine="unfold")
+        with torch.no_grad():
+            erosion(tensor.clone().requires_grad_(True), kernel, engine="unfold")
+        with torch.autograd.forward_ad.dual_level():
+            erosion(torch.autograd.forward_ad.make_dual(tensor, torch.rand_like(tensor)), kernel, engine="unfold")
+        torch.func.vmap(lambda x: erosion(x, kernel, engine="unfold"))(tensor[None])
+
+        plain = device.type in ("cpu", "cuda")
+        assert calls == [plain, False, False, plain, False, False]
 
     def test_convention_erosion_does_not_reflect_kernel(self, device, dtype):
         # `erosion` does not reflect the kernel: `out(p) = min_{q: kernel[q] != 0} x(p + (q - origin))`. The

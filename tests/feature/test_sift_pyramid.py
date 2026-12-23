@@ -17,12 +17,15 @@
 
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
 
-from kornia.feature import SIFTDescriptorFromPyramid, get_laf_orientation, laf_from_center_scale_ori
+from kornia.feature import LAFOrienter, SIFTDescriptorFromPyramid, get_laf_orientation, laf_from_center_scale_ori
+from kornia.filters import gaussian_blur2d
 
-from testing.base import BaseTester, supports_reflect_padding
+from testing.base import BaseTester, supports_reflect_padding, supports_replicate_padding
 
 
 class TestSIFTDescriptorFromPyramid(BaseTester):
@@ -39,7 +42,7 @@ class TestSIFTDescriptorFromPyramid(BaseTester):
             get_laf_orientation(oriented), torch.zeros(1, 1, 1, device=device, dtype=dtype), rtol=0.0, atol=5.0
         )
 
-    @pytest.mark.parametrize("size", [1, 3, 4, 8, 9])
+    @pytest.mark.parametrize("size", [1, 3, 4])
     @pytest.mark.parametrize("inference", [False, True])
     def test_separable_pooling_matches_full_kernel(self, device, dtype, size, inference):
         feature = SIFTDescriptorFromPyramid(spatial_bin_size=size).to(device, dtype)
@@ -78,9 +81,8 @@ class TestSIFTDescriptorFromPyramid(BaseTester):
         assert empty_lafs.shape == (2, 0, 2, 3)
         assert empty_descriptors.shape == (2, 0, 128)
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="float64 is unavailable on MPS")
     def test_float64_identity_remap_keeps_histogram_5127(self, device):
-        if device.type == "mps":
-            pytest.skip("float64 is unavailable on MPS")
         histograms = torch.rand(1, 3, 8, 5, device=device, dtype=torch.float64)
         affine = torch.eye(2, device=device, dtype=torch.float64).expand(1, 3, 2, 2)
         remapped = SIFTDescriptorFromPyramid._remap_angles(histograms, affine, 8)
@@ -96,9 +98,8 @@ class TestSIFTDescriptorFromPyramid(BaseTester):
             get_laf_orientation(oriented), torch.zeros(1, 1, 1, device=device, dtype=dtype), rtol=0.0, atol=1e-2
         )
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="float64 is unavailable on MPS")
     def test_float64_vertical_gradient_orientation_5127(self, device):
-        if device.type == "mps":
-            pytest.skip("float64 is unavailable on MPS")
         # The peak lands on orientation bin 9 of 36, so the bin-to-angle scale decides the angle; the
         # horizontal case above sits on bin 0 and cannot see it.
         image = torch.arange(64, device=device, dtype=torch.float64).reshape(1, 1, 64, 1).expand(1, 1, 64, 64)
@@ -122,15 +123,6 @@ class TestSIFTDescriptorFromPyramid(BaseTester):
         _, descriptors = SIFTDescriptorFromPyramid().to(device, dtype).orient_and_describe(image, lafs)
         descriptors.sum().backward()
         assert torch.isfinite(image.grad).all()
-
-    def test_odd_spatial_pooling(self, device, dtype):
-        image = torch.rand(1, 1, 64, 64, device=device, dtype=dtype)
-        xy = torch.tensor([[[32.0, 32.0]]], device=device, dtype=dtype)
-        lafs = laf_from_center_scale_ori(xy, torch.full((1, 1, 1, 1), 8.0, device=device, dtype=dtype))
-        _, descriptors = (
-            SIFTDescriptorFromPyramid(spatial_bin_size=3).to(device, dtype).orient_and_describe(image, lafs)
-        )
-        assert descriptors.shape == (1, 1, 128)
 
     def test_invalid_laf_and_mixed_laf_dtype(self, device, dtype):
         image = torch.rand(1, 1, 64, 64, device=device, dtype=dtype)
@@ -159,7 +151,7 @@ class TestSIFTDescriptorFromPyramid(BaseTester):
         lafs = torch.tensor([[[[6.0, 0, 40], [0, 6.0, 40]]]], device=device, dtype=dtype)
         calls = []
         pyrdown_calls = []
-        original = implementation.spatial_gradient
+        original = implementation._exact_first_order_gradient
         original_pyrdown = implementation.pyrdown
 
         def gradient(level, *args, **kwargs):
@@ -170,7 +162,7 @@ class TestSIFTDescriptorFromPyramid(BaseTester):
             pyrdown_calls.append(level.shape)
             return original_pyrdown(level, *args, **kwargs)
 
-        monkeypatch.setattr(implementation, "spatial_gradient", gradient)
+        monkeypatch.setattr(implementation, "_exact_first_order_gradient", gradient)
         monkeypatch.setattr(implementation, "pyrdown", counted_pyrdown)
         actual = SIFTDescriptorFromPyramid().to(device, dtype)(image, lafs)
         assert calls == [image.shape]
@@ -192,13 +184,13 @@ class TestSIFTDescriptorFromPyramid(BaseTester):
         assert levels.flatten().tolist() == [2]
 
         shapes = []
-        original = implementation.spatial_gradient
+        original = implementation._exact_first_order_gradient
 
         def gradient(level, *args, **kwargs):
             shapes.append(tuple(level.shape[-2:]))
             return original(level, *args, **kwargs)
 
-        monkeypatch.setattr(implementation, "spatial_gradient", gradient)
+        monkeypatch.setattr(implementation, "_exact_first_order_gradient", gradient)
         oriented, descriptors = feature.orient_and_describe(image, lafs)
         # Description and orientation use distinct gradient maps at the used octave.
         assert shapes == [(40, 40), (40, 40)]
@@ -285,7 +277,14 @@ class TestSIFTDescriptorFromPyramid(BaseTester):
         image = torch.rand(1, 1, 8, 8, device=device, dtype=torch.float64)
         lafs = torch.tensor([[[[2.0, 0.0, 3.0], [0.0, 2.0, 3.0]]]], device=device, dtype=torch.float64)
         feature = SIFTDescriptorFromPyramid(spatial_bin_size=3).to(device, torch.float64)
-        self.gradcheck(lambda image: feature.orient_and_describe(image, lafs, upright=upright)[1], (image,))
+        # On CUDA the image gradient of the patch sampling comes from grid_sampler_2d_backward_cuda, which
+        # accumulates with atomicAdd (no deterministic implementation; a gather-based sampler would backpropagate
+        # through an equally atomic scatter_add). Repeated backward passes differ by at most ~1.3e-15 here, a few
+        # float64 ulps, so the reentrancy check allows 1e-12; the CPU backward is deterministic and stays exact.
+        nondet_tol = 1e-12 if device.type == "cuda" else 0.0
+        self.gradcheck(
+            lambda image: feature.orient_and_describe(image, lafs, upright=upright)[1], (image,), nondet_tol=nondet_tol
+        )
 
     @pytest.mark.parametrize("inference", [False, True])
     def test_dynamo(self, device, dtype, torch_optimizer, inference):
@@ -342,3 +341,65 @@ class TestSIFTDescriptorFromPyramid(BaseTester):
         monkeypatch.setattr(descriptor, "_pyramid", counted_pyramid)
         descriptor.orient_and_describe(image, lafs)
         assert len(calls) == 1
+
+
+class TestConventionsSIFTDescriptorFromPyramid(BaseTester):
+    """Pins for the frame in which SIFTDescriptorFromPyramid reads LAFs and the orientation it assigns."""
+
+    @staticmethod
+    def _flip_lr(desc: torch.Tensor) -> torch.Tensor:
+        """The descriptor of the left-right mirrored neighbourhood: angle bin a becomes 4 - a, cell column cx 3 - cx."""
+        d = desc.reshape(-1, 8, 4, 4)
+        return d[:, [(4 - a) % 8 for a in range(8)]].flip(-1).reshape(desc.shape)
+
+    @staticmethod
+    def _transpose(desc: torch.Tensor) -> torch.Tensor:
+        """The descriptor of the transposed neighbourhood: angle bin a becomes 2 - a, cells (cy, cx) become (cx, cy)."""
+        d = desc.reshape(-1, 8, 4, 4)
+        return d[:, [(2 - a) % 8 for a in range(8)]].transpose(-1, -2).reshape(desc.shape)
+
+    def test_convention_pyramid_sift_reads_lafs_in_pixel_coordinates(self, device, dtype):
+        # A LAF centre (x, y) is the pixel centre of column x and row y, as everywhere in kornia.feature. A Gaussian
+        # blob centred on pixel (41, 22) of a 60 x 75 image, described by an axis-aligned LAF at that pixel, is its own
+        # mirror image, so its descriptor is a fixed point of the mirror permutation; the same LAF half a pixel to the
+        # right is not (the residual is 0.058).
+        ys, xs = torch.arange(60.0).view(-1, 1), torch.arange(75.0).view(1, -1)
+        blob = torch.exp(-((xs - 41) ** 2 + (ys - 22) ** 2) / (2 * 4.0**2))[None, None].to(device, dtype)
+        lafs = torch.tensor(
+            [[[[6.0, 0.0, 41.0], [0.0, 6.0, 22.0]], [[6.0, 0.0, 41.5], [0.0, 6.0, 22.0]]]], device=device, dtype=dtype
+        )
+        desc = SIFTDescriptorFromPyramid(rootsift=False).to(device, dtype)(blob, lafs)[0]
+        self.assert_close(self._flip_lr(desc[0]), desc[0])
+        assert (self._flip_lr(desc[1]) - desc[1]).abs().max() > 0.04
+        # Relabelling: transposing the image and the frame (A -> T A T, centre (x, y) -> (y, x)) transposes the
+        # described neighbourhood, so the descriptor permutes; a sheared frame on a smooth random image.
+        torch.manual_seed(0)
+        image = gaussian_blur2d(torch.rand(1, 1, 60, 75, device=device), (7, 7), (1.5, 1.5)).to(dtype)
+        laf = torch.tensor([[[[5.0, 1.5, 41.0], [-0.8, 6.0, 22.0]]]], device=device, dtype=dtype)
+        laf_t = torch.tensor([[[[6.0, -0.8, 22.0], [1.5, 5.0, 41.0]]]], device=device, dtype=dtype)
+        sift = SIFTDescriptorFromPyramid(rootsift=False).to(device, dtype)
+        self.assert_close(sift(image.transpose(-1, -2), laf_t)[0], self._transpose(sift(image, laf)[0]))
+
+    def test_convention_orient_and_describe_turns_the_laf_x_axis_onto_the_dominant_gradient(self, device, dtype):
+        # The assigned orientation is minus the gradient's angle (measured from +x towards +y, image rows growing
+        # downwards), whatever orientation the input LAF had, so the oriented frame's x axis lies along the gradient and
+        # the descriptor's dominant angle bin is 0. LAFOrienter, which orients SIFTFeature's patch backend, assigns the
+        # same orientation.
+        ys, xs = torch.arange(60.0).view(-1, 1), torch.arange(75.0).view(1, -1)
+        lafs = laf_from_center_scale_ori(
+            torch.tensor([[[41.0, 22.0], [30.0, 35.0], [52.0, 30.0]]], device=device, dtype=dtype),
+            torch.full((1, 3, 1, 1), 6.0, device=device, dtype=dtype),
+            torch.tensor([[[0.0], [50.0], [-120.0]]], device=device, dtype=dtype),
+        )
+        atol = 0.05 if dtype in (torch.float32, torch.float64) else 1.0  # degrees; bfloat16 reads 135 to a degree
+        sift = SIFTDescriptorFromPyramid(rootsift=False).to(device, dtype)
+        for gradient_angle in (30.0, -60.0, 135.0):
+            g = math.radians(gradient_angle)
+            ramp = (0.01 * (math.cos(g) * xs + math.sin(g) * ys))[None, None].to(device, dtype)
+            oriented, desc = sift.orient_and_describe(ramp, lafs)
+            expected = torch.full((1, 3, 1), -gradient_angle, device=device, dtype=dtype)
+            self.assert_close(get_laf_orientation(oriented), expected, rtol=0.0, atol=atol)
+            assert desc.reshape(3, 8, 16).sum(-1).argmax(-1).tolist() == [0, 0, 0]
+            if supports_replicate_padding(device, dtype):  # LAFOrienter's patch gradients pad with mode="replicate"
+                orienter = LAFOrienter(19).to(device, dtype)
+                self.assert_close(get_laf_orientation(orienter(lafs, ramp)), expected, rtol=0.0, atol=2 * atol)

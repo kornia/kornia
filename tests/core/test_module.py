@@ -16,8 +16,9 @@
 #
 
 import io
-import os
+import struct
 import sys
+import zlib
 from typing import NamedTuple
 from unittest.mock import MagicMock
 
@@ -57,11 +58,6 @@ class TestImageModuleMixIn:
         # Create a sample numpy array for testing
         return torch.rand(100, 100, 3).numpy()
 
-    def test_to_tensor_pil(self, img_module, sample_image):
-        tensor = img_module.to_tensor(sample_image)
-        assert isinstance(tensor, (torch.Tensor,))
-        assert tensor.shape == (3, 100, 100)
-
     def test_to_tensor_numpy(self, img_module, sample_numpy):
         tensor = img_module.to_tensor(sample_numpy)
         assert isinstance(tensor, (torch.Tensor,))
@@ -73,19 +69,9 @@ class TestImageModuleMixIn:
         tensor = img_module.to_tensor(sample_tensor)
         assert tensor is sample_tensor
 
-    def test_to_numpy_tensor(self, img_module, sample_tensor):
-        array = img_module.to_numpy(sample_tensor)
-        assert isinstance(array, (np.ndarray,))
-        # Channels-last, the layout `to_tensor` accepts (#5207).
-        assert array.shape == (100, 100, 3)
-
     def test_to_numpy_numpy(self, img_module, sample_numpy):
         array = img_module.to_numpy(sample_numpy)
         assert array is sample_numpy
-
-    def test_to_pil_tensor(self, img_module, sample_tensor):
-        pil_image = img_module.to_pil(sample_tensor)
-        assert isinstance(pil_image, (PILImage.Image,))
 
     def test_to_pil_pil(self, img_module, sample_image):
         pil_image = img_module.to_pil(sample_image)
@@ -122,17 +108,6 @@ class TestImageModuleMixIn:
         assert isinstance(img_module._output_image, tuple)
         assert torch.equal(img_module._output_image[0], sample_tensor)
 
-    def test_show(self, img_module, sample_tensor):
-        img_module._output_image = sample_tensor
-        pil_image = img_module.show(display=False)
-        assert isinstance(pil_image, (PILImage.Image,))
-
-    def test_save(self, img_module, sample_tensor, tmpdir):
-        img_module._output_image = sample_tensor
-        save_path = tmpdir.join("test_image.jpg")
-        img_module.save(name=save_path)
-        assert os.path.exists(save_path)
-
     @pytest.mark.parametrize("method", ["show", "save"])
     @pytest.mark.parametrize("n_row", [None, 0, -1])
     def test_show_save_empty_batch_n_row(self, img_module, monkeypatch, method, n_row):
@@ -156,12 +131,15 @@ class TestImageModuleMixIn:
             assert grid.shape == (3, 0, 4)
 
     def test_to_pil_4d_tensor_returns_list(self, img_module):
-        # 4D (B, C, H, W) tensor -> list of PIL Images
-        t = torch.rand(3, 3, 16, 16)
+        # 4D (B, C, H, W) tensor -> list of PIL Images, one per batch item and in batch order
+        t = torch.rand(3, 3, 10, 16)
         result = img_module.to_pil(t)
         assert isinstance(result, list)
         assert len(result) == 3
-        assert all(isinstance(im, PILImage.Image) for im in result)
+        for image, item in zip(result, t):
+            assert isinstance(image, PILImage.Image)
+            expected = (item * 255).round().to(torch.uint8).permute(1, 2, 0).numpy()
+            np.testing.assert_array_equal(np.asarray(image), expected)
 
     def test_to_pil_numpy_raises(self, img_module, sample_numpy):
         with pytest.raises(NotImplementedError):
@@ -175,6 +153,8 @@ class TestImageModuleMixIn:
         arr = img_module.to_numpy(sample_image)
         assert isinstance(arr, np.ndarray)
         assert arr.shape == (100, 100, 3)
+        # The square image hides a transpose from the shape: compare the pixels.
+        np.testing.assert_array_equal(arr, np.asarray(sample_image))
 
     def test_convert_input_output_invalid_type_raises(self, img_module, sample_tensor):
         with pytest.raises(ValueError, match="Invalid output_type"):
@@ -255,9 +235,16 @@ class TestImageModuleMixIn:
         assert mode == "bilinear"
 
     def test_show_4d_tensor(self, img_module):
-        img_module._output_image = torch.rand(4, 3, 16, 16)
+        images = torch.rand(4, 3, 10, 16)
+        img_module._output_image = images
         result = img_module.show(display=False)
         assert isinstance(result, PILImage.Image)
+        # ceil(sqrt(4)) = 2 images per row, 2 pixels apart: (2 * 16 + 2, 2 * 10 + 2) as PIL's (width, height)
+        assert result.size == (34, 22)
+        grid = np.asarray(result)
+        for index, (top, left) in enumerate([(0, 0), (0, 18), (12, 0), (12, 18)]):
+            expected = (images[index] * 255).round().to(torch.uint8).permute(1, 2, 0).numpy()
+            np.testing.assert_array_equal(grid[top : top + 10, left : left + 16], expected)
 
     def test_show_unsupported_backend_raises(self, img_module, sample_tensor):
         img_module._output_image = sample_tensor
@@ -315,6 +302,12 @@ class TestPILLookupWithoutImport(BaseTester):
 
         x = torch.rand(3, 4, 6, device=device, dtype=dtype)
         self.assert_close(Scale()(x, scale=0.5), x * 0.5)
+
+    @pytest.mark.parametrize("method", ["to_tensor", "to_numpy", "to_pil"])
+    def test_unsupported_input_raises_type_error_without_loading_pil(self, pil_not_imported, method):
+        # Under InstallationMode.AUTO, consulting the loader here would install Pillow for an input it cannot be.
+        with pytest.raises(TypeError, match="Input type not supported"):
+            getattr(ImageModuleMixIn(), method)(object())
 
     def test_pil_image_is_still_converted(self):
         image = PILImage.fromarray(np.full((4, 6, 3), 255, dtype=np.uint8))
@@ -626,11 +619,116 @@ class TestImageModuleConversions(BaseTester):
         out = _Identity().to_tensor(str(path))
         self.assert_close(out, torch.tensor([1.0, 0.2, 0.0]).view(3, 1, 1).expand(3, 4, 6))
 
+    @pytest.mark.parametrize(
+        "transparency",
+        [None, bytes([255, 128]), bytes([0]), b""],  # PIL writes the last two as a 1-byte and an empty tRNS chunk
+        ids=["rgb", "rgba", "rgba-one-entry", "rgba-empty-trns-5851"],
+    )
+    def test_to_tensor_palette_png_path_matches_pil_5807(self, tmp_path, transparency):
+        path = tmp_path / "palette.png"
+        image = PILImage.new("P", (2, 1))
+        image.putdata([0, 1])
+        image.putpalette([255, 0, 0, 0, 255, 0] + [0] * (256 * 3 - 6))
+        if transparency is not None:
+            image.info["transparency"] = transparency
+        image.save(path)
+
+        module = _Identity()
+        from_path = module.to_tensor(str(path))
+        with PILImage.open(path) as from_pil:
+            expected = module.to_tensor(from_pil)
+
+        expected_channels = 3 if transparency is None else 4
+        assert from_path.shape == (expected_channels, 1, 2)
+        self.assert_close(from_path, expected, rtol=0.0, atol=0.0)
+
+    @pytest.mark.parametrize(
+        "factory",
+        [
+            pytest.param(lambda: ImageSequential(torch.nn.Identity()), id="core-image-sequential"),
+            pytest.param(lambda: AugmentationImageSequential(torch.nn.Identity()), id="augmentation-image-sequential"),
+            pytest.param(lambda: AugmentationSequential(RandomHorizontalFlip(p=0.0)), id="augmentation-sequential"),
+        ],
+    )
+    @pytest.mark.parametrize("transparency", [None, bytes([255, 128])], ids=["rgb", "rgba"])
+    def test_sequential_palette_png_path_matches_pil_5807(self, tmp_path, factory, transparency):
+        path = tmp_path / "palette.png"
+        image = PILImage.new("P", (2, 1))
+        image.putdata([0, 1])
+        image.putpalette([255, 0, 0, 0, 255, 0] + [0] * (256 * 3 - 6))
+        if transparency is not None:
+            image.info["transparency"] = transparency
+        image.save(path)
+
+        module = factory()
+        from_path = module(str(path))
+        with PILImage.open(path) as from_pil:
+            expected = module(from_pil)
+
+        expected_channels = 3 if transparency is None else 4
+        assert from_path.shape[-3:] == (expected_channels, 1, 2)
+        self.assert_close(from_path, expected, rtol=0.0, atol=0.0)
+
+    @pytest.mark.parametrize(
+        "name, mode, pixels, transparency, channels",
+        [
+            ("palette.PNG", "P", [0, 1], bytes([255, 128]), 4),  # the suffix matches in any letter case
+            ("gray_key.png", "L", [7, 200], 7, 1),  # a tRNS colour key is not a palette: PIL keeps mode L
+            ("rgb_key.png", "RGB", [(255, 0, 0), (0, 0, 255)], (255, 0, 0), 3),  # and mode RGB
+        ],
+        ids=["palette-upper-case-suffix", "gray-colour-key", "rgb-colour-key"],
+    )
+    def test_to_tensor_png_path_expands_palettes_only_5807(self, tmp_path, name, mode, pixels, transparency, channels):
+        path = tmp_path / name
+        image = PILImage.new(mode, (2, 1))
+        image.putdata(pixels)
+        if mode == "P":
+            image.putpalette([255, 0, 0, 0, 255, 0] + [0] * (256 * 3 - 6))
+        image.info["transparency"] = transparency
+        image.save(path, format="PNG")
+
+        module = _Identity()
+        from_path = module.to_tensor(str(path))
+        with PILImage.open(path) as from_pil:
+            assert "transparency" in from_pil.info
+            expected = module.to_tensor(from_pil)
+
+        assert from_path.shape == (channels, 1, 2)
+        self.assert_close(from_path, expected, rtol=0.0, atol=0.0)
+
     def test_to_tensor_16_bit_path_5207(self, tmp_path):
         path = tmp_path / "rgb16.png"
         write_image(str(path), torch.tensor([65535, 13107, 0], dtype=torch.uint16).view(3, 1, 1).expand(3, 4, 6))
         out = _Identity().to_tensor(str(path))
         self.assert_close(out, torch.tensor([1.0, 0.2, 0.0]).view(3, 1, 1).expand(3, 4, 6))
+
+    def test_convention_to_tensor_reads_a_palette_png_path_as_its_colours(self, tmp_path, device, dtype):
+        # An 8-bit palette PNG path converts to its colours, as a PIL image of the same file does, not to one channel
+        # of index / 255. The file is written byte by byte, so no decoder is the oracle. Palette yellow, green, red,
+        # blue; the indices are not in raster order and repeat, so each pixel must be looked up by its index. The
+        # expected planes are the R, G and B of [[red, green, yellow], [blue, yellow, green]].
+        def chunk(kind, body):
+            return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+        indices = [[2, 1, 0], [3, 0, 1]]  # H = 2, W = 3
+        path = tmp_path / "palette.png"
+        path.write_bytes(
+            b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", 3, 2, 8, 3, 0, 0, 0))  # width, height, 8 bits, colour type 3
+            + chunk(b"PLTE", bytes([255, 255, 0, 0, 255, 0, 255, 0, 0, 0, 0, 255]))
+            + chunk(b"IDAT", zlib.compress(b"".join(b"\x00" + bytes(row) for row in indices)))
+            + chunk(b"IEND", b"")
+        )
+        module = _Identity()
+        module.register_buffer("reference", torch.empty((), device=device, dtype=dtype))  # output device and dtype
+        out = module.to_tensor(str(path))
+        expected = [
+            [[255, 0, 255], [0, 255, 0]],  # R
+            [[0, 255, 255], [0, 255, 255]],  # G
+            [[0, 0, 0], [255, 0, 0]],  # B
+        ]
+        assert out.shape == (3, 2, 3)
+        self.assert_close(out, torch.tensor(expected, device=device, dtype=dtype) / 255)
 
     def test_numpy_output_round_trips_through_numpy_input_5207(self):
         module = _Identity()
@@ -642,10 +740,9 @@ class TestImageModuleConversions(BaseTester):
         second = module(first, output_type="numpy")
         np.testing.assert_array_equal(second, first)
 
+    @pytest.mark.applies_to(when=lambda p: p["dtype_name"] != "bfloat16", reason="NumPy has no bfloat16")
     @pytest.mark.parametrize("shape", [(3, 4, 6), (1, 4, 6), (2, 3, 4, 6), (2, 1, 4, 6)])
     def test_to_numpy_is_the_inverse_of_to_tensor_5207(self, shape, device, dtype):
-        if dtype == torch.bfloat16:
-            pytest.skip("NumPy has no bfloat16")
         module = _Identity()
         image = torch.rand(shape, device=device, dtype=dtype)
         array = module.to_numpy(image)

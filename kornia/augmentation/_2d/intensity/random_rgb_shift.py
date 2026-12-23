@@ -21,19 +21,22 @@ import torch
 
 from kornia.augmentation import random_generator as rg
 from kornia.augmentation._2d.intensity.base import IntensityAugmentationBase2D
+from kornia.core.utils import _clamp_unit_range
 from kornia.enhance import shift_rgb
 
-
-def _shift_bounds(limit: Union[torch.Tensor, float, Tuple[float, float], List[float]]) -> Tuple[Any, Any]:
-    # A number (or 0-d tensor) is a half-width, bounded by itself; a (low, high) pair -- a tuple, a list or a 1-D
-    # tensor -- is the range and only needs to be finite and ordered.
-    if isinstance(limit, (tuple, list)) or (isinstance(limit, torch.Tensor) and limit.dim() > 0):
-        return (-float("inf"), float("inf"))
-    return (-limit, limit)
+# A shift range has no domain: a (low, high) pair -- a tuple, a list or a 1-D tensor -- only needs to be finite and
+# ordered, and a number or 0-d tensor is a non-negative half-width, whose ``[-limit, limit]`` no bound can refuse.
+# Bounds taken from the constructor's own limit refused a checkpoint of a wider valid range at load time, and bounds
+# computed from a learnable tensor would carry its autograd graph into the generator, where no copy can take it.
+_SHIFT_BOUNDS = (-float("inf"), float("inf"))
 
 
 class RandomRGBShift(IntensityAugmentationBase2D):
-    """Randomly shift each channel of an image.
+    """Shift each RGB channel by a random offset, applied per sample with probability ``p`` (default 0.5).
+
+    ``output = RandomRGBShift(r_shift_limit, g_shift_limit, b_shift_limit, ...)(input)`` offsets the channels of
+    selected RGB images ``(B, 3, H, W)`` separately and clamps their output to ``[0, 1]``. Use
+    :class:`RandomBrightness` for one shared additive offset.
 
     See the Convention block on :class:`~kornia.augmentation.IntensityAugmentationBase2D`.
 
@@ -43,11 +46,13 @@ class RandomRGBShift(IntensityAugmentationBase2D):
         g_shift_limit: shift range for the green channel, in the same form as ``r_shift_limit``.
         b_shift_limit: shift range for the blue channel, in the same form as ``r_shift_limit``.
         same_on_batch: apply the same transformation across the batch.
-        p: probability of applying the transformation.
+        p: probability of applying the transformation to each sample.
         keepdim: whether to keep the output shape the same as input ``True`` or broadcast it
           to the batch form ``False``.
 
     Convention:
+        - input values are clamped into ``[0, 1]`` before the operation, and the result is clamped
+          into the same range. This applies only to samples selected by the probability gate.
         - the input must have exactly three channels, which :func:`kornia.enhance.shift_rgb` checks; any
           other channel count raises an ``ImageError``. The class draws three named shifts per sample --
           ``_params["r_shift"]``, ``["g_shift"]`` and ``["b_shift"]``, each of shape ``(B,)`` -- adds each to
@@ -58,9 +63,9 @@ class RandomRGBShift(IntensityAugmentationBase2D):
         - a ``(low, high)`` pair, as in ``albumentations.RGBShift``, is the sampling range itself. It must be
           finite with ``low <= high``, otherwise it raises a ``ValueError`` at construction.
 
-    .. warning::
-        Because the sum is clamped, an input whose values are all at or below ``-limit`` comes back as an
-        all-zero image on every draw. Tracked in `#4430 <https://github.com/kornia/kornia/issues/4430>`_.
+    See Also:
+        - :class:`RandomBrightness`: offsets all channels equally instead of each RGB channel separately.
+        - :class:`ColorJiggle`: combines RGB color adjustments with HSV operations.
 
     Examples:
         >>> import torch
@@ -123,9 +128,9 @@ class RandomRGBShift(IntensityAugmentationBase2D):
     ) -> None:
         super().__init__(p=p, same_on_batch=same_on_batch, keepdim=keepdim)
         self._param_generator = rg.PlainUniformGenerator(
-            (r_shift_limit, "r_shift", 0, _shift_bounds(r_shift_limit)),
-            (g_shift_limit, "g_shift", 0, _shift_bounds(g_shift_limit)),
-            (b_shift_limit, "b_shift", 0, _shift_bounds(b_shift_limit)),
+            (r_shift_limit, "r_shift", 0, _SHIFT_BOUNDS),
+            (g_shift_limit, "g_shift", 0, _SHIFT_BOUNDS),
+            (b_shift_limit, "b_shift", 0, _SHIFT_BOUNDS),
         )
 
     def apply_transform(
@@ -135,4 +140,5 @@ class RandomRGBShift(IntensityAugmentationBase2D):
         flags: Dict[str, Any],
         transform: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        inp = _clamp_unit_range(inp)
         return shift_rgb(inp, params["r_shift"], params["g_shift"], params["b_shift"])

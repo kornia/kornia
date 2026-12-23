@@ -26,6 +26,7 @@ from torch._dynamo.testing import CompileCounter, CompileCounterWithBackend
 
 import kornia.augmentation as K
 
+from testing.augmentation.utils import oversized_random_crop_params
 from testing.base import BaseTester, dynamo_is_available
 
 
@@ -156,7 +157,19 @@ class TestAugmentationCompile(BaseTester):
             self.assert_close(actual, expected)
             weights = torch.rand_like(actual)
             actual_grad = torch.autograd.grad(actual, input, weights)[0]
-            if device.type == "cuda" and dtype in (torch.float16, torch.bfloat16):
+            if device.type == "cuda" and resample == "nearest":
+                # CUDA's nearest-exact interpolate backward, which the eager slice crop uses, can send a pixel's
+                # gradient to its neighbour: a crop axis of 12 pixels resized to one reads pixel 6 and sends the
+                # gradient to pixel 5. The gather of the compiled crop routes it to the pixel it read, so compare with
+                # the eager crop on the CPU, in float32 for half dtypes. This is the PyTorch bug
+                # https://github.com/pytorch/pytorch/issues/97135; drop this branch once it is fixed.
+                reference_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+                reference = input.detach().to("cpu", reference_dtype).requires_grad_()
+                cpu_params = {key: value.cpu() if torch.is_tensor(value) else value for key, value in params.items()}
+                expected_grad = torch.autograd.grad(
+                    aug(reference, params=cpu_params), reference, weights.to("cpu", reference_dtype)
+                )[0].to(device, dtype)
+            elif device.type == "cuda" and dtype in (torch.float16, torch.bfloat16):
                 # CUDA half interpolate backward rounds atomic updates. Compare with
                 # float32 accumulation, as in the real-backend replay tests below.
                 reference = input.detach().float().requires_grad_()
@@ -389,7 +402,9 @@ class TestRandomCropCompile(BaseTester):
         input = torch.rand(2, 3, 12, 15, device=device, dtype=dtype, requires_grad=True)
         fn = torch_optimizer(aug)
         for _ in range(3):
-            params = aug.forward_parameters(input.shape)
+            # (19, 23) without pad_if_needed exceeds the 14 x 17 padded canvas, which a forward call rejects (#4414);
+            # its replayed parameters still reach the oversized-crop scaling.
+            params = oversized_random_crop_params(aug, input.shape)
             expected = aug(input, params=params)
             actual = fn(input, params=params)
             self.assert_close(actual, expected)
@@ -466,6 +481,20 @@ class TestContainerCompile(BaseTester):
         assert counter.frame_count == 1
 
     @pytest.mark.skipif(not dynamo_is_available(), reason="no Dynamo on this torch/python pair")
+    def test_eager_backend_traces_mask_container_with_child_flags_in_one_graph(self, device, dtype):
+        # The default mask options are filtered against each child's flags; Normalize has flags, a flip has none.
+        torch._dynamo.reset()
+        aug = K.AugmentationSequential(
+            K.RandomHorizontalFlip(p=1.0), K.Normalize(mean=0.0, std=1.0), data_keys=["input", "mask"]
+        )
+        input = torch.rand(1, 3, 4, 6, device=device, dtype=dtype)
+        counter = CompileCounter()
+        out_input, out_mask = torch.compile(aug, backend=counter, fullgraph=True)(input, input)
+        self.assert_close(out_input, input.flip(-1))
+        self.assert_close(out_mask, input.flip(-1))
+        assert counter.frame_count == 1
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason="no Dynamo on this torch/python pair")
     @pytest.mark.parametrize("mask_batch", [1, 2])
     def test_eager_backend_traces_video_container_with_mask_in_one_graph(self, device, dtype, mask_batch):
         # The video mask checks (#5624) run on every call; Dynamo on torch 2.5.1 cannot trace next() with a default.
@@ -478,3 +507,45 @@ class TestContainerCompile(BaseTester):
         self.assert_close(out_video, video.flip(-1))
         self.assert_close(out_mask, mask.expand(2, -1, -1, -1, -1).flip(-1))
         assert counter.frame_count == 1
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason="no Dynamo on this torch/python pair")
+    def test_eager_replay_after_a_traced_image_call_follows_edited_params(self, device, dtype):
+        # A traced image call cannot snapshot its params, so an eager replay recomputes from the edited dict.
+        torch._dynamo.reset()
+        image = torch.rand(2, 1, 16, 16, device=device, dtype=dtype)
+        keypoints = torch.tensor([[[3.0, 4.0]], [[9.0, 12.0]]], device=device, dtype=dtype)
+        aug = K.AugmentationSequential(K.RandomAffine(30.0, p=1.0), data_keys=["input", "keypoints"])
+        params = aug.forward_parameters(image.shape)
+        torch.compile(aug, backend=CompileCounter())(image, keypoints, params=params)
+        params[0].data["angle"][:] = torch.tensor([0.0, 25.0], device=device, dtype=dtype)
+        replayed = aug(keypoints, params=params, data_keys=["keypoints"])
+        _, expected = aug(image, keypoints, params=params)
+        self.assert_close(replayed, expected)
+
+    def test_dynamo_sequential_annotations_share_the_image_matrix(self, device, dtype, torch_optimizer):
+        # Recomputing from ``forward_input_shape`` makes the matrix batch size data-dependent inside fullgraph capture.
+        aug = K.AugmentationSequential(
+            K.RandomAffine(30.0, p=1.0), K.RandomHorizontalFlip(p=1.0), data_keys=["input", "mask", "keypoints"]
+        )
+        image = torch.rand(2, 3, 8, 8, device=device, dtype=dtype)
+        keypoints = torch.tensor([[[1.0, 2.0], [5.0, 6.0]]], device=device, dtype=dtype).expand(2, -1, -1)
+        out_image, out_mask, out_keypoints = torch_optimizer(aug, fullgraph=True)(image, image[:, :1], keypoints)
+        assert out_image.shape == image.shape
+        assert out_mask.shape == (2, 1, 8, 8)
+        assert out_keypoints.shape == keypoints.shape
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason="no Dynamo on this torch/python pair")
+    def test_traced_replay_of_another_draw_after_a_traced_image_call(self, device, dtype):
+        # A traced image call records its params dict without a snapshot. A traced replay of another draw still has to
+        # see that its dict is not the recorded one and recompute, instead of reusing the image call's matrix.
+        torch._dynamo.reset()
+        image = torch.rand(2, 1, 16, 16, device=device, dtype=dtype)
+        keypoints = torch.tensor([[[3.0, 4.0]], [[9.0, 12.0]]], device=device, dtype=dtype)
+        aug = K.AugmentationSequential(K.RandomAffine(30.0, p=1.0), data_keys=["input", "keypoints"])
+        params = aug.forward_parameters(image.shape)
+        other = aug.forward_parameters(image.shape)
+        traced = torch.compile(aug, backend=CompileCounter())
+        traced(image, keypoints, params=params)
+        replayed = traced(keypoints, params=other, data_keys=["keypoints"])
+        _, expected = aug(image, keypoints, params=other)
+        self.assert_close(replayed, expected)

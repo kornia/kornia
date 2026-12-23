@@ -18,8 +18,8 @@
 import pytest
 import torch
 
-from kornia.core.exceptions import BaseError
-from kornia.feature import convert_sift_descriptor_layout
+from kornia.core.exceptions import BaseError, ShapeError
+from kornia.feature import SIFTDescriptorFromPyramid, convert_sift_descriptor_layout, laf_from_center_scale_ori
 from kornia.feature.siftdesc import (
     DenseSIFTDescriptor,
     SIFTDescriptor,
@@ -29,7 +29,13 @@ from kornia.feature.siftdesc import (
 )
 from kornia.filters import gaussian_blur2d
 
-from testing.base import BaseTester, supports_conv2d, supports_replicate_padding
+from testing.base import (
+    DYNAMO_UNAVAILABLE_REASON,
+    BaseTester,
+    dynamo_is_available,
+    supports_conv2d,
+    supports_replicate_padding,
+)
 
 
 @pytest.mark.parametrize("ksize", [5, 13, 25])
@@ -97,23 +103,15 @@ def test_get_sift_bin_ksize_stride_pad_centres_the_grid_5691(ps, n_bins):
 
 
 class TestSIFTDescriptor(BaseTester):
-    def test_shape(self, device, dtype):
-        inp = torch.ones(1, 1, 32, 32, device=device, dtype=dtype)
-        sift = SIFTDescriptor(32).to(device, dtype)
-        out = sift(inp)
-        assert out.shape == (1, 128)
-
-    def test_batch_shape(self, device, dtype):
-        inp = torch.ones(2, 1, 15, 15, device=device, dtype=dtype)
-        sift = SIFTDescriptor(15).to(device, dtype)
-        out = sift(inp)
-        assert out.shape == (2, 128)
-
-    def test_batch_shape_non_std(self, device, dtype):
-        inp = torch.ones(3, 1, 19, 19, device=device, dtype=dtype)
-        sift = SIFTDescriptor(19, 5, 3).to(device, dtype)
-        out = sift(inp)
-        assert out.shape == (3, (3**2) * 5)
+    @pytest.mark.parametrize("patch_size", [32, 15])
+    def test_empty_batch(self, device, dtype, patch_size):
+        # A batch of zero patches returns an empty descriptor batch, in the dtype a non-empty call returns.
+        sift = SIFTDescriptor(patch_size).to(device, dtype)
+        one = sift(torch.ones(1, 1, patch_size, patch_size, device=device, dtype=dtype))
+        out = sift(torch.zeros(0, 1, patch_size, patch_size, device=device, dtype=dtype))
+        assert out.shape == (0, 128)
+        assert out.dtype == one.dtype
+        assert out.device == one.device
 
     def test_toy(self, device, dtype):
         patch = torch.ones(1, 1, 6, 6, device=device, dtype=dtype)
@@ -130,9 +128,8 @@ class TestSIFTDescriptor(BaseTester):
         sift = SIFTDescriptor(15).to(device, dtype)
         self.gradcheck(sift, (patches,), nondet_tol=1e-4)
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="float64 is unavailable on MPS")
     def test_float64_axis_ramps_vote_in_one_bin_5127(self, device):
-        if device.type == "mps":
-            pytest.skip("float64 is unavailable on MPS")
         # Every gradient of a ramp along +x (-x) points at angle 0 (pi), the centre of angular bin 0 (4).
         axis = torch.arange(32, device=device, dtype=torch.float64)
         patches = torch.stack([axis.expand(32, 32), -axis.expand(32, 32)]).unsqueeze(1)
@@ -197,13 +194,29 @@ class TestSIFTDescriptor(BaseTester):
         # A 90-degree rotation of a random 41-pixel patch matched the permuted descriptor to a mean cosine of 0.989.
         self.assert_close(sift(moved), predict(sift(patches), 8, n_bins))
 
-    @pytest.mark.skip("Compiled functions can't take variable number")
-    def test_jit(self, device, dtype):
-        B, C, H, W = 1, 1, 32, 32
-        patches = torch.ones(B, C, H, W, device=device, dtype=dtype)
-        model = SIFTDescriptor(41).to(patches.device, patches.dtype).eval()
-        model_jit = torch.jit.script(SIFTDescriptor(41).to(patches.device, patches.dtype).eval())
-        self.assert_close(model(patches), model_jit(patches))
+    def test_dynamo_tracked_patch(self, device, dtype, torch_optimizer):
+        # Tracked input takes direct differences, whose `torch.stack` form crashes Inductor on CUDA on torch 2.15.0. The
+        # conformance suite runs on CPU tensors whatever --device says, so only this test sees that crash.
+        torch.manual_seed(0)
+        patches = torch.rand(2, 1, 32, 32, device=device, dtype=dtype).requires_grad_()
+        sift = SIFTDescriptor(32).to(device, dtype)
+        actual = torch_optimizer(sift, fullgraph=True)(patches)
+        expected = sift(patches)
+        self.assert_close(actual, expected)
+        self.assert_close(
+            torch.autograd.grad(actual.sum(), patches)[0], torch.autograd.grad(expected.sum(), patches)[0]
+        )
+
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS does not support float64")
+    def test_float64_matches_the_numpy_reference(self, device):
+        # The expected values come from plain NumPy with the Gaussian window built in float64 and the pooling weights,
+        # an nn.Conv2d parameter, rounded to float32 as kornia builds them (snippet in the PR); a window rounded to
+        # float32 misses them by far more than 1e-12, which allows for the summation order.
+        patches = ((torch.arange(1024, dtype=torch.float64) * 0.23 + 0.4) % 1.0).reshape(1, 1, 32, 32).to(device)
+        expected = torch.tensor([0.140816954632648, 0.056875575617869586], device=device, dtype=torch.float64)
+        for sift in (SIFTDescriptor(32), SIFTDescriptor(32).double()):
+            desc = sift.to(device)(patches)
+            self.assert_close(torch.stack([desc[0, 22], desc[0, 0]]), expected, rtol=1e-12, atol=0.0)
 
 
 class TestSIFTDescriptorKernelBuffer(BaseTester):
@@ -219,7 +232,7 @@ class TestSIFTDescriptorKernelBuffer(BaseTester):
         assert mod.gk.dtype == torch.float16
         assert mod.gk.device == torch.empty(0, device=device).device
 
-    def test_kernel_stays_out_of_state_dict(self, device):
+    def test_kernel_stays_out_of_state_dict(self):
         """Registered non-persistent, so existing checkpoints keep loading with strict=True."""
         assert "gk" not in SIFTDescriptor(32).state_dict()
 
@@ -242,9 +255,8 @@ class TestSIFTDescriptorKernelBuffer(BaseTester):
         with pytest.raises(RuntimeError, match="size mismatch"):
             outer.load_state_dict({"0.pk.weight": 2 * former})
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="float64 is unavailable on MPS")
     def test_forward_does_not_mutate_the_module(self, device):
-        if device.type == "mps":
-            pytest.skip("float64 is unavailable on MPS")
         mod = SIFTDescriptor(32)
         before = (mod.gk.dtype, mod.gk.device)
         mod(torch.rand(2, 1, 32, 32, dtype=torch.float64))
@@ -266,9 +278,8 @@ class TestSIFTDescriptorKernelBuffer(BaseTester):
         self.assert_close(mod.pk.weight, expected_pooling)
         self.assert_close(mod.gk, expected_weighting)
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="float64 is unavailable on MPS")
     def test_forward_uses_input_dtype_without_mutating_pooling_layer(self, device):
-        if device.type == "mps":
-            pytest.skip("float64 is unavailable on MPS")
         torch.manual_seed(0)
         patches = torch.rand(2, 1, 32, 32, device=device, dtype=torch.float64)
         mod = SIFTDescriptor(32).to(device)
@@ -286,9 +297,10 @@ class TestSIFTDescriptorKernelBuffer(BaseTester):
         out.sum().backward()
         assert mod.pk.weight.grad is not None
 
+    @pytest.mark.applies_to(
+        when=lambda p: p["device_name"] != "cpu", reason="device mismatch requires a non-CPU test device"
+    )
     def test_forward_uses_input_device_without_mutating_pooling_layer(self, device):
-        if device.type == "cpu":
-            pytest.skip("device mismatch requires a non-CPU test device")
         if not (supports_replicate_padding(device, torch.float32) and supports_conv2d(device, torch.float32)):
             pytest.skip(f"no float32 SIFT kernels on {device.type}")
         patches = torch.rand(2, 1, 32, 32, device=device)
@@ -353,12 +365,14 @@ class TestSIFTConstantPatchIsFinite(BaseTester):
         assert torch.isfinite(patches.grad).all(), patches.grad.abs().max()
         assert bool((patches.grad == 0).all()), f"flat patch has a gradient of {patches.grad.abs().max().item()}"
 
+    @pytest.mark.applies_to(
+        when=lambda p: not (p["device_name"] == "mps" and p["desc_dtype"] == torch.float64),
+        reason="MPS does not support float64",
+    )
     @pytest.mark.parametrize("desc_dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
     def test_l2_normalize_zero_vector_has_a_zero_gradient(self, device, desc_dtype):
         from kornia.core.utils import _l2_normalize
 
-        if device.type == "mps" and desc_dtype == torch.float64:
-            pytest.skip("MPS does not support float64")
         x = torch.zeros(3, 8, device=device, dtype=desc_dtype, requires_grad=True)
         _l2_normalize(x, dim=1).sum().backward()
         assert x.grad is not None, x.grad
@@ -425,22 +439,6 @@ class TestSIFTConstantPatchIsFinite(BaseTester):
 
 
 class TestDenseSIFTDescriptor(BaseTester):
-    def test_shape_default(self, device, dtype):
-        bs, h, w = 1, 20, 15
-        inp = torch.rand(1, 1, h, w, device=device, dtype=dtype)
-        sift = DenseSIFTDescriptor().to(device, dtype)
-        out = sift(inp)
-        # (20 + 1 + 2 - 12 - 1) // 1 + 1 and (15 + 1 + 2 - 12 - 1) // 1 + 1
-        assert out.shape == torch.Size([bs, 128, 11, 6])
-
-    def test_batch_shape(self, device, dtype):
-        bs, h, w = 2, 32, 15
-        inp = torch.rand(bs, 1, h, w, device=device, dtype=dtype)
-        sift = DenseSIFTDescriptor().to(device, dtype)
-        out = sift(inp)
-        # (32 + 1 + 2 - 12 - 1) // 1 + 1 and (15 + 1 + 2 - 12 - 1) // 1 + 1
-        assert out.shape == torch.Size([bs, 128, 23, 6])
-
     def test_batch_shape_custom(self, device, dtype):
         bs, h, w = 2, 40, 30
         inp = torch.rand(bs, 1, h, w, device=device, dtype=dtype)
@@ -462,9 +460,23 @@ class TestDenseSIFTDescriptor(BaseTester):
         out = DenseSIFTDescriptor(**kwargs).to(device, dtype)(torch.rand(1, 1, h, w, device=device, dtype=dtype))
         assert out.shape[-2:] == torch.Size(expected)
 
-    def test_print(self, device):
-        sift = DenseSIFTDescriptor()
-        sift.__repr__()
+    def test_repr(self):
+        assert repr(DenseSIFTDescriptor(6, 3, 5, rootsift=False, stride=2)) == (
+            "DenseSIFTDescriptor(num_ang_bins=6, num_spatial_bins=3, spatial_bin_size=5, rootsift=False, stride=2, "
+            "clipval=0.2)"
+        )
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+    def test_onnx_export_matches_eager(self):
+        """The dynamo ONNX exporter takes Dense SIFT's descriptor clipping, and the export matches eager."""
+        pytest.importorskip("onnxscript")
+        ort = pytest.importorskip("onnxruntime")
+        model = DenseSIFTDescriptor().eval()
+        image = torch.rand(1, 1, 24, 20)
+        program = torch.onnx.export(model, (image,), dynamo=True)
+        session = ort.InferenceSession(program.model_proto.SerializeToString(), providers=["CPUExecutionProvider"])
+        (actual,) = session.run(None, {session.get_inputs()[0].name: image.numpy()})
+        self.assert_close(torch.from_numpy(actual), model(image))
 
     def test_pooling_kernel_accessor_is_isolated_and_tracks_to(self, device):
         """Dense SIFT's accessor must return a copy of the kernel used in forward (#4083)."""
@@ -488,9 +500,8 @@ class TestDenseSIFTDescriptor(BaseTester):
             assert (kernel.dtype, kernel.device) == before
             self.assert_close(kernel, mod.bin_pooling_kernel.weight)
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="float64 is unavailable on MPS")
     def test_forward_uses_input_dtype_without_mutating_convolution_layers(self, device):
-        if device.type == "mps":
-            pytest.skip("float64 is unavailable on MPS")
         torch.manual_seed(0)
         img = torch.rand(1, 1, 16, 16, device=device, dtype=torch.float64)
         mod = DenseSIFTDescriptor().to(device)
@@ -511,9 +522,10 @@ class TestDenseSIFTDescriptor(BaseTester):
         assert mod.bin_pooling_kernel.weight.grad is not None
         assert mod.PoolingConv.weight.grad is not None
 
+    @pytest.mark.applies_to(
+        when=lambda p: p["device_name"] != "cpu", reason="device mismatch requires a non-CPU test device"
+    )
     def test_forward_uses_input_device_without_mutating_convolution_layers(self, device):
-        if device.type == "cpu":
-            pytest.skip("device mismatch requires a non-CPU test device")
         if not (supports_replicate_padding(device, torch.float32) and supports_conv2d(device, torch.float32)):
             pytest.skip(f"no float32 DenseSIFT kernels on {device.type}")
         img = torch.rand(1, 1, 16, 16, device=device)
@@ -525,7 +537,7 @@ class TestDenseSIFTDescriptor(BaseTester):
         assert mod.bin_pooling_kernel.weight.device == torch.device("cpu")
         assert mod.PoolingConv.weight.device == torch.device("cpu")
 
-    def test_instances_do_not_share_buffer_storage(self, device):
+    def test_instances_do_not_share_buffer_storage(self):
         """Instances must not share storage for `_poolingconv_weight` (see #4068).
 
         `_get_reshape_kernel` used to memoise `torch.eye(numel)` and hand out a view of it, so
@@ -538,7 +550,7 @@ class TestDenseSIFTDescriptor(BaseTester):
             b._poolingconv_weight.untyped_storage().data_ptr()
         )
 
-    def test_load_state_dict_does_not_leak_into_other_instances(self, device):
+    def test_load_state_dict_does_not_leak_into_other_instances(self):
         """`load_state_dict` copies into buffers in place; that must stay local to one module."""
         a = DenseSIFTDescriptor(num_ang_bins=8, num_spatial_bins=4)
         b = DenseSIFTDescriptor(num_ang_bins=8, num_spatial_bins=4)
@@ -601,10 +613,9 @@ class TestDenseSIFTDescriptor(BaseTester):
         patches = torch.rand(batch_size, channels, height, width, device=device, dtype=torch.float64)
         self.gradcheck(DenseSIFTDescriptor(4, 2, 2), (patches), nondet_tol=1e-4)
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="float64 is unavailable on MPS")
     @pytest.mark.parametrize("bins", [8, 36])
     def test_float64_bin_centre_gradient_votes_in_one_bin_5127(self, device, bins):
-        if device.type == "mps":
-            pytest.skip("float64 is unavailable on MPS")
         angle = torch.arange(bins, device=device, dtype=torch.float64) * (2 * torch.pi / bins)
         # Unit gradients at the bin centres, plus one zero gradient that votes nowhere.
         gx = torch.cat([torch.cos(angle), angle.new_zeros(1)]).view(1, 1, 1, bins + 1)
@@ -665,9 +676,8 @@ class TestConvertSIFTDescriptorLayout(BaseTester):
         with pytest.raises(ValueError, match="bin counts must be positive"):
             convert_sift_descriptor_layout(descriptors[:, :0], "kornia", "opencv", num_ang_bins=0)
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS does not support float64 gradcheck")
     def test_gradcheck(self, device):
-        if device.type == "mps":
-            pytest.skip("MPS does not support float64 gradcheck")
         descriptors = torch.rand(2, 128, device=device, dtype=torch.float64)
         self.gradcheck(lambda d: convert_sift_descriptor_layout(d, "kornia", "opencv"), (descriptors,))
 
@@ -678,3 +688,123 @@ class TestConvertSIFTDescriptorLayout(BaseTester):
             return convert_sift_descriptor_layout(d, "kornia", "opencv")
 
         self.assert_close(torch_optimizer(op, fullgraph=True)(descriptors), op(descriptors))
+
+
+def _sift_family_member(kind, device, dtype, image, **kwargs):
+    """Describe ``image`` with the ``kind`` SIFT descriptor; the descriptor axis is returned last."""
+    if kind == "patch":
+        return SIFTDescriptor(image.shape[-1], **kwargs).to(device, dtype)(image)
+    if kind == "dense":
+        return DenseSIFTDescriptor(**kwargs).to(device, dtype)(image).movedim(1, -1)
+    # two oriented, sheared frames off the image centre, both straddling the step edge of the fixtures below
+    lafs = laf_from_center_scale_ori(
+        torch.tensor([[[30.0, 20.0], [33.0, 31.0]]], device=device, dtype=dtype),
+        torch.tensor([[[[6.0]], [[5.0]]]], device=device, dtype=dtype),
+        torch.tensor([[[20.0], [-40.0]]], device=device, dtype=dtype),
+    )
+    lafs[..., 0, 1] += 1.0
+    return SIFTDescriptorFromPyramid(**kwargs).to(device, dtype)(image, lafs)
+
+
+class TestConventionsSIFTDescriptors(BaseTester):
+    """Pins for the SIFT family's patch size, clipping, RootSIFT default, flat-patch output and dense channel layout."""
+
+    def test_convention_sift_descriptor_takes_41_pixel_patches_by_default(self, device, dtype):
+        # Unlike the 32-pixel learned descriptors and the patch_size=32 default of LAFDescriptor / get_laf_descriptors;
+        # the size is validated.
+        if not supports_replicate_padding(device, dtype):
+            pytest.skip(f"no replicate-padding kernel for {dtype} on {device.type}")
+        sift = SIFTDescriptor().to(device, dtype)
+        assert sift.patch_size == 41
+        assert sift(torch.rand(2, 1, 41, 41, device=device, dtype=dtype)).shape == (2, 128)
+        with pytest.raises(ShapeError):
+            sift(torch.rand(2, 1, 32, 32, device=device, dtype=dtype))
+
+    def test_convention_sift_clips_at_clipval_between_two_l2_normalisations(self, device, dtype):
+        # A vertical step between columns 24 and 25 of a 41-pixel patch: every gradient points along +x (angle bin 0)
+        # and lies in cell column 2 only (cells centred at 5, 15, 25 and 35, each pooling 17 pixels). Index
+        # a * 16 + cy * 4 + cx: entries 2, 6, 10 and 14. clipval=1.0 leaves the unit descriptor unclipped.
+        if not supports_replicate_padding(device, dtype):
+            pytest.skip(f"no replicate-padding kernel for {dtype} on {device.type}")
+        patch = torch.zeros(1, 1, 41, 41, device=device, dtype=dtype)
+        patch[..., 25:] = 1.0
+        # Relabelling: the transposed patch has a horizontal step, angle bin 2 (+y, image rows grow downwards) in cell
+        # row 2, entries 32 + 8 + cx.
+        for image, entries in ((patch, [2, 6, 10, 14]), (patch.transpose(-1, -2), [40, 41, 42, 43])):
+            raw = SIFTDescriptor(rootsift=False, clipval=1.0).to(device, dtype)(image)[0]
+            out = SIFTDescriptor(rootsift=False).to(device, dtype)(image)[0]
+            assert (raw > 0.1).nonzero().flatten().tolist() == entries
+            self.assert_close(raw.norm(), torch.ones((), device=device, dtype=dtype))
+            assert raw[entries].min() > 0.2  # every entry is clipped
+            # the cells mirror about the patch centre, as the grid is centred there
+            self.assert_close(raw[entries[:2]], raw[entries[::-1][:2]])
+            # unequal before the clip (the window weights the middle cells more), so the 0.5 below is the clip's doing
+            assert (raw[entries] - 0.5).abs().max() > 0.01
+            # normalise, clip every entry at clipval = 0.2, normalise again: the four equal clipped entries become
+            # 0.5, so an output entry can exceed clipval
+            assert (out > 0.1).nonzero().flatten().tolist() == entries
+            self.assert_close(out[entries], torch.full((4,), 0.5, device=device, dtype=dtype))
+
+    @pytest.mark.parametrize("kind", ["patch", "dense", "pyramid"])
+    def test_convention_sift_family_defaults_to_rootsift_of_the_clipped_descriptor(self, device, dtype, kind):
+        # rootsift=True and clipval=0.2 by default in all three (pytorch-sift and OpenCV return plain SIFT): the
+        # default output is sqrt(L1-normalise(clipped SIFT) + 1e-10), where clipped SIFT is the unit descriptor
+        # clipped at 0.2 and renormalised. clipval=1.0 leaves a unit descriptor unclipped.
+        if not supports_replicate_padding(device, dtype):
+            pytest.skip(f"no replicate-padding kernel for {dtype} on {device.type}")
+        torch.manual_seed(0)
+        size = {"patch": (3, 1, 41, 41), "dense": (1, 1, 30, 37), "pyramid": (1, 1, 48, 64)}[kind]
+        image = 0.2 * torch.rand(*size, device=device, dtype=dtype)
+        image[..., size[-1] // 2 + 4 :] += 1.0  # a step edge, so that the clipping acts
+        raw = _sift_family_member(kind, device, dtype, image, rootsift=False, clipval=1.0)
+        raw = raw.to(torch.promote_types(dtype, torch.float32))
+        assert raw.max() > 0.25
+        clipped = torch.nn.functional.normalize(raw.clamp(0.0, 0.2), dim=-1)
+        expected = (clipped / clipped.sum(dim=-1, keepdim=True) + 1e-10).sqrt()
+        self.assert_close(_sift_family_member(kind, device, dtype, image), expected.to(dtype))
+
+    @pytest.mark.parametrize("kind", ["patch", "dense", "pyramid"])
+    def test_convention_sift_family_describes_a_flat_patch_by_a_zero_vector(self, device, dtype, kind):
+        # A flat patch has no gradient, hence no orientation: its descriptor is zero rather than a unit vector, and
+        # its RootSIFT is sqrt(1e-10) = 1e-5 in every bin. A zero-LAF padding slot hands SIFTDescriptor (behind
+        # LAFDescriptor) such a patch. SIFTDescriptorFromPyramid instead treats a zero LAF as invalid and returns an
+        # exact zero descriptor whether or not rootsift is set.
+        if not supports_replicate_padding(device, dtype):
+            pytest.skip(f"no replicate-padding kernel for {dtype} on {device.type}")
+        size = {"patch": (3, 1, 41, 41), "dense": (1, 1, 30, 37), "pyramid": (1, 1, 48, 64)}[kind]
+        image = torch.full(size, 0.5, device=device, dtype=dtype)
+        plain = _sift_family_member(kind, device, dtype, image, rootsift=False)
+        assert torch.equal(plain, torch.zeros_like(plain))
+        root = _sift_family_member(kind, device, dtype, image)
+        self.assert_close(root, torch.full_like(root, 1e-5), rtol=1e-2, atol=0.0)
+        if kind == "pyramid":
+            # a zero LAF next to a valid one, so that the invalid slot goes through the same pass as a real frame
+            lafs = torch.zeros(1, 2, 2, 3, device=device, dtype=dtype)
+            lafs[0, 0] = torch.tensor([[6.0, 1.0, 30.0], [0.0, 6.0, 20.0]], device=device, dtype=dtype)
+            for rootsift in (False, True):
+                desc = SIFTDescriptorFromPyramid(rootsift=rootsift).to(device, dtype)(image, lafs)[0]
+                assert torch.equal(desc[1], torch.zeros_like(desc[1]))
+                assert bool((desc[0] > 0).all()) == rootsift  # the valid slot of the flat image: 1e-5 or 0
+                oriented, _ = (
+                    SIFTDescriptorFromPyramid(rootsift=rootsift).to(device, dtype).orient_and_describe(image, lafs)
+                )
+                assert torch.equal(oriented[0, 1], lafs[0, 1])  # the padding frame comes back unchanged
+
+    def test_convention_dense_sift_channels_are_angle_major_like_sift_descriptor(self, device, dtype):
+        # Channel a * 16 + cy * 4 + cx, as SIFTDescriptor's entries. With the defaults output (i, j) is centred on
+        # input (i + 4.5, j + 4.5) and its four cell columns sit 4 pixels apart, each pooling 4 pixels: at j = 25 the
+        # cells pool columns 22-25, 26-29, 30-33 and 34-37. A vertical step between columns 35 and 36 has its
+        # gradients (angle bin 0, +x) in cell column 3 only: channels 3, 7, 11 and 15, equal (no Gaussian weight), 0.5.
+        if not supports_replicate_padding(device, dtype):
+            pytest.skip(f"no replicate-padding kernel for {dtype} on {device.type}")
+        image = torch.zeros(1, 1, 40, 53, device=device, dtype=dtype)
+        image[..., 36:] = 1.0
+        dense = DenseSIFTDescriptor(rootsift=False).to(device, dtype)
+        # Relabelling: transposing the image transposes the output map and turns the step horizontal, angle bin 2
+        # (+y) in cell row 3: channels 32 + 12 + cx.
+        for out, entries in (
+            (dense(image)[0, :, 12, 25], [3, 7, 11, 15]),
+            (dense(image.transpose(-1, -2))[0, :, 25, 12], [44, 45, 46, 47]),
+        ):
+            assert (out > 0.1).nonzero().flatten().tolist() == entries
+            self.assert_close(out[entries], torch.full((4,), 0.5, device=device, dtype=dtype))

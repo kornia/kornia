@@ -3,6 +3,18 @@ Local features (detector and descriptor together)
 
 .. currentmodule:: kornia.feature
 
+:class:`LocalFeature` combines a detector and a LAF descriptor. Its SIFT and HardNet presets return
+LAFs ``(B, N, 2, 3)`` in pixels, responses ``(B, N)`` and descriptors ``(B, N, D)``, with
+``N = num_features`` slots per image. Unused slots contain zero LAFs. Use :func:`laf_is_filled` to keep
+detected features and discard padded slots; apply the same mask to all three outputs.
+:class:`LocalFeatureMatcher` filters this padding automatically.
+
+:class:`SIFTFeature`, :class:`KeyNetHardNet` and :class:`KeyNetAffNetHardNet` take one grayscale image
+``(1, 1, H, W)`` per call. The other presets take a batch ``(B, 1, H, W)``.
+``SIFTFeatureScaleSpace(descriptor_backend="pyramid")`` also accepts an RGB batch and converts it to grayscale.
+The :ref:`learned models <learned-local-features>` have separate interfaces and are not
+:class:`LocalFeature` subclasses.
+
 .. _sift-pipelines:
 
 Choosing a SIFT pipeline
@@ -25,11 +37,9 @@ slots. Use :func:`laf_is_filled` to identify real detections before matching.
 ``rootsift=True`` selects RootSIFT normalization. Use ``descriptor_layout="opencv"``
 when feeding descriptors to :class:`LightGlueMatcher` with ``"sift"``.
 
-This is an explicit recipe: both feature classes still default to
-``descriptor_backend="patch"``. No constructor default or numerical behavior is
-changed by this recommendation. Backend performance depends on device, image size,
-feature count and batching; the recipe is not a claim that pyramid extraction is
-always faster.
+Both feature classes default to ``descriptor_backend="patch"``. Backend performance
+depends on device, image size, feature count and batching; the recipe is not a claim
+that pyramid extraction is always faster.
 
 .. list-table:: SIFT pipeline choices
    :header-rows: 1
@@ -52,8 +62,7 @@ always faster.
    * - ``SIFTFeature(..., descriptor_backend="pyramid")``
      - The same multiresolution detector; a separate image pyramid supplies smoothed
        gradients for orientation and pooled histogram maps for description.
-     - Its automatic orientation was repaired in #5762. Use it for measured
-       multiresolution workloads; #5748 remains open for the validation below.
+     - Measured multiresolution workloads; see the validation below.
 
 The two feature classes have different detector algorithms. :class:`SIFTFeature`
 applies a single-scale DoG response independently at each image resolution, with
@@ -77,7 +86,7 @@ and description; no pyramid is retained between calls. Sampling and Gaussian sup
 differ from patch extraction, so descriptors are not numerically interchangeable.
 For this backend, ``compile_modules`` accepts ``scale_pyr`` and ``subpix`` (or
 ``True`` for both); sparse orientation and description run eagerly. The patch
-backend retains the generic detector's compilation options.
+backend passes ``compile_modules`` to :class:`ScaleSpaceDetector`.
 
 Matching with LightGlue
 ^^^^^^^^^^^^^^^^^^^^^^^
@@ -98,33 +107,141 @@ combination at the intended feature budget.
 Validation and possible deprecation
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-`#5762 <https://github.com/kornia/kornia/pull/5762>`_ repaired the automatic
-orientation used by ``SIFTFeature(descriptor_backend="pyramid")``. It integrates
-a 19x19 support of smoothed image gradients before angular binning, without
-extracting image patches. The issue tracked in
-`#5748 <https://github.com/kornia/kornia/issues/5748>`_ remains open: its
-acceptance criteria include performance at 1024 features and Oxford accuracy at
-2048 features. Promotion of this convenience combination requires recovered
-accuracy and a demonstrated runtime or memory advantage on a stated workload.
+The automatic orientation used by ``SIFTFeature(descriptor_backend="pyramid")``
+integrates a 19x19 support of smoothed image gradients before angular binning,
+without extracting image patches. Its acceptance criteria, tracked in
+`#5748 <https://github.com/kornia/kornia/issues/5748>`_, include performance at
+1024 features and Oxford accuracy at 2048 features. Promotion of this convenience
+combination requires accuracy matching the patch backend and a demonstrated
+runtime or memory advantage on a stated workload.
 Validation should compare with the patch backend at 1024 and 2048 features on
 IMC PhotoTourism pose estimation and Oxford homography estimation, reporting
 matcher settings, device and timing methodology.
 
-If repair does not establish those benefits, the plan is to deprecate this
+If validation does not establish those benefits, the plan is to deprecate this
 convenience combination and remove it only after the :doc:`API stability policy
 </get-started/stability>` window: at least one minor release of warnings and a
-documented replacement. No formal deprecation warning or removal version is
-introduced here. This plan concerns the combination, not the standalone
+documented replacement. No deprecation warning or removal version is set.
+This plan concerns the combination, not the standalone
 :class:`SIFTDescriptorFromPyramid` descriptor-only interface; see
 :ref:`sift-descriptor-interfaces`.
+
+HardNet presets
+---------------
+
+The six HardNet presets describe 32 x 32 patches with pretrained :class:`HardNet` through
+:class:`LAFDescriptor`. They load pretrained weights for every network they use and start in evaluation mode.
+Choose a preset by its detector and whether you need affine shape adaptation. The AffNet presets adapt each
+frame's shape before estimating its orientation; ``upright=True`` skips orientation estimation.
+
+.. list-table:: HardNet presets
+   :header-rows: 1
+   :widths: 22 34 14 16 14
+
+   * - Preset
+     - Detector and frames
+     - Orientation
+     - Input, ``num_features``
+     - ``LightGlueMatcher`` mode
+   * - :class:`GFTTAffNetHardNet`
+     - :class:`ScaleSpaceDetector` on :class:`CornerGFTT` corners, AffNet shapes
+     - ``LAFOrienter(19)``
+     - ``(B, 1, H, W)``, 8000
+     - none
+   * - :class:`HesAffNetHardNet`
+     - :class:`ScaleSpaceDetector` on :class:`BlobHessian` blobs, AffNet shapes
+     - ``LAFOrienter(19)``
+     - ``(B, 1, H, W)``, 2048
+     - none
+   * - :class:`DoGHardNet`
+     - The DoG detector of ``SIFTFeatureScaleSpace(descriptor_backend="patch")``, frames scaled to 12 sigma
+     - ``LAFOrienter(19)``
+     - ``(B, 1, H, W)``, 2048
+     - ``"doghardnet"``
+   * - :class:`DoGAffNetHardNet`
+     - The same, with AffNet shapes
+     - ``LAFOrienter(19)``
+     - ``(B, 1, H, W)``, 2048
+     - ``"dog_affnet_hardnet"``
+   * - :class:`KeyNetHardNet`
+     - :class:`KeyNetDetector`
+     - :class:`OriNet`
+     - ``(1, 1, H, W)`` in ``[0, 1]``, 8000
+     - none
+   * - :class:`KeyNetAffNetHardNet`
+     - :class:`KeyNetDetector`, AffNet shapes
+     - :class:`OriNet`
+     - ``(1, 1, H, W)`` in ``[0, 1]``, 8000
+     - ``"keynet_affnet_hardnet"``
+
+For a preset with a :class:`LightGlueMatcher` mode, drop the padded slots and pass its LAFs and descriptors to the
+matcher in that mode. The DoG presets return the 12-sigma frames that the ``"doghardnet"`` weights expect.
+
+.. _learned-local-features:
+
+Learned local features
+----------------------
+
+:class:`ALIKED`, :class:`DISK`, :class:`XFeat`, :class:`CLIDD` and :class:`DeDoDe` detect and describe keypoints.
+Load them with ``from_pretrained`` to get pretrained weights and evaluation mode. Their constructors otherwise
+create models in training mode with random weights, except that the default ``DeDoDe()`` also loads a pretrained
+DINOv2 backbone. :class:`SOLD2_detector` detects line segments and loads pretrained weights by default.
+
+The keypoint models return ``(x, y)`` pixel coordinates. To match one image pair with
+:class:`LightGlueMatcher`, use :func:`laf_from_center_scale_ori` on ``keypoints[None]`` to construct LAFs,
+then pass the LAFs and descriptors to the matcher in the mode listed below.
+Subtract 0.5 from DeDoDe's keypoints first to convert its half-pixel centres to integer pixel centres.
+:meth:`ALIKED.forward_laf` can return LAFs directly.
+
+``XFeat.match_xfeat_star`` anchors both matched points at bin 3 of their coarse cells, in pixels of the image
+the network saw, before refining the first point. These coordinates differ from the raw top-left cell
+positions returned by ``detectAndComputeDense``; see :class:`XFeat` for the measured accuracy and convention.
+
+The :doc:`image matching guide </applications/image_matching>` compares the speed and accuracy of the four
+keypoint models with the authors' code on each device.
+
+.. list-table:: Learned local features
+   :header-rows: 1
+   :widths: 14 30 38 18
+
+   * - Model
+     - Input
+     - Output
+     - ``LightGlueMatcher`` mode
+   * - :class:`ALIKED`
+     - RGB ``(B, 3, H, W)`` in ``[0, 1]``, or grayscale ``(B, 1, H, W)``, of any size
+     - one :class:`ALIKEDFeatures` per image: sub-pixel keypoints and 128-D descriptors (64-D for ``"aliked-t16"``);
+       :meth:`ALIKED.forward_laf` pads them into LAF tensors
+     - ``"aliked"`` (not for ``"aliked-t16"``)
+   * - :class:`DISK`
+     - RGB ``(B, 3, H, W)``, sides multiples of 16 unless ``pad_if_not_divisible=True``
+     - one :class:`DISKFeatures` per image: integer-pixel keypoints in raster order and 128-D descriptors
+     - ``"disk"``
+   * - :class:`XFeat`
+     - ``(B, C, H, W)``, any channel count, resized to multiples of 32
+     - :meth:`XFeat.detectAndCompute`: one dict per image, keypoints and 64-D descriptors;
+       :meth:`XFeat.match_xfeat` and :meth:`XFeat.match_xfeat_star` also match image pairs
+     - ``"xfeat"``
+   * - :class:`CLIDD`
+     - RGB ``(B, 3, H, W)`` in ``[0, 1]``, or grayscale ``(B, 1, H, W)``, resized to multiples of 32
+     - one dict per image: keypoints and 48-, 64- or 128-D descriptors; :meth:`CLIDD.match` matches
+       the descriptors of two images by dual softmax. The Triton kernels are optional
+     - none
+   * - :class:`DeDoDe`
+     - RGB ``(B, 3, H, W)`` in ``[0, 1]``, padded to multiples of 14
+     - tensors of the ``n`` best keypoints of each image, ``(B, N, 2)`` with pixel ``i`` at ``i + 0.5``, their
+       scores and 256-D descriptions
+     - ``"dedodeb"``, ``"dedodeg"``
+   * - :class:`SOLD2_detector`
+     - grayscale ``(B, 1, H, W)`` in ``[0, 1]``, sides multiples of 8
+     - line segments, one ``(N, 2, 2)`` tensor of ``(row, col)`` endpoints per image; :class:`SOLD2` also describes
+       and matches them
+     - none
 
 API reference
 -------------
 
 .. autoclass:: LocalFeature
-   :members: forward
-
-.. autoclass:: SOLD2_detector
    :members: forward
 
 .. autoclass:: ALIKED
@@ -140,8 +257,12 @@ API reference
 .. autoclass:: DISK
    :members: forward, from_pretrained, heatmap_and_dense_descriptors
 
+.. autoclass:: DISKFeatures
+   :undoc-members:
+   :members: x, y, to
+
 .. autoclass:: XFeat
-   :members: forward, from_pretrained, detectAndCompute, detectAndComputeDense, match_xfeat, match_xfeat_star
+   :members: from_pretrained, detectAndCompute, detectAndComputeDense, match_xfeat, match_xfeat_star
 
 .. autoclass:: XFeatModel
    :members: forward
@@ -149,9 +270,14 @@ API reference
 .. autoclass:: InterpolateSparse2d
    :members: forward
 
-.. autoclass:: DISKFeatures
-   :undoc-members:
-   :members: x, y, to
+.. autoclass:: CLIDD
+   :members: forward, from_pretrained, match
+
+.. autoclass:: CLIDDModel
+   :members: forward, describe
+
+.. autoclass:: SOLD2_detector
+   :members: forward
 
 .. autoclass:: SIFTFeatureScaleSpace
    :members: forward

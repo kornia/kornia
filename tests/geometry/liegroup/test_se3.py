@@ -15,17 +15,26 @@
 # limitations under the License.
 #
 
+import io
 import math
 
 import pytest
 import torch
+from torch import nn
 
+from kornia.core.exceptions import BaseError, DeviceError, ShapeError, TypeCheckError
 from kornia.geometry.conversions import euler_from_quaternion, rotation_matrix_to_quaternion
 from kornia.geometry.liegroup import Se3, So3
+from kornia.geometry.pose import NamedPose
 from kornia.geometry.quaternion import Quaternion
 from kornia.geometry.vector import Vector3
 
-from testing.base import BaseTester
+from testing.base import (
+    DYNAMO_UNAVAILABLE_REASON,
+    BaseTester,
+    assert_deepcopy_copies_state_as_leaves,
+    dynamo_is_available,
+)
 
 
 class TestSe3(BaseTester):
@@ -44,6 +53,24 @@ class TestSe3(BaseTester):
         shape = [] if batch_size is None else [batch_size]
         return torch.rand([*shape, dims], device=device, dtype=dtype)
 
+    def _assert_chains_agree(self, actual, expected, p, t1, t2):
+        """Compare two chains of point transforms through poses with translations t1 and t2 that meet at one point."""
+        if actual.dtype not in (torch.float16, torch.bfloat16):
+            self.assert_close(actual, expected)
+            return
+        # Every Se3 operation computes in float32 and rounds once (TestSe3HalfPrecision pins that). A rounded point or
+        # translation v moves the end of its chain by at most u |v| (u = eps / 2), since only rotations and sums follow
+        # it, and the rounded quaternion of s12 = s1^-1 * s2 turns each vector it rotates by at most 2 u |v|. For the
+        # longer pair, pt_in_s2 against s12^-1 * pt_in_s1, the roundings cost: s2^-1.t, u |t2|; pt_in_s2,
+        # u (|p| + |t2|); s1^-1.t, computed for pt_in_s1 and for s12, 2 u |t1|; pt_in_s1, u (|p| + |t1|); s12.t and
+        # s12^-1.t, u (|t1| + |t2|) each; the result, u (|p| + |t2|); and s12's quaternion, applied to pt_in_s1 and
+        # s12.t, 2 u (|p| + 2 |t1| + |t2|). That sums to u (5 |p| + 9 |t1| + 7 |t2|) <= 9 u S with
+        # S = |p| + |t1| + |t2|; the other pair sums to u (5 |p| + 5 |t1| + 5 |t2|). The default half tolerance, about
+        # 2 u, does not cover either.
+        u = torch.finfo(actual.dtype).eps / 2
+        s = sum(x.detach().cpu().double().norm(dim=-1) for x in (p, t1, t2)).max().item()
+        self.assert_close(actual.detach().cpu().double(), expected.detach().cpu().double(), rtol=0.0, atol=9 * u * s)
+
     def test_smoke(self, device, dtype):
         q = Quaternion.from_coeffs(1.0, 0.0, 0.0, 0.0)
         q = q.to(device, dtype)
@@ -59,9 +86,23 @@ class TestSe3(BaseTester):
         se: Se3 = self._make_rand_se3d(device, dtype, batch_size)
         assert se.r.q.shape[0] == batch_size
 
-    # TODO: implement me
     def test_exception(self, device, dtype):
-        pass
+        with pytest.raises(ShapeError, match=r"Shape mismatch at dimension 1: expected 3, got 2"):
+            Se3(So3.identity(1, device, dtype), torch.zeros(1, 2, device=device, dtype=dtype))
+
+        with pytest.raises(ShapeError, match=r"Shape mismatch at dimension 1: expected 6, got 5"):
+            Se3.exp(torch.zeros(1, 5, device=device, dtype=dtype))
+
+        with pytest.raises(ShapeError, match=r"Shape mismatch at dimension 1: expected 4, got 3"):
+            Se3.from_matrix(torch.eye(3, device=device, dtype=dtype).repeat(1, 1, 1))
+
+        with pytest.raises(TypeError, match=r"Unsupported type"):
+            Se3(So3.identity(1, device, dtype), torch.zeros(1, 3, device=device, dtype=dtype)) * 4
+
+        x = torch.rand(2, device=device, dtype=dtype)
+        z = torch.rand(3, device=device, dtype=dtype)
+        with pytest.raises(BaseError, match=r"x, y and z must have the same shape, got \[2\], \[2\] and \[3\]"):
+            Se3.trans(x, x, z)
 
     def test_gradcheck(self, device):
         v = torch.tensor([[1.0, 2.0, 3.0, 0.3, -0.4, 0.5]], device=device, dtype=torch.float64)
@@ -108,13 +149,40 @@ class TestSe3(BaseTester):
         self.assert_close(jac[:3, 4:], torch.eye(3, device=device, dtype=dtype))
         self.assert_close(jac[:3, 1:4], So3.hat(qt[0, 4:]))
 
-    # TODO: implement me
     def test_jit(self, device, dtype):
-        pass
+        # Scripting is not part of the contract, so the graph is traced. It is evaluated on another input, with an
+        # identity row, so a branch taken while tracing would show up as a mismatch against eager.
+        v = torch.tensor(
+            [[1.0, 2.0, 3.0, 0.3, -0.4, 0.5], [-0.5, 0.3, 0.2, 0.1, 0.2, -0.3]], device=device, dtype=dtype
+        )
+        other = v * 0.5
+        other[1] = 0.0
+        for fn in (lambda x: Se3.exp(x).matrix(), lambda x: Se3.exp(x).log()):
+            traced = torch.jit.trace(fn, (v,))
+            self.assert_close(traced(other), fn(other))
 
-    # TODO: implement me
     def test_module(self, device, dtype):
-        pass
+        v = torch.tensor(
+            [[1.0, 2.0, 3.0, 0.3, -0.4, 0.5], [-0.5, 0.3, 0.2, 0.1, 0.2, -0.3]], device=device, dtype=dtype
+        )
+        source = nn.ModuleDict({"pose": Se3.exp(v)})
+        target = nn.ModuleDict({"pose": Se3.exp(v * 0.5)})
+        assert set(source.state_dict()) == {"pose._rotation._q._data", "pose._translation"}
+
+        buffer = io.BytesIO()
+        torch.save(source.state_dict(), buffer)
+        buffer.seek(0)
+        result = target.load_state_dict(torch.load(buffer, map_location=device, weights_only=True))
+        assert not result.missing_keys
+        assert not result.unexpected_keys
+        self.assert_close(target["pose"].matrix(), source["pose"].matrix())
+
+        pose = Se3.exp(v.cpu().float())
+        expected = pose.matrix().to(device, dtype)
+        moved = pose.to(device, dtype)
+        assert moved.matrix().dtype == dtype
+        assert moved.matrix().device == v.device
+        self.assert_close(moved.matrix(), expected)
 
     @pytest.mark.parametrize("batch_size", [None, 1, 2, 5])
     def test_init(self, device, dtype, batch_size):
@@ -159,8 +227,43 @@ class TestSe3(BaseTester):
         pt_in_s2 = world_pose_s2.inverse() * pt_in_world
         pt_in_s1_in_s2 = s1_pose_s2.inverse() * pt_in_s1
         pt_in_s2_in_s1 = s1_pose_s2 * pt_in_s2
-        self.assert_close(pt_in_s1, pt_in_s2_in_s1)
-        self.assert_close(pt_in_s2, pt_in_s1_in_s2)
+        translations = (world_pose_s1.t, world_pose_s2.t)
+        self._assert_chains_agree(pt_in_s1, pt_in_s2_in_s1, pt_in_world, *translations)
+        self._assert_chains_agree(pt_in_s2, pt_in_s1_in_s2, pt_in_world, *translations)
+
+    @pytest.mark.parametrize("points_shape", [(7, 3), (1, 3)])
+    def test_unbatched_pose_transforms_a_point_set(self, points_shape, device, dtype):
+        # #6426: an unbatched Se3 maps every point of a point set, as Se2 does for (N, 2); it used to raise in
+        # torch.linalg.cross. Expected: R p + t for each point.
+        torch.manual_seed(0)
+        g = Se3.exp(torch.tensor([0.3, -0.5, 0.2, 1.0, -2.0, 0.5], device=device, dtype=dtype))
+        p = (2 * torch.rand(points_shape) - 1).to(device, dtype)
+
+        out = g * p
+
+        assert out.shape == p.shape
+        self.assert_close(out, torch.stack([g * q for q in p.reshape(-1, 3)]).reshape(points_shape))
+        # R p + t in float64, on the CPU, from the same rounded pose and points: only the output is rounded
+        r = So3(Quaternion(g.so3.q.data.cpu().double())).matrix()
+        self.assert_close(out.cpu(), (p.cpu().double() @ r.mT + g.t.cpu().double()).to(dtype))
+
+    # #6426: a pose maps (3,) or (N, 3) unbatched and one point per pose for a batch; other layouts, such as a
+    # batch of poses with a point set, raise a ValueError that names the accepted layouts.
+    @pytest.mark.parametrize(
+        ("batch_size", "points_shape"), [(None, (2, 5, 3)), (2, (3,)), (2, (7, 3)), (2, (2, 7, 3)), (1, (1, 7, 3))]
+    )
+    def test_point_layout_outside_the_contract_raises(self, batch_size, points_shape, device, dtype):
+        pose = Se3.identity(batch_size, device, dtype)
+        with pytest.raises(ValueError, match=r"Expected points of shape \(3,\) or \(N, 3\)"):
+            pose * torch.zeros(points_shape, device=device, dtype=dtype)
+
+    @pytest.mark.parametrize(
+        ("batch_size", "points_shape", "out_shape"),
+        [(None, (3,), (3,)), (None, (7, 3), (7, 3)), (1, (7, 3), (7, 3)), (2, (2, 3), (2, 3)), (2, (1, 3), (2, 3))],
+    )
+    def test_point_layout_in_the_contract_maps(self, batch_size, points_shape, out_shape, device, dtype):
+        pose = Se3.identity(batch_size, device, dtype)
+        assert (pose * torch.zeros(points_shape, device=device, dtype=dtype)).shape == out_shape
 
     @pytest.mark.parametrize("batch_size", [None, 1, 2, 5])
     def test_mul_vector(self, device, dtype, batch_size):
@@ -181,12 +284,26 @@ class TestSe3(BaseTester):
         if batch_size is not None:
             zeros_vec = zeros_vec.repeat(batch_size, 1)
         so3_expected = So3.identity(batch_size, device, dtype)
-        self.assert_close(pt_in_s1, pt_in_s2_in_s1)
-        self.assert_close(pt_in_s2, pt_in_s1_in_s2)
+        translations = (world_pose_s1.t, world_pose_s2.t)
+        self._assert_chains_agree(pt_in_s1, pt_in_s2_in_s1, pt_in_world, *translations)
+        self._assert_chains_agree(pt_in_s2, pt_in_s1_in_s2, pt_in_world, *translations)
         self.assert_close(s3s4.r.q.data, s4.r.q.data)
         self.assert_close(s3s4.t, s4.t)
         self.assert_close(s4s4inv.r.q.data, so3_expected.q.data)
         self.assert_close(s4s4inv.t, zeros_vec)
+
+    @pytest.mark.parametrize(("left_batch", "right_batch"), [(None, 3), (3, None)])
+    def test_mul_unbatched_with_batched(self, device, dtype, left_batch, right_batch):
+        # #6481: composing an unbatched Se3 with a batch used to raise in torch.linalg.cross
+        s1 = self._make_rand_se3d(device, dtype, left_batch)
+        s2 = self._make_rand_se3d(device, dtype, right_batch)
+        out = s1 * s2
+        assert out.t.shape == (3, 3)
+        self.assert_close(out.matrix(), s1.matrix() @ s2.matrix())
+
+    def test_mul_mismatched_batches_raise(self, device, dtype):
+        with pytest.raises(ValueError, match="Cannot multiply quaternions of batch shapes"):
+            Se3.random(3, device, dtype) * Se3.random(2, device, dtype)
 
     @pytest.mark.parametrize("batch_size", [None, 1, 2, 5])
     def test_exp(self, device, dtype, batch_size):
@@ -422,6 +539,91 @@ class TestSe3(BaseTester):
         plain = Se3(So3.identity(1, device, dtype), torch.zeros(1, 3, device=device, dtype=dtype))
         assert [name for name, _ in plain.named_parameters()] == ["_translation"]
 
+    def test_integer_translation_raises(self, device):
+        with pytest.raises(TypeCheckError, match=r"Se3 stores 'translation'.*torch.int64"):
+            Se3(Quaternion.identity(1, device), torch.tensor([[1, 2, 3]], device=device))
+
+    @pytest.mark.applies_to(
+        when=lambda p: not ((p["device_name"] == "mps") and (torch.float64 in p["pair"])), reason="MPS has no float64"
+    )
+    @pytest.mark.parametrize(
+        "pair",
+        [
+            (torch.float64, torch.float32),
+            (torch.float32, torch.float64),
+            (torch.float32, torch.float16),
+            (torch.float16, torch.float32),
+        ],
+    )
+    @pytest.mark.parametrize("wrap", ["so3", "quaternion"])
+    def test_mixed_dtype_translation_raises_5913(self, device, pair, wrap):
+        # The mix used to construct, then inverse()/adjoint()/__mul__ raised torch's "expected scalar type" error.
+        r_dtype, t_dtype = pair
+        rotation = So3.identity(1, device, r_dtype) if wrap == "so3" else Quaternion.identity(1, device, r_dtype)
+        with pytest.raises(
+            TypeCheckError, match=r"Se3 translation must have the dtype of its rotation.*" + str(t_dtype)
+        ):
+            Se3(rotation, torch.zeros(1, 3, device=device, dtype=t_dtype))
+        with pytest.raises(TypeCheckError, match=r"Se3 translation"):
+            Se3(rotation, Vector3(torch.zeros(1, 3, device=device, dtype=t_dtype)))
+
+    def test_same_dtype_translation_is_accepted_5913(self, device, dtype):
+        s = Se3(So3.identity(2, device, dtype), torch.zeros(2, 3, device=device, dtype=dtype))
+        assert s.t.dtype == s.quaternion.data.dtype == dtype
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+    def test_dynamo_constructor_checks_5913(self, device, torch_optimizer):
+        def build(q, t):
+            return Se3(Quaternion(q), t).matrix()
+
+        args = (torch.rand(2, 4, device=device), torch.rand(2, 3, device=device))
+        self.assert_close(torch_optimizer(build, fullgraph=True)(*args), build(*args))
+
+    @pytest.mark.applies_to(
+        when=lambda p: not ((p["device_name"] == "mps") and (p["cdtype"] != torch.cfloat)),
+        reason="MPS supports complex64 only",
+    )
+    @pytest.mark.parametrize("cdtype", [torch.cfloat, torch.cdouble])
+    def test_complex_translation_raises_5913(self, device, cdtype):
+        with pytest.raises(TypeCheckError, match=r"Se3 translation must be a real floating-point tensor.*complex"):
+            Se3(So3.identity(1, device), torch.zeros(1, 3, device=device, dtype=cdtype))
+
+    @pytest.mark.parametrize("int_dtype", [torch.int64, torch.bool])
+    def test_integer_parameter_translation_raises_5913(self, device, int_dtype):
+        translation = torch.nn.Parameter(torch.zeros(1, 3, device=device, dtype=int_dtype), requires_grad=False)
+        with pytest.raises(TypeCheckError, match=r"Se3 stores 'translation'.*" + str(int_dtype)):
+            Se3(So3.identity(1, device), translation)
+
+    def test_translation_on_another_device_raises_5913(self, device):
+        # the meta device stands in for a second accelerator.
+        with pytest.raises(DeviceError, match=r"Se3 translation must be on the device of its rotation"):
+            Se3(So3.identity(1, device), torch.zeros(1, 3, device="meta"))
+
+    def test_internal_constructions_still_build_5913(self, device, dtype):
+        a = Se3.exp(torch.rand(2, 6, device=device, dtype=dtype))
+        x = torch.rand(2, device=device, dtype=dtype)
+        built = [
+            Se3.identity(None, device, dtype),
+            Se3.identity(2, device, dtype),
+            Se3.random(None, device, dtype),
+            Se3.random(2, device, dtype),
+            Se3.from_matrix(a.matrix().detach()),
+            Se3.from_qxyz(torch.rand(2, 7, device=device, dtype=dtype)),
+            Se3.rot_x(x),
+            Se3.rot_y(x),
+            Se3.rot_z(x),
+            Se3.trans(x, x, x),
+            Se3.trans_x(x),
+            Se3.trans_y(x),
+            Se3.trans_z(x),
+            a[0],
+            a.inverse(),
+            a * a,
+            NamedPose.from_rt(So3.identity(1, device, dtype), torch.zeros(1, 3, device=device, dtype=dtype)).pose,
+        ]
+        assert all(isinstance(s, Se3) for s in built)
+        assert all(s.t.dtype == dtype for s in built)
+
     def test_derived_state_moves_and_serializes(self, device, dtype):
         v = torch.rand(2, 6, device=device, dtype=dtype, requires_grad=True)
         s = Se3.exp(v)
@@ -577,9 +779,8 @@ class TestSe3(BaseTester):
         assert list(dict(dst.named_parameters())) == ["_translation"]
         assert list(dict(dst.named_buffers())) == ["_rotation._q._data"]
 
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="MPS does not support float64")
     def test_parent_casts_rotation_and_translation_4923(self, device, dtype):
-        if device.type == "mps":
-            pytest.skip("MPS does not support float64")
         pose = Se3(Quaternion.identity(1, device, dtype), torch.ones(1, 3, device=device, dtype=dtype))
         parent = torch.nn.ModuleDict({"pose": pose})
         for method, expected_dtype in (("double", torch.float64), ("float", torch.float32)):
@@ -608,3 +809,202 @@ class TestSe3(BaseTester):
         assert t.min() >= 0, (t.min(), t.max())
         assert t.max() <= 1, (t.min(), t.max())
         assert 0.45 < t.mean() < 0.55, t.mean()
+
+    def test_se3_batch_validation(self, device: torch.device, dtype: torch.dtype) -> None:
+        # Incompatible batch sizes (mismatched batches)
+        q_b3 = Quaternion.identity(3, device=device, dtype=dtype)
+        t_b2 = torch.zeros(2, 3, device=device, dtype=dtype)
+        with pytest.raises(ValueError, match="broadcasts"):
+            Se3(q_b3, t_b2)
+
+        so3_b3 = So3.identity(3, device=device, dtype=dtype)
+        with pytest.raises(ValueError, match="broadcasts"):
+            Se3(so3_b3, t_b2)
+
+        with pytest.raises(ValueError, match=r"Shape mismatch at dimension.*expected 3, got 4"):
+            Se3(so3_b3, torch.zeros(3, 4, device=device, dtype=dtype))
+
+        # 1. Unbatched rotation with batched translation: Se3(So3.random(), torch.rand(5, 3))
+        r_unb = So3.random(device=device, dtype=dtype)
+        t_b5 = torch.rand(5, 3, device=device, dtype=dtype)
+        pose_unb_r = Se3(r_unb, t_b5)
+        ref_unb_r = Se3(So3(Quaternion(r_unb.q.data.expand(5, 4))), t_b5.clone())
+        self.assert_close(pose_unb_r.matrix(), ref_unb_r.matrix())
+        self.assert_close(pose_unb_r.log(), ref_unb_r.log())
+        self.assert_close(pose_unb_r.adjoint(), ref_unb_r.adjoint())
+        self.assert_close(pose_unb_r.inverse().matrix(), ref_unb_r.inverse().matrix())
+
+        other5 = Se3.random(5, device=device, dtype=dtype)
+        self.assert_close((pose_unb_r * other5).matrix(), (ref_unb_r * other5).matrix())
+        self.assert_close((other5 * pose_unb_r).matrix(), (other5 * ref_unb_r).matrix())
+
+        pts5 = torch.rand(5, 3, device=device, dtype=dtype)
+        self.assert_close(pose_unb_r * pts5, ref_unb_r * pts5)
+        pts1 = torch.rand(1, 3, device=device, dtype=dtype)
+        self.assert_close(pose_unb_r * pts1, ref_unb_r * pts1)
+        # an unbatched rotation keeps taking one point for all the translations, as on main
+        self.assert_close(pose_unb_r * pts5[0], ref_unb_r * pts5[0].expand(5, 3))
+        with pytest.raises(RuntimeError):
+            _ = pose_unb_r * torch.rand(4, 3, device=device, dtype=dtype)
+
+        for i in range(5):
+            self.assert_close(pose_unb_r[i].matrix(), ref_unb_r[i].matrix())
+        self.assert_close(pose_unb_r[1:4].matrix(), ref_unb_r[1:4].matrix())
+        self.assert_close(pose_unb_r[::2].matrix(), ref_unb_r[::2].matrix())
+
+        # 2. Batched rotation with unbatched translation: Se3(So3.random(3), torch.rand(3))
+        r_b3 = So3.random(3, device=device, dtype=dtype)
+        t_unb = torch.rand(3, device=device, dtype=dtype)
+        pose_unb_t = Se3(r_b3, t_unb)
+        ref_unb_t = Se3(r_b3, t_unb.expand(3, 3).clone())
+        self.assert_close(pose_unb_t.matrix(), ref_unb_t.matrix())
+        self.assert_close(pose_unb_t.log(), ref_unb_t.log())
+        self.assert_close(pose_unb_t.adjoint(), ref_unb_t.adjoint())
+        self.assert_close(pose_unb_t.inverse().matrix(), ref_unb_t.inverse().matrix())
+
+        other3 = Se3.random(3, device=device, dtype=dtype)
+        self.assert_close((pose_unb_t * other3).matrix(), (ref_unb_t * other3).matrix())
+        self.assert_close((other3 * pose_unb_t).matrix(), (other3 * ref_unb_t).matrix())
+
+        pts3 = torch.rand(3, 3, device=device, dtype=dtype)
+        self.assert_close(pose_unb_t * pts3, ref_unb_t * pts3)
+        self.assert_close(pose_unb_t * pts1, ref_unb_t * pts1)
+        with pytest.raises(ValueError):
+            _ = pose_unb_t * torch.rand(4, 3, device=device, dtype=dtype)
+
+        for i in range(3):
+            self.assert_close(pose_unb_t[i].matrix(), ref_unb_t[i].matrix())
+        self.assert_close(pose_unb_t[0:2].matrix(), ref_unb_t[0:2].matrix())
+
+        # 3. Both unbatched
+        pose_unb_both = Se3(r_unb, t_unb)
+        assert pose_unb_both.matrix().shape == (4, 4)
+        assert pose_unb_both.log().shape == (6,)
+        assert pose_unb_both.adjoint().shape == (6, 6)
+        assert pose_unb_both.inverse().matrix().shape == (4, 4)
+        t_homo = torch.cat((t_unb, torch.tensor([1.0], device=device, dtype=dtype)))
+        self.assert_close(pose_unb_both * t_unb, (pose_unb_both.matrix() @ t_homo)[:3])
+
+        # 4. Singleton batch broadcasting: (1,) and (4,)
+        s_sing1 = Se3(So3.random(1, device=device, dtype=dtype), torch.rand(4, 3, device=device, dtype=dtype))
+        ref_sing1 = Se3(So3(Quaternion(s_sing1.r.q.data.expand(4, 4))), s_sing1.t.clone())
+        self.assert_close(s_sing1.matrix(), ref_sing1.matrix())
+        self.assert_close(s_sing1.log(), ref_sing1.log())
+        self.assert_close(s_sing1.adjoint(), ref_sing1.adjoint())
+        self.assert_close(s_sing1.inverse().matrix(), ref_sing1.inverse().matrix())
+
+        s_sing2 = Se3(So3.random(4, device=device, dtype=dtype), torch.rand(1, 3, device=device, dtype=dtype))
+        ref_sing2 = Se3(s_sing2.r, s_sing2.t.expand(4, 3).clone())
+        self.assert_close(s_sing2.matrix(), ref_sing2.matrix())
+        self.assert_close(s_sing2.log(), ref_sing2.log())
+        self.assert_close(s_sing2.adjoint(), ref_sing2.adjoint())
+        self.assert_close(s_sing2.inverse().matrix(), ref_sing2.inverse().matrix())
+
+        # 5. Multi-dimensional broadcast batches: (2, 1) rotation and (1, 3) translation
+        q_raw = torch.randn(2, 1, 4, device=device, dtype=dtype)
+        q_raw = q_raw / q_raw.norm(dim=-1, keepdim=True)
+        q_2x1 = Quaternion(q_raw)
+        t_1x3 = torch.rand(1, 3, 3, device=device, dtype=dtype)
+        s_multi = Se3(q_2x1, t_1x3)
+        ref_multi = Se3(So3(Quaternion(q_raw.expand(2, 3, 4))), t_1x3.expand(2, 3, 3).clone())
+        self.assert_close(s_multi.matrix(), ref_multi.matrix())
+        self.assert_close(s_multi.log(), ref_multi.log())
+        self.assert_close(s_multi.adjoint(), ref_multi.adjoint())
+        self.assert_close(s_multi.inverse().matrix(), ref_multi.inverse().matrix())
+        self.assert_close(s_multi[0].matrix(), ref_multi[0].matrix())
+        self.assert_close(s_multi[1].matrix(), ref_multi[1].matrix())
+        self.assert_close(s_multi[1:].matrix(), ref_multi[1:].matrix())
+        self.assert_close(s_multi[0:2].matrix(), ref_multi[0:2].matrix())
+
+    def test_deepcopy_with_autograd_history_4923(self, device, dtype):
+        # A pose built from a tensor that requires grad holds that history in buffers, which torch cannot deep-copy.
+        # copy.deepcopy now holds it as new leaves, and the original still propagates to v.
+        v = torch.tensor([[1.0, -2.0, 3.0, 0.4, 0.2, -0.3]], device=device, dtype=dtype, requires_grad=True)
+        for pose in (Se3.exp(v), Se3(So3.exp(v[:, 3:]), torch.zeros(1, 3, device=device, dtype=dtype))):
+            copied = assert_deepcopy_copies_state_as_leaves(pose)
+            self.assert_close(copied.matrix().detach(), pose.matrix().detach(), rtol=0, atol=0)
+        Se3.exp(v).matrix().sum().backward()
+        assert v.grad is not None
+
+
+class TestSe3HalfPrecision(BaseTester):
+    # g * p and a * b compute in float32 for float16/bfloat16 inputs and round once to the input dtype, and the
+    # rotation follows So3 (TestSo3HalfPrecision). Evaluated in half precision, the chains of test_mul, test_mul_point
+    # and test_mul_vector drifted past their 1-2 unit tolerances.
+
+    @staticmethod
+    def _poses(device, dtype, n):
+        # translations in [-0.5, 0.5): every output below stays under 2 in magnitude
+        a = Se3(So3.random(n, device, dtype), torch.rand(n, 3, device=device, dtype=dtype) - 0.5)
+        b = Se3(So3.random(n, device, dtype), torch.rand(n, 3, device=device, dtype=dtype) - 0.5)
+        return a, b, torch.rand(n, 3, device=device, dtype=dtype) - 0.5
+
+    @staticmethod
+    def _cast(s, dtype):
+        """The same pose in ``dtype``; a float64 copy goes to the CPU, since MPS has no float64."""
+        q, t = s.r.q.data, s.t
+        if dtype == torch.float64:
+            q, t = q.cpu(), t.cpu()
+        return Se3(So3(Quaternion(q.to(dtype))), t.to(dtype))
+
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"),
+        reason="float16 and bfloat16 are computed in float32 (test_half_precision_rounds_float32_once)",
+    )
+    def test_float32_and_float64_are_evaluated_in_their_own_dtype(self, device, dtype):
+        a, b, p = self._poses(device, dtype, 5)
+        # bit for bit the group formulas in the input dtype, with no detour through another dtype
+        assert torch.equal(a * p, a.r * p + a.t)
+        assert torch.equal((a * Vector3(p)).data, a.r * p + a.t)
+        assert torch.equal((a * b).t, a.t + a.r * b.t)
+        assert torch.equal((a * b).r.q.data, (a.r * b.r).q.data)
+        assert torch.equal(a.inverse().t, a.r.inverse() * (-1 * a.t))
+        assert torch.equal(a.matrix()[..., :3, :3], a.r.matrix())
+
+    @pytest.mark.applies_to(
+        dtypes=("float16", "bfloat16"), reason="only float16 and bfloat16 inputs are computed in float32"
+    )
+    def test_half_precision_rounds_float32_once(self, device, dtype):
+        a, b, p = self._poses(device, dtype, 5)
+        a32, b32 = self._cast(a, torch.float32), self._cast(b, torch.float32)
+        for actual, wide in (
+            (a * p, a32 * p.float()),
+            ((a * Vector3(p)).data, a32 * p.float()),
+            ((a * b).t, (a32 * b32).t),
+            ((a * b).r.q.data, (a32 * b32).r.q.data),
+            (a.inverse().t, a32.inverse().t),
+            (a.matrix(), a32.matrix()),
+        ):
+            assert actual.dtype == dtype
+            assert torch.equal(actual, wide.to(dtype))
+
+    @pytest.mark.applies_to(
+        dtypes=("float16", "bfloat16"), reason="float32 and float64 are evaluated in their own dtype"
+    )
+    def test_half_precision_matches_float64_within_one_rounding(self, device, dtype):
+        # The reference is float64 from the same rounded inputs. Every output is below 2 in magnitude, where one
+        # rounding costs at most eps / 2 (plus a float32 error far below it); evaluated in half precision, g * p
+        # rounded the rotated point and then the sum.
+        eps = torch.finfo(dtype).eps
+        a, b, p = self._poses(device, dtype, 1000)
+        a64, b64, p64 = self._cast(a, torch.float64), self._cast(b, torch.float64), p.cpu().double()
+        self.assert_close((a * p).cpu().double(), a64 * p64, rtol=0.0, atol=eps)
+        self.assert_close((a * b).t.cpu().double(), (a64 * b64).t, rtol=0.0, atol=eps)
+        self.assert_close(a.inverse().t.cpu().double(), a64.inverse().t, rtol=0.0, atol=eps)
+
+    @pytest.mark.applies_to(
+        dtypes=("float16", "bfloat16"), reason="float32 and float64 gradients are covered by test_gradcheck"
+    )
+    def test_half_precision_backward(self, device, dtype):
+        a, b, p = self._poses(device, dtype, 4)
+        leaves = [a.r.q.data.detach(), a.t.detach(), b.t.detach(), p.detach()]
+        leaves = [x.requires_grad_(True) for x in leaves]
+        leaves32 = [x.detach().float().requires_grad_(True) for x in leaves]
+        for q, t, t_b, x in (leaves, leaves32):
+            s = Se3(So3(Quaternion(q)), t)
+            s_b = Se3(Quaternion(b.r.q.data.to(q.dtype)), t_b)
+            ((s * x).sum() + (s * s_b).t.sum() + s.inverse().t.sum() + s.matrix().sum()).backward()
+        for grad, grad32 in zip((x.grad for x in leaves), (x.grad for x in leaves32)):
+            assert grad.dtype == dtype
+            assert bool(torch.isfinite(grad).all())
+            self.assert_close(grad, grad32.to(dtype), low_tolerance=True)

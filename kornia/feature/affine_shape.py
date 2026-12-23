@@ -26,6 +26,7 @@ from kornia.core.download import hf_url, load_state_dict_from_url
 from kornia.filters.kernels import get_gaussian_kernel2d
 from kornia.filters.sobel import SpatialGradient
 
+from ._layout import _patch_conv_layout
 from .laf import (
     ellipse_to_laf,
     extract_patches_from_pyramid,
@@ -45,17 +46,38 @@ urls["affnet"] = [
 
 
 class PatchAffineShapeEstimator(nn.Module):
-    r"""Module, which estimates the second moment matrix of the patch gradients.
+    r"""Estimate the affine shape of patches from the second-moment matrix of their gradients.
 
-    The method determines the affine shape of the local feature as in :cite:`baumberg2000`.
+    ``abc = PatchAffineShapeEstimator(patch_size)(patches)`` takes ``(B, 1, patch_size, patch_size)`` patches and
+    returns the second-moment matrix of each patch's Gaussian-weighted gradients as the ellipse coefficients
+    ``(a, b, c)`` that :func:`ellipse_to_laf` reads, ``(B, 1, 3)``, divided by the largest entry, as in
+    :cite:`baumberg2000`. It returns coefficients, not LAFs: to adapt LAFs on an image, use
+    :class:`LAFAffineShapeEstimator`, which runs it on each LAF's patch.
 
     For float16 and bfloat16 inputs, the gradients, Gaussian weighting, moments, and normalization are computed
-    in float32.
+    in float32; for a float64 input, the Gaussian weighting is built in float64.
     The output keeps the input dtype.
+
+    Convention:
+        - The output :math:`(a, b, c)` is :math:`(\langle g_x^2 \rangle, \langle g_x g_y \rangle,
+          \langle g_y^2 \rangle)`, the means over the patch of the products of its Sobel gradients, x right and
+          y down, each gradient weighted by a Gaussian centred on the patch. It is divided by its largest entry, which
+          is therefore 1. When two of the three entries are below ``eps`` before that division -- a flat or
+          low-contrast patch, or one whose gradient lies along an image axis -- the output is :math:`(1, 0, 1)`, a
+          circle.
+        - The patch must be ``patch_size`` pixels square.
+        - Known defects: a negative :math:`b` counts as below ``eps``, so a patch and its mirror image can get a thin
+          ellipse and a circle (`#5824 <https://github.com/kornia/kornia/issues/5824>`_).
 
     Args:
         patch_size: the input image patch size.
         eps: for safe division.
+
+    See Also:
+        - :class:`LAFAffineShapeEstimator`: runs it on each LAF's patch and adapts the LAF's shape to the result.
+        - :class:`LAFAffNetShapeEstimator`: a learned shape, which AffNet predicts on each LAF's patch.
+        - :class:`PatchDominantGradientOrientation`: the orientation of a patch, from the same Sobel gradients.
+        - :func:`ellipse_to_laf`: turns a centre and these coefficients into a LAF.
 
     """
 
@@ -79,19 +101,20 @@ class PatchAffineShapeEstimator(nn.Module):
         """Run forward.
 
         Args:
-            patch: :math:`(B, 1, H, W)`
+            patch: ``(B, 1, patch_size, patch_size)``
 
         Returns:
-            torch.Tensor: ellipse_shape :math:`(B, 1, 3)`
+            torch.Tensor: ellipse_shape ``(B, 1, 3)``
 
         """
-        KORNIA_CHECK_SHAPE(patch, ["B", "1", "H", "W"])
+        KORNIA_CHECK_SHAPE(patch, ["B", "1", str(self.patch_size), str(self.patch_size)])
         dtype = patch.dtype
-        # Squared weighted gradients and the degeneracy threshold can underflow in half precision.
         if dtype in (torch.float16, torch.bfloat16):
+            # Squared weighted gradients and the degeneracy threshold can underflow in half precision.
             patch = patch.float()
-            # `.to(dtype)` also quantizes buffers, so rebuild this derived kernel instead of upcasting
-            # half-precision coefficients that have already lost their float32 precision.
+        if dtype in (torch.float16, torch.bfloat16, torch.float64):
+            # The buffer holds the kernel rounded to float32, or coarser after `.to(dtype)`: rebuild it in the
+            # compute dtype instead of upcasting coefficients that have already lost precision.
             sigma = float(self.patch_size) / math.sqrt(2.0)
             weighting = get_gaussian_kernel2d(
                 (self.patch_size, self.patch_size),
@@ -176,22 +199,43 @@ def _finalize_laf(
 
 
 class LAFAffineShapeEstimator(nn.Module):
-    """Module, which extracts patches using input images and local affine frames (LAFs).
+    r"""Adapt the affine shape of LAFs to the second-moment matrix of each LAF's image patch.
 
-    Then runs :class:`~kornia.feature.PatchAffineShapeEstimator` on patches to estimate LAFs shape.
+    ``lafs = LAFAffineShapeEstimator(patch_size)(laf, img)`` takes ``(B, N, 2, 3)`` LAFs in pixels and their
+    grayscale images ``(B, 1, H, W)``, samples each LAF's patch through its upright frame, estimates the shape with
+    ``affine_shape_detector`` (:class:`PatchAffineShapeEstimator` by default) and returns the ``(B, N, 2, 3)`` LAFs
+    with the adapted shape and the input's centres and scales. For the shape that AffNet predicts, use
+    :class:`LAFAffNetShapeEstimator` instead; to drop the rotation and the reflection and keep the shape, without
+    reading the image, use :func:`make_upright`.
 
-    Each patch is sampled through the upright form of its LAF (:func:`~kornia.feature.make_upright`), so the shape
-    is estimated in the coordinates of that frame, and the output region is the frame composed with the estimated
-    shape. For an isotropic input LAF (a circle), that is the estimated shape itself. An input whose shape already
-    matches the local structure gives a nearly isotropic patch, so its shape changes little: one call is one step of
-    the iterative shape adaptation of :cite:`baumberg2000`. The centre and the scale of the input LAF are kept. With
-    ``preserve_orientation=True`` its orientation is kept too; otherwise the output is upright, and an orientation
-    estimator such as :class:`~kornia.feature.LAFOrienter` can be run after this module.
+    Convention:
+        - Each patch is sampled through the upright form of its LAF (:func:`~kornia.feature.make_upright`), so the
+          shape is estimated in the coordinates of that frame, and the output region is the frame composed with the
+          estimated shape. The estimated shape's ellipse :math:`A A^\top` is proportional to the inverse of the second
+          moment matrix that ``affine_shape_detector`` returns. For an isotropic input LAF (a circle), the output shape
+          is the estimated shape itself. An input whose shape already matches the local structure gives a nearly
+          isotropic patch, so its shape changes little: one call is one step of the iterative shape adaptation of
+          :cite:`baumberg2000`.
+        - The centre and the scale of the input LAF are kept. With ``preserve_orientation=True`` (the default) its
+          orientation is kept too; otherwise the output is upright, and an orientation estimator such as
+          :class:`~kornia.feature.LAFOrienter` can be run after this module.
+        - An adapted LAF has a positive determinant: a mirrored input loses its reflection. A LAF that
+          :func:`~kornia.feature.laf_is_valid` rejects, such as the all-zero padding of a detector's unfilled slot,
+          comes back unchanged with ``preserve_orientation=True``, and with a zero ``A`` and its centre otherwise. A
+          valid LAF whose patch gives no finite, positive-definite shape is not adapted either: it comes back
+          unchanged with ``preserve_orientation=True``, and as :func:`~kornia.feature.make_upright` returns it
+          otherwise.
 
     Args:
         patch_size: the input image patch size.
         affine_shape_detector: Patch affine shape estimator, :class:`~kornia.feature.PatchAffineShapeEstimator`.
         preserve_orientation: if True, the original orientation is preserved.
+
+    See Also:
+        - :class:`LAFAffNetShapeEstimator`: the same adaptation, with the shape that AffNet predicts.
+        - :class:`PatchAffineShapeEstimator`: the default ``affine_shape_detector``, on patches.
+        - :func:`make_upright`: drops the rotation and the reflection of a LAF and keeps its shape, without the image.
+        - :class:`LAFOrienter`: estimates the orientation, run after this module with ``preserve_orientation=False``.
 
     """  # pylint: disable
 
@@ -215,11 +259,11 @@ class LAFAffineShapeEstimator(nn.Module):
         """Run forward.
 
         Args:
-            laf: :math:`(B, N, 2, 3)`
-            img: :math:`(B, 1, H, W)`
+            laf: ``(B, N, 2, 3)``
+            img: ``(B, 1, H, W)``
 
         Returns:
-            LAF_out: :math:`(B, N, 2, 3)`
+            LAF_out: ``(B, N, 2, 3)``
 
         """
         KORNIA_CHECK_LAF(laf)
@@ -245,32 +289,43 @@ class LAFAffineShapeEstimator(nn.Module):
         )
         circular_shape = ellipse_shape.new_tensor([1.0, 0.0, 1.0])
         safe_ellipse_shape = torch.where(bad_shape[..., None], circular_shape, ellipse_shape)
-        ellipses = torch.cat([laf.view(-1, 2, 3)[..., 2].unsqueeze(1), safe_ellipse_shape], dim=2).view(B, N, 5)
+        # A feature slice can leave gaps between image batches. Reshape only the centers, copying them when needed.
+        centers = laf[..., 2].reshape(B * N, 1, 2)
+        ellipses = torch.cat([centers, safe_ellipse_shape], dim=2).view(B, N, 5)
         laf_out = _compose_with_frame(ellipse_to_laf(ellipses), frame)
         bad = bad_shape.view(B, N) | ~laf_is_valid(laf_out)
         return _finalize_laf(laf_out, laf, self.preserve_orientation, bad)
 
 
 class LAFAffNetShapeEstimator(nn.Module):
-    """Module, which extracts patches using input images and local affine frames (LAFs).
+    """Adapt the affine shape of LAFs to the shape the learned AffNet CNN predicts on each LAF's patch.
 
-    Then runs AffNet on patches to estimate LAFs shape. This is based on the original code from paper
-    "Repeatability Is Not Enough: Learning Discriminative Affine Regions via Discriminability"".
-    See :cite:`AffNet2018` for more details.
+    ``lafs = LAFAffNetShapeEstimator()(laf, img)`` builds AffNet with its pretrained weights, in eval mode, and takes
+    ``(B, N, 2, 3)`` LAFs in pixels and their grayscale images ``(B, 1, H, W)``, predicts each LAF's shape on its
+    32 x 32 patch, sampled through its upright frame, and returns the ``(B, N, 2, 3)`` LAFs with that shape and the
+    input's centres and scales. :class:`GFTTAffNetHardNet`, :class:`HesAffNetHardNet`, :class:`DoGAffNetHardNet` and
+    :class:`KeyNetAffNetHardNet` run it with ``preserve_orientation=False``, before their orientation step. For the
+    second-moment estimate, which needs no weights, use :class:`LAFAffineShapeEstimator` instead. This is based on the
+    original code from the paper "Repeatability Is Not Enough: Learning Discriminative Affine Regions via
+    Discriminability". See :cite:`AffNet2018` for more details.
 
-    Each patch is sampled through the upright form of its LAF (:func:`~kornia.feature.make_upright`), so AffNet
-    predicts the shape in the coordinates of that frame, and the output region is the frame composed with the
-    prediction. For an isotropic input LAF (a circle), that is the predicted shape itself. The centre and the scale of
-    the input LAF are kept. With ``preserve_orientation=True`` its orientation is kept too; otherwise the output is
-    upright, and an orientation estimator such as :class:`~kornia.feature.LAFOrienter` can be run after this module.
+    Convention:
+        As :class:`~kornia.feature.LAFAffineShapeEstimator`, with AffNet's prediction on a 32 x 32 patch in place of
+        the second moment estimate; see its Convention block for the frame the patch is sampled through and for what
+        the output keeps of the input LAF.
 
     Args:
         pretrained: Download and set pretrained weights to the model.
         preserve_orientation: if True, the original orientation is preserved.
 
+    See Also:
+        - :class:`LAFAffineShapeEstimator`: the same adaptation, with the second-moment matrix and no weights.
+        - :class:`OriNet`: the orientation network of the same paper.
+        - :class:`KeyNetAffNetHardNet`: a local feature that runs it on KeyNet detections, before OriNet and HardNet.
+
     """
 
-    def __init__(self, pretrained: bool = False, preserve_orientation: bool = True) -> None:
+    def __init__(self, pretrained: bool = True, preserve_orientation: bool = True) -> None:
         super().__init__()
         self.features = nn.Sequential(
             nn.Conv2d(1, 16, kernel_size=3, padding=1, bias=False),
@@ -301,12 +356,12 @@ class LAFAffNetShapeEstimator(nn.Module):
         if pretrained:
             pretrained_dict = load_state_dict_from_url(urls["affnet"], map_location=torch.device("cpu"))
             self.load_state_dict(pretrained_dict["state_dict"], strict=False)
+            self.eval()
         self.preserve_orientation = preserve_orientation
-        self.eval()
 
     @staticmethod
     def _normalize_input(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-        """Normalize the input by batch."""
+        """Subtract each patch's mean and divide by its standard deviation plus ``eps``."""
         # `torch.std_mean` decomposes to `prims.sum`, which has no ONNX lowering; the split form is equivalent.
         mp = torch.mean(x, dim=(-3, -2, -1), keepdim=True)
         sp = torch.std(x, dim=(-3, -2, -1), keepdim=True)
@@ -319,11 +374,11 @@ class LAFAffNetShapeEstimator(nn.Module):
         """Run forward.
 
         Args:
-            laf: :math:`(B, N, 2, 3)`
-            img: :math:`(B, 1, H, W)`
+            laf: ``(B, N, 2, 3)``
+            img: ``(B, 1, H, W)``
 
         Returns:
-            LAF_out: :math:`(B, N, 2, 3)`
+            LAF_out: ``(B, N, 2, 3)``
 
         """
         KORNIA_CHECK_LAF(laf)
@@ -333,7 +388,7 @@ class LAFAffNetShapeEstimator(nn.Module):
         safe_input, _ = _sanitize_laf(laf)
         frame = make_upright(safe_input)
         patches: torch.Tensor = extract_patches_from_pyramid(img, frame, PS, True).view(-1, 1, PS, PS)
-        xy = self.features(self._normalize_input(patches)).view(-1, 3)
+        xy = self.features(_patch_conv_layout(self._normalize_input(patches))).view(-1, 3)
         a1 = torch.cat([1.0 + xy[:, 0].reshape(-1, 1, 1), 0 * xy[:, 0].reshape(-1, 1, 1)], dim=2)
         a2 = torch.cat([xy[:, 1].reshape(-1, 1, 1), 1.0 + xy[:, 2].reshape(-1, 1, 1)], dim=2)
         new_laf_no_center = torch.cat([a1, a2], dim=1).reshape(B, N, 2, 2)

@@ -58,34 +58,71 @@ def match_adalam(
     hw2: Optional[Sequence[int]] = None,
     dm: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Perform descriptor matching, followed by AdaLAM filtering.
+    """Match descriptors by nearest neighbour, filtered by local affine model support (AdaLAM).
 
-    See :cite:`AdaLAM2020` for more details.
+    ``dists, idxs = match_adalam(desc1, desc2, lafs1, lafs2, hw1=(H1, W1), hw2=(H2, W2))`` takes two descriptor sets
+    ``(B1, D)`` and ``(B2, D)``, their LAFs ``(1, B1, 2, 3)`` and ``(1, B2, 2, 3)`` and, optionally, the image sizes
+    in the units of the LAF centres, pixels for LAFs in pixels. It matches every row of ``desc1`` to its nearest
+    neighbour in ``desc2`` and returns the matches that the local RANSACs around confident seed matches accept, each
+    match once: the inverse RANSAC confidences ``(B3, 1)``, float32, and the index pairs ``(B3, 2)``. The local
+    models read the LAF orientations and scales as well as the centres, and need no global model of the scene, see
+    :cite:`AdaLAM2020` for more details. To keep the matches that one global model explains instead, pass the
+    matches of :func:`~kornia.feature.match_snn` or :func:`~kornia.feature.match_smnn` to
+    :class:`~kornia.geometry.ransac.RANSAC`.
 
-    The putative matches are the nearest neighbours in the distance matrix ``dm``, scored by the ratio of the two
-    smallest distances; with ``force_seed_mnn`` only mutual nearest neighbours can be seeds. ``dm`` holds plain
-    distances, like the ``dm`` of :func:`~kornia.feature.match_nn` and the other matchers: AdaLAM squares it
-    internally (its thresholds are tuned for squared distances), so ``dm=torch.cdist(desc1, desc2)`` gives the
-    matches of ``dm=None``, where the squared L2 distances between the descriptors are used.
-
-    The computation runs on the device of ``desc1`` unless ``config`` sets ``"device"``.
+    Convention:
+        - See the Convention block on :func:`~kornia.feature.match_nn`. ``dists`` is the inverse of the confidence of
+          the most confident local RANSAC that accepted the match (overlapping neighbourhoods often accept a match
+          several times), in float32 whatever the descriptor dtype, so at most ``1 / min_confidence`` (``1 / 200`` by
+          default). If no seed survives, for example with very few keypoints, the matches of a ratio test on squared
+          distances, ``ratio <= 0.95``, are returned with that ratio instead.
+        - The putative matches are the nearest neighbours in the distance matrix ``dm``, scored by the ratio of the
+          two smallest distances; with ``force_seed_mnn`` only mutual nearest neighbours can be seeds. ``dm`` holds
+          plain distances, like the ``dm`` of :func:`~kornia.feature.match_nn` and the other matchers: AdaLAM
+          squares it internally (its thresholds are tuned for squared distances), so ``dm=torch.cdist(desc1, desc2)``
+          gives the matches of ``dm=None``, where the squared L2 distances between the descriptors are used.
+        - The LAFs give each keypoint's centre, orientation in degrees and scale. Orientations and scales are read
+          only through how their change between the two images varies from match to match: adding an angle to the
+          orientations of one image or both, negating both, or scaling the LAFs of one image or both alike changes
+          nothing.
+        - ``hw1`` and ``hw2`` enter only through the area of their image, which sets the neighbourhood radius in that
+          image, so ``(H, W)`` and ``(W, H)`` give the same matches. Without them, the extent of each image's
+          keypoints is used.
+        - ``config`` is merged into the defaults of ``kornia.feature.adalam.get_adalam_default_config()``; an
+          unknown key warns and is ignored. The computation runs on the device of ``desc1`` unless ``config`` sets
+          ``"device"``.
+        - Local affine consensus counts distinct source and target locations, reserving three samples for the
+          seed and minimal fitting pair. Repeated locations use the first observation in descriptor-score order
+          as evidence; a later conflicting match cannot replace it. Equal residuals do not imply duplicate keypoints.
+          The full accepted radius is returned, including repeated observations tied at its boundary and mixtures
+          of exact and noisy matches. Confidence uses a
+          conservative residual-area floor of ``2**-24`` in normalized coordinates, remaining finite for exact fits.
+        - Unlike the reference implementation, which merges nearly equal residuals into float16 bins, the
+          consensus radius is the largest at which both the cumulative inlier density and the density over the
+          last ``min_inliers`` samples reach ``min_confidence``.
 
     Args:
-        desc1: Batch of descriptors of a shape :math:`(B1, D)`.
-        desc2: Batch of descriptors of a shape :math:`(B2, D)`.
-        lafs1: LAFs of a shape :math:`(1, B1, 2, 3)`.
-        lafs2: LAFs of a shape :math:`(1, B2, 2, 3)`.
-        config: dict with AdaLAM config
+        desc1: Batch of descriptors of a shape ``(B1, D)``.
+        desc2: Batch of descriptors of a shape ``(B2, D)``.
+        lafs1: LAFs of a shape ``(1, B1, 2, 3)``.
+        lafs2: LAFs of a shape ``(1, B2, 2, 3)``.
+        config: dict with AdaLAM config, merged into the defaults; see the Convention block.
+        hw1: size of the first image, ``(H, W)`` or ``(W, H)``.
+        hw2: size of the second image, ``(H, W)`` or ``(W, H)``.
         dm: torch.Tensor containing the non-negative distances (not squared) from each descriptor in desc1
-          to each descriptor in desc2, shape of :math:`(B1, B2)`. Smaller is better.
-        hw1: Height/width of image.
-        hw2: Height/width of image.
-
+          to each descriptor in desc2, shape of ``(B1, B2)``. Smaller is better.
 
     Return:
-        - Descriptor distance of matching descriptors, shape of :math:`(B3, 1)`.
-        - Long torch.Tensor indexes of matching descriptors in desc1 and desc2. Shape: :math:`(B3, 2)`,
+        - Inverse local RANSAC confidence of each match, float32, shape of ``(B3, 1)``; see the Convention
+          block.
+        - Long torch.Tensor indexes of matching descriptors in desc1 and desc2. Shape: ``(B3, 2)``,
           where 0 <= B3 <= B1.
+
+    See Also:
+        - :func:`match_fginn`: a ratio test that reads the LAF centres of desc2 only, with no local models.
+        - :class:`GeometryAwareDescriptorMatcher`: the module form, with ``match_mode="adalam"`` and no image sizes.
+        - :class:`~kornia.geometry.ransac.RANSAC`: one global model, such as a homography or a fundamental matrix, for
+          all the matches.
 
     """
     KORNIA_CHECK_SHAPE(desc1, ["B", "DIM"])
@@ -140,10 +177,9 @@ class AdalamFilter:
             custom_config: dictionary overriding the default configuration. Missing parameters are kept as default.
                            See documentation of DEFAULT_CONFIG for specific explanations on the accepted parameters.
         """
+        self.config = get_adalam_default_config()
         if custom_config is not None:
-            self.config = custom_config
-        else:
-            self.config = get_adalam_default_config()
+            self.config.update(custom_config)
 
     def filter_matches(
         self,
@@ -309,7 +345,7 @@ class AdalamFilter:
             )
 
         if (len(_d2) <= 1) or (len(_d1) <= 1):
-            idxs, dists = _no_match(_d1)
+            dists, idxs = _no_match(_d1)
             if return_dist:
                 return idxs, dists
             return idxs
@@ -324,7 +360,7 @@ class AdalamFilter:
         scores = dd12[:, 0] / dd12[:, 1].clamp_min_(1e-3)
 
         if self.config["force_seed_mnn"]:
-            _dd21, nn21 = torch.min(distmat, dim=0)  # (n2,)
+            nn21 = distmat.t().contiguous().argmin(dim=1)  # (n2,)
             mnn = nn21[putative_matches] == torch.arange(_k1.shape[0], device=self.config["device"])
         else:
             mnn = None

@@ -52,24 +52,46 @@ def _default_color_space(channels: int) -> ColorSpace:
 
 
 class Image:
-    r"""Class that holds an Image torch.Tensor representation.
+    r"""Hold one image tensor with its layout and color space, checked against the data.
 
-    .. note::
-
-        Disclaimer: This class provides the minimum functionality for image manipulation. However, as soon
-        as you start to experiment with advanced torch.Tensor manipulation, you might expect fancy
-        polymorphic behaviours.
+    ``img = Image(data, pixel_format, layout)`` wraps one unbatched image tensor, ``(C, H, W)`` or ``(H, W, C)`` as
+    ``layout.channels_order`` says, and raises when the shape, the bit depth or the color space does not fit the data.
+    :meth:`from_numpy`, :meth:`from_dlpack` and :meth:`from_file` build the layout and the pixel format for you.
+    kornia's other functions take plain channels-first tensors: pass them ``img.data`` of a ``CHANNELS_FIRST`` image,
+    or ``img.data[None]`` where they take a batch.
 
     .. warning::
 
         This API is experimental and might suffer changes in the future.
 
+    Convention:
+        - A batch or an ``(H, W)`` tensor raises ``ShapeError``.
+        - :meth:`from_numpy`, :meth:`to_numpy`, :meth:`from_dlpack` and :meth:`to_dlpack` share memory with the
+          array or capsule of a CPU image, except that :meth:`to_numpy` copies bfloat16 data to float32 because
+          NumPy has no bfloat16 dtype. :meth:`to_numpy` and :meth:`to_dlpack` return the stored layout, so an
+          image from :meth:`from_file` gives ``(C, H, W)``. Neither the array nor the capsule carries the layout
+          or the color space: :meth:`from_numpy` reads ``(H, W, C)`` and :meth:`from_dlpack` reads
+          ``(C, H, W)`` unless ``channels_order`` says otherwise, and both label the color space by channel count
+          unless ``color_space`` is given. Pass ``img.pixel_format.color_space`` and ``img.channels_order`` to read an
+          exported image back.
+        - :meth:`to_gray`, :meth:`to_rgb` and :meth:`to_bgr` return the image itself when it is already in that color
+          space, an image with new data when it is in another of the three, and raise ``ValueError`` for
+          ``UNKNOWN``. Converting RGB or BGR to gray requires ``uint8`` or a floating dtype supported by
+          :func:`~kornia.color.rgb_to_grayscale`; other integer dtypes, such as ``uint16``, raise ``TypeError`` even
+          though ``Image`` can hold them. :meth:`to`, :meth:`float` and :meth:`clone` return a new ``Image`` and
+          leave this one unchanged.
+
     Args:
-        data: a torch torch.Tensor containing the image data.
-        pixel_format: the pixel format. ``bit_depth`` is the storage size, ``8 * data.element_size()``, and the color
-            space must match the channel count: ``GRAY`` has 1 channel, ``RGB`` and ``BGR`` have 3, ``UNKNOWN``
-            accepts any count.
+        data: a torch.Tensor containing the image data.
+        pixel_format: the pixel format of the image.
         layout: a dataclass containing the image layout information.
+
+    See Also:
+        - :func:`~kornia.io.load_image`: loads a file as a plain tensor, with a choice of
+          :class:`~kornia.io.ImageLoadType`; :meth:`from_file` always loads ``RGB8``.
+        - :func:`image_to_tensor`: converts a NumPy array to a channels-first tensor without the container.
+        - :class:`ImageLayout`: the shape description the constructor checks.
+        - :class:`PixelFormat`: the value description the constructor checks.
 
     Examples:
         >>> # from a torch.tensor
@@ -98,10 +120,11 @@ class Image:
     def __init__(self, data: torch.Tensor, pixel_format: PixelFormat, layout: ImageLayout) -> None:
         """Image constructor.
 
-        Like the other kornia checks, the pixel-format checks are skipped after ``kornia.core.check.disable_checks()``.
+        Like the other kornia checks, the layout and pixel-format checks are skipped after
+        ``kornia.core.check.disable_checks()``.
 
         Args:
-            data: a torch torch.Tensor containing the image data.
+            data: a torch.Tensor containing the image data.
             pixel_format: the pixel format of the image.
             layout: a dataclass containing the image layout information.
 
@@ -223,7 +246,10 @@ class Image:
 
     # TODO: figure out a better way map this function
     def float(self) -> Image:
-        """Return the image as float32; the image itself is not changed."""
+        """Return the image as float32 without rescaling; the image itself is not changed.
+
+        A ``uint8`` 255 becomes 255.0, outside the :math:`[0, 1]` range that :meth:`print` reads for a float image.
+        """
         return self.to(dtype=torch.float32)
 
     def to_gray(self) -> Image:
@@ -318,7 +344,7 @@ class Image:
         color_space: Optional[ColorSpace] = None,
         channels_order: ChannelsOrder = ChannelsOrder.CHANNELS_LAST,
     ) -> Image:
-        """Construct an image torch.Tensor from a numpy array.
+        """Construct an ``Image`` from a numpy array, sharing its memory.
 
         Args:
             data: a numpy array containing the image data.
@@ -365,18 +391,39 @@ class Image:
         return cls(torch.from_numpy(data), pixel_format, layout)
 
     def to_numpy(self) -> np_ndarray:
-        """Return a numpy array in cpu from the image torch.Tensor."""
-        return self.data.cpu().detach().numpy()
+        """Return the image data as a numpy array on the CPU, in the stored layout.
+
+        The array shares memory with CPU data whose dtype NumPy supports. Bfloat16 data is copied to float32,
+        preserving its values, because NumPy has no bfloat16 dtype.
+        """
+        data = self.data.cpu().detach()
+        if data.dtype == torch.bfloat16:
+            data = data.float()
+        return data.numpy()
 
     @classmethod
-    def from_dlpack(cls, data: DLPack) -> Image:
-        """Construct an image torch.Tensor from a DLPack capsule.
+    def from_dlpack(
+        cls,
+        data: DLPack,
+        color_space: Optional[ColorSpace] = None,
+        channels_order: ChannelsOrder = ChannelsOrder.CHANNELS_FIRST,
+    ) -> Image:
+        """Construct an ``Image`` from a DLPack capsule, sharing its memory.
+
+        A capsule carries neither the layout nor the color space, so read ``img.to_dlpack()`` back with
+        ``Image.from_dlpack(capsule, img.pixel_format.color_space, img.channels_order)``.
 
         Args:
-            data: a DLPack capsule from numpy, tvm or jax. The capsule must hold a ``(C, H, W)`` image; it is
-                labelled ``GRAY`` for 1 channel, ``RGB`` for 3 and ``UNKNOWN`` otherwise.
+            data: a DLPack capsule from numpy, tvm or jax, holding a ``(C, H, W)`` image, or ``(H, W, C)`` with
+                ``channels_order=CHANNELS_LAST``.
+            color_space: the color space of the image. If ``None``, a 1-channel image is ``GRAY``, a 3-channel
+                image is ``RGB`` and any other channel count is ``UNKNOWN``. An explicit color space that does not
+                match the channel count raises.
+            channels_order: the layout of the capsule.
 
         Raises:
+            ValueError: if ``channels_order`` is neither ``CHANNELS_LAST`` nor ``CHANNELS_FIRST``.
+            ValueCheckError: if an explicit ``color_space`` does not match the channel count (also a ``ValueError``).
             ShapeError: if the capsule has more than three dimensions. It is also a ``ValueError``.
             IndexError: if the capsule has fewer than three dimensions.
 
@@ -385,28 +432,48 @@ class Image:
             >>> img = Image.from_dlpack(x.__dlpack__())
             >>> img.channels, img.height, img.width
             (3, 4, 5)
+            >>> hwc = Image.from_numpy(np.ones((4, 5, 3), dtype=np.uint8))  # (H, W, C), CHANNELS_LAST
+            >>> back = Image.from_dlpack(hwc.to_dlpack(), hwc.pixel_format.color_space, hwc.channels_order)
+            >>> back.channels, back.height, back.width
+            (3, 4, 5)
 
         """
+        # check before consuming the capsule, which can be read only once
+        if channels_order not in (ChannelsOrder.CHANNELS_FIRST, ChannelsOrder.CHANNELS_LAST):
+            raise ValueError("channels_order must be either `CHANNELS_LAST` or `CHANNELS_FIRST`")
         _data: torch.Tensor = from_dlpack(data)
 
-        pixel_format = PixelFormat(color_space=_default_color_space(_data.shape[0]), bit_depth=_data.element_size() * 8)
+        if channels_order == ChannelsOrder.CHANNELS_FIRST:
+            image_size = ImageSize(height=_data.shape[1], width=_data.shape[2])
+            channels = _data.shape[0]
+        else:
+            image_size = ImageSize(height=_data.shape[0], width=_data.shape[1])
+            channels = _data.shape[2]
+
+        if color_space is None:
+            color_space = _default_color_space(channels)
+        pixel_format = PixelFormat(color_space=color_space, bit_depth=_data.element_size() * 8)
 
         # create the image layout based on the input data
-        layout = ImageLayout(
-            image_size=ImageSize(height=_data.shape[1], width=_data.shape[2]),
-            channels=_data.shape[0],
-            channels_order=ChannelsOrder.CHANNELS_FIRST,
-        )
+        layout = ImageLayout(image_size=image_size, channels=channels, channels_order=channels_order)
 
         return cls(_data, pixel_format, layout)
 
     def to_dlpack(self) -> DLPack:
-        """Return a DLPack capsule from the image torch.Tensor."""
+        """Return a DLPack capsule from the image torch.Tensor, sharing its memory.
+
+        The capsule holds the data in the image's own :attr:`channels_order`, ``(C, H, W)`` or ``(H, W, C)``, and
+        carries no color space; read it back with
+        ``Image.from_dlpack(capsule, img.pixel_format.color_space, img.channels_order)``.
+        """
         return to_dlpack(self.data)
 
     @classmethod
     def from_file(cls, file_path: str | Path) -> Image:
-        """Construct an image torch.Tensor from a file.
+        """Construct an ``Image`` from a file.
+
+        The file is loaded with :func:`~kornia.io.load_image` as ``ImageLoadType.RGB8``: the image is
+        ``(3, H, W)`` ``uint8``, ``RGB`` and ``CHANNELS_FIRST``, on the CPU.
 
         Args:
             file_path: the path to the file to read the image from.
@@ -428,7 +495,7 @@ class Image:
         """Write the image to a file.
 
         The format follows the file extension; see :func:`kornia.io.write_image` for the supported formats. A ``BGR``
-        image is converted to RGB first, so the file holds the true colours.
+        image is converted to RGB first, so the file holds the true colors.
 
         Args:
             file_path: the path to the file to write the image to.
@@ -450,9 +517,10 @@ class Image:
         """Print the image torch.Tensor to the console.
 
         Args:
-            max_width: the maximum width of the image to print.
+            max_width: the widest image, in pixels, that is printed without resizing; see
+                :func:`~kornia.image.image_to_string`.
 
-        A ``BGR`` image is converted to RGB first, so the terminal shows the true colours.
+        A ``BGR`` image is converted to RGB first, so the terminal shows the true colors.
 
         .. code-block:: python
 

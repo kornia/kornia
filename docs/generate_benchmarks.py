@@ -78,6 +78,26 @@ Reproduce or contribute a machine with::
 
 Most suites are a ``flagship.py``; ``benchmarks/README.md`` maps each suite to its script.
 
+CPU: large batches and the memory allocator
+-------------------------------------------
+
+With glibc on Linux, an operation whose temporaries are large gets them as fresh memory from the operating system on
+every call and faults it in page by page: glibc serves a buffer above its mmap threshold (which rises to at most 32 MiB
+on 64-bit systems) with a fresh mapping and unmaps it when it is freed, and it returns the free top of its heap to the
+system once that exceeds the trim threshold. Smaller temporaries stop faulting once those thresholds have adapted to the
+process, so a fresh process overstates their cost. Comparing ``resource.getrusage(resource.RUSAGE_SELF).ru_minflt``
+before and after a call counts its faults. At batch 32 of 256 x 256 float32 images with 4 threads, on an i7-14700K under
+WSL2 with torch 2.14, ``bilateral_blur`` took 544 ms per call, ``ssim`` 270 ms and ``dice_loss`` 390 ms (the median of
+three processes), faulting 440,000 to 730,000 pages per call; with those per-call faults removed by::
+
+   GLIBC_TUNABLES=glibc.malloc.mmap_max=0:glibc.malloc.trim_threshold=68719476736 python train.py
+
+they took 344 ms, 135 ms and 214 ms, with no faults per call after the first. The setting keeps freed memory in the
+process, so its resident memory stays at its peak. Loading jemalloc or tcmalloc through ``LD_PRELOAD`` is an
+alternative, not measured here. Faults cost less on native Linux than under WSL2. This is glibc's behaviour: macOS uses
+another allocator and is not covered here, and CUDA tensors come from PyTorch's caching allocator, which keeps freed
+blocks.
+
 """
 
 
@@ -92,7 +112,7 @@ def load_results(results_root: Path) -> dict[str, dict[str, dict]]:
     for path in sorted(root.rglob("*.json")):
         if SUPERSEDED_DIR in path.relative_to(root).parts[:-1]:
             continue
-        out.setdefault(path.parent.name, {})[path.name] = json.loads(path.read_text())
+        out.setdefault(path.parent.name, {})[path.name] = json.loads(path.read_text(encoding="utf-8"))
     return out
 
 
@@ -105,6 +125,30 @@ def _version_key(v: str) -> tuple:
 
 def latest_version(versions: list[str]) -> str:
     return max(versions, key=_version_key)
+
+
+def published_results(data: dict[str, dict[str, dict]]) -> dict[str, tuple[str, dict]]:
+    """The published snapshot of each ``<suite>--<machine>--<device>`` file, with its version directory.
+
+    A release re-measures only the suites its changes reach, so its version directory can hold a subset of the
+    files. Each file name then takes its newest version directory. Only the machines of the latest directory are
+    published: runs of machines it does not measure stay in the older directories, unpublished.
+    """
+    if not data:
+        return {}
+    latest = latest_version(list(data))
+    machines = {fname[:-5].split("--")[1] for fname in data[latest]}
+    out: dict[str, tuple[str, dict]] = {}
+    for version in sorted(data, key=_version_key):
+        for fname, payload in data[version].items():
+            if fname[:-5].split("--")[1] in machines:
+                out[fname] = (version, payload)
+    return dict(sorted(out.items()))
+
+
+def _versions_label(published: dict[str, tuple[str, dict]]) -> str:
+    versions = sorted({version for version, _ in published.values()}, key=_version_key, reverse=True)
+    return ", ".join(versions)
 
 
 #: Row fields that identify the measurement rather than the configuration it was taken at.
@@ -156,8 +200,16 @@ def render_page(results_root: Path) -> str:
     if not data:
         return INTRO + "\nNo benchmark results are committed yet.\n"
     version = latest_version(list(data))
+    published = published_results(data)
     parts = [INTRO, f"Results for kornia {version}\n{'-' * (20 + len(version))}\n"]
-    for fname, payload in sorted(data[version].items()):
+    used = {v for v, _ in published.values()}
+    if used != {version}:
+        parts.append(
+            f"A release re-measures the suites its changes reach; the others keep the snapshot of the release that "
+            f"last changed them. These results come from kornia {_versions_label(published)}, and each table names "
+            "the kornia version and commit it measured.\n"
+        )
+    for fname, (_, payload) in published.items():
         suite, slug, device = fname[:-5].split("--")
         meta = payload["metadata"]
         parts.append(f"\n{suite} — {slug} ({device})\n{'^' * (len(suite) + len(slug) + len(device) + 6)}\n")
@@ -167,7 +219,7 @@ def render_page(results_root: Path) -> str:
             f"throughput in {meta.get('units') or 'items/s'}\n\n"
         )
         parts.append(_table(payload))
-    older = sorted(set(data) - {version})
+    older = sorted(set(data) - used, key=_version_key)
     if older:
         parts.append("\nOlder result sets in git: " + ", ".join(f"``benchmarks/results/{v}/``" for v in older) + "\n")
     if (Path(results_root) / SUPERSEDED_DIR).is_dir():
@@ -187,16 +239,15 @@ def _throughput(payload: dict, op: str, batch: int, backend: str) -> float | Non
 
 
 def hero_figures(results_root: Path) -> dict | None:
-    """CPU and accelerator throughput of the ``HERO`` op from the latest committed result set.
+    """CPU and accelerator throughput of the ``HERO`` op from the published result files.
 
     Returns ``None`` when no machine has both measurements, so the caller can leave the chart out.
     """
     data = load_results(results_root)
     if not data:
         return None
-    version = latest_version(list(data))
     by_machine: dict[str, dict[str, dict]] = {}
-    for fname, payload in data[version].items():
+    for fname, (_, payload) in published_results(data).items():
         suite, slug, device = fname[:-5].split("--")
         if suite == HERO["suite"]:
             by_machine.setdefault(slug, {})[device] = payload
@@ -269,18 +320,21 @@ def _digest(results_root: Path) -> str:
     data = load_results(results_root)
     if not data:
         return "- No committed benchmark results yet.\n"
-    version = latest_version(list(data))
-    lines = [f"- Result set: kornia {version}, committed in `benchmarks/results/{version}/` (per-machine"]
-    lines += ["  snapshots; reproduce with `python benchmarks/<dir>/<script>.py --contribute benchmarks/results`,"]
-    lines += ["  the script each suite maps to in `benchmarks/README.md`)."]
-    for fname, payload in sorted(data[version].items()):
+    published = published_results(data)
+    versions = _versions_label(published)
+    where = " and ".join(f"`benchmarks/results/{v}/`" for v in versions.split(", "))
+    lines = [f"- Result set: kornia {versions}, committed in {where} (per-machine"]
+    lines += ["  snapshots, the newest of each suite; reproduce with `python benchmarks/<dir>/<script>.py"]
+    lines += ["  --contribute benchmarks/results`, the script each suite maps to in `benchmarks/README.md`)."]
+    for fname, (_, payload) in published.items():
         suite, slug, device = fname[:-5].split("--")
         meta = payload["metadata"]
         rows = [r for r in payload["results"] if isinstance(r.get("throughput_per_s"), (int, float))]
         if not rows:
             continue
         best = max(rows, key=lambda r: r["throughput_per_s"])
-        kornia_rows = [r for r in rows if r["backend"].startswith("kornia")]
+        # "kornia (eager)" and "kornia (compiled)", not the separate "kornia-rs" baseline
+        kornia_rows = [r for r in rows if r["backend"].startswith("kornia (")]
         worst = min(kornia_rows, key=lambda r: r["throughput_per_s"]) if kornia_rows else None
         extra = _extra_config_fields(rows)
         units = meta.get("units") or "items/s"
@@ -303,18 +357,19 @@ def _digest(results_root: Path) -> str:
 
 
 def refresh_llms(llms_path: Path, results_root: Path) -> None:
-    text = Path(llms_path).read_text()
+    text = Path(llms_path).read_text(encoding="utf-8")
     if BEGIN not in text or END not in text or text.index(BEGIN) > text.index(END):
         raise RuntimeError(f"markers {BEGIN}/{END} not found (in order) in {llms_path}")
     head, rest = text.split(BEGIN, 1)
     _, tail = rest.split(END, 1)
-    Path(llms_path).write_text(f"{head}{BEGIN}\n{_digest(results_root)}{END}{tail}")
+    Path(llms_path).write_text(f"{head}{BEGIN}\n{_digest(results_root)}{END}{tail}", encoding="utf-8", newline="\n")
 
 
 def main() -> None:
-    OUT.write_text(render_page(RESULTS))
+    # Explicit UTF-8 and LF: on Windows the defaults are the locale code page (cp1252) and CRLF.
+    OUT.write_text(render_page(RESULTS), encoding="utf-8", newline="\n")
     HERO_OUT.parent.mkdir(exist_ok=True)
-    HERO_OUT.write_text(render_hero_svg(RESULTS))
+    HERO_OUT.write_text(render_hero_svg(RESULTS), encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":

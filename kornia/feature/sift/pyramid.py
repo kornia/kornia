@@ -36,29 +36,33 @@ from kornia.feature.laf import (
 )
 from kornia.feature.siftdesc import (
     _dense_sift_histograms_from_gradients,
+    _exact_first_order_gradient,
     _gradient_magnitude_orientation,
     _rootsift,
     get_sift_pooling_kernel,
 )
-from kornia.filters import gaussian_blur2d, get_gaussian_discrete_kernel1d, get_gaussian_kernel2d, spatial_gradient
+from kornia.filters import gaussian_blur2d, get_gaussian_discrete_kernel1d, get_gaussian_kernel2d
 from kornia.geometry.transform import pyrdown
 
 
 class SIFTDescriptorFromPyramid(nn.Module):
-    """Extract sparse SIFT descriptors from a shared image-gradient pyramid.
+    """Describe given LAFs with SIFT from a shared gradient pyramid, without sampling patches.
 
-    This module does not detect keypoints or return a dense descriptor map.
-    ``forward(image, lafs)`` describes the supplied, already oriented LAFs.
-    :meth:`orient_and_describe` additionally assigns their orientation while
-    sharing one pyramid between orientation assignment and description. The
-    pyramid belongs to this descriptor; it is not reused from the detector.
+    ``sift = SIFTDescriptorFromPyramid()``, then ``descs = sift(image, lafs)`` takes grayscale images
+    ``(B, 1, H, W)`` and their already oriented LAFs ``(B, N, 2, 3)`` in pixels and returns one descriptor per LAF,
+    ``(B, N, num_ang_bins * num_spatial_bins ** 2)``: ``(B, N, 128)`` by default, in the image dtype, RootSIFT by
+    default, in kornia's angle-major layout. ``lafs, descs = sift.orient_and_describe(image, lafs)`` also gives each
+    LAF the orientation of its dominant gradient first, sharing one pyramid between the two steps. Each LAF reads
+    histograms pooled at one octave of a pyramid that this module builds from ``image``, not reused from a detector:
+    it describes the square ``c + A [-1, 1]^2`` that :class:`SIFTDescriptor` sees in the patch of
+    :func:`extract_patches_from_pyramid`, without sampling that patch, so its values approximate those of
+    :class:`SIFTDescriptor` without equalling them. For the patch descriptors themselves, use
+    ``LAFDescriptor(SIFTDescriptor(41), patch_size=41)`` (:class:`LAFDescriptor`) instead. :class:`SIFTFeature`'s
+    ``"patch"`` backend uses that descriptor, and its ``"pyramid"`` backend uses this module.
 
-    Automatic orientation was repaired in
-    `#5762 <https://github.com/kornia/kornia/pull/5762>`_. The remaining
-    performance and accuracy acceptance criteria are tracked in
-    `#5748 <https://github.com/kornia/kornia/issues/5748>`_. The descriptor-only
-    ``forward(image, lafs)`` uses supplied oriented frames without estimating
-    their orientation. See
+    The performance and accuracy acceptance criteria of its automatic
+    orientation are tracked in
+    `#5748 <https://github.com/kornia/kornia/issues/5748>`_. See
     :ref:`sift-descriptor-interfaces` for the distinct patch, dense-map and
     supplied-frame descriptor contracts.
 
@@ -80,6 +84,25 @@ class SIFTDescriptorFromPyramid(nn.Module):
     interval by its centre direction, and spatial pooling is performed in the
     image pyramid before the affine footprint is sampled.
 
+    Convention:
+        - ``lafs`` use the pixel convention of ``image``, with the layout of
+          :func:`~kornia.feature.laf_from_center_scale_ori` (see :ref:`Local features <local-features-conventions>`).
+          Cell ``(i, j)`` of the ``num_spatial_bins`` x ``num_spatial_bins`` grid is centred at ``c + A (u_j, u_i)``
+          with ``u_k = (2 k + 1) / num_spatial_bins - 1``, at whichever octave the LAF selects: the cell centres of a
+          ``num_spatial_bins``-pixel patch from :func:`~kornia.feature.extract_patches_from_pyramid`, row 0 on the
+          frame's :math:`-y` side.
+        - :meth:`orient_and_describe`, unless ``upright=True``, rotates each valid frame so that its dominant
+          gradient, measured in the frame's own coordinates, points along the frame's :math:`+x` axis, whatever
+          orientation the frame had. This is the orientation convention of :class:`~kornia.feature.LAFOrienter`, and it
+          puts that gradient direction in the descriptor's angle bin 0.
+        - A frame that :func:`~kornia.feature.laf_is_valid` rejects, such as the all-zero padding LAF, gets an all-zero
+          descriptor, with or without RootSIFT, and :meth:`orient_and_describe` returns the frame unchanged.
+          :class:`~kornia.feature.SIFTDescriptor` instead describes the flat patch that a zero LAF extracts by ``1e-5``
+          in every entry with RootSIFT.
+        - Clipping, RootSIFT (the default) and kornia's angle-major layout are those of
+          :class:`~kornia.feature.SIFTDescriptor`, whose Convention block gives them;
+          :func:`~kornia.feature.convert_sift_descriptor_layout` reorders the descriptors to OpenCV's.
+
     Args:
         num_ang_bins: Number of descriptor angular bins.
         num_spatial_bins: Number of descriptor spatial bins per axis.
@@ -93,12 +116,27 @@ class SIFTDescriptorFromPyramid(nn.Module):
             bins), which is remapped to ``num_ang_bins`` in each local frame.
 
     Shape:
-        - image: :math:`(B, 1, H, W)`
-        - lafs: :math:`(B, N, 2, 3)` in image pixel coordinates
-        - descriptors: :math:`(B, N, num_ang_bins * num_spatial_bins^2)`
+        - image: ``(B, 1, H, W)``
+        - lafs: ``(B, N, 2, 3)`` in image pixel coordinates
+        - descriptors: ``(B, N, num_ang_bins * num_spatial_bins ** 2)``
 
-    The descriptors are in kornia's angle-major SIFT layout, as :class:`~kornia.feature.SIFTDescriptor`'s are;
-    :func:`~kornia.feature.convert_sift_descriptor_layout` reorders them to OpenCV's.
+    See Also:
+        - :class:`SIFTDescriptor`: SIFT descriptors of given patches, such as those sampled from LAFs.
+        - :class:`LAFDescriptor`: the patch alternative for the same image and LAFs, with the exact values of a
+          :class:`SIFTDescriptor` on a patch sampled per LAF, as in the ``"patch"`` backend of :class:`SIFTFeature`.
+        - :class:`DenseSIFTDescriptor`: a SIFT descriptor at every position of an image, at one scale.
+        - :func:`convert_sift_descriptor_layout`: reorders the descriptors into OpenCV's layout.
+        - :class:`LAFOrienter`: orients LAFs from their patches, before a patch descriptor.
+        - :class:`SIFTFeature`: detects DoG keypoints and, with ``descriptor_backend="pyramid"``, orients and
+          describes them with :meth:`orient_and_describe`.
+
+    Example:
+        >>> image = torch.rand(1, 1, 64, 64)
+        >>> xy, scale = torch.tensor([[[32.0, 32.0]]]), torch.full((1, 1, 1, 1), 8.0)
+        >>> lafs = kornia.feature.laf_from_center_scale_ori(xy, scale)
+        >>> SIFTDescriptorFromPyramid()(image, lafs).shape
+        torch.Size([1, 1, 128])
+
     """
 
     def __init__(
@@ -468,7 +506,7 @@ class SIFTDescriptorFromPyramid(nn.Module):
                 histograms.append(None)
                 orientation_gradients.append(None)
                 continue
-            gradients = spatial_gradient(level_image, "diff")
+            gradients = _exact_first_order_gradient(level_image, "diff")
             histograms.append(
                 _dense_sift_histograms_from_gradients(
                     gradients[:, :, 0], gradients[:, :, 1], self._descriptor_bins, self.eps
@@ -478,7 +516,7 @@ class SIFTDescriptorFromPyramid(nn.Module):
                 # Suppress pixel noise before sampling the shared gradient field.
                 # No image patches or per-LAF image gradients are constructed.
                 smoothed = gaussian_blur2d(level_image, (7, 7), (1.0, 1.0), border_type="replicate")
-                orientation_gradients.append(spatial_gradient(smoothed, "diff")[:, 0])
+                orientation_gradients.append(_exact_first_order_gradient(smoothed, "diff")[:, 0])
         if upright:
             oriented_lafs = safe_lafs
         else:

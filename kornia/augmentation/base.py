@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import warnings
 from enum import Enum
 from functools import update_wrapper
 from inspect import getattr_static
@@ -29,8 +30,8 @@ from kornia.augmentation.utils import (
     _transform_output_shape,
     override_parameters,
 )
-from kornia.augmentation.utils.helpers import _constant_tensor
-from kornia.core.utils import is_autocast_enabled, is_exporting
+from kornia.augmentation.utils.helpers import _constant_tensor, _detach_recorded_graph_tensors
+from kornia.core.utils import _to_device_nonblocking, is_autocast_enabled, is_exporting
 from kornia.geometry.boxes import Boxes
 from kornia.geometry.keypoints import Keypoints
 
@@ -92,11 +93,9 @@ class _BasicAugmentationBase(nn.Module):
 
     """
 
-    # Flag for whether this augmentation supports ONNX export. Override to False in subclasses
-    # that use ops the legacy tracer can't lower (e.g. ``torch.histc``,
-    # ``torch.distributions.Beta``).
-    # Users can introspect via ``aug.exportable``; CI iterates the known-exportable
-    # subset in ``tests/augmentation/test_onnx_export.py``.
+    # A class-level flag that ``aug.exportable`` returns. It is True unless a subclass sets it, and no subclass does.
+    # Nothing in kornia reads it, and it does not say whether an export works: the augmentations that
+    # ``tests/augmentation/test_onnx_export.py`` exports are listed in that file, not selected by this flag.
     ONNX_EXPORTABLE = True
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
@@ -121,13 +120,10 @@ class _BasicAugmentationBase(nn.Module):
 
     @property
     def exportable(self) -> bool:
-        """Whether this augmentation supports ONNX export via the legacy tracer at opset 20.
+        """The class-level ``ONNX_EXPORTABLE`` flag, ``True`` unless a subclass sets it.
 
-        Reflects the class-level ``ONNX_EXPORTABLE`` flag. Note that ``True`` here
-        means *the graph traces and exports* — it does not guarantee the resulting
-        ONNX runtime output is bit-equivalent to eager. See the categorisation in
-        ``tests/augmentation/test_onnx_export.py`` for the numerical-correctness
-        signal per augmentation.
+        Nothing in kornia reads the flag, and it makes no statement about whether, or with which exporter, an
+        augmentation exports.
         """
         return bool(self.ONNX_EXPORTABLE)
 
@@ -163,6 +159,11 @@ class _BasicAugmentationBase(nn.Module):
         dtype = probe.dtype if probe.is_floating_point() else self.dtype
         self.set_rng_device_and_dtype(probe.device, dtype)
         return out
+
+    def __getstate__(self) -> Dict[str, Any]:
+        # With a learnable range, ``_params`` and the matrix state recorded by the last call are part of its graph;
+        # a copy keeps their values, detached.
+        return _detach_recorded_graph_tensors(super().__getstate__())
 
     def __repr__(self) -> str:
         txt = f"p={self.p}, p_batch={self.p_batch}, same_on_batch={self.same_on_batch}"
@@ -228,13 +229,18 @@ class _BasicAugmentationBase(nn.Module):
         p_batch: float,
         same_on_batch: bool,
     ) -> torch.Tensor:
+        # Draw in the default dtype, so a seed gives the same gate whatever the augmentation's dtype. MPS has no
+        # float64, so a float64 default draws in float32 there; that case used to raise.
+        rand_dtype = torch.get_default_dtype()
+        if rand_dtype == torch.float64 and self.device.type == "mps":
+            rand_dtype = torch.float32
         batch_prob: torch.Tensor
         if p_batch == 1:
             batch_prob = torch.ones(1, device=self.device, dtype=self.dtype)
         elif p_batch == 0:
             batch_prob = torch.zeros(1, device=self.device, dtype=self.dtype)
         else:
-            batch_prob = (torch.rand(1, device=self.device) < p_batch).to(self.dtype)
+            batch_prob = (torch.rand(1, device=self.device, dtype=rand_dtype) < p_batch).to(self.dtype)
 
         # Per-sample gate. `p` and `same_on_batch` are Python values, so these branches are
         # resolved at trace time (no graph break).
@@ -244,9 +250,9 @@ class _BasicAugmentationBase(nn.Module):
         elif p == 0:
             elem_prob = torch.zeros(batch_shape[0], device=self.device, dtype=self.dtype)
         elif same_on_batch:
-            elem_prob = (torch.rand(1, device=self.device) < p).to(self.dtype).expand(batch_shape[0])
+            elem_prob = (torch.rand(1, device=self.device, dtype=rand_dtype) < p).to(self.dtype).expand(batch_shape[0])
         else:
-            elem_prob = (torch.rand(batch_shape[0], device=self.device) < p).to(self.dtype)
+            elem_prob = (torch.rand(batch_shape[0], device=self.device, dtype=rand_dtype) < p).to(self.dtype)
 
         # Branchless combine (replaces the data-dependent `if batch_prob.sum() == 1`).
         # batch_prob is (1,) in {0, 1}: a selected batch yields elem_prob, a deselected one
@@ -294,6 +300,16 @@ class _BasicAugmentationBase(nn.Module):
         params = self._params if params is None else params
         flags = self.flags if flags is None else flags
 
+        # Validate before committing state. Controls are not parameters or flags and must not be saved for replay.
+        for key in kwargs:
+            if key not in params and key not in flags and key not in ("save_kwargs", "data_keys"):
+                warnings.warn(
+                    f"{type(self).__name__} got an unknown keyword argument '{key}'; it is ignored. "
+                    "Passing unknown keyword arguments is deprecated and will raise TypeError in a future release.",
+                    FutureWarning,
+                    stacklevel=3,
+                )
+
         if save_kwargs:
             params = override_parameters(params, kwargs, in_place=True)
             self._commit_state(params=params)
@@ -333,7 +349,9 @@ class _BasicAugmentationBase(nn.Module):
         Note:
             By default, all the overwriting parameters in kwargs will not be recorded
             as in ``self._params``. If you wish it to be recorded, you may pass
-            ``save_kwargs=True`` additionally.
+            ``save_kwargs=True`` additionally. Only parameter overrides are recorded; flag overrides
+            apply to this call and must be supplied again for replay. Unknown keywords emit ``FutureWarning``
+            and are ignored.
 
         """
         in_tensor = self.__unpack_input__(input)
@@ -368,6 +386,9 @@ class _AugmentationBase(_BasicAugmentationBase):
 
     """
 
+    # Only transforms that reject skipped input values or have unbounded derivatives need substitution.
+    SUBSTITUTE_SKIPPED_SAMPLES = False
+
     def apply_transform(
         self,
         input: torch.Tensor,
@@ -399,15 +420,32 @@ class _AugmentationBase(_BasicAugmentationBase):
         fullgraph-friendly). Shape-changing augmentations (e.g. crop/resize) whose branches
         differ in spatial size fall back to a Python branch on ``to_apply.any()``, which is
         not onnx-exportable. Such a fallback cannot select rows, so a ``to_apply`` that mixes applied and skipped
-        rows raises ``ValueError`` instead of transforming the skipped rows too.
+        rows raises ``ValueError`` instead of transforming the skipped rows too. An empty gate has no row to skip
+        and takes the transformed branch, so an empty batch gets the configured output size whatever ``p`` is.
         """
         if transformed.shape == not_transformed.shape and transformed.shape[0] == to_apply.shape[0]:
-            to_apply_expanded = to_apply.view(-1, *([1] * (len(transformed.shape) - 1))).to(transformed.device)
+            to_apply_expanded = _to_device_nonblocking(
+                to_apply.view(-1, *([1] * (len(transformed.shape) - 1))), transformed.device
+            )
             return torch.where(to_apply_expanded, transformed, not_transformed)
+        if to_apply.numel() == 0:
+            return transformed
         apply_any = bool(to_apply.any())
         if apply_any and not bool(to_apply.all()) and transformed.shape[1:] != not_transformed.shape[1:]:
             raise _mixed_gate_shape_error(not_transformed.shape[1:], transformed.shape[1:])
         return transformed if apply_any else not_transformed
+
+    def _gate(self, params: Dict[str, torch.Tensor]) -> torch.Tensor:
+        """Return the per-sample ``to_apply`` mask that the label and ``inverse`` handlers blend with.
+
+        With static ``p == 1`` and ``p_batch == 1`` every sample is transformed, as on the image and matrix fast
+        paths, so a ``batch_prob`` in ``params`` is not consulted (#5585). The decision is static: eager and compiled
+        runs agree, and no handler synchronizes with the device. Skip samples by hand with ``p < 1``.
+        """
+        to_apply = torch.atleast_1d(params["batch_prob"] > 0.5)
+        if self.p == 1.0 and self.p_batch == 1.0:
+            return torch.ones_like(to_apply)
+        return to_apply
 
     def transform_inputs(
         self,
@@ -426,8 +464,6 @@ class _AugmentationBase(_BasicAugmentationBase):
 
         self.validate_tensor(in_tensor)
 
-        output_transformed = self.apply_transform(in_tensor, params, flags, transform=transform)
-
         if self.p == 1.0 and self.p_batch == 1.0:
             # Always applied (static probabilities): the output is unconditionally the
             # transformed one. Skip the non-transform branch and the blend entirely — this
@@ -435,9 +471,14 @@ class _AugmentationBase(_BasicAugmentationBase):
             # since the data-dependent shape comparison / `to_apply.any()` fallback is avoided.
             # (The `to_apply` gate is only needed on the p < 1 path below, so it is not computed
             # here.)
-            output = output_transformed
+            output = self.apply_transform(in_tensor, params, flags, transform=transform)
         else:
             to_apply = torch.atleast_1d(params["batch_prob"] > 0.5)
+            transform_input = in_tensor
+            if self.SUBSTITUTE_SKIPPED_SAMPLES:
+                gate = _to_device_nonblocking(to_apply.view(-1, *([1] * (in_tensor.ndim - 1))), in_tensor.device)
+                transform_input = torch.where(gate, in_tensor, 0.5)
+            output_transformed = self.apply_transform(transform_input, params, flags, transform=transform)
             output_not_transformed = self.apply_non_transform(in_tensor, params, flags, transform=transform)
             output = self._blend_by_prob(output_transformed, output_not_transformed, to_apply)
 
@@ -461,14 +502,14 @@ class _AugmentationBase(_BasicAugmentationBase):
         )
 
         batch_prob = params["batch_prob"]
-        to_apply = torch.atleast_1d(batch_prob > 0.5)
+        to_apply = self._gate(params)
         ori_shape = input.shape
 
         shape = params["forward_input_shape"]
 
         # A batched call has one gate per sample, so ``batch_prob`` gives the batch size as a Python int. The shape
         # helpers read it from the ``forward_input_shape`` tensor, a data-dependent branch that breaks
-        # ``torch.compile(fullgraph=True)`` for a ``(B, H, W)`` mask (#5598). A list entry (0-d gate) keeps them.
+        # ``torch.compile(fullgraph=True)`` for a ``(B, H, W)`` mask (#5598). Scalar gates keep the shape helpers.
         channel_dim: Optional[int] = None
         if input.dim() == 3 and batch_prob.dim() == 1:
             channel_dim = 1 if input.shape[0] == batch_prob.shape[0] else 0
@@ -481,12 +522,8 @@ class _AugmentationBase(_BasicAugmentationBase):
         output_transformed = self.apply_transform_mask(in_tensor, params, flags, transform=transform)
         output_not_transformed = self.apply_non_transform_mask(in_tensor, params, flags, transform=transform)
 
-        # With an empty, statically always-applied batch, the image path takes the transformed shape.
-        # An empty gate has no rows to blend, so keep the mask on that same canvas (#4429).
-        if self.p == 1.0 and self.p_batch == 1.0 and batch_prob.numel() == 0:
-            output = output_transformed
-        else:
-            output = self._blend_by_prob(output_transformed, output_not_transformed, to_apply)
+        # An empty gate takes the transformed branch, so the mask lands on the image's canvas (#4429).
+        output = self._blend_by_prob(output_transformed, output_not_transformed, to_apply)
 
         if not self.keepdim:
             return output
@@ -509,8 +546,7 @@ class _AugmentationBase(_BasicAugmentationBase):
             self._params if params is None else params, flags, **kwargs
         )
 
-        batch_prob = params["batch_prob"]
-        to_apply = torch.atleast_1d(batch_prob > 0.5)
+        to_apply = self._gate(params)
 
         output_transformed = self.apply_transform_box(input, params, flags, transform=transform)
         output_not_transformed = self.apply_non_transform_box(input, params, flags, transform=transform)
@@ -524,7 +560,7 @@ class _AugmentationBase(_BasicAugmentationBase):
 
         blended_data = self._blend_by_prob(data_transformed, data_not_transformed, to_apply)
 
-        # Reuse the not-transformed Boxes container (preserves mode/_N/is_batched/etc.)
+        # Reuse the not-transformed Boxes container (preserves mode/_padding/is_batched/etc.)
         # and swap in the blended data, same effect as the index_put on .data.
         output = output_not_transformed.clone()
         output._data = blended_data
@@ -546,8 +582,7 @@ class _AugmentationBase(_BasicAugmentationBase):
             self._params if params is None else params, flags, **kwargs
         )
 
-        batch_prob = params["batch_prob"]
-        to_apply = torch.atleast_1d(batch_prob > 0.5)
+        to_apply = self._gate(params)
 
         output_transformed = self.apply_transform_keypoint(input, params, flags, transform=transform)
         output_not_transformed = self.apply_non_transform_keypoint(input, params, flags, transform=transform)
@@ -577,8 +612,7 @@ class _AugmentationBase(_BasicAugmentationBase):
             self._params if params is None else params, flags, **kwargs
         )
 
-        batch_prob = params["batch_prob"]
-        to_apply = torch.atleast_1d(batch_prob > 0.5)
+        to_apply = self._gate(params)
 
         output_transformed = self.apply_transform_class(input, params, flags, transform=transform)
         output_not_transformed = self.apply_non_transform_class(input, params, flags, transform=transform)

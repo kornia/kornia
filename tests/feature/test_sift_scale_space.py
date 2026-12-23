@@ -41,6 +41,7 @@ from testing.base import (
     DYNAMO_UNAVAILABLE_REASON,
     BaseTester,
     dynamo_is_available,
+    host_synchronizations,
     supports_reflect_padding,
     supports_replicate_padding,
 )
@@ -124,9 +125,8 @@ class TestSharedSIFTScaleSpace(BaseTester):
         expected[2, 1:3, 2:4] = 0.5
         self.assert_close(actual, expected, atol=2e-6, rtol=2e-6)
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="float64 is unavailable on MPS")
     def test_float64_bin_centre_angles_fill_one_bin_5127(self, device):
-        if device.type == "mps":
-            pytest.skip("float64 is unavailable on MPS")
         angle = torch.arange(36, device=device, dtype=torch.float64).view(1, 36, 1) * (2 * torch.pi / 36)
         # The gradient angles arrive in [2 pi, 4 pi), where the `%` takes part as well.
         for offset in (0.0, 2 * torch.pi):
@@ -135,9 +135,8 @@ class TestSharedSIFTScaleSpace(BaseTester):
             eye = torch.eye(36, device=device, dtype=torch.float64)
             self.assert_close(histogram[0], eye, rtol=0.0, atol=1e-12)
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="float64 is unavailable on MPS")
     def test_float64_bin_centre_angles_fill_one_descriptor_bin_5127(self, device):
-        if device.type == "mps":
-            pytest.skip("float64 is unavailable on MPS")
         # One sample per frame at the patch centre, whose angle sits on one of the 8 bin centres.
         angle = 2 * torch.pi + torch.arange(8, device=device, dtype=torch.float64).view(1, 8, 1) * (torch.pi / 4)
         centre = torch.zeros(1, device=device, dtype=torch.float64)
@@ -146,9 +145,8 @@ class TestSharedSIFTScaleSpace(BaseTester):
         histogram = votes.reshape(8, 8, 16).sum(2)
         self.assert_close(histogram, torch.eye(8, device=device, dtype=torch.float64), rtol=0.0, atol=1e-12)
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS does not support float64 gradcheck")
     def test_histogram_gradcheck(self, device):
-        if device.type == "mps":
-            pytest.skip("MPS does not support float64 gradcheck")
         xx = torch.tensor([-0.8, -0.15, 0.35, 0.9], device=device, dtype=torch.float64)
         yy = xx.flip(0)
         mag = xx.new_tensor([0.3, 0.6, 1.0, 0.4]).view(1, 1, -1)
@@ -193,9 +191,8 @@ class TestSharedSIFTScaleSpace(BaseTester):
         self.assert_close(actual_mag.grad, expected_mag.grad)
         self.assert_close(actual_angle.grad, expected_angle.grad)
 
+    @pytest.mark.applies_to(devices=("cpu",), reason="covers the CPU float64 derivative of the separable path")
     def test_separable_histogram_gradcheck_cpu_double(self, device):
-        if device.type != "cpu":
-            pytest.skip("covers the CPU float64 derivative of the separable path")
         coordinate = torch.tensor([-0.6, 0.0, 0.6], device=device, dtype=torch.float64)
         yy, xx = torch.meshgrid(coordinate, coordinate, indexing="ij")
         xx, yy = xx.reshape(-1), yy.reshape(-1)
@@ -290,9 +287,8 @@ class TestSharedSIFTScaleSpace(BaseTester):
         self.assert_close(desc[0, 0], desc[0, 1], atol=0.002, rtol=0.002)
         self.assert_close(desc.norm(dim=-1), torch.ones(1, 2, device=device, dtype=dtype))
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="float64 is unavailable on MPS")
     def test_float64_vertical_gradient_orientation_5127(self, device):
-        if device.type == "mps":
-            pytest.skip("float64 is unavailable on MPS")
         axis = torch.arange(64, device=device, dtype=torch.float64)
         pyramid = [torch.stack([axis[None, :].expand(64, 64), axis[:, None].expand(64, 64)])[None, None]]
         lafs = torch.tensor([[[[6.0, 0, 16], [0, 6.0, 16]]] * 2], device=device, dtype=torch.float64)
@@ -342,9 +338,8 @@ class TestSharedSIFTScaleSpace(BaseTester):
         assert torch.isfinite(image.grad).all()
         assert not image.grad.any()
 
+    @pytest.mark.applies_to(dtypes=("float16",), reason="exercises mask preservation across float16 detector promotion")
     def test_float16_tiny_float32_mask_is_suppressed(self, device, dtype):
-        if dtype != torch.float16:
-            pytest.skip("exercises mask preservation across float16 detector promotion")
         image = torch.zeros(1, 1, 32, 32, device=device, dtype=dtype)
         dog = _quadratic_dog(device, dtype)
         detector = _SIFTScaleSpaceDetector(1, _FixedPyramid(dog)).to(device, dtype)
@@ -430,9 +425,8 @@ class TestSharedSIFTScaleSpace(BaseTester):
         autograd, _, _ = _SIFTScaleSpaceDescriptor._grid(lafs.detach().clone().requires_grad_(), layers, 9, 11, 27, 19)
         self.assert_close(inference, autograd)
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS does not support float64 gradcheck")
     def test_upright_image_gradcheck(self, device):
-        if device.type == "mps":
-            pytest.skip("MPS does not support float64 gradcheck")
         image = torch.rand(1, 1, 1, 12, 12, device=device, dtype=torch.float64)
         lafs = torch.tensor([[[[1.0, 0, 3], [0, 1.0, 3]]]], device=device, dtype=torch.float64)
         ids = torch.zeros(1, 1, device=device, dtype=torch.long)
@@ -457,7 +451,121 @@ class TestSharedSIFTScaleSpace(BaseTester):
         assert isinstance(feature.detector, _SIFTScaleSpaceDetector)
         lafs, responses, descriptors = feature(torch.rand(1, 1, 33, 35, device=device, dtype=dtype))
         assert lafs.shape == (1, 8, 2, 3)
-        assert responses.dtype == descriptors.dtype == lafs.dtype == dtype
+        assert responses.dtype == descriptors.dtype == dtype
+        assert lafs.dtype == torch.promote_types(dtype, torch.float32)  # float32 LAFs for a half-precision image
+
+    @pytest.mark.applies_to(dtypes=("float16", "bfloat16"), reason="half-precision rule")
+    @pytest.mark.parametrize("backend", ["patch", "pyramid"])
+    def test_half_image_gives_float32_lafs(self, device, dtype, backend):
+        # bfloat16 holds only even values in [256, 512) and float16 only multiples of 0.25 there, so half-precision
+        # LAFs put every refined centre past x = 256 on that grid. The LAFs are float32 on both backends; the responses
+        # and descriptors keep the image dtype. An empty batch gives float32 LAFs as well (pyramid backend; the patch
+        # backend's ScaleSpaceDetector does not take an empty batch).
+        half_padding = supports_replicate_padding(device, dtype) and supports_reflect_padding(device, dtype)
+        if backend == "patch" and not half_padding:
+            pytest.skip("the patch backend pads the half-precision image; the pyramid backend promotes it")
+        g = torch.Generator().manual_seed(0)
+        img = F.avg_pool2d(torch.rand(1, 1, 300, 420, generator=g), 5, 1, 2).to(device, dtype)
+        feature = SIFTFeatureScaleSpace(300, descriptor_backend=backend).to(device, dtype)
+        with torch.no_grad():
+            lafs, responses, descriptors = feature(img)
+            if backend == "pyramid":
+                assert feature(img[:0])[0].dtype == torch.float32
+        assert lafs.dtype == torch.float32
+        assert responses.dtype == descriptors.dtype == dtype
+        x = lafs[0, :, 0, 2]
+        far = x[x > 256]
+        assert far.numel() > 20
+        assert (far != far.to(dtype).float()).float().mean() > 0.5
+
+    def test_large_frame_is_described_in_half_precision(self, device, dtype):
+        # Products of two entries of the first LAF overflow float16 (det 300 * 280 + 40 * 25 = 85000 > 65504).
+        # laf_is_valid used to call it invalid in float16, so it got the zero descriptor of a padded slot. A half
+        # precision input is described in float32, so it must get the float32 descriptor of the same rounded input.
+        work_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+        yy, xx = torch.meshgrid(torch.arange(96.0), torch.arange(128.0), indexing="ij")
+        image = (0.5 + 0.3 * torch.sin(xx / 7.0) * torch.cos(yy / 11.0) + 0.002 * xx)[None, None]
+        pyramid = [
+            level.to(dtype) for level in _SIFTScalePyramid().to(device, work_dtype)(image.to(device, work_dtype))
+        ]
+        lafs = torch.tensor(
+            [[[[300.0, 40.0, 70.0], [-25.0, 280.0, 41.0]], [[12.0, 3.0, 50.0], [-2.0, 10.0, 60.0]]]],
+            device=device,
+            dtype=dtype,
+        )
+        octaves = torch.tensor([[2, 0]], device=device)
+        levels = torch.tensor([[3, 2]], device=device)
+        describe = _SIFTScaleSpaceDescriptor()
+        _, actual = describe(pyramid, lafs, octaves, levels, upright=True)
+        _, expected = describe(
+            [level.to(work_dtype) for level in pyramid], lafs.to(work_dtype), octaves, levels, upright=True
+        )
+        assert actual.dtype == dtype
+        assert bool(expected.abs().sum(dim=-1).gt(0).all())
+        self.assert_close(actual, expected.to(dtype))
+
+    @pytest.mark.parametrize("upright", [False, True])
+    def test_descriptor_sparse_batches_and_octaves_match_per_image(self, device, dtype, upright):
+        gen = torch.Generator().manual_seed(0)
+        pyramid = [
+            torch.rand(3, 1, 4, 32, 32, generator=gen).to(device=device, dtype=dtype),
+            torch.rand(3, 1, 4, 16, 16, generator=gen).to(device=device, dtype=dtype),
+            torch.rand(3, 1, 4, 16, 16, generator=gen).to(device=device, dtype=dtype),
+        ]
+        # Batch 0 uses octaves 0 and 2 plus invalid/out-of-range slots; batch 1 has no valid LAFs;
+        # batch 2 uses octave 2 only, leaving octave 1 completely empty.
+        lafs = torch.zeros(3, 4, 2, 3, device=device, dtype=dtype)
+        lafs[0, 0] = torch.tensor([[6.0, 0.0, 8.0], [0.0, 6.0, 8.0]], device=device, dtype=dtype)
+        lafs[0, 1] = torch.tensor([[12.0, 0.0, 14.0], [0.0, 12.0, 12.0]], device=device, dtype=dtype)
+        lafs[0, 3] = torch.tensor([[6.0, 0.0, 8.0], [0.0, 6.0, 8.0]], device=device, dtype=dtype)
+        lafs[2, 1] = torch.tensor([[12.0, 0.0, 10.0], [0.0, 12.0, 14.0]], device=device, dtype=dtype)
+        octaves = torch.tensor([[0, 2, -1, 99], [0, -1, 2, -1], [-1, 2, -1, -1]], device=device, dtype=torch.long)
+        levels = torch.tensor([[1, 2, -1, 1], [1, -1, 2, -1], [-1, 3, -1, -1]], device=device, dtype=torch.long)
+
+        module = _SIFTScaleSpaceDescriptor()
+        oriented, desc = module(pyramid, lafs, octaves, levels, upright=upright)
+        for batch in range(3):
+            single_pyramid = [level[batch : batch + 1] for level in pyramid]
+            single_oriented, single_desc = module(
+                single_pyramid,
+                lafs[batch : batch + 1],
+                octaves[batch : batch + 1],
+                levels[batch : batch + 1],
+                upright=upright,
+            )
+            self.assert_close(oriented[batch : batch + 1], single_oriented)
+            self.assert_close(desc[batch : batch + 1], single_desc)
+        assert not desc[1].any()
+        assert not desc[0, 2].any()
+        assert not desc[0, 3].any()
+
+    @pytest.mark.applies_to(devices=("cuda",), reason="Host synchronization is observable on CUDA only.")
+    def test_descriptor_host_synchronizations(self, device):
+        gen = torch.Generator().manual_seed(0)
+        pyramid = [
+            torch.rand(3, 1, 4, 32, 32, generator=gen).to(device),
+            torch.rand(3, 1, 4, 16, 16, generator=gen).to(device),
+            torch.rand(3, 1, 4, 16, 16, generator=gen).to(device),
+        ]
+        lafs = torch.zeros(3, 4, 2, 3, device=device)
+        lafs[0, 0] = torch.tensor([[6.0, 0.0, 8.0], [0.0, 6.0, 8.0]], device=device)
+        lafs[0, 1] = torch.tensor([[12.0, 0.0, 14.0], [0.0, 12.0, 12.0]], device=device)
+        lafs[2, 1] = torch.tensor([[12.0, 0.0, 10.0], [0.0, 12.0, 14.0]], device=device)
+        octaves = torch.tensor([[0, 2, -1, -1], [-1, -1, -1, -1], [-1, 2, -1, -1]], device=device, dtype=torch.long)
+        levels = torch.tensor([[1, 2, -1, -1], [-1, -1, -1, -1], [-1, 3, -1, -1]], device=device, dtype=torch.long)
+
+        module = _SIFTScaleSpaceDescriptor()
+        # 1 per-(octave, batch) count transfer + 2 active octaves * (nonzero + unique) = 5;
+        # skips empty octave 1, per-batch nonzeros, and blocking orientation smoothing copies.
+        assert host_synchronizations(module, pyramid, lafs, octaves, levels) == 5
+
+        empty_lafs = torch.zeros_like(lafs)
+        neg_ids = torch.full_like(octaves, -1)
+        assert host_synchronizations(module, pyramid, empty_lafs, neg_ids, neg_ids) == 1
+
+        zero_lafs = torch.zeros(3, 0, 2, 3, device=device)
+        zero_ids = torch.zeros(3, 0, device=device, dtype=torch.long)
+        assert host_synchronizations(module, pyramid, zero_lafs, zero_ids, zero_ids) == 0
 
 
 class TestSIFTScalePyramid(BaseTester):
@@ -484,11 +592,10 @@ class TestSIFTScalePyramid(BaseTester):
             self.assert_close(current[:, :, 0], previous[:, :, 3, : 2 * (h // 2) : 2, : 2 * (w // 2) : 2])
             assert current.shape[2] == 6
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS does not support float64")
     def test_reference_kernels_keep_double_precision(self, device):
         from kornia.feature.sift.scale_space import _SIFTScalePyramid
 
-        if device.type == "mps":
-            pytest.skip("MPS does not support float64")
         pyramid = _SIFTScalePyramid().to(device)
         for index in range(6):
             kernel = getattr(pyramid, f"kernel_{index}")
@@ -621,12 +728,14 @@ def _quadratic_dog(
 
 
 class TestSIFTScaleSpaceDetector(BaseTester):
+    @pytest.mark.applies_to(
+        devices=("cpu", "cuda"), reason="CUDA implementation; CPU checks its arithmetic against the reference"
+    )
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"), reason="the specialized detector promotes reduced precision before refinement"
+    )
     @pytest.mark.parametrize("case", ["random", "quadratic", "singular", "outside", "ramp", "flat_scale", "saddle"])
     def test_cuda_refinement_matches_reference(self, device, dtype, case):
-        if device.type not in ("cpu", "cuda"):
-            pytest.skip("CUDA implementation; CPU checks its arithmetic against the reference")
-        if dtype not in (torch.float32, torch.float64):
-            pytest.skip("the specialized detector promotes reduced precision before refinement")
         generator = torch.Generator().manual_seed(23)
         dog = torch.rand(1, 5, 32, 32, generator=generator, dtype=dtype)
         index = torch.arange(24)
@@ -709,9 +818,10 @@ class TestSIFTScaleSpaceDetector(BaseTester):
         result = detector._octave(gaussian, 0, None)
         assert all(value.numel() == 0 for value in result)
 
+    @pytest.mark.applies_to(
+        devices=("cpu", "mps"), dtypes=("float32",), reason="exercises the CPU/MPS sparse-screening chunk limits"
+    )
     def test_scale_rejected_spikes_screen_neighbourhoods_in_bounded_chunks(self, device, dtype, monkeypatch):
-        if device.type not in ("cpu", "mps") or dtype != torch.float32:
-            pytest.skip("exercises the CPU/MPS sparse-screening chunk limits")
         size = 512
         coordinates = torch.arange(6, size - 5, 3, device=device)
         dog = torch.zeros(1, 5, size, size, device=device, dtype=dtype)
@@ -736,9 +846,8 @@ class TestSIFTScaleSpaceDetector(BaseTester):
         assert max(calls) <= limit
         assert all(value.numel() == 0 for value in result)
 
+    @pytest.mark.applies_to(devices=("cpu",), dtypes=("float32",), reason="exercises the CPU refinement chunk limit")
     def test_many_middle_scale_extrema_refine_in_chunks(self, device, dtype, monkeypatch):
-        if device.type != "cpu" or dtype != torch.float32:
-            pytest.skip("exercises the CPU refinement chunk limit")
         size = 512
         coordinates = torch.arange(6, size - 5, 3, device=device)
         dog = torch.zeros(1, 5, size, size, device=device, dtype=dtype)
@@ -782,7 +891,8 @@ class TestSIFTScaleSpaceDetector(BaseTester):
         lafs, responses = detector(image)
         filled = laf_is_filled(lafs)
         assert filled[0, 0]
-        expected = torch.tensor([11.2 * 0.5, 10.3 * 0.5], device=device, dtype=dtype)
+        # the LAFs are float32 for a half-precision image
+        expected = torch.tensor([11.2 * 0.5, 10.3 * 0.5], device=device, dtype=lafs.dtype)
         self.assert_close(get_laf_center(lafs)[0, 0], expected, rtol=2e-3, atol=2e-3)
         amplitude = 1e-4 if dtype == torch.float16 else 1e-8
         tiny_lafs, tiny_responses = _SIFTScaleSpaceDetector(4, _FixedPyramid(dog * amplitude)).to(device, dtype)(image)
@@ -841,7 +951,7 @@ class TestSIFTScaleSpaceDetector(BaseTester):
         dog = _quadratic_dog(device, dtype, center=(2.2, 26.3, 26.2))
         lafs, _ = _SIFTScaleSpaceDetector(1, _FixedPyramid(dog))(image)
         assert laf_is_filled(lafs).all()
-        expected = torch.tensor([26.2, 26.3], device=device, dtype=dtype) * 0.5
+        expected = torch.tensor([26.2, 26.3], device=device, dtype=lafs.dtype) * 0.5
         self.assert_close(get_laf_center(lafs)[0, 0], expected, atol=0.01, rtol=0.001)
 
     def test_topk_sorts_by_refined_response(self, device, dtype):
@@ -852,7 +962,7 @@ class TestSIFTScaleSpaceDetector(BaseTester):
         lafs, scores = _SIFTScaleSpaceDetector(2, _FixedPyramid(dog))(image)
         assert laf_is_filled(lafs).all()
         assert scores[0, 0] > scores[0, 1]
-        expected = torch.tensor([[21.2, 10.3], [11.2, 10.3]], device=device, dtype=dtype) * 0.5
+        expected = torch.tensor([[21.2, 10.3], [11.2, 10.3]], device=device, dtype=lafs.dtype) * 0.5
         self.assert_close(get_laf_center(lafs)[0], expected, atol=0.01, rtol=0.001)
 
     def test_refinement_backward_is_finite(self, device):
@@ -861,3 +971,41 @@ class TestSIFTScaleSpaceDetector(BaseTester):
         lafs, responses = detector(torch.zeros(1, 1, 32, 32, device=device))
         (lafs.sum() + responses.sum()).backward()
         assert torch.isfinite(dog.grad).all()
+
+    @pytest.mark.applies_to(devices=("cuda",), reason="Host synchronization is observable on CUDA only.")
+    def test_detector_host_synchronizations(self, device):
+        image = torch.zeros(1, 1, 32, 32, device=device)
+        dog = _quadratic_dog(device, torch.float32)
+        detector = _SIFTScaleSpaceDetector(4, _FixedPyramid(dog)).to(device)
+        # Single-octave detection: candidates.nonzero + keep.nonzero + good.nonzero + dedup + batch select = 5
+        # (down from 23 when boolean masks and refinement/neighbourhood literals synchronized per tensor).
+        assert host_synchronizations(detector, image) == 5
+        lafs, responses = detector(image)
+        assert laf_is_filled(lafs)[0, 0]
+        assert responses[0, 0] > 0
+
+
+class TestConventionsSIFTFeatureScaleSpace(BaseTester):
+    def test_convention_pyramid_backend_centres_are_pixel_centres_at_every_octave(self, device, dtype):
+        # Three bright blobs (x, y, sigma) at non-integer centres of a 120 x 176 image, detected on octaves 0, 1 and 2.
+        # The pyramid backend maps every octave's pixel back to the image's pixel-centre frame, so each centre is
+        # within 0.1 px of its blob. Half-precision input is detected in float32 and the LAFs stay float32.
+        tol = 0.1
+        blobs = [(37.3, 41.6, 1.5), (112.7, 38.2, 3.5), (71.4, 84.3, 8.0)]
+        yy, xx = torch.meshgrid(
+            torch.arange(120, dtype=torch.float64), torch.arange(176, dtype=torch.float64), indexing="ij"
+        )
+        img = sum(torch.exp(-((xx - x0) ** 2 + (yy - y0) ** 2) / (2.0 * s * s)) for x0, y0, s in blobs)[None, None]
+        expected = torch.tensor([[x0, y0] for x0, y0, _ in blobs], dtype=torch.float64)
+        feature = SIFTFeatureScaleSpace(32, upright=True, descriptor_backend="pyramid").to(device, dtype)
+        for image, centres in ((img, expected), (img.transpose(-1, -2), expected.flip(-1))):  # relabelling: transpose
+            image = image.contiguous().to(device, dtype)
+            with torch.no_grad():
+                lafs, _, _ = feature(image)
+                _, _, filled_d, _, octaves, _ = feature.detector._detect_with_pyramid(image, 32)
+            filled = laf_is_filled(lafs)[0]
+            assert torch.equal(filled, filled_d[0])
+            found = get_laf_center(lafs)[0, filled].cpu().double()
+            nearest = (found[None] - centres[:, None]).norm(dim=-1).argmin(dim=1)
+            assert octaves[0, filled][nearest.to(device)].tolist() == [0, 1, 2]
+            self.assert_close(found[nearest], centres, rtol=0.0, atol=tol)

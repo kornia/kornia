@@ -23,10 +23,14 @@ from kornia.augmentation import random_generator as rg
 from kornia.augmentation._2d.intensity.base import IntensityAugmentationBase2D
 from kornia.color import hls_to_rgb, rgb_to_hls
 from kornia.core.check import KORNIA_CHECK
+from kornia.core.utils import _clamp_unit_range, _to_device_nonblocking
 
 
 class RandomSnow(IntensityAugmentationBase2D):
-    r"""Generates snow effect on given torch.Tensor image or a batch torch.Tensor images.
+    r"""Create an HLS snow effect on selected RGB images.
+
+    ``output = RandomSnow(snow_coefficient, brightness, ...)(input)`` brightens pixels of selected ``(B, 3, H, W)``
+    images according to a sampled snow threshold.
 
     See the Convention block on :class:`~kornia.augmentation.IntensityAugmentationBase2D`.
 
@@ -36,28 +40,25 @@ class RandomSnow(IntensityAugmentationBase2D):
         brightness: A tuple of floats (lower and upper bound) of ``1`` or greater that controls the
         brightness of the snow.
         same_on_batch: If True, apply the same transformation to each image in a batch. Default: False.
-        p: Probability of applying the transformation. Default: 0.5.
+        p: Probability of applying the transformation. Default: 1.0.
         keepdim: Keep the output torch.Tensor with the same shape as input. Default: False.
 
     Shape:
-        - Input: :math:`(C, H, W)` or :math:`(B, C, H, W)`
-        - Output: :math:`(B, C, H, W)`
+        - Input: ``(C, H, W)`` or ``(B, C, H, W)``
+        - Output: ``(B, C, H, W)``
 
     Convention:
+        - input values are clamped into ``[0, 1]`` before the operation, and the result is clamped
+          into the same range. This applies only to samples selected by the probability gate.
         - the input must have three channels: the effect is computed in HLS, and any other channel count
           raises on the forward pass.
         - ``snow_coefficient`` is checked against ``[0, 1]`` at construction, where ``brightness`` must be
           ``1`` or greater.
-        - the output as a whole is not clamped. Only a snow-covered pixel -- one whose lightness is below the
-          drawn ``snow_coefficient`` -- has its lightness scaled by ``brightness`` and clamped into ``[0, 1]``, so
-          it comes back white once its scaled lightness reaches ``1``. A pixel the snow misses goes through the
-          HLS round trip unclamped, except where the HLS saturation is undefined: a lightness of exactly ``1``
-          with a channel above ``1``, such as ``(1.5, 0.5, 0.5)``, comes back white.
+        - a pixel whose lightness is below ``snow_coefficient`` has its lightness scaled by
+          ``brightness``; it becomes white once that lightness reaches ``1``.
 
-    .. warning::
-        An input whose values are all negative comes back as an all-zero image, and any pixel whose lightness is
-        zero or negative, such as ``(2.0, -2.0, -2.0)``, comes back black. Tracked in
-        `#4430 <https://github.com/kornia/kornia/issues/4430>`_.
+    See Also:
+        - :class:`RandomRain`: creates rain streaks rather than an HLS snow effect.
 
     Examples:
         >>> inputs = torch.rand(2, 3, 4, 4)
@@ -91,6 +92,7 @@ class RandomSnow(IntensityAugmentationBase2D):
         flags: Dict[str, Any],
         transform: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        input = _clamp_unit_range(input)
         KORNIA_CHECK(input.shape[1] == 3, "Number of color channels should be 3.")
         KORNIA_CHECK(len(input.shape) in (3, 4), "Wrong input dimension.")
 
@@ -100,15 +102,15 @@ class RandomSnow(IntensityAugmentationBase2D):
 
         mask = torch.zeros_like(input_HLS)
         # Retrieve generated parameters
-        snow_coefficient = params["snow_coefficient"].to(input)
-        brightness = params["brightness"].to(input)
+        snow_coefficient = _to_device_nonblocking(params["snow_coefficient"], input.device, input.dtype)
+        brightness = _to_device_nonblocking(params["brightness"], input.device, input.dtype)
         snow_coefficient = snow_coefficient[:, None, None, None]
         brightness = brightness[:, None, None, None]
 
         mask[:, 1, :, :] = torch.where(input_HLS[:, 1, :, :] < snow_coefficient[:, 0, :, :], 1, 0)
 
         # Increase Light channel of the image by given brightness for areas based on snow coefficient.
-        new_light = (input_HLS * mask * brightness).clamp(min=0.0, max=1.0)
+        new_light = _clamp_unit_range(input_HLS * mask * brightness)
         input_HLS = input_HLS * (1 - mask) + new_light
 
-        return hls_to_rgb(input_HLS)
+        return _clamp_unit_range(hls_to_rgb(input_HLS))

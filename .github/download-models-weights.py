@@ -55,23 +55,31 @@ MODELS: dict[str, "str | list[str]"] = {
     # before the matrix so every job does not download them on a cold cache.
     "loftr_outdoor_and_homography_data.safetensors": (
         "https://raw.githubusercontent.com/kornia/data_test/"
-        "4ffed08df3d82af85aa9012d3104f19ca4b62604/loftr_outdoor_and_homography_data.safetensors"
+        "03fadefd3a50668a694a16bde125592d1062311a/loftr_outdoor_and_homography_data.safetensors"
     ),
     "loftr_indoor_and_fundamental_data.safetensors": (
         "https://raw.githubusercontent.com/kornia/data_test/"
-        "4ffed08df3d82af85aa9012d3104f19ca4b62604/loftr_indoor_and_fundamental_data.safetensors"
+        "03fadefd3a50668a694a16bde125592d1062311a/loftr_indoor_and_fundamental_data.safetensors"
     ),
     "adalam_test.safetensors": (
         "https://raw.githubusercontent.com/kornia/data_test/"
-        "4ffed08df3d82af85aa9012d3104f19ca4b62604/adalam_test.safetensors"
+        "03fadefd3a50668a694a16bde125592d1062311a/adalam_test.safetensors"
+    ),
+    "adalam_test_6660.safetensors": (
+        "https://raw.githubusercontent.com/kornia/data_test/"
+        "03fadefd3a50668a694a16bde125592d1062311a/adalam_test_6660.safetensors"
     ),
     "knchurch_disk.safetensors": (
         "https://raw.githubusercontent.com/kornia/data_test/"
-        "4ffed08df3d82af85aa9012d3104f19ca4b62604/knchurch_disk.safetensors"
+        "03fadefd3a50668a694a16bde125592d1062311a/knchurch_disk.safetensors"
     ),
     "xfeat_reference.safetensors": (
         "https://raw.githubusercontent.com/kornia/data_test/"
-        "4ffed08df3d82af85aa9012d3104f19ca4b62604/xfeat_reference.safetensors"
+        "03fadefd3a50668a694a16bde125592d1062311a/xfeat_reference.safetensors"
+    ),
+    "eloftr_outdoor_reference.safetensors": (
+        "https://raw.githubusercontent.com/kornia/data_test/"
+        "03fadefd3a50668a694a16bde125592d1062311a/eloftr_outdoor_reference.safetensors"
     ),
     # -- detectors, descriptors and orientation estimators -------------------
     # AffNet + OriNet: LAFAffNetShapeEstimator / LAFOrienter, and every composite
@@ -96,6 +104,11 @@ MODELS: dict[str, "str | list[str]"] = {
             "https://github.com/DagnyT/hardnet/raw/master/pretrained/train_liberty_with_aug/"
             "checkpoint_liberty_with_aug.pth"
         ),
+    ],
+    # HardNet8: HardNet8() loads these by default, as test_pretrained_mode.py does.
+    "hardnet8v2.pt": [
+        "https://huggingface.co/kornia/hardnet/resolve/main/hardnet8v2.pt",
+        "https://cmp.felk.cvut.cz/~mishkdmy/hardnet8v2.pt",
     ],
     # Patch descriptors with pretrained smoke/jit tests.
     "HyNet_LIB.pth": [
@@ -129,6 +142,10 @@ MODELS: dict[str, "str | list[str]"] = {
         "https://huggingface.co/kornia/loftr/resolve/main/loftr_indoor.ckpt",
         "https://cmp.felk.cvut.cz/~mishkdmy/models/loftr_indoor.ckpt",
     ],
+    # EfficientLoFTR: its tests instantiate the outdoor weights.
+    "eloftr_outdoor.safetensors": (
+        "https://huggingface.co/kornia/Efficient_LOFTR/resolve/main/eloftr_outdoor.safetensors"
+    ),
     # LightGlue pins its own cache names; these keys are not the URL basenames.
     "superpoint_lightglue_v0-1_arxiv-pth": [
         "https://huggingface.co/kornia/lightglue/resolve/main/superpoint_lightglue.pth",
@@ -144,7 +161,7 @@ MODELS: dict[str, "str | list[str]"] = {
     ],
     # -- DeDoDe --------------------------------------------------------------
     # Only the pair the ``DeDoDe.from_pretrained`` doctest builds: ``TestDeDoDe``
-    # is skipped outright, so every other variant -- and the 1.2 GB DINOv2
+    # uses random weights, so every other variant -- and the 1.2 GB DINOv2
     # backbone the G descriptor pulls -- would be cached for nothing.
     "dedode_detector_L_v2.pth": [
         "https://huggingface.co/kornia/dedode/resolve/main/dedode_detector_L_v2.pth",
@@ -175,18 +192,25 @@ MODELS: dict[str, "str | list[str]"] = {
     # ViT-S/32: TestVisionTransformer.test_from_config_pretrained. Its Hub repository is the
     # one ViT repository off the naming pattern, so the cached copy also guards that URL.
     "vit_s-32.pth": "https://huggingface.co/kornia/vit_s32_i21k_augreg_i21k_r224/resolve/main/vit_s-32.pth",
-    # ALIKED and XFeat: no pytest job builds them pretrained, but
-    # ``generate_examples.main`` does, once per docs build, and the docs job
-    # restores this same cache.
+    # ALIKED and XFeat: ``tests/feature/test_pretrained_mode.py`` builds them
+    # pretrained, and so does ``generate_examples.main``, once per docs build;
+    # the docs job restores this same cache.
     "aliked-n16.pth": [
         "https://huggingface.co/kornia/aliked/resolve/main/aliked-n16.pth",
         "https://github.com/Shiaoming/ALIKED/raw/main/models/aliked-n16.pth",
     ],
     "xfeat.pt": "https://github.com/verlab/accelerated_features/raw/main/weights/xfeat.pt",
+    # CLIDD: the slow parity test and test_pretrained_mode load A48, and generate_examples.main
+    # loads the default L64. The cache names carry a prefix; the release names its files A48.pth.
+    "clidd_A48.pth": "https://github.com/HITCSC/CLIDD/releases/download/v1.0/A48.pth",
+    "clidd_L64.pth": "https://github.com/HITCSC/CLIDD/releases/download/v1.0/L64.pth",
     # -- deblurring ----------------------------------------------------------
     # DeFMO(True): smoke and jit tests instantiate both halves.
     "encoder_best.pt": "https://huggingface.co/kornia/defmo/resolve/main/encoder_best.pt",
     "rendering_best.pt": "https://huggingface.co/kornia/defmo/resolve/main/rendering_best.pt",
+    # -- super-resolution ----------------------------------------------------
+    # SmallSRNet(pretrained=True): about 240 KB; its two slow tests skip unless it is cached.
+    "superres_epoch100-44c6958e.pth": "https://s3.amazonaws.com/pytorch/test_data/export/superres_epoch100-44c6958e.pth",
 }
 
 

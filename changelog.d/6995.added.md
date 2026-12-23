@@ -1,0 +1,1 @@
+Reduce `SIFTFeatureScaleSpace` (`descriptor_backend="pyramid"`) CUDA host synchronizations by sharing `nonzero` indices across masked tensors, copying small detector/orientation literals non-blockingly via `_copied_literal`, and reading per-octave descriptor batch counts in one host transfer.

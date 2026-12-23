@@ -15,11 +15,14 @@
 # limitations under the License.
 #
 
+import re
+
 import pytest
 import torch
 from torch.autograd import gradcheck
 
 import kornia.geometry.epipolar as epi
+from kornia.core.exceptions import ShapeError, ValueCheckError
 from kornia.geometry.camera import PinholeCamera
 
 from testing.base import BaseTester
@@ -42,6 +45,17 @@ class TestIntrinsicsLike:
         assert camera_matrix.shape == (B, 3, 3)
         assert camera_matrix.device == image.device
         assert camera_matrix.dtype == image.dtype
+
+    def test_wrong_input_shape_raises_6454(self, device, dtype):
+        # An input that is not 4-D raised a bare AssertionError.
+        with pytest.raises(ShapeError, match=r"input must have shape \(B, C, H, W\), got \[3, 4, 5\]\."):
+            epi.intrinsics_like(1.0, torch.rand(3, 4, 5, device=device, dtype=dtype))
+
+    @pytest.mark.parametrize("focal", [0.0, -1.0])
+    def test_nonpositive_focal_raises_6454(self, focal, device, dtype):
+        # A zero or negative focal length raised a bare AssertionError; it is a value, not a shape.
+        with pytest.raises(ValueCheckError, match=re.escape(f"focal must not be zero or negative, got {focal}")):
+            epi.intrinsics_like(focal, torch.rand(1, 3, 4, 5, device=device, dtype=dtype))
 
 
 class TestScaleIntrinsics(BaseTester):
@@ -155,6 +169,12 @@ class TestProjectionsFromFundamental(BaseTester):
         F_mat = torch.rand(1, 3, 3, device=device, dtype=torch.float64, requires_grad=True)
         assert self.gradcheck(epi.projections_from_fundamental, (F_mat,), raise_exception=True, fast_mode=True)
 
+    def test_unbatched_input_raises_6422(self, device, dtype):
+        # An unbatched F_mat passed the shape check and failed later in torch.stack with a RuntimeError.
+        F_mat = torch.rand(3, 3, device=device, dtype=dtype)
+        with pytest.raises(ShapeError, match=r"F_mat must have shape \(B, 3, 3\)"):
+            epi.projections_from_fundamental(F_mat)
+
 
 class TestKRtFromProjection(BaseTester):
     def test_smoke(self, device, dtype):
@@ -173,6 +193,12 @@ class TestKRtFromProjection(BaseTester):
         assert K.shape == (B, 3, 3)
         assert R.shape == (B, 3, 3)
         assert t.shape == (B, 3, 1)
+
+    def test_unbatched_input_raises_6422(self, device, dtype):
+        # An unbatched P passed the shape check and failed later with an IndexError.
+        P = torch.eye(3, 4, device=device, dtype=dtype)
+        with pytest.raises(ShapeError, match=r"P must have shape \(B, 3, 4\)"):
+            epi.KRt_from_projection(P)
 
     def test_simple(self, device, dtype):
         P = torch.tensor(
@@ -198,9 +224,14 @@ class TestKRtFromProjection(BaseTester):
         t_expected = torch.tensor([[[6.477699], [-1.129624], [-0.143123]]], device=device, dtype=dtype)
 
         K_estimated, R_estimated, t_estimated = epi.KRt_from_projection(P)
-        self.assert_close(K_estimated, K_expected, atol=1e-4, rtol=1e-4)
-        self.assert_close(R_estimated, R_expected, atol=1e-4, rtol=1e-4)
-        self.assert_close(t_estimated, t_expected, atol=1e-4, rtol=1e-4)
+        tol = 1e-4
+        if dtype in (torch.float16, torch.bfloat16):
+            # The factors round to the dtype, and bfloat16 rounds the odd entries of P above 256 (341, 459, 481) to
+            # steps of 2, which moves K by up to 2 units in the last place.
+            tol = 4 * torch.finfo(dtype).eps
+        self.assert_close(K_estimated, K_expected, atol=tol, rtol=tol)
+        self.assert_close(R_estimated, R_expected, atol=tol, rtol=tol)
+        self.assert_close(t_estimated, t_expected, atol=tol, rtol=tol)
 
     def test_projection_from_krt(self, device, dtype):
         K = torch.tensor(
@@ -224,19 +255,46 @@ class TestKRtFromProjection(BaseTester):
         )
 
         P_estimated = epi.projection_from_KRt(K, R, t)
-        self.assert_close(P_estimated, P_expected, atol=1e-4, rtol=1e-4)
+        rtol = atol = 1e-4
+        if dtype in (torch.float16, torch.bfloat16):
+            # K, R and t are rounded to the dtype, and an entry such as P[0, 3] = 84 cancels products of up to 280:
+            # their rounding is a unit in the last place of the largest entry, as for the float64 product.
+            rtol, atol = torch.finfo(dtype).eps, torch.finfo(dtype).eps * P_expected.abs().max().item()
+        self.assert_close(P_estimated, P_expected, atol=atol, rtol=rtol)
 
     def test_gradcheck(self, device):
         P_mat = torch.rand(1, 3, 4, device=device, dtype=torch.float64, requires_grad=True)
         assert self.gradcheck(epi.KRt_from_projection, (P_mat,), raise_exception=True, fast_mode=True)
 
+    def test_a_mixed_precision_region_does_not_reach_the_decomposition(self, device):
+        # A caller's autocast region ran the products in half precision, and torch.linalg.det (CPU) or qr (MPS)
+        # raised for the half-precision result (#6174). No "autocast" in the name: conftest skips those on MPS.
+        if device.type not in ("cpu", "cuda", "mps"):
+            pytest.skip("CPU, CUDA and MPS autocast")
+        # MPS autocasts to float16, and so does a CUDA device without bfloat16, where bfloat16 autocast raises.
+        bfloat16_ok = device.type == "cpu" or (device.type == "cuda" and torch.cuda.is_bf16_supported())
+        P = torch.tensor(
+            [[[308.0, 139.0, 231.0, 84.0], [481.0, 161.0, 358.0, 341.0], [384.0, 387.0, 459.0, 102.0]]],
+            device=device,
+        )
+        expected = epi.KRt_from_projection(P)
+        with torch.autocast(device.type, dtype=torch.bfloat16 if bfloat16_ok else torch.float16):
+            actual = epi.KRt_from_projection(P)
+        for a, e in zip(actual, expected):
+            assert a.dtype == torch.float32
+            self.assert_close(a, e, atol=0, rtol=0)
 
-_NO_HALF_QR = "KRt_from_projection does not upcast half input, and torch.linalg.qr has no float16/bfloat16 kernel"
-
-
-def _skip_half(dtype: torch.dtype, reason: str) -> None:
-    if dtype in (torch.float16, torch.bfloat16):
-        pytest.skip(reason)
+    def test_still_scriptable(self, device, dtype):
+        # TorchScript has no context managers, so a scripted call skips the autocast guard (#6174); it must keep
+        # scripting and give the eager result.
+        P = torch.tensor(
+            [[[308.0, 139.0, 231.0, 84.0], [481.0, 161.0, 358.0, 341.0], [384.0, 387.0, 459.0, 102.0]]],
+            device=device,
+            dtype=dtype,
+        )
+        scripted = torch.jit.script(epi.KRt_from_projection)
+        for a, e in zip(scripted(P), epi.KRt_from_projection(P)):
+            self.assert_close(a, e)
 
 
 def _dehom(x: torch.Tensor) -> torch.Tensor:
@@ -279,19 +337,22 @@ class TestConventionProjection(BaseTester):
         self.assert_close(Pb[:1], torch.cat([K1, torch.zeros_like(t)], -1))
         self.assert_close(Pb[1:], P)
         # K, R and t must have the same number of dimensions.
-        with pytest.raises(AssertionError):
+        with pytest.raises(ShapeError, match=r"K, R and t must have shapes .* with the same number of dimensions, got"):
             epi.projection_from_KRt(K2[0], R, t)
 
     def test_convention_krt_from_projection_returns_extrinsic_t(self, device, dtype):
         two_view = two_view_scene(device, dtype)
         # P must have exactly one batch dimension.
         for P_bad in (two_view["P2"][0], two_view["P2"][None]):
-            with pytest.raises(Exception):
+            with pytest.raises(ShapeError):
                 epi.KRt_from_projection(P_bad)
         if dtype in (torch.float16, torch.bfloat16):
-            # float16 and bfloat16 raise: the input is not upcast (projections_from_fundamental upcasts).
-            with pytest.raises(Exception):
-                epi.KRt_from_projection(two_view["P2"])
+            # A half-precision P is decomposed in float32 and its factors returned in the input dtype; the pixel-unit
+            # comparisons below are at float32 and float64 accuracy.
+            K, R, t = epi.KRt_from_projection(two_view["P2"])
+            assert K.dtype == R.dtype == t.dtype == dtype
+            self.assert_close(R @ R.transpose(-2, -1), torch.eye(3, device=device, dtype=dtype)[None])
+            self.assert_close(R, two_view["R"])
             return
         K_true, R_true, t_true = two_view["K2"], two_view["R"], two_view["t"]
         K, R, t = epi.KRt_from_projection(two_view["P2"])
@@ -341,7 +402,7 @@ class TestConventionProjection(BaseTester):
         assert (_unit(F_reversed) * torch.sign((F_reversed * F).sum()) - _unit(F)).abs().max() > 0.1
         # F_mat must have exactly one batch dimension.
         for F_bad in (F[0], F[None]):
-            with pytest.raises(Exception):
+            with pytest.raises(ShapeError):
                 epi.projections_from_fundamental(F_bad)
 
     def test_convention_depth_from_point_is_camera_z(self, device, dtype):
@@ -399,12 +460,14 @@ class TestConventionProjection(BaseTester):
         self.assert_close(K_t[:, 0, 2] - K_t[:, 1, 2], torch.full_like(zeros, -1.0))
         # The image must be floating point (a design choice): an integer image raises instead of returning an
         # integer K.
-        with pytest.raises(Exception):
+        with pytest.raises(RuntimeError):
             epi.intrinsics_like(500.0, torch.zeros(1, 3, 4, 6, device=device, dtype=torch.uint8))
 
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"), reason="the pinned scales of P, down to 1e-17, underflow half precision"
+    )
     def test_convention_krt_from_projection_scale_and_sign_of_P(self, device, dtype):
         two_view = two_view_scene(device, dtype)
-        _skip_half(dtype, _NO_HALF_QR)
         P, K_true, R_true, t_true = two_view["P2"], two_view["K2"], two_view["R"], two_view["t"]
         ones = torch.ones(1, device=device, dtype=dtype)
         # s * P is the same camera for every nonzero s, sign included: R stays a rotation, t the translation, and

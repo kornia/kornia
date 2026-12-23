@@ -31,11 +31,6 @@ median_module = importlib.import_module("kornia.filters.median")
 
 
 class TestMedianBlur(BaseTester):
-    def test_smoke(self, device, dtype):
-        inp = torch.zeros(1, 3, 4, 4, device=device, dtype=dtype)
-        actual = median_blur(inp, 3)
-        assert isinstance(actual, torch.Tensor)
-
     @pytest.mark.parametrize("batch_size", [0, 1, 2])
     @pytest.mark.parametrize("channels", [0, 3])
     @pytest.mark.parametrize("kernel_size", [3, (5, 7)])
@@ -94,17 +89,13 @@ class TestMedianBlur(BaseTester):
         actual_module_constant = MedianBlur(kernel_size, "constant")(inp)
         self.assert_close(actual_constant, actual_module_constant)
 
-        ky = kernel_size if isinstance(kernel_size, int) else kernel_size[0]
         kx = kernel_size if isinstance(kernel_size, int) else kernel_size[1]
-        pad_y = (ky - 1) // 2
         pad_x = (kx - 1) // 2
-        if pad_y >= inp.shape[-2] or pad_x >= inp.shape[-1]:
-            with pytest.raises(RuntimeError, match="Padding size should be less"):
-                median_blur(inp, kernel_size)
-        else:
-            actual_default = median_blur(inp, kernel_size)
-            actual_reflect = median_blur(inp, kernel_size, "reflect")
-            self.assert_close(actual_default, actual_reflect)
+        # Every reflected row on a singleton height is identical, so the 2D median equals the row median.
+        padded = torch.nn.functional.pad(inp.cpu().double(), [pad_x, pad_x, 0, 0], mode="reflect")
+        expected = padded.unfold(-1, kx, 1).median(-1).values.to(inp)
+        self.assert_close(median_blur(inp, kernel_size), expected)
+        self.assert_close(MedianBlur(kernel_size)(inp), expected)
 
     @pytest.mark.parametrize("border_type", ["constant", "reflect", "replicate", "circular"])
     def test_border_type(self, border_type, device, dtype):
@@ -438,3 +429,21 @@ class TestConventionsMedianBlur(BaseTester):
             out = median_blur(image, kernel_size).detach()
             assert torch.equal(out.isnan(), image.detach().isnan())
             self.assert_close(out.nan_to_num(), image.detach().nan_to_num())
+
+    @pytest.mark.parametrize("border_type", ["reflect", "constant"])
+    @pytest.mark.parametrize("input_dtype", [torch.uint8, torch.int16, torch.int32, torch.int64, torch.bool])
+    def test_convention_median_blur_integer_image_is_filtered_in_float32_5155(self, input_dtype, border_type, device):
+        """An integer or bool image is filtered in float32 and returns float32 on its own scale (#5155)."""
+        # A median selects one of its window's values, so the result equals the float32 one exactly. On the CPU the
+        # 3x3 window runs the selection network and the (3, 5) one the convolution + median path.
+        generator = torch.Generator().manual_seed(0)
+        low = -128 if input_dtype.is_signed else 0
+        high = 2 if input_dtype == torch.bool else 256
+        image = torch.randint(low, high, (2, 3, 9, 13), generator=generator).to(device, input_dtype)
+        for kernel_size in (3, (3, 5)):
+            expected = median_blur(image.float(), kernel_size, border_type)
+            out = median_blur(image, kernel_size, border_type)
+            assert out.dtype == torch.float32
+            self.assert_close(out, expected, rtol=0, atol=0)
+            self.assert_close(MedianBlur(kernel_size, border_type)(image), expected, rtol=0, atol=0)
+        assert median_blur(image[:, :0], 3, border_type).dtype == torch.float32

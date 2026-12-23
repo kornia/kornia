@@ -20,6 +20,7 @@ import math
 import pytest
 import torch
 
+from kornia.core.exceptions import ShapeError
 from kornia.feature.affine_shape import LAFAffineShapeEstimator, LAFAffNetShapeEstimator, PatchAffineShapeEstimator
 from kornia.feature.laf import (
     get_laf_orientation,
@@ -87,6 +88,12 @@ _SKEWED_SHAPE = [[14.0, 6.0], [-3.0, 17.0]]
 # Entry tolerances of a unit-determinant ellipse matrix computed from a LAF of each dtype.
 _ELLIPSE_ATOL = {torch.float64: 1e-6, torch.float32: 1e-5, torch.float16: 1e-2, torch.bfloat16: 5e-2}
 
+# A LAF of scale ~292 px: products of two of its entries (det 300 * 280 + 40 * 25 = 85000) exceed float16's 65504.
+_LARGE_SHAPE = [[300.0, 40.0], [-25.0, 280.0]]
+
+# Relative tolerances of the scale of an output LAF whose entries are rounded to each dtype.
+_SCALE_RTOL = {torch.float64: 1e-6, torch.float32: 1e-5, torch.float16: 4e-3, torch.bfloat16: 3e-2}
+
 
 def _gaussian_blob(
     h: int, w: int, center: tuple[float, float], axes: tuple[float, float], angle_deg: float, device, dtype
@@ -123,9 +130,8 @@ class TestPatchAffineShapeEstimator(BaseTester):
         expected = torch.tensor([[[1.0, 0.0, 1.0]]], device=device, dtype=dtype)
         self.assert_close(out, expected)
 
+    @pytest.mark.applies_to(dtypes=("float16", "bfloat16"), reason="half-precision regression test")
     def test_half_precision_retains_anisotropic_shape(self, device, dtype):
-        if dtype not in (torch.float16, torch.bfloat16):
-            pytest.skip("half-precision regression test")
         patch = torch.zeros(1, 1, 32, 32, device=device, dtype=dtype)
         patch[:, :, 15:17, 9:23] = 1
         expected = PatchAffineShapeEstimator(32).to(device)(patch.float()).to(dtype)
@@ -139,9 +145,8 @@ class TestPatchAffineShapeEstimator(BaseTester):
         assert patch.grad is not None
         assert torch.isfinite(patch.grad).all()
 
+    @pytest.mark.applies_to(dtypes=("float16", "bfloat16"), reason="half-precision regression test")
     def test_half_precision_uses_float32_weighting(self, device, dtype):
-        if dtype not in (torch.float16, torch.bfloat16):
-            pytest.skip("half-precision regression test")
         patch = torch.zeros(1, 1, 32, 32, device=device, dtype=dtype)
         patch[:, :, 2:4, 14:16] = 1
         reference = PatchAffineShapeEstimator(32).to(device)
@@ -153,21 +158,14 @@ class TestPatchAffineShapeEstimator(BaseTester):
 
         assert torch.equal(out, expected)
 
-    def test_shape(self, device):
-        inp = torch.rand(1, 1, 32, 32, device=device)
-        ori = PatchAffineShapeEstimator(32).to(device)
-        ang = ori(inp)
-        assert ang.shape == torch.Size([1, 1, 3])
-
     def test_shape_batch(self, device):
         inp = torch.rand(2, 1, 32, 32, device=device)
         ori = PatchAffineShapeEstimator(32).to(device)
         ang = ori(inp)
         assert ang.shape == torch.Size([2, 1, 3])
 
-    def test_print(self, device):
-        sift = PatchAffineShapeEstimator(32)
-        sift.__repr__()
+    def test_repr(self):
+        assert repr(PatchAffineShapeEstimator(19, eps=1e-6)) == "PatchAffineShapeEstimator(patch_size=19, eps=1e-06)"
 
     def test_toy(self, device):
         aff = PatchAffineShapeEstimator(19).to(device)
@@ -177,11 +175,40 @@ class TestPatchAffineShapeEstimator(BaseTester):
         expected = torch.tensor([[[0.4146, 0.0000, 1.0000]]], device=device)
         self.assert_close(abc, expected, atol=1e-4, rtol=1e-4)
 
+    @pytest.mark.parametrize(
+        ("patch_size", "shape"),
+        [
+            (19, (2, 1, 1, 19)),
+            (19, (2, 1, 19, 1)),
+            (19, (2, 1, 1, 1)),
+            (19, (2, 1, 18, 19)),
+            (19, (2, 1, 20, 20)),
+            (19, (2, 3, 19, 19)),
+            (32, (2, 1, 19, 19)),
+            (1, (2, 1, 32, 32)),
+        ],
+    )
+    def test_rejects_patch_that_is_not_patch_size_square_6530(self, device, dtype, patch_size, shape):
+        # Without the check a strip such as (1, 19) broadcasts against the 19 x 19 weighting and gives the circle
+        # (1, 0, 1) whatever its content, and patch_size=1 weights a patch of any size uniformly.
+        patch = torch.rand(*shape, device=device, dtype=dtype)
+        with pytest.raises(ShapeError):
+            PatchAffineShapeEstimator(patch_size).to(device, dtype)(patch)
+
     def test_gradcheck(self, device):
         batch_size, channels, height, width = 1, 1, 13, 13
         ori = PatchAffineShapeEstimator(width).to(device)
         patches = torch.rand(batch_size, channels, height, width, device=device, dtype=torch.float64)
         self.gradcheck(ori, (patches,), nondet_tol=1e-4)
+
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS does not support float64")
+    def test_float64_matches_the_numpy_reference(self, device):
+        # The expected values come from plain NumPy with the Gaussian weighting built in float64 (snippet in the PR); a
+        # weighting rounded to float32 misses them by far more than 1e-12, which allows for the summation order.
+        patch = ((torch.arange(361, dtype=torch.float64) * 0.61 + 0.05) % 1.0).reshape(1, 1, 19, 19).to(device)
+        expected = torch.tensor([1.0, 0.6483032711577077, 0.903999437822951], device=device, dtype=torch.float64)
+        for estimator in (PatchAffineShapeEstimator(19), PatchAffineShapeEstimator(19).double()):
+            self.assert_close(estimator.to(device)(patch)[0, 0], expected, rtol=1e-12, atol=0.0)
 
 
 class TestAffineShapeKernelBuffer(BaseTester):
@@ -197,13 +224,12 @@ class TestAffineShapeKernelBuffer(BaseTester):
         assert mod.weighting.dtype == torch.float16
         assert mod.weighting.device == torch.empty(0, device=device).device
 
-    def test_kernel_stays_out_of_state_dict(self, device):
+    def test_kernel_stays_out_of_state_dict(self):
         """Registered non-persistent, so existing checkpoints keep loading with strict=True."""
         assert "weighting" not in PatchAffineShapeEstimator(19).state_dict()
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="float64 is unavailable on MPS")
     def test_forward_does_not_mutate_the_module(self, device):
-        if device.type == "mps":
-            pytest.skip("float64 is unavailable on MPS")
         mod = PatchAffineShapeEstimator(19)
         before = (mod.weighting.dtype, mod.weighting.device)
         mod(torch.rand(2, 1, 19, 19, dtype=torch.float64))
@@ -211,12 +237,56 @@ class TestAffineShapeKernelBuffer(BaseTester):
 
 
 class TestLAFAffineShapeEstimator(BaseTester):
-    def test_shape(self, device):
-        inp = torch.rand(1, 1, 32, 32, device=device)
-        laf = torch.rand(1, 1, 2, 3, device=device)
-        ori = LAFAffineShapeEstimator().to(device)
-        out = ori(laf, inp)
-        assert out.shape == laf.shape
+    @pytest.mark.parametrize("layout", ["contiguous", "sliced", "transposed"])
+    @pytest.mark.parametrize("preserve_orientation", [False, True])
+    def test_selected_laf_layouts(self, device, dtype, layout, preserve_orientation):
+        # Keeping the first K detections per image leaves gaps between batches. Transposing image/feature axes
+        # also produces a valid (B, N, 2, 3) layout whose first two axes cannot be flattened with view.
+        centers = torch.tensor(
+            [[[12.0, 14.0], [20.0, 15.0], [14.0, 24.0]], [[17.0, 16.0], [22.0, 20.0], [24.0, 28.0]]],
+            device=device,
+            dtype=dtype,
+        )
+        shape = torch.tensor([[4.0, 1.0], [-1.0, 5.0]], device=device, dtype=dtype)
+        laf = torch.cat([shape.expand(2, 3, 2, 2), centers[..., None]], dim=-1).requires_grad_()
+        if layout == "sliced":
+            laf, centers = laf[:, :2], centers[:, :2]
+        elif layout == "transposed":
+            laf, centers = laf.transpose(0, 1), centers.transpose(0, 1)
+        assert laf.is_contiguous() == (layout == "contiguous")
+        image = torch.rand(laf.shape[0], 1, 40, 40, device=device, dtype=dtype, requires_grad=True)
+        estimator = LAFAffineShapeEstimator(9, preserve_orientation=preserve_orientation).to(device, dtype)
+
+        # The existing caller workaround must give the same adaptation and gradients, without reordering LAFs.
+        dense_laf = laf.detach().contiguous().requires_grad_()
+        dense_image = image.detach().clone().requires_grad_()
+        expected = estimator(dense_laf, dense_image)
+        actual = estimator(laf, image)
+        self.assert_close(actual, expected)
+        assert actual.dtype == dtype
+        assert actual.device == device
+        self.assert_close(actual[..., 2], centers)
+        # All input shapes have determinant 4 * 5 - 1 * (-1) = 21; adaptation preserves their scale.
+        expected_scale = torch.full((*laf.shape[:2], 1, 1), math.sqrt(21.0), device=device, dtype=dtype)
+        self.assert_close(get_laf_scale(actual), expected_scale)
+        if preserve_orientation:
+            self.assert_close(get_laf_orientation(actual), get_laf_orientation(laf))
+        else:
+            self.assert_close(actual[..., 0, 1], torch.zeros_like(actual[..., 0, 1]))
+
+        actual_grads = torch.autograd.grad(actual.square().sum(), (laf, image))
+        expected_grads = torch.autograd.grad(expected.square().sum(), (dense_laf, dense_image))
+        for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+            assert torch.isfinite(actual_grad).all()
+            assert actual_grad.abs().sum() > 0
+            self.assert_close(actual_grad, expected_grad)
+
+    def test_dynamo_selected_lafs(self, device, dtype, torch_optimizer):
+        laf = torch.tensor([[[[4.0, 1.0, 16.0], [-1.0, 5.0, 18.0]]]], device=device, dtype=dtype)
+        laf = laf.repeat(2, 3, 1, 1)[:, :2]
+        image = torch.rand(2, 1, 40, 40, device=device, dtype=dtype)
+        estimator = LAFAffineShapeEstimator(9).to(device, dtype)
+        self.assert_close(torch_optimizer(estimator)(laf, image), estimator(laf.contiguous(), image))
 
     def test_shape_batch(self, device):
         inp = torch.rand(2, 1, 32, 32, device=device)
@@ -225,9 +295,11 @@ class TestLAFAffineShapeEstimator(BaseTester):
         out = ori(laf, inp)
         assert out.shape == laf.shape
 
-    def test_print(self, device):
-        sift = LAFAffineShapeEstimator()
-        sift.__repr__()
+    def test_repr(self):
+        assert repr(LAFAffineShapeEstimator(19, preserve_orientation=False)) == (
+            "LAFAffineShapeEstimator(patch_size=19, affine_shape_detector=PatchAffineShapeEstimator(patch_size=19, "
+            "eps=1e-10), preserve_orientation=False)"
+        )
 
     def test_toy(self, device, dtype):
         aff = LAFAffineShapeEstimator(32, preserve_orientation=False).to(device, dtype)
@@ -348,13 +420,11 @@ class TestLAFAffineShapeEstimator(BaseTester):
         else:
             self.assert_close(out, expected, rtol=1e-4, atol=1e-4)
 
+    @pytest.mark.applies_to(dtypes=("float16",), reason="float16 regression test")
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS autocast changes the effective dtype")
     def test_degenerate_ellipse_falls_back_to_input_laf_float16(self, device, dtype):
-        if dtype != torch.float16:
-            pytest.skip("float16 regression test")
         # The default patch estimator now catches this nearly one-dimensional patch at the source.
         # Keep the end-to-end assertion to pin the public finite-value and finite-gradient boundary.
-        if device.type == "mps":
-            pytest.skip("MPS autocast changes the effective dtype")
         y = torch.linspace(0, 1, 32, device=device, dtype=dtype).view(32, 1).expand(32, 32)
         x = torch.linspace(0, 1e-4, 32, device=device, dtype=dtype).view(1, 32).expand(32, 32)
         img = (y + x).view(1, 1, 32, 32).clone().requires_grad_()
@@ -368,12 +438,10 @@ class TestLAFAffineShapeEstimator(BaseTester):
         assert laf.grad is not None
         assert torch.isfinite(laf.grad).all()
 
+    @pytest.mark.applies_to(dtypes=("float16", "bfloat16"), reason="half-precision regression test")
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS autocast changes the effective dtype")
     @pytest.mark.parametrize("preserve_orientation", [False, True])
     def test_zero_scale_input_has_finite_fallback(self, device, dtype, preserve_orientation):
-        if dtype not in (torch.float16, torch.bfloat16):
-            pytest.skip("half-precision regression test")
-        if device.type == "mps":
-            pytest.skip("MPS autocast changes the effective dtype")
         img = torch.rand(1, 1, 32, 32, device=device, dtype=dtype, requires_grad=True)
         laf = torch.tensor([[[[0.0, 0.0, 16.0], [0.0, 0.0, 16.0]]]], device=device, dtype=dtype, requires_grad=True)
         aff = LAFAffineShapeEstimator(32, DegenerateShape(), preserve_orientation=preserve_orientation).to(
@@ -452,12 +520,30 @@ class TestLAFAffineShapeEstimator(BaseTester):
             nondet_tol=1e-4,
         )
 
+    @pytest.mark.parametrize("preserve_orientation", [False, True])
+    def test_large_half_precision_laf_is_estimated(self, device, dtype, preserve_orientation):
+        # Products of two entries of this LAF overflow float16 (det 85000 > 65504). It used to be judged invalid in
+        # float16, and the estimate was dropped: a zero-shape frame without preserve_orientation, the input with it.
+        abc = (1.0, 0.3, 0.5)
+        img = torch.rand(1, 1, 96, 128, device=device, dtype=dtype)
+        laf = _laf_with_shape(_LARGE_SHAPE, (70.0, 41.0), device, dtype)
+        aff = LAFAffineShapeEstimator(32, ConstantShape(abc), preserve_orientation=preserve_orientation)
+        out = aff.to(device, dtype)(laf, img)
+        assert out.dtype == dtype
+        frame = make_upright(laf.cpu().double())[0, 0, :, :2]
+        patch_ellipse = torch.tensor([[abc[0], abc[1]], [abc[1], abc[2]]], dtype=torch.float64)
+        expected = frame @ torch.linalg.inv(patch_ellipse) @ frame.T
+        self.assert_close(_unit_ellipse(out), expected / expected.det().sqrt(), rtol=0.0, atol=_ELLIPSE_ATOL[dtype])
+        self.assert_close(out[..., 2], laf[..., 2])
+        actual_scale, expected_scale = get_laf_scale(out.cpu().double()), get_laf_scale(laf.cpu().double())
+        self.assert_close(actual_scale, expected_scale, rtol=_SCALE_RTOL[dtype], atol=0.0)
+
 
 class TestLAFAffNetShapeEstimator(BaseTester):
     def test_singular_prediction_falls_back_upright(self, device, dtype):
         img = torch.rand(1, 1, 32, 32, device=device, dtype=dtype)
         laf = torch.tensor([[[[0.0, 8.0, 16.0], [-8.0, 0.0, 16.0]]]], device=device, dtype=dtype)
-        aff = LAFAffNetShapeEstimator(preserve_orientation=False).to(device, dtype)
+        aff = LAFAffNetShapeEstimator(pretrained=False, preserve_orientation=False).to(device, dtype).eval()
         aff.features = SingularAffNetOutput()
         out = aff(laf, img)
         self.assert_close(out, make_upright(laf))
@@ -469,7 +555,11 @@ class TestLAFAffNetShapeEstimator(BaseTester):
         # make_upright(laf), so the image region is frame @ P: an identity prediction keeps the input shape.
         img = torch.rand(1, 1, 48, 64, device=device, dtype=dtype)
         laf = _laf_with_shape(_SKEWED_SHAPE, (30.0, 22.0), device, dtype)
-        aff = LAFAffNetShapeEstimator(preserve_orientation=preserve_orientation).to(device, dtype)
+        aff = (
+            LAFAffNetShapeEstimator(pretrained=False, preserve_orientation=preserve_orientation)
+            .to(device, dtype)
+            .eval()
+        )
         aff.features = ConstantAffNetOutput(xy)
         out = aff(laf, img)
         frame = make_upright(laf)[0, 0, :, :2].cpu().double()
@@ -497,15 +587,17 @@ class TestLAFAffNetShapeEstimator(BaseTester):
         # dtype; a prediction written over the input shape is 0.76 or more away.
         self.assert_close(_unit_ellipse(out), blob_ellipse, rtol=0.0, atol=0.15)
 
+    @pytest.mark.applies_to(dtypes=("float16", "bfloat16"), reason="half-precision regression test")
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS autocast changes the effective dtype")
     @pytest.mark.parametrize("preserve_orientation", [False, True])
     def test_zero_scale_input_has_finite_fallback(self, device, dtype, preserve_orientation):
-        if dtype not in (torch.float16, torch.bfloat16):
-            pytest.skip("half-precision regression test")
-        if device.type == "mps":
-            pytest.skip("MPS autocast changes the effective dtype")
         img = torch.rand(1, 1, 32, 32, device=device, dtype=dtype, requires_grad=True)
         laf = torch.tensor([[[[0.0, 0.0, 16.0], [0.0, 0.0, 16.0]]]], device=device, dtype=dtype, requires_grad=True)
-        aff = LAFAffNetShapeEstimator(pretrained=False, preserve_orientation=preserve_orientation).to(device, dtype)
+        aff = (
+            LAFAffNetShapeEstimator(pretrained=False, preserve_orientation=preserve_orientation)
+            .to(device, dtype)
+            .eval()
+        )
         aff.features = SingularAffNetOutput()
 
         out = aff(laf, img)
@@ -518,31 +610,12 @@ class TestLAFAffNetShapeEstimator(BaseTester):
         assert laf.grad is not None
         assert torch.isfinite(laf.grad).all()
 
-    def test_shape(self, device):
-        inp = torch.rand(1, 1, 32, 32, device=device)
-        laf = torch.rand(1, 1, 2, 3, device=device)
-        ori = LAFAffNetShapeEstimator(False).to(device).eval()
-        out = ori(laf, inp)
-        assert out.shape == laf.shape
-
-    @pytest.mark.slow
-    def test_pretrained(self, device):
-        inp = torch.rand(1, 1, 32, 32, device=device)
-        laf = torch.rand(1, 1, 2, 3, device=device)
-        ori = LAFAffNetShapeEstimator(True).to(device).eval()
-        out = ori(laf, inp)
-        assert out.shape == laf.shape
-
     def test_shape_batch(self, device):
         inp = torch.rand(2, 1, 32, 32, device=device)
         laf = torch.rand(2, 5, 2, 3, device=device)
-        ori = LAFAffNetShapeEstimator().to(device).eval()
+        ori = LAFAffNetShapeEstimator(pretrained=False).to(device).eval()
         out = ori(laf, inp)
         assert out.shape == laf.shape
-
-    def test_print(self, device):
-        sift = LAFAffNetShapeEstimator()
-        sift.__repr__()
 
     def test_toy(self, device, dtype):
         aff = LAFAffNetShapeEstimator(True).to(device, dtype).eval()
@@ -579,3 +652,57 @@ class TestLAFAffNetShapeEstimator(BaseTester):
             atol=1e-3,
             nondet_tol=1e-3,
         )
+
+    @pytest.mark.parametrize("preserve_orientation", [False, True])
+    def test_large_half_precision_laf_is_estimated(self, device, dtype, preserve_orientation):
+        # Products of two entries of this LAF overflow float16 (det 85000 > 65504). It used to be judged invalid in
+        # float16, and the prediction was dropped: a zero-shape frame without preserve_orientation, the input with it.
+        xy = (0.2, -0.3, -0.4)
+        img = torch.rand(1, 1, 96, 128, device=device, dtype=dtype)
+        laf = _laf_with_shape(_LARGE_SHAPE, (70.0, 41.0), device, dtype)
+        aff = (
+            LAFAffNetShapeEstimator(pretrained=False, preserve_orientation=preserve_orientation)
+            .to(device, dtype)
+            .eval()
+        )
+        aff.features = ConstantAffNetOutput(xy)
+        out = aff(laf, img)
+        assert out.dtype == dtype
+        frame = make_upright(laf.cpu().double())[0, 0, :, :2]
+        prediction = torch.tensor([[1.0 + xy[0], 0.0], [xy[1], 1.0 + xy[2]]], dtype=torch.float64)
+        expected = frame @ prediction @ prediction.T @ frame.T
+        self.assert_close(_unit_ellipse(out), expected / expected.det().sqrt(), rtol=0.0, atol=_ELLIPSE_ATOL[dtype])
+        self.assert_close(out[..., 2], laf[..., 2])
+        actual_scale, expected_scale = get_laf_scale(out.cpu().double()), get_laf_scale(laf.cpu().double())
+        self.assert_close(actual_scale, expected_scale, rtol=_SCALE_RTOL[dtype], atol=0.0)
+
+
+class TestConventionsAffineShape(BaseTester):
+    def test_convention_patch_affine_shape_is_the_normalised_gradient_second_moment(self, device, dtype):
+        # The output (a, b, c) is (<gx^2>, <gx gy>, <gy^2>) of the Gaussian-weighted patch gradients (x right, y down),
+        # divided by its largest entry. On the ramp I = x / 4 - y / 8 the gradient is (1/4, -1/8), so (a, b, c) is
+        # (1, -1/2, 1/4) up to the replicate-padded border rows and columns: (1.0, -0.4903902, 0.25), CPU float64.
+        # The ramp is exact in every dtype.
+        yy, xx = torch.meshgrid(
+            torch.arange(19, dtype=torch.float64), torch.arange(19, dtype=torch.float64), indexing="ij"
+        )
+        patch = (0.25 * xx - 0.125 * yy).view(1, 1, 19, 19).to(device, dtype)
+        estimator = PatchAffineShapeEstimator(19).to(device, dtype)
+        expected = torch.tensor([[[1.0, -0.4903902, 0.25]]], device=device, dtype=dtype)
+        self.assert_close(estimator(patch), expected)
+        # relabelling: the transposed patch swaps a and c and keeps b
+        self.assert_close(estimator(patch.transpose(-1, -2)), expected.flip(-1))
+
+    def test_wart_patch_affine_shape_counts_a_negative_b_as_below_eps_5824(self, device, dtype):
+        # The degeneracy test counts the entries below eps with their sign, so a negative b always counts (#5824). The
+        # ramp 0.25 x + 1e-3 y gives the thin ellipse (1, +0.0039, 1.6e-5) (CPU float64), while its vertical mirror
+        # 0.25 x - 1e-3 y, whose b is negative, gives the circle (1, 0, 1) instead of (1, -0.0039, 1.6e-5).
+        yy, xx = torch.meshgrid(
+            torch.arange(19, dtype=torch.float64), torch.arange(19, dtype=torch.float64), indexing="ij"
+        )
+        estimator = PatchAffineShapeEstimator(19).to(device, dtype)
+        shape = estimator((0.25 * xx + 1e-3 * yy).view(1, 1, 19, 19).to(device, dtype))[0, 0]
+        mirror = estimator((0.25 * xx - 1e-3 * yy).view(1, 1, 19, 19).to(device, dtype))[0, 0]
+        assert shape[1] > 0
+        assert shape[2] < 1e-3
+        self.assert_close(mirror, torch.tensor([1.0, 0.0, 1.0], device=device, dtype=dtype), rtol=0.0, atol=0.0)

@@ -15,14 +15,17 @@
 # limitations under the License.
 #
 
+"""Pinhole cameras with extrinsics: project world points to pixels and back, and the dense helpers that use them."""
+
+import warnings
 from typing import Iterable, List, Union
 
 import torch
 
 from kornia.core.check import KORNIA_CHECK_SAME_DEVICE
-from kornia.core.utils import _torch_inverse_cast
+from kornia.core.utils import _autocast_disabled, _reconcile_under_autocast, _torch_inverse_cast, is_compiling
 from kornia.geometry.conversions import convert_points_from_homogeneous, convert_points_to_homogeneous
-from kornia.geometry.linalg import inverse_transformation, transform_points
+from kornia.geometry.linalg import transform_points
 
 
 def _embed_intrinsics(camera_matrix: torch.Tensor) -> torch.Tensor:
@@ -34,15 +37,30 @@ def _embed_intrinsics(camera_matrix: torch.Tensor) -> torch.Tensor:
 
 
 class PinholeCamera:
-    r"""Class that represents a Pinhole Camera model.
+    r"""Model a batch of pinhole cameras with extrinsics: world points to pixels and back.
+
+    ``cam = PinholeCamera(intrinsics, extrinsics, height, width)`` stores ``B`` cameras: ``(B, 4, 4)`` intrinsics,
+    ``(B, 4, 4)`` world-to-camera extrinsics and the ``(B,)`` image height and width. ``uv = cam.project(points)``
+    takes world points ``(B, N, 3)``, camera ``b`` projecting ``points[b]``, and returns their pixels
+    ``(B, N, 2)``; ``points = cam.unproject(uv, depth)`` takes pixels ``(B, N, 2)`` and their camera-frame depths
+    ``(B, N, 1)`` and returns world points ``(B, N, 3)``. For camera-frame points and a ``3x3`` ``K`` without
+    extrinsics, use :func:`~kornia.geometry.camera.perspective.project_points` and
+    :func:`~kornia.geometry.camera.perspective.unproject_points` instead.
 
     Convention:
-        - ``intrinsics`` is the :math:`(B, 4, 4)` calibration matrix whose top-left :math:`3 \times 3` block is
-          ``[[fx, 0, cx], [0, fy, cy], [0, 0, 1]]``, and ``extrinsics`` the :math:`(B, 4, 4)` **world-to-camera**
-          transform ``[R | t]`` (OpenCV / COLMAP semantics): :meth:`project` takes **world** points, computes
-          ``K (R X + t)`` and returns pixels, while :meth:`unproject` takes pixels and a camera-frame depth and
-          returns **world** points. The functional API takes a ``3x3`` ``K`` and no extrinsics, so it works in
-          the **camera** frame.
+        - ``intrinsics`` is the ``(B, 4, 4)`` calibration matrix whose top-left :math:`3 \times 3` block is
+          ``[[fx, 0, cx], [0, fy, cy], [0, 0, 1]]``, and ``extrinsics`` the ``(B, 4, 4)`` **world-to-camera**
+          transform ``[R | t]`` (OpenCV / COLMAP semantics): :meth:`project` computes ``K (R X + t)`` of
+          **world** points, and :meth:`unproject` returns **world** points. The functional API takes a ``3x3``
+          ``K`` and no extrinsics, so it works in the **camera** frame.
+        - a caller's autocast region does not change :meth:`project` and :meth:`unproject`; in it, intrinsics and
+          extrinsics that mix float32 and half dtypes run in float32. Under ``torch.compile`` on MPS it still does
+          (torch ignores the nested guard there).
+        - with ``B > 1`` cameras the points of :meth:`project`, ``(B, N, 3)`` or ``(B, H, W, 3)``, and the pixels
+          of :meth:`unproject`, ``(B, N, 2)`` or ``(B, H, W, 2)``, need a leading axis of size ``B`` and at least
+          three dimensions: ``(N, 3)`` and ``(1, N, 3)`` points, or ``(N, 2)`` and ``(1, N, 2)`` pixels, raise
+          :class:`ValueError`. A single camera (``B = 1``) takes any ``(*, N, 3)`` points or ``(*, N, 2)`` pixels
+          with at least two dimensions.
         - pixel coordinates are ``(u, v)`` = (column, row) with **integer pixel centres**: pixel ``(0, 0)`` is
           centred at ``(0, 0)``, as :func:`~kornia.geometry.grid.create_meshgrid` enumerates, so a centred image
           has ``cx = (W - 1) / 2``, ``cy = (H - 1) / 2``. COLMAP's half-pixel convention reports the same
@@ -56,26 +74,39 @@ class PinholeCamera:
     .. warning::
         :meth:`scale` and :meth:`scale_` rescale the principal point as ``cx' = s * cx`` (the half-pixel rule),
         which disagrees with the integer pixel centres above:
-        `#4263 <https://github.com/kornia/kornia/issues/4263>`_. With the :math:`(B, N, 4, 4)` storage the
-        validator admits, :meth:`project` raises on :math:`(B, N, 3)` points:
+        `#4263 <https://github.com/kornia/kornia/issues/4263>`_. ``(B, N, 4, 4)`` storage is
+        deprecated and will be rejected in a future release:
         `#4266 <https://github.com/kornia/kornia/issues/4266>`_. The ``intrinsics`` form is not validated, but
         :meth:`project`, :meth:`unproject`, :meth:`intrinsics_inverse` and
         :class:`~kornia.geometry.depth.DepthWarper` read only the top-left :math:`3 \times 3` block, so a
         zero-padded ``K`` behaves like its homogeneous embedding.
 
     Args:
-        intrinsics: torch.Tensor with shape :math:`(B, 4, 4)`
-          containing the full 4x4 camera calibration matrix. The shared shape validator also accepts
-          :math:`(B, N, 4, 4)` for ``PinholeCamerasList``, while :meth:`project` requires
-          the documented :math:`(B, 4, 4)` layout.
-        extrinsics: torch.Tensor with shape :math:`(B, 4, 4)`
+        intrinsics: torch.Tensor with shape ``(B, 4, 4)``
+          containing the full 4x4 camera calibration matrix. Pass ``(B, 4, 4)``:
+          ``(B, N, 4, 4)`` is deprecated, and :meth:`project` and :meth:`unproject` never supported it.
+          ``PinholeCamerasList`` still stores that layout internally.
+        extrinsics: torch.Tensor with shape ``(B, 4, 4)``
           containing the full 4x4 rotation-translation matrix, checked by the same predicate.
-        height: torch.Tensor with shape :math:`(B)` containing the image height.
-        width: torch.Tensor with shape :math:`(B)` containing the image width.
+        height: torch.Tensor with shape ``(B)`` containing the image height.
+        width: torch.Tensor with shape ``(B)`` containing the image width.
 
     .. note::
         We assume that the class attributes are in batch form in order to take
         advantage of PyTorch parallelism to boost computing performance.
+
+    See Also:
+        - :func:`~kornia.geometry.camera.perspective.project_points`: camera-frame points and a ``(*, 3, 3)`` ``K``,
+          with no extrinsics.
+        - :func:`~kornia.geometry.camera.perspective.unproject_points`: pixels at given depths to camera-frame
+          points with a ``(*, 3, 3)`` ``K``.
+        - :func:`pixel2cam`, :func:`cam2pixel`: the two halves of a dense reprojection, a depth map to camera-frame
+          points and those to another camera's pixels, with this class's ``(B, 4, 4)`` matrices.
+        - :class:`~kornia.geometry.depth.DepthWarper`: warps an image between two of these cameras by depth.
+        - :class:`~kornia.geometry.camera.stereo.StereoCamera`: a rectified stereo pair, from its two ``(B, 3, 4)``
+          projection matrices.
+        - :class:`~kornia.sensors.camera.CameraModel`: the experimental camera-model API, with lens distortion and
+          flat parameter vectors but no extrinsics.
 
     """
 
@@ -86,6 +117,17 @@ class PinholeCamera:
         self._check_valid([intrinsics, extrinsics, height, width])
         self._check_valid_params(intrinsics, "intrinsics")
         self._check_valid_params(extrinsics, "extrinsics")
+        is_rank4 = intrinsics.dim() == 4 or extrinsics.dim() == 4
+        if is_rank4 and not torch.jit.is_scripting() and not torch.jit.is_tracing() and not is_compiling():
+            warnings.warn(
+                "Passing (B, N, 4, 4) `intrinsics` or `extrinsics` to `PinholeCamera` is deprecated since kornia "
+                "0.9.1 and will raise a ValueError in a future release: `project` and `unproject` support only "
+                "(B, 4, 4). Flatten the cameras into the batch dimension, for example "
+                "`intrinsics.reshape(-1, 4, 4)` and `extrinsics.reshape(-1, 4, 4)` (expanding a (B, 4, 4) "
+                "matrix across N first), and repeat `height` and `width` to match.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         self._check_valid_shape(height, "height")
         self._check_valid_shape(width, "width")
         self._check_consistent_device([intrinsics, extrinsics, height, width])
@@ -105,9 +147,7 @@ class PinholeCamera:
     @staticmethod
     def _check_valid_params(data: torch.Tensor, data_name: str) -> bool:
         if len(data.shape) not in (3, 4) or data.shape[-2:] != (4, 4):
-            raise ValueError(
-                f"Argument {data_name} shape must be in the following shape Bx4x4 or BxNx4x4. Got {data.shape}"
-            )
+            raise ValueError(f"Argument {data_name} shape must be Bx4x4 or BxNx4x4. Got {data.shape}")
         return True
 
     @staticmethod
@@ -126,7 +166,7 @@ class PinholeCamera:
         r"""Return the device for camera buffers.
 
         Returns:
-            Union[str, torch.device, None] type
+            the ``torch.device`` of the stored intrinsics.
 
         """
         return self._intrinsics.device
@@ -136,7 +176,7 @@ class PinholeCamera:
         r"""The full 4x4 intrinsics matrix.
 
         Returns:
-            torch.Tensor of shape :math:`(B, 4, 4)`.
+            torch.Tensor of shape ``(B, 4, 4)``.
 
         """
         if not self._check_valid_params(self._intrinsics, "intrinsics"):
@@ -148,7 +188,7 @@ class PinholeCamera:
         r"""The full 4x4 extrinsics matrix.
 
         Returns:
-            torch.Tensor of shape :math:`(B, 4, 4)`.
+            torch.Tensor of shape ``(B, 4, 4)``.
 
         """
         if not self._check_valid_params(self._extrinsics, "extrinsics"):
@@ -170,7 +210,7 @@ class PinholeCamera:
         r"""Return the focal length in the x-direction.
 
         Returns:
-            torch.Tensor of shape :math:`(B)`.
+            torch.Tensor of shape ``(B)``.
 
         """
         return self.intrinsics[..., 0, 0]
@@ -180,7 +220,7 @@ class PinholeCamera:
         r"""Return the focal length in the y-direction.
 
         Returns:
-            torch.Tensor of shape :math:`(B)`.
+            torch.Tensor of shape ``(B)``.
 
         """
         return self.intrinsics[..., 1, 1]
@@ -190,7 +230,7 @@ class PinholeCamera:
         r"""Return the x-coordinate of the principal point.
 
         Returns:
-            torch.Tensor of shape :math:`(B)`.
+            torch.Tensor of shape ``(B)``.
 
         """
         return self.intrinsics[..., 0, 2]
@@ -200,7 +240,7 @@ class PinholeCamera:
         r"""Return the y-coordinate of the principal point.
 
         Returns:
-            torch.Tensor of shape :math:`(B)`.
+            torch.Tensor of shape ``(B)``.
 
         """
         return self.intrinsics[..., 1, 2]
@@ -210,7 +250,7 @@ class PinholeCamera:
         r"""Return the x-coordinate of the translation vector.
 
         Returns:
-            torch.Tensor of shape :math:`(B)`.
+            torch.Tensor of shape ``(B)``.
 
         """
         return self.extrinsics[..., 0, -1]
@@ -225,7 +265,7 @@ class PinholeCamera:
         r"""Return the y-coordinate of the translation vector.
 
         Returns:
-            torch.Tensor of shape :math:`(B)`.
+            torch.Tensor of shape ``(B)``.
 
         """
         return self.extrinsics[..., 1, -1]
@@ -240,14 +280,14 @@ class PinholeCamera:
         r"""Returns the z-coordinate of the translation vector.
 
         Returns:
-            torch.Tensor of shape :math:`(B)`.
+            torch.Tensor of shape ``(B)``.
 
         """
         return self.extrinsics[..., 2, -1]
 
     @tz.setter
     def tz(self, value: Union[torch.Tensor, float]) -> None:
-        r"""Set the y-coordinate of the translation vector with the given value."""
+        r"""Set the z-coordinate of the translation vector with the given value."""
         self.extrinsics[..., 2, -1] = value
 
     @property
@@ -255,7 +295,7 @@ class PinholeCamera:
         r"""Return the 3x4 rotation-translation matrix.
 
         Returns:
-            torch.Tensor of shape :math:`(B, 3, 4)`.
+            torch.Tensor of shape ``(B, 3, 4)``.
 
         """
         return self.extrinsics[..., :3, :4]
@@ -265,7 +305,7 @@ class PinholeCamera:
         r"""Return the 3x3 camera matrix containing the intrinsics.
 
         Returns:
-            torch.Tensor of shape :math:`(B, 3, 3)`.
+            torch.Tensor of shape ``(B, 3, 3)``.
 
         """
         return self.intrinsics[..., :3, :3]
@@ -275,7 +315,7 @@ class PinholeCamera:
         r"""Return the 3x3 rotation matrix from the extrinsics.
 
         Returns:
-            torch.Tensor of shape :math:`(B, 3, 3)`.
+            torch.Tensor of shape ``(B, 3, 3)``.
 
         """
         return self.extrinsics[..., :3, :3]
@@ -285,7 +325,7 @@ class PinholeCamera:
         r"""Return the translation vector from the extrinsics.
 
         Returns:
-            torch.Tensor of shape :math:`(B, 3, 1)`.
+            torch.Tensor of shape ``(B, 3, 1)``.
 
         """
         return self.extrinsics[..., :3, -1:]
@@ -306,7 +346,7 @@ class PinholeCamera:
         which is one. See the Convention block on :class:`~kornia.geometry.camera.pinhole.PinholeCamera`.
 
         Returns:
-            torch.Tensor of shape :math:`(B, 4, 4)`.
+            torch.Tensor of shape ``(B, 4, 4)``.
 
         """
         return _embed_intrinsics(_torch_inverse_cast(self.camera_matrix))
@@ -326,7 +366,7 @@ class PinholeCamera:
         Args:
             scale_factor: a torch.Tensor with the scale factor. It has
               to be broadcastable with class members. The expected shape is
-              :math:`(B)` or :math:`(1)`.
+              ``(B)`` or ``(1)``.
 
         Returns:
             the camera model with scaled parameters.
@@ -357,7 +397,7 @@ class PinholeCamera:
         Args:
             scale_factor: a torch.Tensor with the scale factor. It has
               to be broadcastable with class members. The expected shape is
-              :math:`(B)` or :math:`(1)`.
+              ``(B)`` or ``(1)``.
 
         Returns:
             the camera model with scaled parameters.
@@ -379,7 +419,7 @@ class PinholeCamera:
         See the Convention block on :class:`~kornia.geometry.camera.pinhole.PinholeCamera`.
 
         Convention:
-            - ``point_3d`` must be at least rank 2. An unbatched :math:`(3,)` point raises :class:`ValueError`.
+            - ``point_3d`` must be at least rank 2. An unbatched ``(3,)`` point raises :class:`ValueError`.
               An empty point set returns an empty result.
             - a point whose **camera-frame** ``z`` is 0 does not raise: ``K`` is applied first and the
               perspective divide is then skipped, so the result is the undivided ``K (R X + t)``.
@@ -390,11 +430,11 @@ class PinholeCamera:
 
         Args:
             point_3d: torch.Tensor containing the 3d points to be projected
-                to the camera plane. The shape of the torch.Tensor can be :math:`(*, 3)` with at least two
-                dimensions.
+                to the camera plane. The shape of the torch.Tensor can be ``(*, 3)`` with at least two
+                dimensions; with ``B > 1`` cameras, ``(B, *, N, 3)``, camera ``b`` projecting ``point_3d[b]``.
 
         Returns:
-            torch.Tensor of (u, v) cam coordinates with shape :math:`(*, 2)`.
+            torch.Tensor of (u, v) pixel coordinates with shape ``(*, 2)``.
 
         Example:
             >>> _ = torch.manual_seed(0)
@@ -422,13 +462,13 @@ class PinholeCamera:
 
         Args:
             point_2d: torch.Tensor containing the 2d to be projected to
-                world coordinates. The shape of the torch.Tensor can be :math:`(*, 2)` with at least two
-                dimensions.
+                world coordinates. The shape of the torch.Tensor can be ``(*, 2)`` with at least two
+                dimensions; with ``B > 1`` cameras, ``(B, *, N, 2)``, camera ``b`` unprojecting ``point_2d[b]``.
             depth: torch.Tensor containing the depth value of each 2d
-                points. The torch.Tensor shape must be equal to point2d :math:`(*, 1)`.
+                points. The torch.Tensor shape must be equal to point2d ``(*, 1)``.
 
         Returns:
-            torch.Tensor of (x, y, z) world coordinates with shape :math:`(*, 3)`.
+            torch.Tensor of (x, y, z) world coordinates with shape ``(*, 3)``.
 
         Example:
             >>> _ = torch.manual_seed(0)
@@ -455,11 +495,13 @@ class PinholeCamera:
         4x4 product. For a homogeneous embedding the result matches ``intrinsics @ extrinsics``
         bit for bit on CPU, and to the dtype's rounding on MPS.
         """
-        K = self._intrinsics[..., :3, :3]
-        E = self._extrinsics
+        K, E = _reconcile_under_autocast(self._intrinsics[..., :3, :3], self._extrinsics)
         P = torch.zeros(*K.shape[:-2], 4, 4, device=K.device, dtype=K.dtype)
-        P[..., :3, :3] = K @ E[..., :3, :3]
-        P[..., :3, 3:] = K @ E[..., :3, 3:]
+        # Outside a caller's autocast region, which would round these products to half precision and the pixels with
+        # them, 0.02 px in bfloat16 at 256 px on top of the product of transform_points (#6601).
+        with _autocast_disabled(K.device.type):
+            P[..., :3, :3] = K @ E[..., :3, :3]
+            P[..., :3, 3:] = K @ E[..., :3, 3:]
         P[..., 3, 3] = 1.0
         return P
 
@@ -539,7 +581,7 @@ class PinholeCamerasList(PinholeCamera):
     .. note::
         The underlying data torch.Tensor will be stacked in the first dimension.
         That's it, given a list of two camera instances, the intrinsics torch.Tensor
-        will have a shape :math:`(B, N, 4, 4)` where :math:`B` is the batch
+        will have a shape ``(B, N, 4, 4)`` where :math:`B` is the batch
         size and :math:`N` is the numbers of cameras (in this case two).
 
     Args:
@@ -549,6 +591,12 @@ class PinholeCamerasList(PinholeCamera):
 
     def __init__(self, pinholes_list: Iterable[PinholeCamera]) -> None:
         self._initialize_parameters(pinholes_list)
+
+    @staticmethod
+    def _check_valid_params(data: torch.Tensor, data_name: str) -> bool:
+        if len(data.shape) != 4 or data.shape[-2:] != (4, 4):
+            raise ValueError(f"Argument {data_name} shape must be in the following shape BxNx4x4. Got {data.shape}")
+        return True
 
     def _initialize_parameters(self, pinholes: Iterable[PinholeCamera]) -> "PinholeCamerasList":
         r"""Initialise the class attributes given a cameras list."""
@@ -570,6 +618,26 @@ class PinholeCamerasList(PinholeCamera):
         self._extrinsics: torch.Tensor = torch.stack(extrinsics, dim=1)
         return self
 
+    def clone(self) -> "PinholeCamerasList":
+        """Return a copy of the list, with each camera cloned."""
+        return PinholeCamerasList([self.get_pinhole(index).clone() for index in range(self.num_cameras)])
+
+    def scale(self, scale_factor: torch.Tensor) -> "PinholeCamerasList":
+        """Scale the cameras by a vector factor along the batch dimension, returning a new list."""
+        return self.clone().scale_(scale_factor)
+
+    def scale_(self, scale_factor: Union[float, torch.Tensor]) -> "PinholeCamerasList":
+        r"""Scale the cameras in place, applying a vector factor along the batch dimension."""
+        if isinstance(scale_factor, torch.Tensor) and scale_factor.ndim == 1:
+            scale_factor = scale_factor[..., None]
+        self.intrinsics[..., 0, 0] *= scale_factor
+        self.intrinsics[..., 1, 1] *= scale_factor
+        self.intrinsics[..., 0, 2] *= scale_factor
+        self.intrinsics[..., 1, 2] *= scale_factor
+        self.height = self.height * scale_factor
+        self.width = self.width * scale_factor
+        return self
+
     @property
     def num_cameras(self) -> int:
         r"""Return the number of pinholes cameras per batch."""
@@ -587,258 +655,47 @@ class PinholeCamerasList(PinholeCamera):
         return PinholeCamera(intrinsics, extrinsics, height, width)
 
 
-def pinhole_matrix(pinholes: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    r"""Return the pinhole matrix from a pinhole model.
-
-    See the Convention block on :class:`~kornia.geometry.camera.pinhole.PinholeCamera`.
-
-    Convention:
-        - ``pinholes`` is the legacy 12-vector layout
-          ``(fx, fy, cx, cy, height, width, rx, ry, rz, tx, ty, tz)``, where ``(rx, ry, rz)`` is an angle-axis
-          rotation and ``(tx, ty, tz)`` a translation; only the first four entries are read here.
-        - an input that is not :math:`(N, 12)` raises :class:`AssertionError` carrying the offending shape,
-          not a :class:`~kornia.core.exceptions.ShapeError`.
-
-    .. note::
-        Superseded by :class:`~kornia.geometry.camera.pinhole.PinholeCamera` and its ``camera_matrix`` property.
-
-    .. warning::
-        The output is built as ``eye(4) + eps`` before the parameters are written, so every structural zero
-        carries ``eps``; ``eps=0.0`` returns the exact matrix.
-        `#4268 <https://github.com/kornia/kornia/issues/4268>`_.
-
-    Args:
-        pinholes: torch.Tensor of pinhole models.
-        eps: epsilon for numerical stability.
-
-    Returns:
-        torch.Tensor of pinhole matrices.
-
-    Shape:
-        - Input: :math:`(N, 12)`
-        - Output: :math:`(N, 4, 4)`
-
-    Example:
-        >>> rng = torch.manual_seed(0)
-        >>> pinhole = torch.rand(1, 12)    # Nx12
-        >>> pinhole_matrix(pinhole)  # Nx4x4
-        tensor([[[4.9626e-01, 1.0000e-06, 8.8477e-02, 1.0000e-06],
-                 [1.0000e-06, 7.6822e-01, 1.3203e-01, 1.0000e-06],
-                 [1.0000e-06, 1.0000e-06, 1.0000e+00, 1.0000e-06],
-                 [1.0000e-06, 1.0000e-06, 1.0000e-06, 1.0000e+00]]])
-
-    """
-    if not (len(pinholes.shape) == 2 and pinholes.shape[1] == 12):
-        raise AssertionError(pinholes.shape)
-    # unpack pinhole values
-    fx, fy, cx, cy = torch.chunk(pinholes[..., :4], 4, dim=1)  # Nx1
-    # create output container
-    k = torch.eye(4, device=pinholes.device, dtype=pinholes.dtype) + eps
-    k = k.view(1, 4, 4).repeat(pinholes.shape[0], 1, 1)  # Nx4x4
-    # fill output with pinhole values
-    k[..., 0, 0:1] = fx
-    k[..., 0, 2:3] = cx
-    k[..., 1, 1:2] = fy
-    k[..., 1, 2:3] = cy
-    return k
-
-
-def inverse_pinhole_matrix(pinhole: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    r"""Return the inverted pinhole matrix from a pinhole model.
-
-    See the Convention block on :class:`~kornia.geometry.camera.pinhole.PinholeCamera`.
-
-    Convention:
-        - ``pinhole`` is the legacy 12-vector layout
-          ``(fx, fy, cx, cy, height, width, rx, ry, rz, tx, ty, tz)``, where ``(rx, ry, rz)`` is an angle-axis
-          rotation and ``(tx, ty, tz)`` a translation; only the first four entries are read here.
-        - an input that is not :math:`(N, 12)` raises :class:`AssertionError` carrying the offending shape,
-          not a :class:`~kornia.core.exceptions.ShapeError`.
-
-    .. note::
-        Superseded by :meth:`~kornia.geometry.camera.pinhole.PinholeCamera.intrinsics_inverse`.
-
-    .. warning::
-        The focal lengths are inverted as ``1 / (fx + eps)``, which inverts a perturbed matrix rather than the
-        one ``pinhole_matrix`` returns, and a zero focal length gives a large value instead of raising.
-        `#4268 <https://github.com/kornia/kornia/issues/4268>`_.
-
-    Args:
-        pinhole: torch.Tensor with pinhole models.
-        eps: epsilon for numerical stability.
-
-    Returns:
-        torch.Tensor of inverted pinhole matrices.
-
-    Shape:
-        - Input: :math:`(N, 12)`
-        - Output: :math:`(N, 4, 4)`
-
-    Example:
-        >>> rng = torch.manual_seed(0)
-        >>> pinhole = torch.rand(1, 12)  # Nx12
-        >>> inverse_pinhole_matrix(pinhole)  # Nx4x4
-        tensor([[[ 2.0151,  0.0000, -0.1783,  0.0000],
-                 [ 0.0000,  1.3017, -0.1719,  0.0000],
-                 [ 0.0000,  0.0000,  1.0000,  0.0000],
-                 [ 0.0000,  0.0000,  0.0000,  1.0000]]])
-
-    """
-    if not (len(pinhole.shape) == 2 and pinhole.shape[1] == 12):
-        raise AssertionError(pinhole.shape)
-    # unpack pinhole values
-    fx, fy, cx, cy = torch.chunk(pinhole[..., :4], 4, dim=1)  # Nx1
-    # create output container
-    k = torch.eye(4, device=pinhole.device, dtype=pinhole.dtype)
-    k = k.view(1, 4, 4).repeat(pinhole.shape[0], 1, 1)  # Nx4x4
-    # fill output with inverse values
-    k[..., 0, 0:1] = 1.0 / (fx + eps)
-    k[..., 1, 1:2] = 1.0 / (fy + eps)
-    k[..., 0, 2:3] = -1.0 * cx / (fx + eps)
-    k[..., 1, 2:3] = -1.0 * cy / (fy + eps)
-    return k
-
-
-def scale_pinhole(pinholes: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    r"""Scale the pinhole matrix for each pinhole model.
-
-    .. note::
-        Superseded by :meth:`~kornia.geometry.camera.pinhole.PinholeCamera.scale`.
-        This legacy 12-vector API is tracked in `#4268 <https://github.com/kornia/kornia/issues/4268>`_.
-
-    Args:
-        pinholes: torch.Tensor with the pinhole model.
-        scale: torch.Tensor of scales.
-
-    Returns:
-        torch.Tensor of scaled pinholes.
-
-    Shape:
-        - Input: :math:`(N, 12)` and :math:`(N, 1)`
-        - Output: :math:`(N, 12)`
-
-    Example:
-        >>> rng = torch.manual_seed(0)
-        >>> pinhole_i = torch.rand(1, 12)  # Nx12
-        >>> scales = 2.0 * torch.ones(1)   # N
-        >>> scale_pinhole(pinhole_i, scales)  # Nx12
-        tensor([[0.9925, 1.5364, 0.1770, 0.2641, 0.6148, 1.2682, 0.4901, 0.8964, 0.4556,
-                 0.6323, 0.3489, 0.4017]])
-
-    """
-    if not (len(pinholes.shape) == 2 and pinholes.shape[1] == 12):
-        raise AssertionError(pinholes.shape)
-    if len(scale.shape) != 1:
-        raise AssertionError(scale.shape)
-    pinholes_scaled = pinholes.clone()
-    pinholes_scaled[..., :6] = pinholes[..., :6] * scale.unsqueeze(-1)
-    return pinholes_scaled
-
-
-def get_optical_pose_base(pinholes: torch.Tensor) -> torch.Tensor:
-    """Compute extrinsic transformation matrices for pinholes.
-
-    .. warning::
-        This function validates its input and then always raises :class:`NotImplementedError`: the
-        ``rtvec_to_pose`` helper it needs does not exist in kornia. Tracked in
-        `#4283 <https://github.com/kornia/kornia/issues/4283>`_.
-
-    Args:
-        pinholes: torch.Tensor of form [fx fy cx cy h w rx ry rz tx ty tz]
-                           of size (N, 12).
-
-    Returns:
-        torch.Tensor of extrinsic transformation matrices of size (N, 4, 4).
-
-    """
-    if not (len(pinholes.shape) == 2 and pinholes.shape[1] == 12):
-        raise AssertionError(pinholes.shape)
-    # TODO: where is rtvec_to_pose?
-    raise NotImplementedError
-    # TODO: We have rtvec_to_pose in torchgeometry
-    # https://github.com/whh14/torchgeometry/blob/master/torchgeometry/conversions.py#L240
-    # But it relies on axis_angle_to_rotation_matrix
-    # And since then, it was changed from returning Nx4x4 matrix to Nx3x3
-    # return rtvec_to_pose(optical_pose_parent)   type: ignore
-
-
-def homography_i_H_ref(pinhole_i: torch.Tensor, pinhole_ref: torch.Tensor) -> torch.Tensor:
-    r"""Homography from reference to ith pinhole.
-
-    .. note::
-        The pinhole model is represented in a single vector as follows:
-
-        .. math::
-            pinhole = (f_x, f_y, c_x, c_y, height, width,
-            r_x, r_y, r_z, t_x, t_y, t_z)
-
-        where:
-            :math:`(r_x, r_y, r_z)` is the rotation vector in angle-axis
-            convention.
-
-            :math:`(t_x, t_y, t_z)` is the translation vector.
-
-    .. math::
-
-        H_{ref}^{i} = K_{i} * T_{ref}^{i} * K_{ref}^{-1}
-
-    .. warning::
-        This function validates its input and then always raises :class:`NotImplementedError`: it calls
-        ``get_optical_pose_base``, which is unimplemented. Tracked in
-        `#4283 <https://github.com/kornia/kornia/issues/4283>`_.
-
-    Args:
-        pinhole_i: torch.Tensor with pinhole model for ith frame.
-        pinhole_ref: torch.Tensor with pinhole model for reference frame.
-
-    Returns:
-        tensors that convert depth points (u, v, d) from pinhole_ref to pinhole_i.
-
-    Shape:
-        - Input: :math:`(N, 12)` and :math:`(N, 12)`
-        - Output: :math:`(N, 4, 4)`
-
-    Example:
-        pinhole_i = torch.rand(1, 12)    # Nx12
-        pinhole_ref = torch.rand(1, 12)  # Nx12
-        homography_i_H_ref(pinhole_i, pinhole_ref)  # Nx4x4
-
-    """
-    # TODO: Add doctest once having `rtvec_to_pose`.
-    if not (len(pinhole_i.shape) == 2 and pinhole_i.shape[1] == 12):
-        raise AssertionError(pinhole_i.shape)
-    if pinhole_i.shape != pinhole_ref.shape:
-        raise AssertionError(pinhole_ref.shape)
-    i_pose_base = get_optical_pose_base(pinhole_i)
-    ref_pose_base = get_optical_pose_base(pinhole_ref)
-    i_pose_ref = torch.matmul(i_pose_base, inverse_transformation(ref_pose_base))
-    return torch.matmul(pinhole_matrix(pinhole_i), torch.matmul(i_pose_ref, inverse_pinhole_matrix(pinhole_ref)))
-
-
 # based on:
 # https://github.com/ClementPinard/SfmLearner-Pytorch/blob/master/inverse_warp.py#L26
 
 
 def pixel2cam(depth: torch.Tensor, intrinsics_inv: torch.Tensor, pixel_coords: torch.Tensor) -> torch.Tensor:
-    r"""Transform coordinates in the pixel frame to the camera frame.
+    r"""Unproject a depth map to camera-frame points through a 4x4 inverse intrinsics matrix.
 
-    See the Convention block on :class:`~kornia.geometry.camera.pinhole.PinholeCamera`.
+    ``points = pixel2cam(depth, intrinsics_inv, pixel_coords)`` takes a ``(B, 1, H, W)`` depth map, the
+    ``(B, 4, 4)`` inverse intrinsics that :meth:`PinholeCamera.intrinsics_inverse` returns and the homogeneous
+    pixel grid ``(B, H, W, 3)`` of ``(u, v, 1)``, and returns the camera-frame point ``depth * K^-1 (u, v, 1)`` of
+    every pixel as ``(B, H, W, 3)``. It is the first half of the dense warp of
+    :class:`~kornia.geometry.depth.DepthWarper`; :func:`cam2pixel` is the second. For a ``3x3`` ``K``, use
+    :func:`~kornia.geometry.depth.depth_to_3d_v2`, which builds the pixel grid itself.
 
     Convention:
-        - ``intrinsics_inv`` is a :math:`(B, 4, 4)` inverse calibration matrix (the
+        - ``intrinsics_inv`` is a ``(B, 4, 4)`` inverse calibration matrix (the
           :class:`~kornia.geometry.camera.pinhole.PinholeCamera` layout, not a ``3x3`` ``K``), and ``depth`` is
-          the camera-frame ``z`` at each pixel of the ``(u, v, 1)`` grid.
-        - a ``depth`` that is not ``Bx1xHxW``, an ``intrinsics_inv`` that is not :math:`(B, 4, 4)` or a
-          ``pixel_coords`` that is not ``BxHxWx3`` raises :class:`ValueError`; that ``pixel_coords`` matches
-          the ``H`` and ``W`` of ``depth`` is not checked.
+          the camera-frame ``z`` at each pixel of the ``(u, v, 1)`` grid. Pixel centres are integers; see the
+          Convention block on :class:`~kornia.geometry.camera.pinhole.PinholeCamera`.
+        - a ``depth`` that is not ``(B, 1, H, W)``, an ``intrinsics_inv`` that is not ``(B, 4, 4)`` or a
+          ``pixel_coords`` that is not ``(B, H, W, 3)`` raises :class:`ValueError`. That ``pixel_coords`` matches
+          the ``H`` and ``W`` of ``depth`` is not checked up front: the two broadcast, so a mismatch raises a
+          broadcasting ``RuntimeError`` unless one of the sizes is 1.
+        - the batch of ``intrinsics_inv`` is that of ``pixel_coords`` or 1, and ``depth`` broadcasts against the
+          result: one camera and one grid serve a batch of depth maps.
 
     Args:
-        depth: the source depth maps. Shape must be Bx1xHxW.
-        intrinsics_inv: the inverse intrinsics camera matrix. Shape must be Bx4x4.
-        pixel_coords: the grid with (u, v, 1) pixel coordinates. Shape must be BxHxWx3.
+        depth: the source depth maps. Shape must be ``(B, 1, H, W)``.
+        intrinsics_inv: the inverse intrinsics camera matrix. Shape must be ``(B, 4, 4)``.
+        pixel_coords: the grid with (u, v, 1) pixel coordinates. Shape must be ``(B, H, W, 3)``.
 
     Returns:
-        torch.Tensor of shape BxHxWx3 with (x, y, z) cam coordinates.
+        torch.Tensor of shape ``(B, H, W, 3)`` with (x, y, z) cam coordinates.
+
+    See Also:
+        - :func:`cam2pixel`: the second half of the warp, camera-frame points to the pixels of a camera.
+        - :class:`PinholeCamera`: the camera model whose ``(B, 4, 4)`` matrices this function takes.
+        - :func:`~kornia.geometry.depth.depth_to_3d_v2`: the same points from a ``3x3`` ``K``, without a grid
+          to pass.
+        - :func:`~kornia.geometry.camera.perspective.unproject_points`: selected pixels at given depths, with a
+          ``3x3`` ``K``.
 
     """
     if not (len(depth.shape) == 4 and depth.shape[1] == 1):
@@ -856,14 +713,25 @@ def pixel2cam(depth: torch.Tensor, intrinsics_inv: torch.Tensor, pixel_coords: t
 
 
 def cam2pixel(cam_coords_src: torch.Tensor, dst_proj_src: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
-    r"""Transform coordinates in the camera frame to the pixel frame.
+    r"""Project a map of camera-frame points to pixels through a 4x4 projection matrix.
 
-    See the Convention block on :class:`~kornia.geometry.camera.pinhole.PinholeCamera`.
+    ``uv = cam2pixel(cam_coords_src, dst_proj_src)`` takes a ``(B, H, W, 3)`` map of points in the source camera
+    frame and the ``(B, 4, 4)`` projection ``dst_proj_src``, which moves a source-frame point into the destination
+    camera frame and applies the destination intrinsics, and returns their ``(u, v)`` pixel coordinates in the
+    destination camera, ``(B, H, W, 2)``. It is the second half of the dense warp of
+    :class:`~kornia.geometry.depth.DepthWarper`, after :func:`pixel2cam`. For points already in a camera's frame
+    and a ``3x3`` ``K``, use :func:`~kornia.geometry.camera.perspective.project_points`.
 
     Convention:
-        - ``dst_proj_src`` is a :math:`(B, 4, 4)` projection matrix (the
+        - ``dst_proj_src`` is a ``(B, 4, 4)`` projection matrix (the
           :class:`~kornia.geometry.camera.pinhole.PinholeCamera` layout, not a ``3x3`` ``K``), and the result is
-          ``(u, v)`` pixel coordinates in the destination frame.
+          ``(u, v)`` pixel coordinates in the destination frame, with integer pixel centres; see the Convention
+          block on :class:`~kornia.geometry.camera.pinhole.PinholeCamera`.
+        - the batch of ``dst_proj_src`` is that of ``cam_coords_src`` or 1. A point behind the camera is divided
+          like any other and is not flagged.
+        - ``float16`` and ``bfloat16`` points return their dtype. Half-precision points and matrices are
+          projected and divided in ``float32`` and the pixels rounded once, so a numerator ``fx * x + cx * z``
+          beyond the ``float16`` range does not overflow.
 
     .. warning::
         The perspective division is ``x / (z + eps)`` rather than a guarded divide, so ``z = 0`` gives
@@ -872,19 +740,34 @@ def cam2pixel(cam_coords_src: torch.Tensor, dst_proj_src: torch.Tensor, eps: flo
         `#4267 <https://github.com/kornia/kornia/issues/4267>`_.
 
     Args:
-        cam_coords_src: (x, y, z) coordinates defined in the first camera coordinates system. Shape must be BxHxWx3.
+        cam_coords_src: (x, y, z) coordinates defined in the first camera coordinates system. Shape must be
+            ``(B, H, W, 3)``.
         dst_proj_src: the projection matrix between the
-          reference and the non reference camera frame. Shape must be Bx4x4.
+          reference and the non reference camera frame. Shape must be ``(B, 4, 4)``.
         eps: small value to avoid division by zero error.
 
     Returns:
-        torch.Tensor of shape BxHxWx2 with (u, v) pixel coordinates.
+        torch.Tensor of shape ``(B, H, W, 2)`` with (u, v) pixel coordinates.
+
+    See Also:
+        - :func:`pixel2cam`: the first half of the warp, a depth map to camera-frame points.
+        - :class:`PinholeCamera`: the camera model whose ``(B, 4, 4)`` matrices compose ``dst_proj_src``.
+        - :func:`~kornia.geometry.camera.perspective.project_points`: camera-frame points to pixels with a
+          ``3x3`` ``K``, skipping the divide at ``z = 0`` instead of adding ``eps``.
 
     """
     if not (len(cam_coords_src.shape) == 4 and cam_coords_src.shape[3] == 3):
         raise ValueError(f"Input cam_coords_src has to be in the shape of BxHxWx3. Got {cam_coords_src.shape}")
     if not (len(dst_proj_src.shape) == 3 and dst_proj_src.shape[-2:] == (4, 4)):
         raise ValueError(f"Input dst_proj_src has to be in the shape of Bx4x4. Got {dst_proj_src.shape}")
+    # The homogeneous numerators ``fx * x + cx * z`` overflow float16 long before the pixels do (a 500 px focal
+    # length at a depth of 132 reaches 65504), and ``eps`` underflows to 0 there. Half-precision points and matrices
+    # are therefore projected and divided in float32, and the pixels rounded once to the points' dtype.
+    out_dtype = cam_coords_src.dtype
+    if out_dtype in (torch.float16, torch.bfloat16):
+        cam_coords_src = cam_coords_src.float()
+    if dst_proj_src.dtype in (torch.float16, torch.bfloat16):
+        dst_proj_src = dst_proj_src.float()
     # apply projection matrix to points
     point_coords: torch.Tensor = transform_points(dst_proj_src[:, None], cam_coords_src)
     x_coord: torch.Tensor = point_coords[..., 0]
@@ -897,57 +780,7 @@ def cam2pixel(cam_coords_src: torch.Tensor, dst_proj_src: torch.Tensor, eps: flo
 
     # torch.stack and return the coordinates, that's the actual flow
     pixel_coords_dst: torch.Tensor = torch.stack([u_coord, v_coord], dim=-1)
+    # only half-precision points are rounded back; integer points keep the floating result
+    if out_dtype in (torch.float16, torch.bfloat16):
+        pixel_coords_dst = pixel_coords_dst.to(out_dtype)
     return pixel_coords_dst  # BxHxWx2
-
-
-# layer api
-'''class PinholeMatrix(nn.Module):
-    r"""Create an object that returns the pinhole matrix from a pinhole model
-
-    Args:
-        pinholes (torch.Tensor): torch.tensor of pinhole models.
-
-    Returns:
-        torch.Tensor: torch.tensor of pinhole matrices.
-
-    Shape:
-        - Input: :math:`(N, 12)`
-        - Output: :math:`(N, 4, 4)`
-
-    Example:
-        >>> pinhole = torch.rand(1, 12)          # Nx12
-        >>> transform = PinholeMatrix()
-        >>> pinhole_matrix = transform(pinhole)  # Nx4x4
-    """
-
-    def __init__(self):
-        super(PinholeMatrix, self).__init__()
-
-    def forward(self, input):
-        return pinhole_matrix(input)
-
-
-class InversePinholeMatrix(nn.Module):
-    r"""Return and object that inverts a pinhole matrix from a pinhole model
-
-    Args:
-        pinholes (torch.Tensor): torch.tensor with pinhole models.
-
-    Returns:
-        torch.Tensor: torch.tensor of inverted pinhole matrices.
-
-    Shape:
-        - Input: :math:`(N, 12)`
-        - Output: :math:`(N, 4, 4)`
-
-    Example:
-        >>> pinhole = torch.rand(1, 12)              # Nx12
-        >>> transform = kornia.InversePinholeMatrix()
-        >>> pinhole_matrix_inv = transform(pinhole)  # Nx4x4
-    """
-
-    def __init__(self):
-        super(InversePinholeMatrix, self).__init__()
-
-    def forward(self, input):
-        return inverse_pinhole_matrix(input)'''

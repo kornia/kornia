@@ -20,7 +20,13 @@ import torch
 
 from kornia.geometry.transform import elastic_transform2d
 
-from testing.base import BaseTester, supports_2d_border_padding
+from testing.base import (
+    DYNAMO_UNAVAILABLE_REASON,
+    BaseTester,
+    dynamo_is_available,
+    skip_unsupported_autocast,
+    supports_2d_border_padding,
+)
 
 
 def _row_spread_std(out: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
@@ -33,7 +39,154 @@ def _row_spread_std(out: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
     return (weights * (rows - mean) ** 2).sum().sqrt()
 
 
+class TestElasticTransformAutocast(BaseTester):
+    """A caller's autocast region does not reach the displacement field and the identity grid (#6601)."""
+
+    # Exact where in and out of the region run the same arithmetic on one device.
+
+    @staticmethod
+    def _inputs(device):
+        generator = torch.Generator().manual_seed(0)
+        image = torch.rand(1, 1, 256, 256, generator=generator).to(device)
+        return image, (torch.rand(1, 2, 256, 256, generator=generator) * 2 - 1).to(device)
+
+    @pytest.mark.parametrize("input_dtype", ["float32", "half"])
+    @pytest.mark.parametrize("autocast_dtype", ["bfloat16", "float16"])
+    def test_region_does_not_change_the_warp_6601(self, input_dtype, autocast_dtype, device):
+        # 0.018 off on a [0, 1] image in bfloat16, and still float32: nearly all of it from the convolutions of
+        # filter2d_separable, the rest from F.affine_grid. A half image and field of the region's dtype run in float32
+        # since #6608, in the region too.
+        skip_unsupported_autocast(device, autocast_dtype)
+        half = getattr(torch, autocast_dtype)
+        image, noise = (x.to(half if input_dtype == "half" else torch.float32) for x in self._inputs(device))
+        expected = elastic_transform2d(image, noise)
+        with torch.autocast(device.type, dtype=half):
+            actual = elastic_transform2d(image, noise)
+        assert actual.dtype == image.dtype
+        self.assert_close(actual, expected, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("autocast_dtype", ["bfloat16", "float16"])
+    @pytest.mark.parametrize("half_image", [True, False], ids=["half-image", "half-noise"])
+    def test_mixed_dtypes_stay_in_the_image_dtype_in_a_region_6601(self, half_image, autocast_dtype, device):
+        # A mix raises outside the region and runs in it; the result stays in the image dtype, as autocast left it.
+        skip_unsupported_autocast(device, autocast_dtype)
+        half = getattr(torch, autocast_dtype)
+        image, noise = self._inputs(device)
+        image, noise = (image.to(half), noise) if half_image else (image, noise.to(half))
+        with torch.autocast(device.type, dtype=half):
+            actual = elastic_transform2d(image, noise)
+        assert actual.dtype == image.dtype
+
+    def test_region_of_the_other_half_dtype_still_runs_6601(self, device):
+        # The field leaves autocast, so its float16 convolution output reaches torch.cat in a bfloat16 region: the cat
+        # stays under the guard, where it would otherwise raise "Unexpected floating ScalarType".
+        skip_unsupported_autocast(device, "bfloat16")
+        image, noise = self._inputs(device)
+        with torch.autocast(device.type, dtype=torch.bfloat16):
+            actual = elastic_transform2d(image, noise.to(torch.float16))
+        assert actual.dtype == torch.float32
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+    @pytest.mark.parametrize("autocast_dtype", ["bfloat16", "float16"])
+    def test_dynamo_in_a_region_6601(self, autocast_dtype, device, torch_optimizer, optimizer_backend):
+        # Compiled on MPS, the field's convolution under the nested guard raised, so the guard is skipped there and the
+        # call must run (_convolution_outside_autocast).
+        if optimizer_backend == "jit":
+            pytest.skip("elastic_transform2d does not script")
+        skip_unsupported_autocast(device, autocast_dtype)
+        image, noise = self._inputs(device)
+        op = torch_optimizer(elastic_transform2d)
+        with torch.autocast(device.type, dtype=getattr(torch, autocast_dtype)):
+            actual = op(image, noise)
+        assert actual.dtype == torch.float32
+        if device.type == "mps":
+            return
+        # Compiled and eager differ by up to 2.4e-05 here; a region reaching the field gives 1.7e-03 or more.
+        expected = elastic_transform2d(image, noise)
+        self.assert_close(actual, expected, rtol=0, atol=1e-4)
+        self.assert_close(op(image, noise), expected, rtol=0, atol=1e-4)
+
+
 class TestElasticTransform(BaseTester):
+    @pytest.mark.parametrize("padding_mode", ["zeros", "border", "reflection"])
+    @pytest.mark.parametrize("align_corners", [False, True])
+    @pytest.mark.parametrize("mode", ["bilinear", "nearest"])
+    @pytest.mark.parametrize("axis", [0, 1])
+    @pytest.mark.parametrize("direction", [-1, 1])
+    def test_displacement_outside_image(self, device, dtype, padding_mode, align_corners, mode, axis, direction):
+        if padding_mode == "border" and not supports_2d_border_padding(device):
+            pytest.skip("MPS 2D grid_sample lacks 'border' padding")
+        image = torch.arange(1, 6, device=device, dtype=dtype).view(1, 1, 1, 5).expand(2, 2, 5, 5).clone()
+        rows = {
+            "zeros": [3.0, 4.0, 5.0, 0.0, 0.0],
+            "border": [3.0, 4.0, 5.0, 5.0, 5.0],
+            "reflection": [3.0, 4.0, 5.0, 4.0, 3.0] if align_corners else [3.0, 4.0, 5.0, 5.0, 4.0],
+        }
+        expected = torch.tensor(rows[padding_mode], device=device, dtype=dtype).view(1, 1, 1, 5).expand_as(image)
+        if direction == -1:
+            image, expected = image.flip(-1), expected.flip(-1)
+        if axis == 1:
+            image, expected = image.transpose(-2, -1), expected.transpose(-2, -1)
+        noise = torch.zeros(2, 2, 5, 5, device=device, dtype=dtype)
+        noise[:, axis] = direction
+        # A constant displacement of two pixels; the 1-tap Gaussian leaves the field unchanged.
+        scale = 1.0 if align_corners else 0.8
+        output = elastic_transform2d(
+            image,
+            noise,
+            kernel_size=(1, 1),
+            sigma=(1.0, 1.0),
+            alpha=(scale, scale),
+            align_corners=align_corners,
+            mode=mode,
+            padding_mode=padding_mode,
+        )
+        # A rounded float16 grid can land just inside the zero-padding boundary (5 * 2**-9 here).
+        tolerance = {"rtol": 1e-3, "atol": 1e-2} if dtype == torch.float16 else {}
+        self.assert_close(output, expected, **tolerance)
+
+    @pytest.mark.parametrize("align_corners", [False, True])
+    def test_zero_padding_fractional_boundary(self, device, align_corners):
+        image = torch.ones(1, 1, 5, 5, device=device)
+        noise = torch.zeros(1, 2, 5, 5, device=device)
+        noise[:, 0] = 1.0
+        # Three quarters of a pixel beyond the final centre leaves one quarter of its bilinear weight.
+        scale = 0.375 if align_corners else 0.3
+        output = elastic_transform2d(
+            image,
+            noise,
+            kernel_size=(1, 1),
+            sigma=(1.0, 1.0),
+            alpha=(scale, 0.0),
+            align_corners=align_corners,
+            padding_mode="zeros",
+        )
+        expected = torch.ones_like(image)
+        expected[..., -1] = 0.25
+        self.assert_close(output, expected)
+
+    @pytest.mark.parametrize("align_corners", [False, True])
+    def test_reflected_displacement_gradient(self, device, align_corners):
+        image = torch.arange(1, 6, device=device, dtype=torch.float32).view(1, 1, 1, 5).expand(1, 1, 5, 5)
+        noise = torch.zeros(1, 2, 5, 5, device=device)
+        noise[:, 0] = 1.0
+        noise.requires_grad_()
+        # The last column samples strictly inside the reflected image, beyond normalized coordinate 1.
+        scale = 1.15 if align_corners else 0.92
+        output = elastic_transform2d(
+            image,
+            noise,
+            kernel_size=(1, 1),
+            sigma=(1.0, 1.0),
+            alpha=(scale, 0.0),
+            align_corners=align_corners,
+            padding_mode="reflection",
+        )
+        gradient = torch.autograd.grad(output[..., -1].sum(), noise)[0]
+        expected = torch.zeros_like(noise)
+        expected[:, 0, :, -1] = -2.3
+        self.assert_close(gradient, expected)
+
     def test_smoke(self, device, dtype):
         image = torch.rand(1, 4, 5, 5, device=device, dtype=dtype)
         noise = torch.rand(1, 2, 5, 5, device=device, dtype=dtype)
@@ -132,7 +285,7 @@ class TestElasticTransform(BaseTester):
         self.assert_close(output, image)
 
     @pytest.mark.parametrize("requires_grad", [True, False])
-    def test_gradcheck(self, device, dtype, requires_grad):
+    def test_gradcheck(self, device, requires_grad):
         image = torch.rand(1, 1, 3, 3, device=device, dtype=torch.float64, requires_grad=requires_grad)
         noise = torch.rand(1, 2, 3, 3, device=device, dtype=torch.float64, requires_grad=not requires_grad)
         assert self.gradcheck(
@@ -221,8 +374,7 @@ class TestElasticTransform(BaseTester):
         assert spread_y_wide > 5 * spread_x_wide
 
     def test_convention_padding_mode_border_differs_from_zeros(self, device, dtype):
-        # padding_mode is forwarded: once the displacement pushes the (clamped) sampling grid to the
-        # edge, the 'zeros' default and 'border' give different rows.
+        # Displacements beyond the image use zeros by default, or the edge pixel with 'border'.
         image = torch.zeros(1, 1, 5, 5, device=device, dtype=dtype)
         image[0, 0, 2, 4] = 5.0
         noise = torch.zeros(1, 2, 5, 5, device=device, dtype=dtype)
@@ -236,7 +388,7 @@ class TestElasticTransform(BaseTester):
         # elastic_transform2d(image, noise, **kwargs)[0, 0, 2]                        # default row
         # elastic_transform2d(image, noise, padding_mode="border", **kwargs)[0, 0, 2]  # 'border' row
         out_default = elastic_transform2d(image, noise, **kwargs)
-        expected_zeros_row = torch.tensor([2.5, 2.5, 2.5, 2.5, 2.5], device=device, dtype=dtype)
+        expected_zeros_row = torch.zeros(5, device=device, dtype=dtype)
         self.assert_close(out_default[0, 0, 2], expected_zeros_row, rtol=1e-2, atol=1e-2)
 
         if not supports_2d_border_padding(device):

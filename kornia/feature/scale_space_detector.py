@@ -23,7 +23,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from kornia.core.check import KORNIA_CHECK, KORNIA_CHECK_SHAPE
+from kornia.core.check import KORNIA_CHECK, KORNIA_CHECK_SAME_SIZE, KORNIA_CHECK_SHAPE, KORNIA_CHECK_SIZES
+from kornia.core.utils import _autocast_disabled
 from kornia.geometry.subpix import (
     AdaptiveQuadInterp3d,
     ConvQuadInterp3d,
@@ -35,7 +36,7 @@ from kornia.geometry.transform import ScalePyramid, pyrdown, resize
 
 from .laf import laf_from_center_scale_ori, laf_is_filled
 from .orientation import PassLAF
-from .responses import BlobHessian
+from .responses import BlobDoG, BlobHessian, CornerGFTT, CornerHarris
 
 
 def _scale_index_to_scale(max_coords: torch.Tensor, sigmas: torch.Tensor, num_levels: int) -> torch.Tensor:
@@ -112,7 +113,9 @@ def _adaptive_min_pool_1d(m: torch.Tensor, out_size: int, dim: int) -> torch.Ten
     return gathered.reshape(shape).amin(dim=dim + 1)
 
 
-def _weight_scores(scores: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+def _weight_scores(
+    scores: torch.Tensor, weights: torch.Tensor, bound_dtype: Optional[torch.dtype] = None
+) -> torch.Tensor:
     r"""Scale detection ``scores`` by ``weights`` toward the worst score, so a weight never promotes.
 
     A weight in ``(0, 1]`` multiplies a non-negative score and *divides* a negative one: the score
@@ -126,14 +129,16 @@ def _weight_scores(scores: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
     is the sentinel an unfilled slot carries into the ranking, so the arithmetic runs in float32
     for half-precision input and the result is bounded at ``finfo.min`` of the score dtype before
     the cast back: a weighted detection is finite and so always stays ahead of the padding. Wider
-    dtypes are unchanged wherever the quotient is representable.
+    dtypes are unchanged wherever the quotient is representable. ``bound_dtype`` names the dtype the
+    score is reported in when that is narrower than ``scores``, as for the float32 copy of a
+    half-precision response that :class:`ScaleSpaceDetector` ranks, so the bound still fits it.
     """
     dtype = scores.dtype
     wide = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
     s, w = scores.to(wide), weights.to(wide)
     divisor = torch.where(w > 0, w, torch.ones_like(w))
     out = torch.where(s >= 0, s * w, s / divisor)
-    return out.clamp_min(torch.finfo(dtype).min).to(dtype)
+    return out.clamp_min(torch.finfo(dtype if bound_dtype is None else bound_dtype).min).to(dtype)
 
 
 def _create_octave_mask(mask: torch.Tensor, octave_resp: torch.Tensor) -> torch.Tensor:
@@ -152,10 +157,7 @@ def _check_mask(mask: torch.Tensor, img: torch.Tensor) -> None:
     """
     KORNIA_CHECK(mask.dim() == 4 and mask.shape[1] == 1, f"mask must be (1 or B, 1, H, W). Got {tuple(mask.shape)}")
     KORNIA_CHECK(mask.device == img.device, f"mask device {mask.device} must match the image device {img.device}")
-    KORNIA_CHECK(
-        mask.shape[0] in (1, img.shape[0]),
-        f"mask batch {mask.shape[0]} must be 1 or match the image batch {img.shape[0]}",
-    )
+    KORNIA_CHECK_SAME_SIZE(mask, img, allow_one=True, msg="The mask batch must be 1 or match the image batch.")
     KORNIA_CHECK(
         mask.shape[-2:] == img.shape[-2:],
         f"mask spatial size {tuple(mask.shape[-2:])} must match the image {tuple(img.shape[-2:])}",
@@ -163,7 +165,7 @@ def _check_mask(mask: torch.Tensor, img: torch.Tensor) -> None:
 
 
 def _zero_unfilled(lafs: torch.Tensor, filled: torch.Tensor) -> torch.Tensor:
-    r"""Replace the LAFs of the slots no detection filled with the zero LAF.
+    r"""Replace unused detection slots with zero LAFs.
 
     ``filled`` is a ``(B, N)`` boolean mask of the slots a detection actually filled. The
     affine-shape and orientation modules may normalise or propagate invalid padding frames
@@ -175,7 +177,7 @@ def _zero_unfilled(lafs: torch.Tensor, filled: torch.Tensor) -> torch.Tensor:
     The response cannot serve: :class:`ScaleSpaceDetector`'s response function is pluggable and
     may be signed, so an exact zero there is a legitimate maximum.
     """
-    return torch.where(filled.view(filled.shape[0], -1, 1, 1), lafs, torch.zeros_like(lafs))
+    return torch.where(filled[..., None, None], lafs, torch.zeros_like(lafs))
 
 
 _BUILTIN_SUBPIX = (ConvQuadInterp3d, AdaptiveQuadInterp3d, IterativeQuadInterp3d)
@@ -199,49 +201,151 @@ def _subpix_dispatch(module: nn.Module) -> Tuple[bool, bool]:
     return is_iterative, batchable
 
 
+_FLOAT16_IN_FLOAT32_RESPONSES = (BlobHessian, BlobDoG, CornerHarris, CornerGFTT)
+
+
+def _holds_only_scalars(module: nn.Module) -> bool:
+    """Return whether every parameter and buffer of ``module`` is zero-dimensional, so none rejects an input dtype."""
+    return all(t.dim() == 0 for t in (*module.parameters(), *module.buffers()))
+
+
+def _detects_float16_in_float32(pyramid: nn.Module, response: nn.Module, subpix: nn.Module) -> bool:
+    """Return whether a float16 image can run through these modules in float32, with autocast off.
+
+    The pyramid and the response function get the image, so only their exact built-in classes qualify, read through a
+    :func:`torch.compile` wrapper. These follow their input's dtype, whatever dtype the module was converted to, so a
+    float32 input comes back as float32, which `_detect` can round to float16. A custom module or a subclass may hold
+    float16 weights that reject float32 input, or return a wider response on purpose, and from the outside neither can
+    be told from a module that follows its input, so it gets the float16 image. So does a :class:`CornerHarris` with a
+    non-scalar ``k``, which promotes a float16 response. The refiner gets the response in at least float32 on every
+    path, so its class does not matter; only autocast changes for it, and turning that off would make float16 weights
+    reject the input they now get cast for.
+
+    Measured on a float16 image, CPU and CUDA: with ``isinstance``, a subclass with a float16 weight raises and a
+    subclass returning a wider response has its float32 score of 1.0001 rounded to 1.0; the exact check costs an
+    unmodified subclass the fix (5120 of 5120 non-finite, as on main).
+    """
+    return (
+        type(getattr(pyramid, "_orig_mod", pyramid)) is ScalePyramid
+        and type(getattr(response, "_orig_mod", response)) in _FLOAT16_IN_FLOAT32_RESPONSES
+        and _holds_only_scalars(response)
+        and _holds_only_scalars(subpix)
+    )
+
+
+def _nms_candidates(response: torch.Tensor, float16_scores: bool) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Return the masks of the strict maxima and minima of ``response``, an octave's response in at least float32.
+
+    With ``float16_scores`` it comes from a float16 image, whose quantisation noise makes weak maxima with scores below
+    float16's resolution, so only those are dropped. Rounding the response before NMS would also merge real maxima:
+    Harris fills 252 slots against float32's 825 on HPatches, this 545.
+    """
+    max_mask, min_mask = nms3d_minmax(response)
+    if float16_scores:
+        scored = response.to(torch.float16) != 0
+        return max_mask & scored, min_mask & scored
+    return max_mask, min_mask
+
+
 class ScaleSpaceDetector(nn.Module):
-    r"""nn.Module for differentiable local feature detection.
+    r"""Detect LAFs at the sub-pixel scale-space maxima of a pluggable response, for a batch of images.
 
-    As close as possible to classical local feature detectors
-    like Harris, Hessian-Affine or SIFT (DoG).
+    ``detector = ScaleSpaceDetector(num_features)`` builds a detector with a Hessian response by default.
+    ``lafs, responses = detector(img)`` takes grayscale images ``(B, 1, H, W)`` and returns LAFs
+    ``(B, num_features, 2, 3)`` in input pixels and responses ``(B, num_features)``, strongest first.
+    Use :func:`laf_is_filled` to keep detected features and discard padded slots in both outputs.
+    For per-level 2D maxima, use :class:`MultiResolutionDetector`; for SIFT detection and description,
+    use :class:`SIFTFeatureScaleSpace`.
 
-    It has 5 modules inside: scale pyramid generator, response ("cornerness") function,
-    sub-pixel localization, affine shape estimator and patch orientation estimator.
-    Each of those modules could be replaced with a learned custom one, as long as
-    they respect output shape.
+    Convention:
+        - The modules run in this order: ``scale_pyr_module``, ``resp_module``, ``subpix_module``, ``aff_module``,
+          then ``ori_module``. The last two default to :class:`PassLAF`, which leaves frames unchanged.
+          ``detector.detect(img, num_feats)`` returns ``(responses, lafs)`` before shape and orientation estimation;
+          note the reversed output order compared with ``detector(img)``.
+        - The candidates are the strict :math:`3 \times 3 \times 3` maxima of the response over level, row and column
+          (:func:`~kornia.geometry.subpix.nms3d_minmax`) on the levels given under ``scale_pyr_module``, whatever their
+          sign. With ``minima_are_also_good`` a strict minimum is a candidate too when its negated response after
+          sub-pixel refinement exceeds the response the maxima pass reports at that voxel, which the built-in refiners
+          leave at its sampled value: in effect every minimum below zero, and a minimum above zero only when the
+          refinement extrapolates it below minus its sampled value. There is no response threshold. The
+          ``num_features`` strongest candidates of all octaves are kept; a minimum is ranked and returned with its
+          refined response negated.
+        - The default Hessian response is a maximum at bright and dark blobs alike. It keeps the channels, so a
+          multi-channel image needs a ``resp_module`` that returns one map. A DoG response
+          (:class:`~kornia.feature.BlobDoG`) is a maximum at a dark blob and a minimum at a bright one, which only
+          ``minima_are_also_good=True`` detects.
+        - A LAF centre is the refined sub-pixel position, mapped to input pixels as given under
+          ``scale_pyr_module``, using the pixel convention of :func:`~kornia.feature.laf_from_center_scale_ori`
+          (see :ref:`Local features <local-features-conventions>`). Before ``aff_module`` and ``ori_module`` run, the
+          frame is diagonal: ``mr_size`` times the detection scale, mapped to input pixels along each axis like the
+          centre.
+        - A candidate is kept when half its frame lies at least 5 octave pixels inside the octave's outer pixel
+          centres; the whole frame can reach outside the image.
+        - The output has ``num_features`` slots: the detections by decreasing response, then the unfilled slots, which
+          hold a zero response and a zero LAF.
+        - The LAFs are float32 for a float16 or bfloat16 image and float64 for a float64 one; the responses keep the
+          response function's dtype. Non-maximum suppression and sub-pixel refinement run on the response promoted to
+          at least float32. With :class:`~kornia.geometry.transform.ScalePyramid`, a :class:`BlobHessian`,
+          :class:`BlobDoG`, :class:`CornerHarris` or :class:`CornerGFTT` response, and a response and refiner holding
+          only scalar parameters and buffers, a float16 image is detected in float32 with autocast off and its scores
+          are returned in float16, because the gradient overflows float16 on the way through the scale space. A
+          candidate whose score is zero in float16 is dropped. With any other pyramid or response function, a subclass
+          or a :class:`CornerHarris` with a non-scalar ``k`` included, or a refiner with non-scalar state, the detector
+          passes the float16 image on, in the caller's autocast region.
+        - With the default modules the responses, centres and scales carry gradients to the image.
+        - A batch of zero images returns empty outputs of the documented shapes, after the checks a non-empty batch
+          runs.
+        - Border and refined-centre mask checks run before the per-octave feature budget, so a rejected
+          candidate cannot displace a weaker valid candidate.
 
     Args:
         num_features: Number of features to detect. In order to keep everything batchable,
           output would always have num_features output, even for completely homogeneous images.
-        mr_size: multiplier for local feature scale compared to the detection scale.
-          6.0 is matching OpenCV 12.0 convention for SIFT.
-        scale_pyr_module: generates scale pyramid. See :class:`~kornia.geometry.ScalePyramid` for details.
+        mr_size: multiplier from the detection scale to the LAF scale. The default 6.0 gives a frame of about six
+          times the :math:`\sigma` of a detected Gaussian blob.
+        scale_pyr_module: generates scale pyramid. See :class:`~kornia.geometry.transform.ScalePyramid` for details.
           Default: ``ScalePyramid(3, 1.6, 16, extra_levels=3)`` with a scale-space response,
           ``extra_levels=2`` without. A detection at octave pixel :math:`(u, v)` is reported at
           :math:`(u (W - 1) / (W_o - 1), v (H - 1) / (H_o - 1))` in the input, the map of
-          :class:`~kornia.geometry.ScalePyramid`'s ``align_corners=True`` resizes; a custom pyramid has to
+          :class:`~kornia.geometry.transform.ScalePyramid`'s ``align_corners=True`` resizes; a custom pyramid has to
           resize the same way. Each octave searches ``n_levels`` response levels, levels
           ``1..n_levels``; the levels below and above them are NMS neighbours only, and any further
           level is ignored. A per-level response therefore needs ``extra_levels >= 2``, and DoG,
           which has one level fewer than its pyramid, ``extra_levels >= 3``.
-        resp_module: calculates ``'cornerness'`` of the pixel.
-        subpix_module: performs non-maximum suppression and refines keypoint location to sub-pixel /
-          sub-scale accuracy. See :class:`~kornia.geometry.subpix.ConvQuadInterp3d` for details.
-        ori_module: for local feature orientation estimation. Default:class:`~kornia.feature.PassLAF`,
+        resp_module: calculates ``'cornerness'`` of the pixel. Default: :class:`~kornia.feature.BlobHessian`.
+        subpix_module: refines the position and scale of each candidate to sub-pixel / sub-scale accuracy. The
+          candidates are those of the Convention block, whatever the module. Default:
+          :class:`~kornia.geometry.subpix.AdaptiveQuadInterp3d` with ``allow_scale_steps=True``.
+        ori_module: for local feature orientation estimation. Default: :class:`~kornia.feature.PassLAF`,
            which does nothing. See :class:`~kornia.feature.LAFOrienter` for details.
         aff_module: for local feature affine shape estimation. Default: :class:`~kornia.feature.PassLAF`,
             which does nothing. See :class:`~kornia.feature.LAFAffineShapeEstimator` for details.
         minima_are_also_good: if True, then both response function minima and maxima are detected.
-            Useful for symmetric response functions like DoG or Hessian. Default is False.
-            With a built-in ``subpix_module`` both signs are refined in one stacked call, which
-            roughly doubles the peak memory of the refinement step: the response volume and its
-            three coordinate maps are materialised for ``2B`` images at once.
+            A DoG response needs it to detect bright blobs. Default is False.
+            Refining both signs can use roughly twice the peak memory of refining maxima alone.
+        scale_space_response: if True, ``resp_module`` gets each whole octave ``(B, C, L, H, W)`` with its
+            sigmas ``(B * L,)`` and returns a ``(B, 1, L', H, W)`` scale-space response, as
+            :class:`~kornia.feature.BlobDoG` does. If False (the default), it gets the octave's levels
+            ``0 .. n_levels + 1`` as ``(B * L, C, H, W)`` images, ``L = n_levels + 2``, with their sigmas
+            and returns ``(B * L, 1, H, W)``.
         compile_modules: selects which sub-modules to wrap with :func:`torch.compile`.
             Pass ``True`` to compile every sub-module, ``False`` (default) for none, or a list
             containing any subset of ``["scale_pyr", "resp", "subpix", "ori", "aff"]``.
-            Compiling ``subpix`` gives ~5x GPU speedup for the default
-            :class:`~kornia.geometry.subpix.ConvQuadInterp3d` backend by fusing its iteration loop.
-            The first call incurs a one-time compilation cost; subsequent calls are fast.
+            The first call compiles, and a new input shape, such as another batch size, can compile again.
+
+    See Also:
+        - :class:`MultiResolutionDetector`: one image per call, the 2D maxima of a response on each level of an image
+          pyramid, at integer level pixels and without scale selection.
+        - :class:`KeyNetDetector`: that detector on the learned KeyNet response.
+        - :class:`SIFTFeatureScaleSpace`: SIFT, whose ``"patch"`` backend is this detector on a DoG response.
+        - :class:`DoGHardNet`: this detector on a DoG response, with HardNet descriptors.
+        - :class:`~kornia.geometry.subpix.ConvSoftArgmax3d`: a ``subpix_module`` that takes the soft-argmax of a
+          window instead of a quadratic fit.
+
+    Example:
+        >>> lafs, responses = ScaleSpaceDetector(num_features=100)(torch.rand(2, 1, 64, 64))
+        >>> lafs.shape, responses.shape
+        (torch.Size([2, 100, 2, 3]), torch.Size([2, 100]))
 
     """
 
@@ -358,14 +462,16 @@ class ScaleSpaceDetector(nn.Module):
         is_iterative_subpix: bool,
         batchable_subpix: bool,
         octave_to_image: Tuple[float, float],
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Process one scale-space octave: response → NMS/subpix → top-K → LAF.
+        float16_scores: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.dtype]:
+        """Process one scale-space octave: response → NMS/subpix → validity → top-K → LAF.
 
-        Returns the top-K responses, their LAFs, and a boolean mask of the slots a detection
-        actually filled. The batched top-K below ranks over the whole volume and returns its
-        ``fill`` sentinel once the octave runs out of candidates, and the border check rejects
-        candidates after the ranking; the mask is what tells those slots apart from a detection,
-        since the response alone cannot.
+        Returns the top-K responses, their LAFs, a boolean mask of the slots a detection
+        actually filled, and the dtype of the response function's output. The batched top-K below
+        ranks over the whole volume and returns its ``fill`` sentinel once the octave runs out of
+        valid candidates; the mask tells those slots apart from a detection, since the response alone
+        cannot. The responses and LAFs are in at least float32; ``_detect`` casts the responses back to
+        the returned dtype.
         """
         dev = octave.device
         # An octave searches `num_levels` response levels, 1..num_levels; levels 0 and num_levels + 1 are only
@@ -386,28 +492,30 @@ class ScaleSpaceDetector(nn.Module):
         else:
             with self._dynamo_config_patch(("resp",)):
                 level_resp = self.resp(octave.permute(0, 2, 1, 3, 4).reshape(B * L, CH, H, W), sigmas_oct.reshape(-1))
-            KORNIA_CHECK(
-                level_resp.dim() == 4
-                and level_resp.shape[0] == B * L
-                and level_resp.shape[1] == 1
-                and level_resp.shape[-2:] == (H, W),
-                "resp_module must return one response map per image with shape "
-                f"({B * L}, 1, {H}, {W}). Got {tuple(level_resp.shape)}",
+            KORNIA_CHECK_SIZES(
+                level_resp, [B * L, 1, H, W], "resp_module must return one response map per image, (B * L, 1, H, W)."
             )
             oct_resp = level_resp.view(B, L, 1, H, W)
             # Reorder to (B, CH, L, H, W) for scale-space NMS
             oct_resp = oct_resp.permute(0, 2, 1, 3, 4)
-        KORNIA_CHECK(
-            oct_resp.dim() == 5 and oct_resp.shape[0] == B and oct_resp.shape[1] == 1 and oct_resp.shape[-2:] == (H, W),
-            "resp_module must return one scale-space response channel with shape "
-            f"({B}, 1, L, {H}, {W}). Got {tuple(oct_resp.shape)}. For a multi-channel image, convert it to "
-            "grayscale first or use a response function that reduces the channels to one.",
+        KORNIA_CHECK_SIZES(
+            oct_resp,
+            [B, 1, None, H, W],
+            "resp_module must return one scale-space response channel, (B, 1, L, H, W). For a multi-channel image, "
+            "convert it to grayscale first or use a response function that reduces the channels to one.",
         )
         # Iterative sub-pixel modules flatten the full response volume internally. The
         # level/channel permutation above is contiguous when CH == 1 (the common path), but
         # not for a response that preserves multiple channels, nor for a scale-space response cut to its levels.
         oct_resp = oct_resp[:, :, :n_resp_levels].contiguous()
-        scale_sigmas = sigmas_oct[:, : oct_resp.shape[2]]
+        # The mask weights are cast to the response's own dtype (see `_resize_mask`), before the promotion below.
+        resampled = None if mask is None else _create_octave_mask(mask, oct_resp)
+        # The refiners write absolute pixel coordinates into a tensor of the response's dtype, and bfloat16 holds no
+        # odd integer above 256 (float16: above 2048). Run NMS, refinement and top-K on the response in at least
+        # float32; promoting is exact, so NMS selects the same candidates. `_detect` casts the responses back.
+        resp_dtype = torch.float16 if float16_scores else oct_resp.dtype
+        oct_resp = oct_resp.to(torch.promote_types(oct_resp.dtype, torch.float32))
+        scale_sigmas = sigmas_oct[:, : oct_resp.shape[2]].to(oct_resp.dtype)
 
         # Always precompute NMS masks in one fused pass.
         # - For minima_are_also_good: both masks are needed anyway.
@@ -415,7 +523,7 @@ class ScaleSpaceDetector(nn.Module):
         #   and drives the sparse top-K below.
         max_nms_mask: torch.Tensor
         min_nms_mask: torch.Tensor
-        max_nms_mask, min_nms_mask = nms3d_minmax(oct_resp)
+        max_nms_mask, min_nms_mask = _nms_candidates(oct_resp, float16_scores)
 
         # The mask is applied to the candidates, not to the response the NMS reads: multiplying the
         # response first would carve a hard edge into it, and every response pixel next to a zeroed
@@ -424,8 +532,7 @@ class ScaleSpaceDetector(nn.Module):
         # score of the candidates it keeps.
         oct_mask: Optional[torch.Tensor] = None
         oct_keep: Optional[torch.Tensor] = None
-        if mask is not None:
-            resampled = _create_octave_mask(mask, oct_resp)
+        if mask is not None and resampled is not None:
             oct_keep = resampled > 0
             max_nms_mask = max_nms_mask & oct_keep
             min_nms_mask = min_nms_mask & oct_keep
@@ -449,13 +556,13 @@ class ScaleSpaceDetector(nn.Module):
         response_max[:, :, 0] = 0.0
         response_max[:, :, -1] = 0.0
         if oct_mask is not None:
-            response_max = _weight_scores(response_max, oct_mask)
+            response_max = _weight_scores(response_max, oct_mask, resp_dtype)
 
         if self.minima_are_also_good:
             response_min[:, :, 0] = 0.0
             response_min[:, :, -1] = 0.0
             if oct_mask is not None:
-                response_min = _weight_scores(response_min, oct_mask)
+                response_min = _weight_scores(response_min, oct_mask, resp_dtype)
             take_min_mask = (response_min > response_max) & min_nms_mask
             response_max = torch.where(take_min_mask, response_min, response_max)
             # Candidate positions: original max-NMS plus swapped min-NMS positions.
@@ -471,12 +578,46 @@ class ScaleSpaceDetector(nn.Module):
         # every tensor describes the same (channel, scale, y, x) candidate. Responses
         # are single-channel by the contract checked above, but custom sub-pixel modules
         # still have to preserve this axis order.
-        mask_flat = cand_mask.reshape(B, -1)  # (B, C*L*H*W)
-        resp_flat = response_max.reshape(B, -1)  # (B, C*L*H*W)
-        coord_flat = coord_max.movedim(2, -1).reshape(B, -1, 3)  # (B, C*L*H*W, 3)
+        mask_flat = cand_mask.flatten(1)  # (B, C*L*H*W)
+        resp_flat = response_max.flatten(1)  # (B, C*L*H*W)
+        coord_flat = coord_max.movedim(2, -1).flatten(1, -2)  # (B, C*L*H*W, 3)
 
+        # Validate every sparse NMS candidate before budgeting: a stronger rejected frame must
+        # not hide a weaker valid one. Only candidate coordinates are materialized, not dense LAFs.
+        # CPU float32, 240x320 graf, 512 features: B=1/2 medians 25.7/45.1 ms
+        # versus 25.9/45.0 ms before validation moved here (one thread, no gradients).
+        batch_idx, candidate_idx = mask_flat.nonzero(as_tuple=True)
+        candidate_coords = coord_flat[batch_idx, candidate_idx]
+        if self.minima_are_also_good:
+            coord_min_flat = coord_min.movedim(2, -1).flatten(1, -2)
+            candidate_coords = torch.where(
+                take_min_mask.flatten(1)[batch_idx, candidate_idx, None],
+                coord_min_flat[batch_idx, candidate_idx],
+                candidate_coords,
+            )
+        candidate_scale = scale_sigmas[batch_idx, 0] * torch.pow(2.0, candidate_coords[:, 0] / float(num_levels))
+        # Match the promotion of scale * rotmat in the final LAF, including custom responses that are either
+        # narrower or wider than the image. Narrowing either operand can round an overhanging frame onto the border.
+        frame_dtype = torch.promote_types(candidate_scale.dtype, rotmat.dtype)
+        half_s = (self.mr_size * candidate_scale).to(frame_dtype) * 0.5
+        cx, cy = candidate_coords[:, 1], candidate_coords[:, 2]
+        # Equivalent to laf_is_inside_image(scale_laf(laf, 0.5), octave[:, 0], 5)
+        # for the isotropic frames assembled below, in octave pixel coordinates.
+        good_mask = (cx - half_s >= 5) & (cx + half_s <= W - 1 - 5)
+        good_mask = good_mask & (cy - half_s >= 5) & (cy + half_s <= H - 1 - 5)
+        if oct_keep is not None:
+            # Every pixel touched by the refined centre must be allowed, including after
+            # refinement moves a candidate away from its initially allowed integer NMS site.
+            keep_flat = oct_keep.flatten(1).expand(B, -1)
+            x0 = cx.floor().long().clamp_(0, W - 1)
+            x1 = cx.ceil().long().clamp_(0, W - 1)
+            y0 = cy.floor().long().clamp_(0, H - 1)
+            y1 = cy.ceil().long().clamp_(0, H - 1)
+            for yy in (y0, y1):
+                for xx in (x0, x1):
+                    good_mask = good_mask & keep_flat[batch_idx, yy * W + xx]
         if B == 1:
-            nms_idx = mask_flat[0].nonzero(as_tuple=True)[0]  # (M,)
+            nms_idx = candidate_idx[good_mask]  # (M,)
             resp_cands = resp_flat[0][nms_idx]  # (M,)
             k_eff = min(num_feats, nms_idx.shape[0])
             # Only NMS candidates are gathered here, so every returned slot is one.
@@ -486,12 +627,15 @@ class ScaleSpaceDetector(nn.Module):
                 idxs = nms_idx[local_idx].unsqueeze(0)
                 resp_flat_best = resp_flat_best.unsqueeze(0)  # (1, k_eff)
             else:
-                resp_flat_best = resp_flat.new_zeros(1, 0)
+                # A zero-width slice, not a fresh tensor: the empty result stays linked to the response.
+                resp_flat_best = resp_flat[:, :0]
                 idxs = nms_idx.new_empty(1, 0)
         else:
             # Batched fallback: mask non-candidates to -inf so they lose top-K to every finite
             # response. (A finite sentinel such as `finfo.min / 2` is not below every finite
             # response, and outranked a genuine extreme maximum.)
+            mask_flat = mask_flat.clone()
+            mask_flat[batch_idx, candidate_idx] = good_mask
             resp_masked = resp_flat.masked_fill(~mask_flat, float("-inf"))
             k_eff = min(num_feats, resp_masked.size(1))
             resp_flat_best, idxs = torch.topk(resp_masked, k=k_eff, dim=1)
@@ -505,9 +649,9 @@ class ScaleSpaceDetector(nn.Module):
         if self.minima_are_also_good:
             # Merge coordinates only for the selected features, not for every voxel
             # in the octave (three full image volumes per scale level).
-            coord_min_flat = coord_min.movedim(2, -1).reshape(B, -1, 3)
+            coord_min_flat = coord_min.movedim(2, -1).flatten(1, -2)
             min_coords_best = torch.gather(coord_min_flat, 1, coord_idxs)
-            take_min_best = torch.gather(take_min_mask.reshape(B, -1), 1, idxs)
+            take_min_best = torch.gather(take_min_mask.flatten(1), 1, idxs)
             max_coords_best = torch.where(take_min_best.unsqueeze(-1), min_coords_best, max_coords_best)
 
         B, N = resp_flat_best.size()
@@ -522,43 +666,14 @@ class ScaleSpaceDetector(nn.Module):
             3,
         )
 
-        # Inline equivalent of laf_is_inside_image(scale_laf(current_lafs, 0.5), octave[:, 0], 5)
-        # for isotropic LAFs (rotmat = eye(2)), without the torch.cat of scale_laf. The half frame
-        # half_s * I is a circle, so it spans exactly cx -+ half_s and cy -+ half_s.
-        half_s = current_lafs[:, :, 0, 0] * 0.5
-        cx = current_lafs[:, :, 0, 2]
-        cy = current_lafs[:, :, 1, 2]
-        h, w = octave.shape[3], octave.shape[4]
-        # Valid pixel coordinates run 0 .. w-1 / 0 .. h-1, so the upper bound is (size - 1) - border.
-        x_max = float(w - 1) - 5
-        y_max = float(h - 1) - 5
-        good_mask = (cx - half_s >= 5) & (cx + half_s <= x_max) & (cy - half_s >= 5) & (cy + half_s <= y_max)
-        if oct_keep is not None:
-            # The mask was checked at the integer NMS site, and the sub-pixel step has since moved
-            # the centre -- across the mask boundary, when the true peak lies just inside the zero
-            # region. Re-check the refined centre against the resampled mask, conservatively: every
-            # octave pixel the centre touches (its floor and ceil in x and y) has to be allowed, as a
-            # zero region already suppresses every candidate within one octave pixel of it.
-            keep_flat = oct_keep.reshape(oct_keep.shape[0], -1)  # (1 or B, H*W)
-            if keep_flat.shape[0] != B:
-                keep_flat = keep_flat.expand(B, -1)
-            x0 = cx.floor().long().clamp_(0, w - 1)
-            x1 = cx.ceil().long().clamp_(0, w - 1)
-            y0 = cy.floor().long().clamp_(0, h - 1)
-            y1 = cy.ceil().long().clamp_(0, h - 1)
-            for yy in (y0, y1):
-                for xx in (x0, x1):
-                    good_mask = good_mask & torch.gather(keep_flat, 1, yy * w + xx)
-        # A slot is filled by a candidate whose frame lies inside the image and the mask. Everything
-        # else -- a batched top-K sentinel, or a candidate the border or mask check rejects --
-        # carries `-inf` from here so that it loses the cross-octave ranking in `_detect` to every
-        # real detection, however negative; `_detect` zeroes its response and LAF once ranked.
-        filled = is_cand & good_mask
+        # Invalid batched top-K sentinels lose to every real detection, including negative
+        # responses, in the cross-octave ranking. `_detect` zeroes their response and LAF.
+        filled = is_cand
         resp_flat_best = resp_flat_best.masked_fill(~filled, float("-inf"))
         # Octave pixels to input pixels, per axis: x scales the first LAF row, y the second.
         current_lafs[:, :, 0, :].mul_(octave_to_image[0])
         current_lafs[:, :, 1, :].mul_(octave_to_image[1])
-        return resp_flat_best, current_lafs, filled
+        return resp_flat_best, current_lafs, filled, resp_dtype
 
     def _detect(
         self, img: torch.Tensor, num_feats: int, mask: Optional[torch.Tensor] = None
@@ -570,6 +685,25 @@ class ScaleSpaceDetector(nn.Module):
         """
         if mask is not None:
             _check_mask(mask, img)
+        # The backward pass of a float16 scale space overflows: a response's gradient, about 4e4 even when the image's
+        # is about 10, is multiplied by sigma ** 4, and a convolution then turns that inf into NaN at every pixel. So a
+        # float16 image is detected in float32 when the modules allow it (see `_detects_float16_in_float32`), with
+        # autocast off, since its convolutions would otherwise go back to the autocast dtype. The mask weights keep
+        # their float16 values and only the scores are cast back. Every other image takes the path below untouched.
+        if img.dtype == torch.float16 and _detects_float16_in_float32(self.scale_pyr, self.resp, self.subpix):
+            if mask is not None and mask.is_floating_point():
+                mask = mask.to(torch.float16)
+            with _autocast_disabled(img.device.type):
+                return self._detect_in_image_dtype(img.float(), num_feats, mask, True)
+        return self._detect_in_image_dtype(img, num_feats, mask, False)
+
+    def _detect_in_image_dtype(
+        self, img: torch.Tensor, num_feats: int, mask: Optional[torch.Tensor], float16_scores: bool
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run the scale space, the octaves and the cross-octave ranking on ``img`` in the dtype it has.
+
+        ``float16_scores`` says that ``img`` is the float32 copy of a float16 image: see :meth:`_detect`.
+        """
         dev = img.device
         dtype: torch.dtype = img.dtype
         with self._dynamo_config_patch(("scale_pyr",)):
@@ -585,7 +719,8 @@ class ScaleSpaceDetector(nn.Module):
                 "Expected the scale pyramid module to have `n_levels` as a torch.Tensor or int."
                 f"Got {type(self.scale_pyr.n_levels)}"
             )
-        rotmat = torch.eye(2, dtype=dtype, device=dev).view(1, 1, 2, 2)
+        # The LAFs are assembled in at least float32, the dtype `_process_octave` refines the centres in.
+        rotmat = torch.eye(2, dtype=torch.promote_types(dtype, torch.float32), device=dev).view(1, 1, 2, 2)
         # Read the live module once per forward, so a refiner swapped in after construction, or a
         # compiled one passed by the caller, is dispatched consistently on both the single-sign and
         # the minima-and-maxima path.
@@ -604,7 +739,7 @@ class ScaleSpaceDetector(nn.Module):
         # tables per call, and concurrent CUDA allocations contend for the same
         # device memory allocator lock.  Tested: sequential ≈ parallel on GPU.
         n_oct = len(sp)
-        results: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = [
+        results: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.dtype]] = [
             self._process_octave(
                 sp[i],
                 sigmas[i],
@@ -615,6 +750,7 @@ class ScaleSpaceDetector(nn.Module):
                 is_iterative_subpix,
                 batchable_subpix,
                 octave_to_image[i],
+                float16_scores,
             )
             for i in range(n_oct)
         ]
@@ -622,9 +758,9 @@ class ScaleSpaceDetector(nn.Module):
         # Sort and keep best n across all octaves. Sparse per-octave top-K may yield fewer total
         # candidates than num_feats (e.g. small images with very few NMS maxima); the result is
         # padded to preserve the shape contract [B, num_feats, ...]. Every unfilled slot -- the
-        # padding, a batched top-K sentinel, a border- or mask-rejected candidate -- carries `-inf`
-        # through the ranking so that a genuine detection, however negative, still sorts ahead of
-        # it, and is zeroed only afterwards. (`_weight_scores` keeps a weighted score finite.)
+        # padding or a batched top-K sentinel -- carries `-inf` through the ranking so that a
+        # genuine detection, however negative, still sorts ahead of it, and is zeroed only
+        # afterwards. (`_weight_scores` keeps a weighted score finite.)
         responses = torch.cat([r[0] for r in results], 1)
         lafs = torch.cat([r[1] for r in results], 1)
         filled = torch.cat([r[2] for r in results], 1)
@@ -637,7 +773,8 @@ class ScaleSpaceDetector(nn.Module):
         responses, idxs = torch.topk(responses, k=num_feats, dim=1)
         lafs = torch.gather(lafs, 1, idxs.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, 2, 3))
         filled = torch.gather(filled, 1, idxs)
-        responses = torch.where(filled, responses, torch.zeros_like(responses))
+        # The ranking ran on the float32 copy of a half-precision response; the scores keep the response's dtype.
+        responses = torch.where(filled, responses, torch.zeros_like(responses)).to(results[0][3])
         return responses, _zero_unfilled(lafs, filled), filled
 
     def detect(
@@ -646,23 +783,24 @@ class ScaleSpaceDetector(nn.Module):
         """Detect local features in an image batch.
 
         Args:
-            img: Input image tensor with shape `(B, C, H, W)`.
+            img: Input image tensor with shape ``(B, C, H, W)``.
             num_feats: Number of features requested from the detector.
-            mask: Optional mask with shape `(1 or B, 1, H, W)` saying where a detection may be. A boolean or integer
+            mask: Optional mask with shape ``(1 or B, 1, H, W)`` saying where a detection may be. A boolean or integer
                 mask is binary (any non-zero value keeps a position), a floating-point mask is used as weights on the
-                detection scores: a weight in `(0, 1]` scales a score toward the worst (a non-negative score is
+                detection scores: a weight in ``(0, 1]`` scales a score toward the worst (a non-negative score is
                 multiplied by it, a negative one divided), so a down-weighted candidate never outranks a full-weight
                 one, and a zero or negative weight suppresses. Weights above one are clamped to one, so a float
-                0/255 mask means what the integer one means. The weights are cast to the image dtype. The mask is
+                0/255 mask means what the integer one means. The weights are cast to the response's dtype. The mask is
                 resampled onto every octave conservatively, so a zero region suppresses every candidate within one
                 octave pixel of it.
 
         Returns:
-            Tuple containing detection scores and local affine frames, shaped `(B, num_feats)` and `(B, num_feats,
-            2, 3)`. A slot that no detection filled -- there were fewer candidates than requested, or a candidate's
-            frame reached outside the image -- carries a zero response and a zero LAF, and sorts after every real
-            detection. The converse does not hold: a signed response function can peak at exactly zero, and that
-            slot keeps its frame.
+            Tuple containing detection scores and local affine frames, shaped ``(B, num_feats)`` and
+            ``(B, num_feats, 2, 3)``, in that order, the reverse of ``forward``'s. A slot that no detection filled --
+            there were fewer candidates inside the border and the mask than requested -- carries a
+            zero response and a zero LAF, and sorts after every real detection. The converse does not hold: a signed
+            response function can peak at exactly zero, and that slot keeps its frame. A batch of zero images returns
+            empty outputs of these shapes.
         """
         responses, lafs, _ = self._detect(img, num_feats, mask)
         return responses, lafs
@@ -674,15 +812,15 @@ class ScaleSpaceDetector(nn.Module):
         Then affine shape and orientation.
 
         Args:
-            img: image to extract features with shape [BxCxHxW]
-            mask: a mask saying where a detection may be, shape [1x1xHxW] or [Bx1xHxW]. A boolean or integer mask
-                is binary, a floating-point mask weights the detection scores; see :meth:`detect`.
+            img: image to extract features with shape ``(B, C, H, W)``.
+            mask: a mask saying where a detection may be, shape ``(1, 1, H, W)`` or ``(B, 1, H, W)``. A boolean or
+                integer mask is binary, a floating-point mask weights the detection scores; see :meth:`detect`.
 
         Returns:
-            Tuple of ``lafs`` with shape [BxNx2x3], the detected local affine frames, and ``responses`` with shape
-            [BxN], the response function values for the corresponding lafs. When an image yields fewer maxima than
-            ``num_features``, the remaining slots hold a zero response and a zero LAF, whichever affine-shape and
-            orientation modules are configured.
+            Tuple of ``lafs`` with shape ``(B, N, 2, 3)``, the detected local affine frames, and ``responses`` with
+            shape ``(B, N)``, the response function values for the corresponding lafs, with ``N = num_features``.
+            When fewer detections than ``num_features`` survive for an image, the remaining slots hold a zero
+            response and a zero LAF, whichever affine-shape and orientation modules are configured.
 
         """
         # `detect` is the public extension point used by subclasses. Infer occupancy from its
@@ -697,11 +835,14 @@ class ScaleSpaceDetector(nn.Module):
 
 
 class Detector_config(TypedDict):
-    """Configuration for the Scale Space Detector.
+    """Configuration for the multi-resolution detector, the ``config`` of :class:`MultiResolutionDetector`.
 
     Attributes:
-        nms_size: The size of the Non-Maximum Suppression window.
-        pyramid_levels: The number of levels in the image pyramid.
+        nms_size: The size of the Non-Maximum Suppression window, in level pixels.
+        pyramid_levels: The number of image-pyramid levels below the input.
+        up_levels: The number of image-pyramid levels above the input, upscaled.
+        scale_factor_levels: The scale factor between adjacent levels.
+        s_mult: The LAF scale, in level pixels.
     """
 
     nms_size: int
@@ -718,19 +859,42 @@ def get_default_detector_config() -> Detector_config:
 
 
 class MultiResolutionDetector(nn.Module):
-    """Multi-scale feature detector, based on code from KeyNet. Can be used with any response function.
+    """Detect LAFs at the 2D maxima of a response on each level of an image pyramid, one image per call.
 
-    This is based on the original code from paper
-    "Key.Net: Keypoint Detection by Handcrafted and Learned CNN Filters".
-    See :cite:`KeyNet2019` for more details.
+    ``detector = MultiResolutionDetector(model, num_features)`` builds an image pyramid detector from a response
+    model. ``lafs, responses = detector(img)`` takes one image ``(1, C, H, W)`` and returns LAFs
+    ``(1, num_features, 2, 3)`` in input pixels and responses ``(1, num_features)``, strongest first.
+    Use :func:`laf_is_filled` to keep detected features and discard padded slots in both outputs.
+    Detections lie at integer pixels of each pyramid level, without scale selection or subpixel refinement.
+    For a batch or refined centres and scales, use :class:`ScaleSpaceDetector`; for KeyNet responses,
+    use :class:`KeyNetDetector`.
+
+    This is based on the original code from the paper "Key.Net: Keypoint Detection by Handcrafted and Learned CNN
+    Filters". See :cite:`KeyNet2019` for more details.
 
     The Key.Net reference code zeroes a 15 px strip along each side of a level before the non-maxima
     suppression, which reports a "maximum" beside the strip wherever the response rises into it. This
     detector suppresses on the whole response and removes the strip from the suppression output instead;
     see :meth:`detect_features_on_single_level`.
 
-    Detections are maxima of the response. For a signed response whose minima are features as well, such as a
-    difference of Gaussians, pass its magnitude, as :class:`~kornia.feature.SIFTFeature` does.
+    Convention:
+        - ``model`` maps each pyramid level ``(1, C, H_l, W_l)`` to a response ``(1, 1, H_l, W_l)``.
+          Only responses carry gradients; the selected centres and scales do not.
+          ``aff_module`` and then ``ori_module`` modify the upright frames; both default to :class:`PassLAF`.
+          ``detector.detect(img)`` returns ``(responses, lafs)`` before those two modules run, reversing the output
+          order of ``detector(img)``.
+        - Detections are maxima of the response above ``score_threshold``. For a signed response whose minima are
+          features as well, such as a difference of Gaussians, pass its magnitude, as
+          :class:`~kornia.feature.SIFTFeature` does.
+        - A detection is an integer pixel :math:`(u, v)` of a pyramid level of size ``(H_l, W_l)``, without a
+          sub-pixel step. It is reported at the centre of that level pixel,
+          :math:`((u + 0.5) W / W_l - 0.5, (v + 0.5) H / H_l - 0.5)` of the ``(H, W)`` input, in the frame of
+          :func:`~kornia.feature.laf_from_center_scale_ori` (see :ref:`Local features <local-features-conventions>`).
+          The Key.Net reference reports :math:`(u W / W_l, v H / H_l)` instead. For :math:`f = W / W_l > 1` (likewise
+          along y) that is :math:`0.5 (f - 1)` px up and to the left of the centre, about 1.5 px on the default coarsest
+          level; on the default up level, where :math:`f < 1`, it is about 0.15 px down and to the right.
+        - Before ``aff_module`` and ``ori_module`` run, the frame is upright and isotropic, with the scale
+          ``s_mult * (W / W_l + H / H_l) / 2`` whatever the response; ``s_mult`` of ``config`` is 22 by default.
 
     Args:
         model: response function, such as KeyNet or BlobHessian
@@ -740,7 +904,11 @@ class MultiResolutionDetector(nn.Module):
             of the vector for any larger one. Which detection carries a given response is not pinned
             when responses tie: ``topk`` breaks a tie by position, and the positions it ranks over
             depend on ``num_features``.
-        conf: Dict with initialization parameters. Do not pass it, unless you know what you are doing`.
+        config: Dict with initialization parameters. Do not pass it, unless you know what you are doing. The
+            pyramid has ``up_levels`` levels (1 by default) upscaled by successive powers of ``scale_factor_levels``
+            (``sqrt(2)``), the input, and ``pyramid_levels`` levels (4) below it, each the previous one downscaled by
+            ``scale_factor_levels`` with :func:`~kornia.geometry.transform.pyrdown`; ``nms_size`` (15) is the side of
+            the suppression window in level pixels, and ``s_mult`` (22) the frame scale, in level pixels.
         ori_module: for local feature orientation estimation. Default: :class:`~kornia.feature.PassLAF`,
            which does nothing. See :class:`~kornia.feature.LAFOrienter` for details.
         aff_module: for local feature affine shape estimation. Default: :class:`~kornia.feature.PassLAF`,
@@ -748,7 +916,19 @@ class MultiResolutionDetector(nn.Module):
         compile_model: wrap the response function and the non-maxima suppression with :func:`torch.compile`.
         score_threshold: minimum response for a position to count as a detection. Must be non-negative:
             non-maxima suppression writes an exact zero at every suppressed position, so a negative
-            threshold would admit all of them.
+            threshold would admit all of them; it raises ``ValueError``.
+
+    See Also:
+        - :class:`ScaleSpaceDetector`: a batch of images, the sub-pixel maxima of a response over a Gaussian scale
+          space, with scale selection across levels.
+        - :class:`KeyNetDetector`: this detector on the learned KeyNet response.
+        - :class:`SIFTFeature`: this detector on the magnitude of a DoG response, with SIFT descriptors.
+
+    Example:
+        >>> detector = MultiResolutionDetector(BlobHessian(), num_features=50)
+        >>> lafs, responses = detector(torch.rand(1, 1, 64, 64))
+        >>> lafs.shape, responses.shape
+        (torch.Size([1, 50, 2, 3]), torch.Size([1, 50]))
 
     """
 
@@ -832,17 +1012,18 @@ class MultiResolutionDetector(nn.Module):
         Args:
             level_img: Image tensor for a single pyramid level.
             num_kp: Number of keypoints requested from this pyramid level.
-            factor: Scale factor mapping coordinates from the current pyramid level back to the original image
-                resolution.
-            mask: Optional mask with shape :math:`(1, 1, H, W)` at the *original* image resolution, saying where a
+            factor: Per-axis factor ``(W / W_l, H / H_l)`` from the current pyramid level to the original image:
+                level pixel :math:`(u, v)` is reported at its centre,
+                ``((u + 0.5) * factor[0] - 0.5, (v + 0.5) * factor[1] - 0.5)``.
+            mask: Optional mask with shape ``(1, 1, H, W)`` at the *original* image resolution, saying where a
                 detection may be. It is resampled onto this level conservatively and applied to the non-maxima
                 suppression output, so a zero region drops every maximum within one level pixel of it and a
                 floating-point weight scales the score. Keyword-only.
 
         Returns:
             Tuple containing scores and local affine frames detected at the requested pyramid level, with
-            ``min(num_kp, H * W)`` slots. When the level holds fewer above-threshold maxima than that, the remaining
-            slots are padded with a zero response and a zero LAF.
+            ``min(num_kp, H_l * W_l)`` slots for a level of size ``(H_l, W_l)``. When the level holds fewer
+            above-threshold maxima than that, the remaining slots are padded with a zero response and a zero LAF.
         """
         resp_map = self.model(level_img)
         KORNIA_CHECK(
@@ -891,17 +1072,18 @@ class MultiResolutionDetector(nn.Module):
         valid = top_scores > self.score_threshold
         top_scores = torch.where(valid, top_scores, torch.zeros_like(top_scores))
 
-        # Convert flat indices to (y, x) pixel coordinates and project them to the original
-        # resolution. The arithmetic runs in at least float32 -- a half-precision image cannot hold
-        # a pixel index times a scale factor exactly -- and only the finished coordinate is cast
-        # to the image dtype, which is exact for every integer a half-precision type can hold.
+        # Convert flat indices to (y, x) pixel coordinates and project the centres of those level pixels
+        # to the original resolution: every level is resampled with align_corners=False, so a level
+        # pixel's centre is (u + 0.5) * f - 0.5 in the input, and u itself when f is 1. The LAFs are built
+        # in at least float32: a half-precision dtype cannot hold a pixel index times a scale factor, nor
+        # an odd pixel above 256 (bfloat16) or 2048 (float16).
         yx = torch.stack([top_flat_idx // w, top_flat_idx % w], dim=1)  # (k, 2)
-        wide = torch.float64 if level_img.dtype == torch.float64 else torch.float32
+        wide = torch.promote_types(level_img.dtype, torch.float32)
         fx = torch.tensor([factor[0], factor[1]], device=level_img.device, dtype=wide)
-        xy_projected = (yx.view(1, k, 2).flip(2).to(wide) * fx).to(level_img.dtype)
+        xy_projected = (yx.view(1, k, 2).flip(2).to(wide) + 0.5) * fx - 0.5
         scale_val = 0.5 * (factor[0] + factor[1]) * self.mr_size
-        scale = level_img.new_full((1, k, 1, 1), scale_val)
-        lafs = laf_from_center_scale_ori(xy_projected, scale, level_img.new_zeros(1, k, 1))
+        scale = torch.full((1, k, 1, 1), scale_val, device=level_img.device, dtype=wide)
+        lafs = laf_from_center_scale_ori(xy_projected, scale, scale.new_zeros(1, k, 1))
         lafs = lafs * valid.view(1, k, 1, 1).to(lafs.dtype)
         return top_scores, lafs
 
@@ -915,26 +1097,25 @@ class MultiResolutionDetector(nn.Module):
         return self.detect_features_on_single_level(level_img, num_kp, factor, mask=mask)
 
     def detect(self, img: torch.Tensor, mask: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Detect local features in an image batch.
+        """Detect local features in one image, a batch of one.
 
         Args:
-            img: Input image tensor with shape `(1, C, H, W)`.
-            mask: Optional mask with shape `(1, 1, H, W)` saying where a detection may be. A boolean or integer
+            img: Input image tensor with shape ``(1, C, H, W)``.
+            mask: Optional mask with shape ``(1, 1, H, W)`` saying where a detection may be. A boolean or integer
                 mask is binary (any non-zero value keeps a position), a floating-point mask is used as weights on
-                the detection scores: a weight in `(0, 1]` scales a score toward the worst, so a down-weighted
+                the detection scores: a weight in ``(0, 1]`` scales a score toward the worst, so a down-weighted
                 maximum never outranks a full-weight one, and a zero or negative weight suppresses. Weights above
                 one are clamped to one, so a float 0/255 mask means what the integer one means. The weights are
-                cast to the image dtype. The mask is resampled onto every pyramid level conservatively, so a zero
-                region suppresses every maximum within one level pixel of it.
+                cast to the response's dtype. The mask is resampled onto every pyramid level conservatively, so a
+                zero region suppresses every maximum within one level pixel of it.
 
         Returns:
-            Tuple containing detection scores and local affine frames, shaped `(1, num_features)` and
-            `(1, num_features, 2, 3)`, holding the `num_features` highest responses in the image and sorted by
-            response, descending. The shape holds even when the image yields fewer above-threshold maxima
-            than requested: those slots carry a zero response and a zero LAF, and sort after every real detection.
-            LAF centres are pixel coordinates cast to the image dtype, so a half-precision image gives centres at
-            that dtype's integer resolution: exact up to 256 in bfloat16 and up to 2048 in float16, and coarser
-            beyond.
+            Tuple containing detection scores and local affine frames, shaped ``(1, num_features)`` and
+            ``(1, num_features, 2, 3)``, in that order, the reverse of ``forward``'s, holding the ``num_features``
+            highest responses in the image and sorted by response, descending. The shape holds even when the image
+            yields fewer above-threshold maxima than requested: those slots carry a zero response and a zero LAF,
+            and sort after every real detection. The LAFs are float32 for a float16 or bfloat16 image and float64
+            for a float64 one; the responses keep the response function's dtype.
         """
         KORNIA_CHECK_SHAPE(img, ["1", "C", "H", "W"])
         if mask is not None:
@@ -1006,16 +1187,16 @@ class MultiResolutionDetector(nn.Module):
         Then affine shape and orientation.
 
         Args:
-            img: image to extract features with shape [1xCxHxW]. KeyNetDetector does not support batch processing,
-                because the number of detections is different on each image.
-            mask: a mask saying where a detection may be, shape [1x1xHxW]. A boolean or integer mask is binary, a
-                floating-point mask weights the detection scores; see :meth:`detect`.
+            img: image to extract features with shape ``(1, C, H, W)``. Only a batch of one image is accepted.
+            mask: a mask saying where a detection may be, shape ``(1, 1, H, W)``. A boolean or integer mask is
+                binary, a floating-point mask weights the detection scores; see
+                :meth:`~kornia.feature.MultiResolutionDetector.detect`.
 
         Returns:
-            Tuple of ``lafs`` with shape [1xNx2x3], the detected local affine frames, and ``responses`` with shape
-            [1xN], the response function values for the corresponding lafs. When the image yields fewer
-            above-threshold maxima than ``num_features``, the remaining slots hold a zero response and a zero LAF,
-            whichever affine-shape and orientation modules are configured.
+            Tuple of ``lafs`` with shape ``(1, N, 2, 3)``, the detected local affine frames, and ``responses`` with
+            shape ``(1, N)``, the response function values for the corresponding lafs, with ``N = num_features``.
+            When the image yields fewer above-threshold maxima than ``num_features``, the remaining slots hold a zero
+            response and a zero LAF, whichever affine-shape and orientation modules are configured.
 
         """
         KORNIA_CHECK_SHAPE(img, ["1", "C", "H", "W"])

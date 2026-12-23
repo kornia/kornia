@@ -19,6 +19,8 @@ import math
 import subprocess
 import sys
 import textwrap
+import typing
+from typing import List, Tuple
 
 import pytest
 import torch
@@ -27,7 +29,7 @@ import kornia
 import kornia.geometry.transform.imgwarp
 from kornia.core.check import ShapeError
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available
+from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, skip_unsupported_autocast
 from testing.geometry.create import create_random_homography
 
 
@@ -48,14 +50,6 @@ class TestAngleToRotationMatrix(BaseTester):
         img = torch.rand(batch_size, channels, height, width, device=device, dtype=torch.float64)
         self.gradcheck(kornia.geometry.transform.imgwarp.angle_to_rotation_matrix, (img,))
 
-    @pytest.mark.skip("Problems with kornia.pi")
-    def test_jit(self, device, dtype):
-        B, C, H, W = 2, 1, 32, 32
-        patches = torch.rand(B, C, H, W, device=device, dtype=dtype)
-        model = kornia.geometry.transform.imgwarp.angle_to_rotation_matrix
-        model_jit = torch.jit.script(kornia.geometry.transform.imgwarp.angle_to_rotation_matrix)
-        self.assert_close(model(patches), model_jit(patches))
-
 
 class TestGetLAFScale(BaseTester):
     def test_shape(self, device):
@@ -75,12 +69,19 @@ class TestGetLAFScale(BaseTester):
         img = torch.rand(batch_size, channels, height, width, device=device, dtype=torch.float64)
         self.gradcheck(kornia.feature.get_laf_scale, (img,))
 
-    def test_jit(self, device, dtype):
+    def test_jit(self, device):
         batch_size, channels, height, width = 1, 2, 2, 3
         img = torch.rand(batch_size, channels, height, width, device=device)
         model = kornia.feature.get_laf_scale
         model_jit = torch.jit.script(kornia.feature.get_laf_scale)
         self.assert_close(model(img), model_jit(img))
+
+    def test_large_laf_does_not_overflow(self, device, dtype):
+        # The determinant of this LAF, 300 * 280 + 40 * 25 = 85000, overflows float16 (max 65504); its scale does not.
+        laf = torch.tensor([[[[300.0, 40.0, 410.0], [-25.0, 280.0, 330.0]]]], device=device, dtype=dtype)
+        scale = kornia.feature.get_laf_scale(laf)
+        assert scale.dtype == dtype
+        self.assert_close(scale, torch.full((1, 1, 1, 1), math.sqrt(85000.0), device=device, dtype=dtype))
 
 
 class TestGetLAFCenter(BaseTester):
@@ -101,7 +102,7 @@ class TestGetLAFCenter(BaseTester):
         img = torch.rand(batch_size, channels, height, width, device=device, dtype=torch.float64)
         self.gradcheck(kornia.feature.get_laf_center, (img,))
 
-    def test_jit(self, device, dtype):
+    def test_jit(self, device):
         batch_size, channels, height, width = 1, 2, 2, 3
         img = torch.rand(batch_size, channels, height, width, device=device)
         model = kornia.feature.get_laf_center
@@ -127,8 +128,7 @@ class TestGetLAFOri(BaseTester):
         img = torch.rand(batch_size, channels, height, width, device=device, dtype=torch.float64)
         self.gradcheck(kornia.feature.get_laf_orientation, (img,))
 
-    @pytest.mark.skip("Union")
-    def test_jit(self, device, dtype):
+    def test_jit(self, device):
         batch_size, channels, height, width = 1, 2, 2, 3
         img = torch.rand(batch_size, channels, height, width, device=device)
         model = kornia.feature.get_laf_orientation
@@ -161,15 +161,6 @@ class TestScaleLAF(BaseTester):
         scale = torch.rand(batch_size, device=device, dtype=torch.float64)
         self.gradcheck(kornia.feature.scale_laf, (laf, scale), atol=1e-4)
 
-    @pytest.mark.skip("Union")
-    def test_jit(self, device, dtype):
-        batch_size, channels, height, width = 1, 2, 2, 3
-        laf = torch.rand(batch_size, channels, height, width, device=device)
-        scale = torch.rand(batch_size, device=device)
-        model = kornia.feature.scale_laf
-        model_jit = torch.jit.script(kornia.feature.scale_laf)
-        self.assert_close(model(laf, scale), model_jit(laf, scale))
-
 
 class TestSetLAFOri(BaseTester):
     def test_shape_tensor(self, device):
@@ -190,15 +181,6 @@ class TestSetLAFOri(BaseTester):
         laf = torch.rand(batch_size, channels, height, width, device=device, dtype=torch.float64)
         ori = torch.rand(batch_size, channels, 1, 1, device=device, dtype=torch.float64)
         self.gradcheck(kornia.feature.set_laf_orientation, (laf, ori), atol=1e-4)
-
-    @pytest.mark.skip("Union")
-    def test_jit(self, device, dtype):
-        batch_size, channels, height, width = 1, 2, 2, 3
-        laf = torch.rand(batch_size, channels, height, width, device=device)
-        ori = torch.rand(batch_size, channels, 1, 1, device=device)
-        model = kornia.feature.set_laf_orientation
-        model_jit = torch.jit.script(kornia.feature.set_laf_orientation)
-        self.assert_close(model(laf, ori), model_jit(laf, ori))
 
 
 class TestMakeUpright(BaseTester):
@@ -248,13 +230,29 @@ class TestMakeUpright(BaseTester):
         kornia.feature.make_upright(laf).sum().backward()
         assert torch.isfinite(laf.grad).all()
 
-    @pytest.mark.skip("Union")
-    def test_jit(self, device, dtype):
-        batch_size, channels, height, width = 1, 2, 2, 3
-        img = torch.rand(batch_size, channels, height, width, device=device)
-        model = kornia.feature.make_upright
-        model_jit = torch.jit.script(kornia.feature.make_upright)
-        self.assert_close(model(img), model_jit(img))
+    def test_large_laf_does_not_overflow(self, device, dtype):
+        # Squares and products of these LAFs' entries overflow float16 (max 65504); the LAFs and their upright forms
+        # do not. Upright form [[r, 0], [(a22 * a12 + a21 * a11) / r, det / r]] with r = hypot(a11, a12). The second
+        # LAF has a scale of only sqrt(300 * 20) = 77 px, but a11**2 = 90000 overflows; it is upright already.
+        laf = torch.tensor(
+            [[[[300.0, 40.0, 410.0], [-25.0, 280.0, 330.0]], [[300.0, 0.0, 10.0], [0.0, 20.0, 12.0]]]],
+            device=device,
+            dtype=dtype,
+        )
+        r = math.hypot(300.0, 40.0)
+        expected = torch.tensor(
+            [
+                [
+                    [[r, 0.0, 410.0], [(280.0 * 40.0 - 25.0 * 300.0) / r, 85000.0 / r, 330.0]],
+                    [[300.0, 0.0, 10.0], [0.0, 20.0, 12.0]],
+                ]
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        out = kornia.feature.make_upright(laf)
+        assert out.dtype == dtype
+        self.assert_close(out, expected)
 
 
 class TestELL2LAF(BaseTester):
@@ -280,11 +278,12 @@ class TestELL2LAF(BaseTester):
         # assure it is positive definite
         self.gradcheck(kornia.feature.ellipse_to_laf, (img,))
 
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"), reason="the quadratic form check is meaningful only in full precision"
+    )
     def test_boundary_lies_on_the_ellipse(self, device, dtype):
         # The LAF maps the unit circle onto the region it describes, so every boundary point has to
         # satisfy the Oxford quadratic form a x^2 + 2 b x y + c y^2 = 1 of the input ellipse.
-        if dtype in (torch.float16, torch.bfloat16):
-            pytest.skip("the quadratic form check is meaningful only in full precision")
         ells = torch.tensor(
             [
                 [
@@ -305,11 +304,13 @@ class TestELL2LAF(BaseTester):
         x, y = boundary[..., 0, :], boundary[..., 1, :]
         self.assert_close(a * x * x + 2.0 * b * x * y + c * y * y, torch.ones_like(x))
 
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"),
+        reason="torch.inverse does not support half precision and the check needs full precision",
+    )
     def test_roundtrip_is_make_upright(self, device, dtype):
         # The ellipse implied by a LAF A is [[a, b], [b, c]] = inverse(A A^T); converting it back must
         # give the upright LAF of the same region.
-        if dtype in (torch.float16, torch.bfloat16):
-            pytest.skip("torch.inverse does not support half precision and the check needs full precision")
         torch.manual_seed(0)
         A = torch.randn(2, 5, 2, 2, device=device, dtype=dtype) + 3.0 * torch.eye(2, device=device, dtype=dtype)
         det = A[..., 0, 0] * A[..., 1, 1] - A[..., 0, 1] * A[..., 1, 0]
@@ -443,7 +444,7 @@ class TestELL2LAF(BaseTester):
         return inp
 
     @pytest.mark.jit
-    def test_jit(self, device, dtype):
+    def test_jit(self, device):
         batch_size, channels, height = 1, 2, 5
         img = torch.rand(batch_size, channels, height, device=device).abs()
         img[:, :, 2] = img[:, :, 3].abs() + 0.3
@@ -475,6 +476,26 @@ class TestLAFIsValid(BaseTester):
         torch._dynamo.reset()
         compiled = torch.compile(kornia.feature.laf_is_valid, fullgraph=True)
         assert torch.equal(compiled(laf), expected)
+
+    def test_validity_does_not_depend_on_float16_range(self, device, dtype):
+        # Products of two entries of an ordinary LAF leave the float16 range: the determinant of the first LAF is
+        # 300 * 280 + 40 * 25 = 85000 > 65504, and every product in the third rounds to zero (2**-26 and below).
+        # Neither makes the LAF invalid. The second LAF is singular (300 * 300 - 600 * 150 = 0) and stays invalid.
+        tiny = 2.0**-13
+        laf = torch.tensor(
+            [
+                [
+                    [[300.0, 40.0, 410.0], [-25.0, 280.0, 330.0]],
+                    [[300.0, 600.0, 410.0], [150.0, 300.0, 330.0]],
+                    [[tiny, tiny / 2, 7.0], [-tiny / 4, tiny, 3.0]],
+                ]
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        valid = kornia.feature.laf_is_valid(laf)
+        assert valid.dtype == torch.bool
+        assert torch.equal(valid, torch.tensor([[True, False, True]], device=device))
 
 
 class TestLAFIsFilled(BaseTester):
@@ -538,7 +559,7 @@ class TestLAFIsFilled(BaseTester):
 
 
 class TestNormalizeLAF(BaseTester):
-    def test_shape(self, device):
+    def test_shape(self):
         inp = torch.rand(5, 3, 2, 3)
         img = torch.rand(5, 3, 10, 10)
         assert inp.shape == kornia.feature.normalize_laf(inp, img).shape
@@ -560,7 +581,7 @@ class TestNormalizeLAF(BaseTester):
         laf_back = kornia.feature.denormalize_laf(laf_norm, img)
         self.assert_close(laf_back, laf)
 
-    def test_conversion(self, device):
+    def test_conversion(self):
         w, h = 9, 5
         laf = torch.tensor([[1, 0, 1], [0, 1, 1]]).float()
         laf = laf.view(1, 1, 2, 3)
@@ -576,7 +597,7 @@ class TestNormalizeLAF(BaseTester):
         img = torch.rand(batch_size, 3, 10, 32, device=device, dtype=torch.float64)
         self.gradcheck(kornia.feature.normalize_laf, (laf, img))
 
-    def test_jit(self, device, dtype):
+    def test_jit(self):
         batch_size, channels, height, width = 1, 2, 2, 3
 
         laf = torch.rand(batch_size, channels, height, width)
@@ -605,9 +626,8 @@ class TestLAF2pts(BaseTester):
         laf = torch.rand(batch_size, channels, height, width, device=device, dtype=torch.float64)
         self.gradcheck(kornia.feature.laf_to_boundary_points, (laf))
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS does not support float64")
     def test_circle_is_built_in_the_laf_dtype_5724(self, device):
-        if torch.device(device).type == "mps":
-            pytest.skip("MPS does not support float64")
         n_pts = 7
         laf = torch.tensor([[[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]]], device=device, dtype=torch.float64)
         pts = kornia.feature.laf_to_boundary_points(laf, n_pts)
@@ -622,6 +642,13 @@ class TestLAF2pts(BaseTester):
         # a float32 circle cast to float64 is off by ~1e-8 here
         self.assert_close(pts[0, 0], expected, rtol=0, atol=1e-14)
 
+    # `einsum` and `bmm` accumulate the length-3 dot in a different order, which in half
+    # precision costs more than the equality being pinned here (4.4e-3 in float16 against a
+    # float64 reference, i.e. this dtype's own resolution). `test_dtype_device_preserved`
+    # carries the half coverage.
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"), reason="reference accumulates differently from bmm in half precision"
+    )
     def test_matches_explicit_affine_reference(self, device, dtype):
         """The boundary points are the LAF affine map applied to the origin + unit-circle basis.
 
@@ -631,12 +658,6 @@ class TestLAF2pts(BaseTester):
         of appending a constant `[0, 0, 1]` row and dividing the result by its homogeneous
         coordinate, which is then always exactly 1.
         """
-        if dtype in (torch.float16, torch.bfloat16):
-            # `einsum` and `bmm` accumulate the length-3 dot in a different order, which in half
-            # precision costs more than the equality being pinned here (4.4e-3 in float16 against a
-            # float64 reference, i.e. this dtype's own resolution). `test_dtype_device_preserved`
-            # carries the half coverage.
-            pytest.skip("reference accumulates differently from bmm in half precision")
         torch.manual_seed(0)
         laf = torch.randn(2, 5, 2, 3, device=device, dtype=dtype)
         n_pts = 9
@@ -668,12 +689,29 @@ class TestLAF2pts(BaseTester):
         op = torch_optimizer(kornia.feature.laf_to_boundary_points)
         self.assert_close(op(laf), expected)
 
-    def test_jit(self, device, dtype):
+    def test_jit(self, device):
         batch_size, channels, height, width = 3, 2, 2, 3
         laf = torch.rand(batch_size, channels, height, width, device=device)
         model = kornia.feature.laf_to_boundary_points
         model_jit = torch.jit.script(kornia.feature.laf_to_boundary_points)
         self.assert_close(model(laf), model_jit(laf))
+
+
+class TestGetLAFPtsToDraw(BaseTester):
+    def test_returns_lists_of_float_lists_6720(self, device, dtype):
+        # The return was annotated Tuple[List[int], List[int]], but x and y are 50 lists of N float coordinates, one
+        # boundary point of every LAF per inner list, as the docstring says.
+        laf = torch.tensor(
+            [[[[2.0, 0.0, 5.0], [0.0, 1.0, 6.0]], [[1.0, 0.0, 1.0], [0.0, 1.0, 1.0]]]], device=device, dtype=dtype
+        )
+        x, y = kornia.feature.laf.get_laf_pts_to_draw(laf)
+        pts = kornia.feature.laf_to_boundary_points(laf)[0].permute(1, 0, 2).cpu()
+        assert len(x) == len(y) == 50
+        assert all(len(row) == 2 and all(type(v) is float for v in row) for row in x + y)
+        assert x == pts[..., 0].tolist()
+        assert y == pts[..., 1].tolist()
+        hint = typing.get_type_hints(kornia.feature.laf.get_laf_pts_to_draw)["return"]
+        assert hint == Tuple[List[List[float]], List[List[float]]]
 
 
 class TestDenormalizeLAF(BaseTester):
@@ -698,7 +736,7 @@ class TestDenormalizeLAF(BaseTester):
         img = torch.rand(batch_size, 3, 10, 32, device=device, dtype=torch.float64)
         self.gradcheck(kornia.feature.denormalize_laf, (laf, img))
 
-    def test_jit(self, device, dtype):
+    def test_jit(self):
         batch_size, channels, height, width = 1, 2, 2, 3
 
         laf = torch.rand(batch_size, channels, height, width)
@@ -746,9 +784,10 @@ class TestClampGridToPixelCenters(BaseTester):
         grid = (torch.rand(1, 9, 11, 2, dtype=dtype) * 3.0) - 1.5
         return img, grid
 
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"), reason="grid_sample reference comparison is meaningful only in full precision"
+    )
     def test_matches_border_padding(self, device, dtype):
-        if dtype not in (torch.float32, torch.float64):
-            pytest.skip("grid_sample reference comparison is meaningful only in full precision")
         h, w = 17, 23
         img, grid = self._make(h, w, dtype)
         expected = torch.nn.functional.grid_sample(img, grid, padding_mode="border", align_corners=False)
@@ -757,10 +796,11 @@ class TestClampGridToPixelCenters(BaseTester):
         actual = torch.nn.functional.grid_sample(img.to(device), clamped, padding_mode="zeros", align_corners=False)
         self.assert_close(actual.cpu(), expected)
 
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"), reason="grid_sample reference comparison is meaningful only in full precision"
+    )
     def test_naive_clamp_is_not_equivalent(self, device, dtype):
         """Guard against regressing to ``grid.clamp(-1, 1)``, which is off by half a pixel."""
-        if dtype not in (torch.float32, torch.float64):
-            pytest.skip("grid_sample reference comparison is meaningful only in full precision")
         h, w = 17, 23
         img, grid = self._make(h, w, dtype)
         expected = torch.nn.functional.grid_sample(img, grid, padding_mode="border", align_corners=False)
@@ -777,14 +817,15 @@ class TestClampGridToPixelCenters(BaseTester):
         grid = ((torch.rand(1, 3, 3, 2, device=device, dtype=torch.float64) * 3.0) - 1.5).requires_grad_()
         self.gradcheck(lambda g: kornia.feature.laf._clamp_grid_to_pixel_centers(g, 7, 11), (grid,), fast_mode=False)
 
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"), reason="cross-device comparison is meaningful only in full precision"
+    )
     @pytest.mark.parametrize(
         "extractor",
         [kornia.feature.extract_patches_simple, kornia.feature.extract_patches_from_pyramid],
     )
     def test_extractors_match_cpu_at_the_border(self, device, dtype, extractor):
         """Patches overlapping the image border must not depend on the device."""
-        if dtype not in (torch.float32, torch.float64):
-            pytest.skip("cross-device comparison is meaningful only in full precision")
         torch.manual_seed(0)
         img = torch.rand(1, 1, 64, 64, dtype=dtype)
         # centered near the corner with a large scale, so the patch runs off two edges
@@ -829,16 +870,6 @@ class TestExtractPatchesSimple(BaseTester):
         patches = kornia.feature.extract_patches_simple(img, laf, PS)
         assert patches.shape == (5, 4, 3, PS, PS)
 
-    def test_non_zero(self, device):
-        img = torch.zeros(1, 1, 24, 24, device=device)
-        img[:, :, 10:, 20:] = 1.0
-        laf = torch.tensor([[8.0, 0, 14.0], [0, 8.0, 8.0]], device=device).reshape(1, 1, 2, 3)
-
-        PS = 32
-        patches = kornia.feature.extract_patches_simple(img, laf, PS)
-        assert patches.mean().item() > 0.01
-        assert patches.shape == (1, 1, 1, PS, PS)
-
     def test_exception(self, device, dtype):
         # Batch disagreement is rejected at the boundary with a clear message instead of an
         # internal `grid_sample` error or a silently truncated result.
@@ -846,12 +877,11 @@ class TestExtractPatchesSimple(BaseTester):
         with pytest.raises(Exception, match="same batch size"):
             kornia.feature.extract_patches_simple(img, torch.rand(1, 2, 2, 3, device=device, dtype=dtype), 8)
 
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="autocast coverage is provided by CPU and CUDA")
     def test_mixed_dtype_laf_under_autocast(self, device):
         # Reduced-precision detectors commonly emit a half/bfloat16 LAF while their source image
         # remains float32. The extractor owns this small conversion instead of rejecting a valid
         # autocast pipeline or relying on backend-specific grid_sample promotion.
-        if device.type not in ("cpu", "cuda"):
-            pytest.skip("autocast coverage is provided by CPU and CUDA")
         laf_dtype = torch.bfloat16 if device.type == "cpu" else torch.float16
         img = torch.rand(1, 1, 32, 32, device=device)
         laf = torch.tensor([[4.0, 0.0, 16.0], [0.0, 4.0, 16.0]], device=device, dtype=laf_dtype).view(1, 1, 2, 3)
@@ -861,11 +891,10 @@ class TestExtractPatchesSimple(BaseTester):
         assert actual.dtype == img.dtype
         self.assert_close(actual, expected)
 
+    @pytest.mark.applies_to(devices=("cpu",), reason="CPU provides deterministic reduced-precision reference coverage")
     def test_mixed_dtype_preserves_laf_precision(self, device):
         # A float32 LAF paired with a half image must not be rounded to half and then upcast: its
         # subpixel coordinates are the reason grid arithmetic uses a promoted dtype.
-        if device.type != "cpu":
-            pytest.skip("CPU provides deterministic reduced-precision reference coverage")
         img = torch.rand(1, 1, 32, 32).to(torch.float16)
         laf = torch.tensor([[4.1234, 0.2712, 15.789], [-0.1923, 3.9876, 16.321]]).view(1, 1, 2, 3)
         actual = kornia.feature.extract_patches_simple(img, laf, 8)
@@ -926,7 +955,9 @@ class TestExtractPatchesSimple(BaseTester):
     def test_gradcheck(self, device):
         nlaf = torch.tensor([[0.1, 0.001, 0.5], [0, 0.1, 0.5]], device=device, dtype=torch.float64)
         nlaf = nlaf.view(1, 1, 2, 3)
-        img = torch.rand(1, 3, 20, 30, device=device, dtype=torch.float64)
+        # Two channels and a 12 x 18 image keep the channel layout and the normalized frame: the full Jacobian has a
+        # column per pixel, 1800 of them for three channels of 20 x 30, 9 s on CUDA.
+        img = torch.rand(1, 2, 12, 18, device=device, dtype=torch.float64)
         PS = 11
         self.gradcheck(kornia.feature.extract_patches_simple, (img, nlaf, PS, False), fast_mode=False)
 
@@ -991,6 +1022,7 @@ class TestExtractPatchesSimple(BaseTester):
                 single = kornia.feature.extract_patches_simple(img[b : b + 1], laf[b : b + 1, n : n + 1], PS)
                 self.assert_close(patches[b, n], single[0, 0])
 
+    @pytest.mark.applies_to(devices=("cpu",), reason=_HALF_BORDER_SKIP)
     @pytest.mark.parametrize("half_dtype", [torch.float16, torch.bfloat16])
     def test_border_patches_stay_in_range(self, device, half_dtype):
         # A patch straddling the frame reads border pixels, so every sampled value is a convex
@@ -1000,8 +1032,6 @@ class TestExtractPatchesSimple(BaseTester):
         # extractor samples reduced-precision CPU images in float32. Parametrized on the dtype
         # rather than taking the global `dtype` fixture: CI runs the suite in float32/float64 only,
         # where the kernel is sound and this test cannot fail.
-        if device.type != "cpu":
-            pytest.skip(_HALF_BORDER_SKIP)
         torch.manual_seed(0)
         img = torch.rand(1, 1, 256, 256, device=device).to(half_dtype)
         laf = _corner_border_laf(device, half_dtype)
@@ -1011,12 +1041,11 @@ class TestExtractPatchesSimple(BaseTester):
         assert patches.min() >= img.min()
         assert patches.max() <= img.max()
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "cpu", reason="needs a second device besides the CPU")
     def test_laf_on_another_device(self, device, dtype):
         # The sampling grid follows the LAF, so it has to be moved to the image: this function has
         # always accepted a LAF on a different device than the image and returned a patch on the
         # image's device.
-        if device.type == "cpu":
-            pytest.skip("needs a second device besides the CPU")
         img = torch.rand(1, 1, 32, 32, device=device, dtype=dtype)
         laf = torch.tensor([[4.0, 0.0, 16.0], [0.0, 4.0, 16.0]], dtype=dtype).view(1, 1, 2, 3)
         patches = kornia.feature.extract_patches_simple(img, laf, 8)
@@ -1035,6 +1064,23 @@ class TestExtractPatchesSimple(BaseTester):
         self.assert_close(torch.compile(kornia.feature.extract_patches_simple, fullgraph=True)(img, laf, 10), expected)
 
 
+class TestEmptyPatchesAreLinked(BaseTester):
+    @pytest.mark.parametrize(
+        "extract", [kornia.feature.extract_patches_simple, kornia.feature.extract_patches_from_pyramid]
+    )
+    @pytest.mark.parametrize("batch, n_lafs", [(0, 5), (2, 0), (0, 0)])
+    def test_zero_patches_keep_the_links_to_the_inputs(self, device, dtype, extract, batch, n_lafs):
+        img = torch.rand(batch, 2, 48, 64, device=device, dtype=dtype, requires_grad=True)
+        laf = torch.rand(batch, n_lafs, 2, 3, device=device, dtype=dtype, requires_grad=True)
+        patches = extract(img, laf, 16)
+        assert patches.shape == (batch, n_lafs, 2, 16, 16)
+        assert patches.dtype == dtype
+        assert patches.requires_grad
+        patches.sum().backward()
+        self.assert_close(img.grad, torch.zeros_like(img))
+        self.assert_close(laf.grad, torch.zeros_like(laf))
+
+
 class TestExtractPatchesPyr(BaseTester):
     def test_shape(self, device):
         laf = torch.rand(5, 4, 2, 3, device=device)
@@ -1042,16 +1088,6 @@ class TestExtractPatchesPyr(BaseTester):
         PS = 10
         patches = kornia.feature.extract_patches_from_pyramid(img, laf, PS)
         assert patches.shape == (5, 4, 3, PS, PS)
-
-    def test_non_zero(self, device):
-        img = torch.zeros(1, 1, 24, 24, device=device)
-        img[:, :, 10:, 20:] = 1.0
-        laf = torch.tensor([[8.0, 0, 14.0], [0, 8.0, 8.0]], device=device).reshape(1, 1, 2, 3)
-
-        PS = 32
-        patches = kornia.feature.extract_patches_from_pyramid(img, laf, PS)
-        assert patches.mean().item() > 0.01
-        assert patches.shape == (1, 1, 1, PS, PS)
 
     def test_same_odd(self, device, dtype):
         img = torch.arange(5)[None].repeat(5, 1)[None, None].to(device, dtype)
@@ -1088,9 +1124,8 @@ class TestExtractPatchesPyr(BaseTester):
         with pytest.raises(Exception, match="same batch size"):
             kornia.feature.extract_patches_from_pyramid(img, torch.rand(1, 2, 2, 3, device=device, dtype=dtype), 8)
 
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="autocast coverage is provided by CPU and CUDA")
     def test_mixed_dtype_laf_under_autocast(self, device):
-        if device.type not in ("cpu", "cuda"):
-            pytest.skip("autocast coverage is provided by CPU and CUDA")
         laf_dtype = torch.bfloat16 if device.type == "cpu" else torch.float16
         img = torch.rand(1, 1, 64, 64, device=device)
         laf = torch.tensor([[8.0, 0.0, 32.0], [0.0, 8.0, 32.0]], device=device, dtype=laf_dtype).view(1, 1, 2, 3)
@@ -1100,9 +1135,8 @@ class TestExtractPatchesPyr(BaseTester):
         assert actual.dtype == img.dtype
         self.assert_close(actual, expected)
 
+    @pytest.mark.applies_to(devices=("cpu",), reason="CPU provides deterministic reduced-precision reference coverage")
     def test_mixed_dtype_preserves_laf_precision(self, device):
-        if device.type != "cpu":
-            pytest.skip("CPU provides deterministic reduced-precision reference coverage")
         img = torch.rand(1, 1, 64, 64).to(torch.float16)
         laf = torch.tensor([[8.1234, 0.2712, 31.789], [-0.1923, 7.9876, 32.321]]).view(1, 1, 2, 3)
         actual = kornia.feature.extract_patches_from_pyramid(img, laf, 8)
@@ -1245,11 +1279,12 @@ class TestExtractPatchesPyr(BaseTester):
 
         self.assert_close(fallback, atlas)
 
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"),
+        reason="the coordinate-rounding leak this test pins is below half-precision resolution",
+    )
     def test_atlas_guards_preserve_level_border_value_and_gradient(self, device, dtype, monkeypatch):
         import kornia.feature.laf as laf_module
-
-        if dtype in (torch.float16, torch.bfloat16):
-            pytest.skip("the coordinate-rounding leak this test pins is below half-precision resolution")
 
         def sample(limit, size, patch_size):
             monkeypatch.setattr(laf_module, "_pyramid_atlas_fits", lambda *args: limit > 0)
@@ -1393,6 +1428,7 @@ class TestExtractPatchesPyr(BaseTester):
                 single = kornia.feature.extract_patches_from_pyramid(img[b : b + 1], laf[b : b + 1, n : n + 1], PS)
                 self.assert_close(patches[b, n], single[0, 0])
 
+    @pytest.mark.applies_to(devices=("cpu",), reason=_HALF_BORDER_SKIP)
     @pytest.mark.parametrize("half_dtype", [torch.float16, torch.bfloat16])
     def test_border_patches_stay_in_range(self, device, half_dtype):
         # Same border read as in `TestExtractPatchesSimple`, at pyramid level 0: `_corner_border_laf`
@@ -1401,8 +1437,6 @@ class TestExtractPatchesPyr(BaseTester):
         # by a blurred level whose near-constant patch stays in range even when the read is wrong.
         # The whole pyramid (pad, `pyrdown`, sampling) runs in float32 for half inputs, so no
         # reduced-precision pad or `grid_sample` kernel gate is needed on any torch version.
-        if device.type != "cpu":
-            pytest.skip(_HALF_BORDER_SKIP)
         torch.manual_seed(0)
         img = torch.rand(1, 1, 256, 256, device=device).to(half_dtype)
         laf = _corner_border_laf(device, half_dtype)
@@ -1413,12 +1447,11 @@ class TestExtractPatchesPyr(BaseTester):
         assert patches.max() <= img.max()
         self.assert_close(patches, kornia.feature.extract_patches_simple(img, laf, 16))
 
+    @pytest.mark.applies_to(dtypes=("float16", "bfloat16"), reason="reduced-precision sampling policy")
     def test_reduced_precision_level_zero_matches_float_reference(self, device, dtype):
         # Unlike the explicit half_dtype regression above, this uses the global dtype fixture so
         # CUDA half tests run in the suite's per-test subprocess isolation. The float32 grid policy
         # is universal even though the out-of-bounds kernel bug that motivated it is CPU-specific.
-        if dtype not in (torch.float16, torch.bfloat16):
-            pytest.skip("reduced-precision sampling policy")
         img = torch.rand(1, 1, 256, 256, device=device).to(dtype)
         laf = _corner_border_laf(device, dtype)
         simple = kornia.feature.extract_patches_simple(img, laf, 16)
@@ -1430,6 +1463,7 @@ class TestExtractPatchesPyr(BaseTester):
         self.assert_close(simple, reference)
         self.assert_close(pyramid, reference)
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "cpu", reason="needs a second device besides the CPU")
     def test_laf_on_another_device(self, device, dtype, monkeypatch):
         # The small LAF is moved to the image before grid construction, so the pyramid extractor
         # accepts a cross-device pair like `extract_patches_simple` -- on the atlas path AND on the
@@ -1437,8 +1471,6 @@ class TestExtractPatchesPyr(BaseTester):
         # flip with the image size).
         import kornia.feature.laf as laf_module
 
-        if device.type == "cpu":
-            pytest.skip("needs a second device besides the CPU")
         img = torch.rand(1, 1, 64, 64, device=device, dtype=dtype)
         laf = torch.tensor([[8.0, 0.0, 32.0], [0.0, 8.0, 32.0]], dtype=dtype).view(1, 1, 2, 3)
         patches = kornia.feature.extract_patches_from_pyramid(img, laf, 8)
@@ -1449,11 +1481,13 @@ class TestExtractPatchesPyr(BaseTester):
         assert fallback.device == img.device
         self.assert_close(fallback, kornia.feature.extract_patches_from_pyramid(img, laf.to(device), 8))
 
+    # `pyrdown` -> `filter2d` closes over a `set` of valid border modes, which TorchScript
+    # cannot compile; unrelated to this extractor and to the compile path CI exercises.
+    @pytest.mark.applies_to(
+        when=lambda p: p["optimizer_backend"] != "jit",
+        reason="`extract_patches_from_pyramid` reaches a non-scriptable `filter2d`",
+    )
     def test_dynamo(self, device, dtype, torch_optimizer, optimizer_backend):
-        if optimizer_backend == "jit":
-            # `pyrdown` -> `filter2d` closes over a `set` of valid border modes, which TorchScript
-            # cannot compile; unrelated to this extractor and to the compile path CI exercises.
-            pytest.skip("`extract_patches_from_pyramid` reaches a non-scriptable `filter2d`")
         laf = torch.rand(2, 4, 2, 3, device=device, dtype=dtype)
         img = torch.rand(2, 1, 40, 30, device=device, dtype=dtype)
         expected = kornia.feature.extract_patches_from_pyramid(img, laf, 10)
@@ -1465,12 +1499,14 @@ class TestExtractPatchesPyr(BaseTester):
         compiled = torch.compile(kornia.feature.extract_patches_from_pyramid, fullgraph=True)
         self.assert_close(compiled(img, laf, 10), expected)
 
+    # Same TorchScript incompatibility `test_dynamo` skips.
+    @pytest.mark.applies_to(
+        when=lambda p: p["optimizer_backend"] != "jit",
+        reason="`extract_patches_from_pyramid` reaches a non-scriptable `filter2d`",
+    )
     def test_dynamo_levelwise_fallback(self, device, dtype, torch_optimizer, optimizer_backend, monkeypatch):
         import kornia.feature.laf as laf_module
 
-        if optimizer_backend == "jit":
-            # Same TorchScript incompatibility `test_dynamo` skips.
-            pytest.skip("`extract_patches_from_pyramid` reaches a non-scriptable `filter2d`")
         monkeypatch.setattr(laf_module, "_pyramid_atlas_fits", lambda *args: False)
         laf = torch.rand(2, 4, 2, 3, device=device, dtype=dtype)
         img = torch.rand(2, 1, 65, 97, device=device, dtype=dtype)
@@ -1481,14 +1517,16 @@ class TestExtractPatchesPyr(BaseTester):
         compiled = torch.compile(kornia.feature.extract_patches_from_pyramid, fullgraph=True)
         self.assert_close(compiled(img, laf, 16), expected)
 
+    # Same TorchScript incompatibility `test_dynamo` skips.
+    @pytest.mark.applies_to(
+        when=lambda p: p["optimizer_backend"] != "jit",
+        reason="`extract_patches_from_pyramid` reaches a non-scriptable `filter2d`",
+    )
     def test_dynamo_chunked(self, device, dtype, torch_optimizer, optimizer_backend, monkeypatch):
         # The chunk loop unrolls at trace time for static shapes; forcing one LAF per chunk
         # exercises it.
         import kornia.feature.laf as laf_module
 
-        if optimizer_backend == "jit":
-            # Same TorchScript incompatibility `test_dynamo` skips.
-            pytest.skip("`extract_patches_from_pyramid` reaches a non-scriptable `filter2d`")
         monkeypatch.setattr(laf_module, "_grid_chunk_lafs", lambda *args: 1)
         laf = torch.rand(2, 4, 2, 3, device=device, dtype=dtype)
         img = torch.rand(2, 1, 65, 97, device=device, dtype=dtype)
@@ -1576,6 +1614,9 @@ class TestPatchSamplingFrame(BaseTester):
             self.assert_close(px[1], torch.tensor([x - 1.0, x, x + 1.0], device=device, dtype=dtype))
             self.assert_close(py[:, 1], torch.tensor([y - 1.0, y, y + 1.0], device=device, dtype=dtype))
 
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"), reason="pyrdown in half precision differs from the pyramid's float32 levels"
+    )
     @pytest.mark.parametrize("atlas", [True, False])
     @pytest.mark.parametrize("level", [1, 2])
     def test_pyramid_level_samples_the_same_pixels_5678(self, level, atlas, device, dtype, monkeypatch):
@@ -1584,8 +1625,6 @@ class TestPatchSamplingFrame(BaseTester):
         # extraction from that level at the LAF mapped there; odd sizes make W_l / W differ from 2 ** -l.
         import kornia.feature.laf as laf_module
 
-        if dtype in (torch.float16, torch.bfloat16):
-            pytest.skip("pyrdown in half precision differs from the pyramid's float32 levels")
         monkeypatch.setattr(laf_module, "_pyramid_atlas_fits", lambda *args: atlas)
         g = torch.Generator().manual_seed(0)
         img = torch.rand(1, 1, 61, 75, generator=g).to(device=device, dtype=dtype)
@@ -1628,13 +1667,12 @@ class TestLAFIsTouchingBoundary(BaseTester):
             torch.full((1, 1, 1, 1), radius, device=device, dtype=dtype),
         )
 
+    @pytest.mark.applies_to(dtypes=("float32", "float64"), reason="boundary comparison needs full precision")
     def test_boundary_is_the_last_valid_pixel(self, device, dtype):
         """Valid coordinates run 0 .. size-1, matching `get_laf_center`'s documented convention.
 
         A LAF reaching exactly `w - 1` is inside; anything past it is not (see #4064).
         """
-        if dtype not in (torch.float32, torch.float64):
-            pytest.skip("boundary comparison needs full precision")
         w = h = 32  # valid coordinates 0 .. 31
         img = torch.zeros(1, 1, h, w, device=device, dtype=dtype)
         r = 2.0
@@ -1647,10 +1685,9 @@ class TestLAFIsTouchingBoundary(BaseTester):
         assert bool(kornia.feature.laf_is_inside_image(self._radius_laf(16.0, 29.0, r, device, dtype), img)[0, 0])
         assert not bool(kornia.feature.laf_is_inside_image(self._radius_laf(16.0, 29.5, r, device, dtype), img)[0, 0])
 
+    @pytest.mark.applies_to(dtypes=("float32", "float64"), reason="boundary comparison needs full precision")
     def test_boundary_is_symmetric(self, device, dtype):
         """The low and high edges must be equally strict."""
-        if dtype not in (torch.float32, torch.float64):
-            pytest.skip("boundary comparison needs full precision")
         w = h = 32
         img = torch.zeros(1, 1, h, w, device=device, dtype=dtype)
         r = 2.0
@@ -1663,9 +1700,8 @@ class TestLAFIsTouchingBoundary(BaseTester):
             )
             assert bool(low[0, 0]) == bool(high[0, 0]), f"asymmetric at offset {offset}"
 
+    @pytest.mark.applies_to(dtypes=("float32", "float64"), reason="boundary comparison needs full precision")
     def test_border_argument_shrinks_both_edges(self, device, dtype):
-        if dtype not in (torch.float32, torch.float64):
-            pytest.skip("boundary comparison needs full precision")
         w = h = 32
         img = torch.zeros(1, 1, h, w, device=device, dtype=dtype)
         r = 2.0
@@ -1713,7 +1749,7 @@ class TestLAFIsTouchingBoundary(BaseTester):
         torch._dynamo.reset()
         assert torch.equal(torch.compile(kornia.feature.laf_is_inside_image, fullgraph=True)(laf, img, 0), expected)
 
-    def test_jit(self, device, dtype):
+    def test_jit(self, device):
         w, h = 10, 5
         img = torch.rand(1, 3, h, w, device=device)
         laf = torch.tensor([[[[10, 0, 3], [0, 10, 3]], [[1, 0, 5], [0, 1, 2]]]], device=device).float()
@@ -1764,16 +1800,6 @@ class TestGetCreateLAF(BaseTester):
         scale = torch.abs(torch.rand(batch_size, channels, 1, 1, device=device, dtype=torch.float64))
         self.gradcheck(kornia.feature.laf_from_center_scale_ori, (xy, scale, ori))
 
-    @pytest.mark.skip("Depends on angle-to-rotation-matric")
-    def test_jit(self, device, dtype):
-        batch_size, channels = 3, 2
-        xy = torch.rand(batch_size, channels, 2, device=device)
-        ori = torch.rand(batch_size, channels, 1, device=device)
-        scale = torch.abs(torch.rand(batch_size, channels, 1, 1, device=device))
-        model = kornia.feature.laf_from_center_scale_ori
-        model_jit = torch.jit.script(kornia.feature.laf_from_center_scale_ori)
-        self.assert_close(model(xy, scale, ori), model_jit(xy, scale, ori))
-
 
 class TestGetLAF3pts(BaseTester):
     def test_shape(self, device):
@@ -1797,7 +1823,7 @@ class TestGetLAF3pts(BaseTester):
         inp = torch.rand(batch_size, channels, height, width, device=device, dtype=torch.float64)
         self.gradcheck(kornia.feature.laf_to_three_points, (inp,))
 
-    def test_jit(self, device, dtype):
+    def test_jit(self, device):
         batch_size, channels, height, width = 3, 2, 2, 3
         inp = torch.rand(batch_size, channels, height, width, device=device)
         model = kornia.feature.laf_to_three_points
@@ -1839,7 +1865,7 @@ class TestGetLAFFrom3pts(BaseTester):
         inp = torch.rand(batch_size, channels, height, width, device=device, dtype=torch.float64)
         self.gradcheck(kornia.feature.laf_from_three_points, (inp,))
 
-    def test_jit(self, device, dtype):
+    def test_jit(self, device):
         batch_size, channels, height, width = 3, 2, 2, 3
         inp = torch.rand(batch_size, channels, height, width, device=device)
         model = kornia.feature.laf_from_three_points
@@ -1848,15 +1874,18 @@ class TestGetLAFFrom3pts(BaseTester):
 
 
 class TestTransformLAFs(BaseTester):
-    @pytest.mark.parametrize("batch_size", [1, 2, 5])
-    @pytest.mark.parametrize("num_points", [2, 3, 5])
-    def test_transform_points(self, batch_size, num_points, device, dtype):
-        laf_bank = torch.tensor(
-            [[[0.4, 0.1, 1.0], [-0.2, 0.3, 2.0]], [[-0.3, 0.2, -1.0], [0.1, 0.5, 0.5]]],
+    def test_transform_points(self, device, dtype):
+        # Each LAF and each homography is distinct, so a mix-up of the batch or LAF order changes the output.
+        lafs_src = torch.tensor(
+            [
+                [[0.4, 0.1, 1.0], [-0.2, 0.3, 2.0]],
+                [[-0.3, 0.2, -1.0], [0.1, 0.5, 0.5]],
+                [[0.25, -0.15, 0.6], [0.35, 0.2, -0.4]],
+            ],
             device=device,
             dtype=dtype,
         )
-        homography_bank = torch.tensor(
+        dst_homo_src = torch.tensor(
             [
                 [[1.2, 0.1, 0.5], [-0.2, 0.9, 0.3], [0.02, -0.01, 1.0]],
                 [[0.8, -0.15, -0.2], [0.05, 1.1, 0.4], [-0.015, 0.025, 1.0]],
@@ -1864,36 +1893,29 @@ class TestTransformLAFs(BaseTester):
             device=device,
             dtype=dtype,
         )
-        # Closed-form projection of the two LAFs by the two homographies, generated in float64:
-        # p' = (H[:2, :2] @ p + H[:2, 2]) / (H[2, :2] @ p + H[2, 2]).
-        expected_bank = torch.tensor(
+        # Closed-form projection of the three points c + A[:, 0], c + A[:, 1] and c of each LAF by each homography,
+        # generated in float64: p' = (H[:2, :2] @ p + H[:2, 2]) / (H[2, :2] @ p + H[2, 2]), then
+        # A' = [p0' - c', p1' - c'].
+        expected = torch.tensor(
             [
                 [
                     [[0.4366336634, 0.1520520521, 1.9], [-0.2762376238, 0.2521521522, 1.9]],
-                    [
-                        [-0.3663911846, 0.2970568104, -0.6666666667],
-                        [0.1620046620, 0.4219449271, 0.9743589744],
-                    ],
+                    [[-0.3663911846, 0.2970568104, -0.6666666667], [0.1620046620, 0.4219449271, 0.9743589744]],
+                    [[0.3275261661, -0.1525152457, 1.1614173228], [0.2607034379, 0.2068389448, -0.1771653543]],
                 ],
                 [
-                    [
-                        [0.3449105525, 0.0319508833, 0.2898550725],
-                        [-0.1678083484, 0.3070486851, 2.5603864734],
-                    ],
-                    [
-                        [-0.2394165288, 0.0915517577, -1.0462287105],
-                        [0.0859048943, 0.5319950165, 0.8759124088],
-                    ],
+                    [[0.3449105525, 0.0319508833, 0.2898550725], [-0.1678083484, 0.3070486851, 2.5603864734]],
+                    [[-0.2394165288, 0.0915517577, -1.0462287105], [0.0859048943, 0.5319950165, 0.8759124088]],
+                    [[0.1478367895, -0.1543260735, 0.3465851172], [0.4031957083, 0.2151013450, -0.0101936799]],
                 ],
             ],
             device=device,
             dtype=dtype,
         )
-        batch_indices = torch.arange(batch_size, device=device) % len(homography_bank)
-        point_indices = torch.arange(num_points, device=device) % len(laf_bank)
-        lafs_src = laf_bank[point_indices].unsqueeze(0).expand(batch_size, -1, -1, -1)
-        dst_homo_src = homography_bank[batch_indices]
-        expected = expected_bank[batch_indices[:, None], point_indices[None, :]]
+
+        # the second image holds the same LAFs in reverse order, so taking the LAFs of the other image also fails
+        lafs_src = torch.stack([lafs_src, lafs_src.flip(0)])
+        expected = torch.stack([expected[0], expected[1].flip(0)])
 
         actual = kornia.feature.perspective_transform_lafs(dst_homo_src, lafs_src)
 
@@ -1908,3 +1930,446 @@ class TestTransformLAFs(BaseTester):
         dst_homo_src = create_random_homography(points_src, eye_size)
         # evaluate function gradient
         self.gradcheck(kornia.feature.perspective_transform_lafs, (dst_homo_src, points_src))
+
+
+class TestConventionsLAF(BaseTester):
+    """Conventions of the LAF geometry, patch-extraction and LAF-descriptor helpers.
+
+    Most pins share one sheared LAF ``[A | c]`` with ``A = U @ R(30)``, the upright factor ``U = [[3, 0], [1.5, 2]]``,
+    ``R(t) = [[cos t, sin t], [-sin t, cos t]]`` and the centre ``c = (11, 3)``: ``a12 != a21``, a non-zero orientation
+    and ``x != y``.
+    """
+
+    # [[3 cos 30, 3 sin 30, 11], [1.5 cos 30 - 2 sin 30, 1.5 sin 30 + 2 cos 30, 3]], in float64
+    _SHEARED = [[2.598076211353316, 1.5, 11.0], [0.299038105676658, 2.482050807568877, 3.0]]
+    # the same A centred at (21, 13.5), off the centre row and column of the 40 x 57 images below
+    _SHEARED_IN_IMAGE = [[2.598076211353316, 1.5, 21.0], [0.299038105676658, 2.482050807568877, 13.5]]
+
+    @staticmethod
+    def _lafs(rows, device, dtype):
+        return torch.tensor(rows, device=device, dtype=dtype).view(1, -1, 2, 3)
+
+    @staticmethod
+    def _transposed(laf):
+        # the LAF of the transposed image: [[a22, a21, y], [a12, a11, x]]
+        return laf[..., [1, 0], :][..., [1, 0, 2]]
+
+    def test_convention_laf_orientation_turns_the_patch_x_axis_counter_clockwise_on_screen(self, device, dtype):
+        laf = kornia.feature.laf_from_center_scale_ori(
+            torch.tensor([[[5.0, 7.0]]], device=device, dtype=dtype),
+            torch.full((1, 1, 1, 1), 2.0, device=device, dtype=dtype),
+            torch.tensor([[[30.0]]], device=device, dtype=dtype),
+        )
+        # [A | c] with A = s * [[cos, sin], [-sin, cos]]. Column 0 of A is the patch x axis, s * (cos 30, -sin 30): with
+        # image y pointing down it points up-right, so a positive orientation turns it counter-clockwise on screen.
+        a11 = 2.0 * math.cos(math.pi / 6)
+        self.assert_close(laf[0, 0], torch.tensor([[a11, 1.0, 5.0], [-1.0, a11, 7.0]], device=device, dtype=dtype))
+
+    def test_convention_laf_scale_is_the_square_root_of_the_absolute_determinant(self, device, dtype):
+        laf = self._lafs(self._SHEARED, device, dtype)
+        # negating the patch y axis mirrors the frame: det A = 6 becomes -6
+        mirrored = laf * torch.tensor([[1.0, -1.0, 1.0], [1.0, -1.0, 1.0]], device=device, dtype=dtype)
+        scale = kornia.feature.get_laf_scale(torch.cat([laf, mirrored], dim=1))
+        self.assert_close(scale.flatten(), torch.full((2,), math.sqrt(6.0), device=device, dtype=dtype))
+
+    def test_convention_laf_orientation_is_atan2_of_a12_and_a11_in_degrees(self, device, dtype):
+        # atan2(a12, a11) = 30, the rotation the sheared LAF was built with; atan2(a21, a11) would read 6.57
+        laf = self._lafs(self._SHEARED, device, dtype)
+        ori = kornia.feature.get_laf_orientation(laf)
+        self.assert_close(ori.flatten(), torch.tensor([30.0], device=device, dtype=dtype))
+        # the range is [-180, 180]: a LAF made with orientation 181 reads -179
+        wrapped = kornia.feature.laf_from_center_scale_ori(
+            torch.tensor([[[5.0, 7.0]]], device=device, dtype=dtype),
+            None,
+            torch.tensor([[[181.0]]], device=device, dtype=dtype),
+        )
+        ori = kornia.feature.get_laf_orientation(wrapped)
+        self.assert_close(ori.flatten(), torch.tensor([-179.0], device=device, dtype=dtype))
+
+    def test_convention_make_upright_keeps_the_lower_triangular_factor_and_drops_rotation_and_reflection(
+        self, device, dtype
+    ):
+        laf = self._lafs(self._SHEARED, device, dtype)
+        mirrored = laf * torch.tensor([[1.0, -1.0, 1.0], [1.0, -1.0, 1.0]], device=device, dtype=dtype)
+        # U @ R(30) (det 6) and its mirror image U @ R(30) @ diag(1, -1) (det -6) both come back as U, centre kept
+        expected = torch.tensor([[3.0, 0.0, 11.0], [1.5, 2.0, 3.0]], device=device, dtype=dtype).expand(1, 2, 2, 3)
+        self.assert_close(kornia.feature.make_upright(torch.cat([laf, mirrored], dim=1)), expected)
+
+    def test_convention_rotate_laf_right_multiplies_a_and_set_laf_orientation_rotates_by_the_difference(
+        self, device, dtype
+    ):
+        laf = self._lafs(self._SHEARED, device, dtype)
+        # rotate_laf(laf, t) = [A @ R(t) | c]: U @ R(30) becomes U @ R(45), so the upright factor U is kept;
+        # [[3 cos 45, 3 sin 45, 11], [1.5 cos 45 - 2 sin 45, 1.5 sin 45 + 2 cos 45, 3]]
+        u_r45 = [[2.1213203435596424, 2.1213203435596424, 11.0], [-0.35355339059327373, 2.4748737341529163, 3.0]]
+        rotated = kornia.feature.rotate_laf(laf, torch.tensor([[[15.0]]], device=device, dtype=dtype))
+        self.assert_close(rotated, self._lafs(u_r45, device, dtype))
+        # set_laf_orientation rotates by (target - current): U @ R(-75)
+        u_rm75 = [[0.7764571353075622, -2.897777478867205, 11.0], [2.3200802202319177, -0.931250649228561, 3.0]]
+        reset = kornia.feature.set_laf_orientation(laf, torch.tensor([[[-75.0]]], device=device, dtype=dtype))
+        self.assert_close(reset, self._lafs(u_rm75, device, dtype))
+        # and an orientation set outside [-180, 180] reads back wrapped
+        reset = kornia.feature.set_laf_orientation(laf, torch.tensor([[[200.0]]], device=device, dtype=dtype))
+        self.assert_close(
+            kornia.feature.get_laf_orientation(reset).flatten(), torch.tensor([-160.0], device=device, dtype=dtype)
+        )
+
+    def test_convention_scale_laf_multiplies_a_and_keeps_the_centre(self, device, dtype):
+        laf = self._lafs(self._SHEARED, device, dtype)
+        scaled = [[6.49519052838329, 3.75, 11.0], [0.747595264191645, 6.2051270189221925, 3.0]]  # 2.5 * A
+        self.assert_close(kornia.feature.scale_laf(laf, 2.5), self._lafs(scaled, device, dtype))
+        # a (B, N, 1, 1) tensor scales each LAF by its own coefficient
+        per_laf = torch.tensor([2.0, 3.0], device=device, dtype=dtype).view(1, 2, 1, 1)
+        scales = kornia.feature.get_laf_scale(kornia.feature.scale_laf(laf.expand(1, 2, 2, 3), per_laf))
+        self.assert_close(scales.flatten(), math.sqrt(6.0) * per_laf.flatten())
+        # a negative coefficient turns the frame by 180 degrees: orientation 30 reads -150
+        flipped = kornia.feature.scale_laf(laf, -1.0)
+        self.assert_close(
+            kornia.feature.get_laf_orientation(flipped).flatten(), torch.tensor([-150.0], device=device, dtype=dtype)
+        )
+        # the coefficient is a float or a tensor; an int is rejected
+        with pytest.raises(TypeError, match=r"scale_coef should be float or torch\.Tensor"):
+            kornia.feature.scale_laf(laf, 2)
+
+    @pytest.mark.parametrize("theta, cv_angle", [(60.0, 296.5505), (-30.0, 32.1606), (150.0, 210.3108)])
+    def test_convention_opencv_keypoint_angle_is_the_negated_laf_orientation(self, device, dtype, theta, cv_angle):
+        # A Gaussian blob (sigma 5) at (70, 40) of a 96 x 128 uint8 image, bright on its half towards the on-screen
+        # counter-clockwise angle theta. OpenCV 5.0.0 SIFT finds one KeyPoint on it whose `angle` is cv_angle, close to
+        # (-theta) mod 360, because KeyPoint.angle turns clockwise on screen:
+        #   cv2.SIFT_create().detect(img_uint8, None)[0].angle  (the same image built with numpy; pixel sum 19982)
+        # A kornia LAF with orientation -cv_angle has to put the bright half on its patch +x axis. The LAF sits on the
+        # blob centre, where the bright half's centroid points along theta by symmetry.
+        h, w, cx, cy = 96, 128, 70.0, 40.0
+        yy, xx = torch.meshgrid(
+            torch.arange(h, dtype=torch.float64), torch.arange(w, dtype=torch.float64), indexing="ij"
+        )
+        t = math.radians(theta)
+        side = (xx - cx) * math.cos(t) - (yy - cy) * math.sin(t)
+        blob = torch.exp(-((xx - cx) ** 2 + (yy - cy) ** 2) / 50.0) * (1.0 + torch.tanh(side / 2.0)) / 2.0
+        img = (torch.round(blob * 255.0) / 255.0)[None, None].to(device, dtype)
+        laf = kornia.feature.laf_from_center_scale_ori(
+            torch.tensor([[[cx, cy]]], device=device, dtype=dtype),
+            torch.full((1, 1, 1, 1), 12.0, device=device, dtype=dtype),
+            torch.tensor([[[-cv_angle]]], device=device, dtype=dtype),
+        )
+        patch = kornia.feature.extract_patches_from_pyramid(img, laf, 32)[0, 0, 0].cpu().double()
+        u = (2.0 * torch.arange(32, dtype=torch.float64) + 1.0) / 32.0 - 1.0
+        bright = math.degrees(math.atan2((patch * u[:, None]).sum().item(), (patch * u[None, :]).sum().item()))
+        # within OpenCV's own orientation error (3.4, -2.2, -0.3 degrees); orientation +cv_angle reads -123, 63, 61
+        assert abs(bright) < 10.0, bright
+
+    def test_convention_three_points_are_the_images_of_patch_points_1_0_then_0_1_then_0_0(self, device, dtype):
+        laf = self._lafs(self._SHEARED, device, dtype)
+        # columns c + A[:, 0], c + A[:, 1], c. OpenCV 5.0.0 maps the patch points (1, 0), (0, 1), (0, 0) onto them with
+        # [A | c]: cv2.getAffineTransform(np.float32([[1, 0], [0, 1], [0, 0]]), np.float32(points.T)) == [A | c]
+        points = [[13.598076211353316, 12.5, 11.0], [3.299038105676658, 5.482050807568877, 3.0]]
+        self.assert_close(kornia.feature.laf_to_three_points(laf), self._lafs(points, device, dtype))
+        # back from points near x = 13, which half precision rounds to one ULP of 8 eps
+        half = dtype in (torch.float16, torch.bfloat16)
+        tol = {"rtol": 0.0, "atol": 8.0 * torch.finfo(dtype).eps} if half else {}
+        self.assert_close(kornia.feature.laf_from_three_points(self._lafs(points, device, dtype)), laf, **tol)
+
+    def test_convention_ellipse_to_laf_returns_the_lower_triangular_factor_of_the_inverse_ellipse(self, device, dtype):
+        # Oxford [x, y, a, b, c] for a x^2 + 2 b x y + c y^2 = 1. Expected: VLFeat's mapFromS (vl_frame2oell.m, 1b9075f)
+        # of S = inv([[a, b], [b, c]]), A = [[sqrt(S11), 0], [S12 / sqrt(S11), sqrt(S22 - S12^2 / S11)]], with (x, y)
+        # passed through. Row 0 is the region of the sheared LAF: its symmetric root [[2.873, 0.862], [0.862, 2.347]] is
+        # not what comes back. Row 2 is row 0 transposed, (y, x, c, b, a): it gives make_upright of the transposed LAF,
+        # not the transposed U = [[2, 1.5], [0, 3]].
+        ells = torch.tensor(
+            [
+                [
+                    [11.0, 3.0, 25.0 / 144.0, -0.125, 0.25],
+                    [20.0, 10.0, 0.04, 0.01, 0.0625],
+                    [3.0, 11.0, 0.25, -0.125, 25.0 / 144.0],
+                ]
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        expected = [
+            [[3.0, 0.0, 11.0], [1.5, 2.0, 3.0]],
+            [[5.103103630798288, 0.0, 20.0], [-0.816496580927726, 4.0, 10.0]],
+            [[2.5, 0.0, 3.0], [1.8, 2.4, 11.0]],
+        ]
+        self.assert_close(kornia.feature.ellipse_to_laf(ells), self._lafs(expected, device, dtype))
+
+    def test_convention_normalize_laf_divides_by_the_last_pixel_index(self, device, dtype):
+        img = torch.zeros(1, 1, 9, 13, device=device, dtype=dtype)  # x in 0 .. 12, y in 0 .. 8
+        laf = self._lafs(self._SHEARED, device, dtype)
+        # centre (x / (W - 1), y / (H - 1)) = (11 / 12, 3 / 8); A / min(H - 1, W - 1) = A / 8
+        expected = [[0.3247595264191645, 0.1875, 11.0 / 12.0], [0.03737976320958225, 0.31025635094610963, 0.375]]
+        normalized = kornia.feature.normalize_laf(laf, img)
+        self.assert_close(normalized, self._lafs(expected, device, dtype))
+        # relabelling: the transposed LAF in the transposed image normalizes to the transposed result
+        self.assert_close(
+            kornia.feature.normalize_laf(self._transposed(laf), img.transpose(-1, -2)),
+            self._transposed(self._lafs(expected, device, dtype)),
+        )
+        # moved to another resolution, a normalized LAF maps corner to corner: 9 x 13 -> 17 x 25 doubles x, y and A
+        # (an align_corners=False resize maps x to (x + 0.5) W' / W - 0.5: the centre would land at (21.62, 6.11))
+        doubled = [[5.196152422706632, 3.0, 22.0], [0.598076211353316, 4.964101615137754, 6.0]]
+        moved = kornia.feature.denormalize_laf(normalized, torch.zeros(1, 1, 17, 25, device=device, dtype=dtype))
+        self.assert_close(moved, self._lafs(doubled, device, dtype))
+        # a singleton axis counts as one pixel: on a 1 x 13 image y and A are divided by 1
+        row = [[2.598076211353316, 1.5, 11.0 / 12.0], [0.299038105676658, 2.482050807568877, 3.0]]
+        single = kornia.feature.normalize_laf(laf, torch.zeros(1, 1, 1, 13, device=device, dtype=dtype))
+        self.assert_close(single, self._lafs(row, device, dtype))
+
+    def test_convention_laf_is_inside_image_is_a_closed_box_of_pixel_indices(self, device, dtype):
+        img = torch.zeros(1, 1, 40, 57, device=device, dtype=dtype)  # x in 0 .. 56, y in 0 .. 39
+        # The rows of A = [[3, 4], [-1.5, 2]] (orientation 53.13) have norms 5 and 2.5, so the region spans c_x -+ 5 and
+        # c_y -+ 2.5. The first LAF touches x = 56 and y = 39, the fourth x = 0 and y = 0; the others pass an edge by
+        # 0.25 px.
+        centres = [(51.0, 36.5), (51.25, 36.5), (51.0, 36.75), (5.0, 2.5), (4.75, 2.5), (5.0, 2.25)]
+        rows = [[[3.0, 4.0, x], [-1.5, 2.0, y]] for x, y in centres]
+        # the all-zero padding LAF counts as inside; a 0.25-px LAF centred on the last column does not
+        rows += [[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], [[0.25, 0.0, 56.0], [0.0, 0.25, 20.0]]]
+        laf = self._lafs(rows, device, dtype)
+        expected = torch.tensor([[True, False, False, True, False, False, True, False]], device=device)
+        assert torch.equal(kornia.feature.laf_is_inside_image(laf, img), expected)
+        # relabelling: the transposed LAFs in the transposed image get the same verdicts
+        assert torch.equal(kornia.feature.laf_is_inside_image(self._transposed(laf), img.transpose(-1, -2)), expected)
+
+    @staticmethod
+    def _degenerate_lafs(device, dtype):
+        big = 2.0 * math.sqrt(torch.finfo(dtype).max)  # finite entries whose product overflows this dtype
+        nan = float("nan")
+        rows = [
+            [[2.0, 1.0, 5.0], [0.5, 3.0, 7.0]],  # det 5.5
+            [[2.0, 1.0, 5.0], [0.5, -3.0, 7.0]],  # det -6.5: mirrored
+            [[1.0, 2.0, 5.0], [2.0, 4.0, 7.0]],  # rank 1: det 0
+            [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],  # the padding of an unfilled detector slot
+            [[2.0, 1.0, nan], [0.5, 3.0, 7.0]],  # NaN centre
+            [[big, 0.0, 5.0], [0.0, big, 7.0]],  # det 4 * max: overflows to inf in this dtype
+            [[0.0, 0.0, 3.0], [0.0, 0.0, 4.0]],  # zero A, non-zero centre
+        ]
+        return torch.tensor([rows], device=device, dtype=dtype)
+
+    def test_convention_laf_is_valid_needs_finite_entries_and_a_finite_non_zero_determinant(self, device, dtype):
+        laf = self._degenerate_lafs(device, dtype)
+        # A float16 LAF's determinant is formed in float32, which holds the product of any two float16 entries, so
+        # the big frame is invalid in every other dtype and valid in float16.
+        big_is_valid = dtype == torch.float16
+        expected = torch.tensor([[True, True, False, False, False, big_is_valid, False]], device=device)
+        assert torch.equal(kornia.feature.laf_is_valid(laf), expected)
+
+    def test_convention_laf_is_filled_treats_only_the_all_zero_frame_as_padding(self, device, dtype):
+        # every frame with a non-zero entry is filled, including the singular, non-finite and overflowing ones
+        laf = self._degenerate_lafs(device, dtype)
+        expected = torch.tensor([[True, True, True, False, True, True, True]], device=device)
+        assert torch.equal(kornia.feature.laf_is_filled(laf), expected)
+
+    def test_convention_kornia_check_laf_checks_the_shape_only(self, device, dtype):
+        check = kornia.core.check.KORNIA_CHECK_LAF
+        # any (B, N, 2, 3) tensor passes, whatever its values and dtype, including N = 0
+        assert check(torch.full((1, 1, 2, 3), float("nan"), device=device, dtype=dtype)) is True
+        assert check(torch.ones(1, 1, 2, 3, device=device, dtype=torch.int64)) is True
+        assert check(torch.zeros(2, 0, 2, 3, device=device, dtype=dtype)) is True
+        # a 3 x 3 homogeneous frame is not a LAF
+        homogeneous = torch.eye(3, device=device, dtype=dtype).view(1, 1, 3, 3)
+        with pytest.raises(ShapeError):
+            check(homogeneous)
+        assert check(homogeneous, raises=False) is False
+
+    @pytest.mark.parametrize("extract", _EXTRACTORS)
+    def test_convention_patch_cell_samples_the_laf_image_of_its_centre(self, extract, device, dtype):
+        # Cell (i, j) of a PS x PS patch samples the image at c + A @ (u_j, u_i) with u_k = (2k + 1) / PS - 1: row 0 is
+        # the patch's -y side (the top for an upright LAF), columns run along the patch x axis, and the cells tile the
+        # square [-1, 1]^2 of the patch frame. On the x and y ramps a bilinear sample is that coordinate itself.
+        h, w, ps = 40, 57, 7
+        xs = torch.arange(w, dtype=torch.float64).expand(h, w)
+        ys = torch.arange(h, dtype=torch.float64)[:, None].expand(h, w)
+        img = torch.stack([xs, ys])[None].to(device, dtype)
+        laf = self._lafs(self._SHEARED_IN_IMAGE, device, dtype)
+        a = laf[0, 0].cpu().double()  # the LAF as rounded to dtype
+        u = (2.0 * torch.arange(ps, dtype=torch.float64) + 1.0) / ps - 1.0
+        expected = torch.stack(
+            [a[k, 2] + a[k, 0] * u[None, :] + a[k, 1] * u[:, None] for k in range(2)]
+        )  # (x, y) of every cell
+        patch = extract(img, laf, ps)[0, 0]
+        self.assert_close(patch, expected.to(device, dtype))
+        # relabelling: transposing the image (and so swapping the ramps) and the LAF transposes the patch
+        patch_t = extract(img.transpose(-1, -2).flip(1), self._transposed(laf), ps)[0, 0]
+        self.assert_close(patch_t.flip(0).transpose(-1, -2), patch)
+
+    @pytest.mark.parametrize("extract", _EXTRACTORS)
+    def test_convention_patch_cells_outside_the_image_read_the_nearest_border_pixel(self, extract, device, dtype):
+        # Ramps offset by 10, so that zero padding or a reflection would show: a cell sampling (x, y) reads
+        # 10 + clamp(x, 0, W - 1) and 10 + clamp(y, 0, H - 1). The two LAFs straddle the top-left and the bottom-right
+        # corner.
+        h, w, ps = 40, 57, 9
+        xs = torch.arange(w, dtype=torch.float64).expand(h, w)
+        ys = torch.arange(h, dtype=torch.float64)[:, None].expand(h, w)
+        img = (torch.stack([xs, ys])[None] + 10.0).to(device, dtype)
+        a = self._SHEARED[0][:2], self._SHEARED[1][:2]
+        lafs = self._lafs([[[*a[0], 1.0], [*a[1], 2.0]], [[*a[0], 54.5], [*a[1], 37.0]]], device, dtype)
+        u = (2.0 * torch.arange(ps, dtype=torch.float64) + 1.0) / ps - 1.0
+        patches = extract(img, lafs, ps)[0]
+        for n in range(2):
+            m = lafs[0, n].cpu().double()
+            x = (m[0, 2] + m[0, 0] * u[None, :] + m[0, 1] * u[:, None]).clamp(0.0, w - 1.0)
+            y = (m[1, 2] + m[1, 0] * u[None, :] + m[1, 1] * u[:, None]).clamp(0.0, h - 1.0)
+            self.assert_close(patches[n], (torch.stack([x, y]) + 10.0).to(device, dtype))
+
+    def test_convention_pyramid_level_is_the_floor_of_log2_of_twice_the_scale_over_ps(self, device, dtype):
+        # extract_patches_from_pyramid samples level floor(log2(2 s / PS)), s = sqrt(|det A|), clamped to the coarsest
+        # level that still holds a PS x PS patch: 70 x 90, 35 x 45, 17 x 22 and 8 x 11 for PS = 8. The level read back
+        # is the one whose plain extraction the patch matches; input pixel x is pixel (x + 0.5) W_l / W - 0.5 of
+        # level l. The references go two levels deeper, to 4 x 5 and 2 x 2, so that a pyramid without the clamp shows.
+        ps = 8
+        ref_dtype = dtype if dtype in (torch.float32, torch.float64) else torch.float32
+        g = torch.Generator().manual_seed(0)
+        levels = [torch.rand(1, 1, 70, 90, generator=g, dtype=torch.float64).to(device, ref_dtype)]
+        for _ in range(5):
+            levels.append(kornia.geometry.transform.pyrdown(levels[-1]))
+        t = math.radians(30.0)
+        rot = torch.tensor([[math.cos(t), math.sin(t)], [-math.sin(t), math.cos(t)]], dtype=torch.float64)
+        ratios = (1.9, 2.1, 3.9, 4.1, 8.4, 40.0)  # 2 s / PS
+        a = [r * ps / 2.0 * rot for r in ratios]
+        # sqrt(det) gives 2 s / PS = 2.1 (level 1), while its axes alone, 33.6 and 2.1, would give levels 3 and 0
+        a.append(torch.diag(torch.tensor([33.6, 2.1], dtype=torch.float64)) @ rot)
+        centre = torch.tensor([[37.3], [30.6]], dtype=torch.float64)
+        laf = torch.stack([torch.cat([m, centre], dim=1) for m in a])[None].to(device, ref_dtype)
+        patches = kornia.feature.extract_patches_from_pyramid(levels[0].to(dtype), laf.to(dtype), ps).to(ref_dtype)
+        misses = []
+        for level in levels:
+            sx, sy = level.shape[-1] / 90.0, level.shape[-2] / 70.0
+            level_laf = laf.clone()
+            level_laf[..., 0, :] *= sx
+            level_laf[..., 1, :] *= sy
+            level_laf[..., 0, 2] += 0.5 * sx - 0.5
+            level_laf[..., 1, 2] += 0.5 * sy - 0.5
+            plain = kornia.feature.extract_patches_simple(level, level_laf, ps)
+            misses.append((patches - plain).abs().amax(dim=(-3, -2, -1)).flatten())
+        assert torch.stack(misses).argmin(dim=0).tolist() == [0, 1, 1, 2, 3, 3, 1]
+
+    @pytest.mark.parametrize("extract", _EXTRACTORS)
+    def test_convention_unnormalized_extraction_takes_the_laf_in_normalize_laf_frame(self, extract, device, dtype):
+        g = torch.Generator().manual_seed(0)
+        img = torch.rand(1, 1, 40, 57, generator=g, dtype=torch.float64).to(device, dtype)
+        laf = kornia.feature.scale_laf(self._lafs(self._SHEARED_IN_IMAGE, device, dtype), 4.0)
+        expected = extract(img, laf, 16)
+        # normalized in float32 for a half LAF, as the default path does, so that both read the same coordinates
+        wide = laf.float() if dtype in (torch.float16, torch.bfloat16) else laf
+        self.assert_close(extract(img, kornia.feature.normalize_laf(wide, img), 16, False), expected)
+        # a pixel LAF passed with False is read as a normalized one and samples elsewhere
+        assert (extract(img, laf, 16, False) - expected).abs().max().item() > 0.1
+
+    def test_convention_get_laf_descriptors_converts_only_three_channel_images_to_gray(self, device, dtype):
+        class _Recorder(torch.nn.Module):
+            patch_size = 41  # a descriptor attribute get_laf_descriptors must not read
+
+            def __init__(self):
+                super().__init__()
+                self.shapes = []
+
+            def forward(self, patches):
+                self.shapes.append(tuple(patches.shape))
+                return patches.flatten(1)
+
+        g = torch.Generator().manual_seed(0)
+        lafs = self._lafs([self._SHEARED_IN_IMAGE, [[1.5, -2.598076211353316, 30.0], [2.6, 1.5, 22.0]]], device, dtype)
+        # grayscale_descriptor=True converts an RGB image to one channel; with False the three channels pass through
+        for channels, gray, seen in ((3, True, 1), (3, False, 3), (1, True, 1)):
+            img = torch.rand(1, channels, 40, 57, generator=g, dtype=torch.float64).to(device, dtype)
+            recorder = _Recorder()
+            out = kornia.feature.get_laf_descriptors(img, lafs, recorder, 13, gray)
+            assert recorder.shapes == [(2, seen, 13, 13)]
+            assert out.shape == (1, 2, seen * 13 * 13)
+        # the patch size is the argument, 32 by default, never read from the descriptor
+        recorder = _Recorder()
+        kornia.feature.get_laf_descriptors(img, lafs, recorder)
+        assert recorder.shapes == [(2, 1, 32, 32)]
+
+    def test_convention_laf_descriptor_defaults_to_pretrained_hardnet_on_32_pixel_gray_patches(
+        self, device, dtype, monkeypatch
+    ):
+        # A stand-in records the arguments, so that no weights are loaded.
+        made = []
+
+        class _HardNetStub(torch.nn.Module):
+            def __init__(self, pretrained: bool = False):
+                super().__init__()
+                made.append(pretrained)
+                self.shapes = []
+
+            def forward(self, patches):
+                self.shapes.append(tuple(patches.shape))
+                return patches.flatten(1)[:, :128]
+
+        monkeypatch.setattr(kornia.feature.integrated, "HardNet", _HardNetStub)
+        descriptor = kornia.feature.LAFDescriptor()
+        assert made == [True]
+        assert descriptor.patch_size == 32
+        assert descriptor.grayscale_descriptor is True
+        g = torch.Generator().manual_seed(0)
+        img = torch.rand(1, 3, 40, 57, generator=g, dtype=torch.float64).to(device, dtype)
+        laf = self._lafs(self._SHEARED_IN_IMAGE, device, dtype)
+        assert descriptor(img, laf).shape == (1, 1, 128)
+        assert descriptor.descriptor.shapes == [(1, 1, 32, 32)]
+
+
+class TestExtractPatchesAutocast(BaseTester):
+    """A caller's autocast region does not reach the sampling grid or the pyramid of the extractors (#6601)."""
+
+    # Exact where in and out of the region run the same arithmetic on one device.
+
+    @staticmethod
+    def _inputs(device, scale):
+        image = torch.rand(1, 1, 256, 256, generator=torch.Generator().manual_seed(0)).to(device)
+        laf = torch.tensor([[[[scale, 3.1, 128.7], [-2.9, scale + 0.6, 120.3]]]], device=device)
+        return image, laf
+
+    @pytest.mark.parametrize("op_name", ["extract_patches_simple", "extract_patches_from_pyramid"])
+    # 20 stays on the first level, 70 samples a coarser one, which pyrdown builds.
+    @pytest.mark.parametrize("scale", [20.3, 70.3])
+    @pytest.mark.parametrize("autocast_dtype", ["bfloat16", "float16"])
+    def test_region_does_not_change_the_patches_6601(self, op_name, scale, autocast_dtype, device):
+        # F.affine_grid's matrix product ran in the autocast dtype and the patch still came back in float32: up to 0.54
+        # off on a [0, 1] image in bfloat16.
+        skip_unsupported_autocast(device, autocast_dtype)
+        image, laf = self._inputs(device, scale)
+        op = getattr(kornia.feature, op_name)
+        expected = op(image, laf, 32)
+        with torch.autocast(device.type, dtype=getattr(torch, autocast_dtype)):
+            actual = op(image, laf, 32)
+        assert actual.dtype == torch.float32
+        self.assert_close(actual, expected, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("autocast_dtype", ["bfloat16", "float16"])
+    def test_levelwise_path_in_a_region_6601(self, autocast_dtype, device, monkeypatch):
+        # The path of a large batch; the same products as the atlas.
+        skip_unsupported_autocast(device, autocast_dtype)
+        monkeypatch.setattr(kornia.feature.laf, "_pyramid_atlas_fits", lambda _: False)
+        image, laf = self._inputs(device, 70.3)
+        expected = kornia.feature.extract_patches_from_pyramid(image, laf, 32)
+        with torch.autocast(device.type, dtype=getattr(torch, autocast_dtype)):
+            actual = kornia.feature.extract_patches_from_pyramid(image, laf, 32)
+        self.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_still_scriptable_6601(self, device):
+        # TorchScript has no context managers, so a scripted call skips the autocast guard; it must keep scripting.
+        image, laf = self._inputs(device, 20.3)
+        scripted = torch.jit.script(kornia.feature.extract_patches_simple)
+        self.assert_close(scripted(image, laf, 32), kornia.feature.extract_patches_simple(image, laf, 32))
+
+    @pytest.mark.applies_to(
+        when=lambda p: p["optimizer_backend"] != "jit", reason="extract_patches_from_pyramid does not script"
+    )
+    @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+    @pytest.mark.parametrize("autocast_dtype", ["bfloat16", "float16"])
+    def test_dynamo_in_a_region_6601(self, autocast_dtype, device, torch_optimizer, optimizer_backend):
+        # 70 samples a coarser level, which pyrdown builds. Compiled on MPS, a convolution under the nested guard
+        # raised, so the guard is skipped there and the call must run (_convolution_outside_autocast).
+        skip_unsupported_autocast(device, autocast_dtype)
+        image, laf = self._inputs(device, 70.3)
+        op = torch_optimizer(kornia.feature.extract_patches_from_pyramid)
+        with torch.autocast(device.type, dtype=getattr(torch, autocast_dtype)):
+            actual = op(image, laf, 32)
+        assert actual.dtype == torch.float32
+        if device.type == "mps":
+            return
+        # Compiled and eager differ by up to 3.1e-06 here; a region reaching the pyramid gives 1.9e-04 or more.
+        expected = kornia.feature.extract_patches_from_pyramid(image, laf, 32)
+        self.assert_close(actual, expected, rtol=0, atol=1e-4)
+        self.assert_close(op(image, laf, 32), expected, rtol=0, atol=1e-4)

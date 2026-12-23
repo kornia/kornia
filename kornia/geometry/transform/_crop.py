@@ -32,6 +32,25 @@ def _half_pixel_resize_transform(src: torch.Tensor, dst: torch.Tensor) -> torch.
     return transform
 
 
+def _corner_aligned_resize_transform(src: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
+    """Map pixel indices between inclusive, axis-aligned crop and output boxes, as ``align_corners=True`` resizes.
+
+    Corner alignment has no scale along an axis where either box is one pixel wide. There ``F.interpolate``
+    samples only the crop's first pixel (a one-pixel output) or repeats it (a one-pixel crop). That axis is a
+    translation sending the first pixel onto output pixel 0, so the matrix stays invertible and, unlike a large
+    scale, representable in half precision. The caller repeats a one-pixel crop along the output axis, and clears
+    what the inverse warp brings back onto the canvas next to it.
+    """
+    src_extent = src[:, 2] - src[:, 0]
+    dst_extent = dst[:, 2] - dst[:, 0]
+    one_pixel = (src_extent == 0) | (dst_extent == 0)
+    ones = torch.ones_like(src_extent)
+    scale = torch.where(one_pixel, ones, dst_extent / torch.where(one_pixel, ones, src_extent))
+    transform = torch.diag_embed(torch.cat((scale, ones[:, :1]), dim=-1))
+    transform[:, :2, 2] = dst[:, 0] - scale * src[:, 0]
+    return transform
+
+
 def _resize_coordinates(
     start: torch.Tensor,
     end: torch.Tensor,
@@ -86,13 +105,13 @@ def _compiled_slice_resize(
     # Nearest normally uses float32 index arithmetic; handle ATen's CPU-double exception below.
     coordinate_dtype = torch.float64 if input.dtype == torch.float64 and mode != "nearest" else torch.float32
     src = src.to(device=input.device, dtype=torch.long)
-    # Match Python slicing for negative and out-of-bounds replay coordinates.
+    # Clip out-of-bounds coordinates to the image, as crop_by_indices does: a negative start must not wrap (#6312).
     x0, x1 = src[:, 0, 0:1], src[:, 1, 0:1] + 1
     y0, y1 = src[:, 0, 1:2], src[:, 3, 1:2] + 1
-    x0 = torch.where(x0 < 0, x0 + width, x0).clamp(0, width).to(coordinate_dtype)
-    x1 = torch.where(x1 < 0, x1 + width, x1).clamp(0, width).to(coordinate_dtype)
-    y0 = torch.where(y0 < 0, y0 + height, y0).clamp(0, height).to(coordinate_dtype)
-    y1 = torch.where(y1 < 0, y1 + height, y1).clamp(0, height).to(coordinate_dtype)
+    x0 = x0.clamp(0, width).to(coordinate_dtype)
+    x1 = x1.clamp(0, width).to(coordinate_dtype)
+    y0 = y0.clamp(0, height).to(coordinate_dtype)
+    y1 = y1.clamp(0, height).to(coordinate_dtype)
     x = _resize_coordinates(x0, x1, width, size[1], mode, align_corners)
     y = _resize_coordinates(y0, y1, height, size[0], mode, align_corners)
     if mode == "nearest" and input.device.type == "cpu" and input.dtype == torch.float64 and sum(size) > 128:
@@ -128,8 +147,10 @@ def _compiled_slice_resize(
     flat = work.reshape(batch, channels, height * width)
 
     def gather(x_index: torch.Tensor, y_index: torch.Tensor) -> torch.Tensor:
-        x_index = (x0 + x_index.clamp(min=0)).minimum(x1 - 1).long()
-        y_index = (y0 + y_index.clamp(min=0)).minimum(y1 - 1).long()
+        # ``clamp(min=0)``: a box entirely left of or above the image clips to an empty interval, whose ``x1 - 1`` is
+        # -1 and would read the previous row; it reads the image edge instead, as a box past the right edge does.
+        x_index = (x0 + x_index.clamp(min=0)).minimum(x1 - 1).clamp(min=0).long()
+        y_index = (y0 + y_index.clamp(min=0)).minimum(y1 - 1).clamp(min=0).long()
         indices = (y_index.unsqueeze(-1) * width + x_index.unsqueeze(-2)).reshape(batch, 1, -1)
         return flat.gather(2, indices.expand(-1, channels, -1)).reshape(batch, channels, *size)
 

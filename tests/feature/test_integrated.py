@@ -18,13 +18,13 @@
 import copy
 import sys
 import warnings
+from types import SimpleNamespace
 
 import pytest
 import torch
 from torch import nn
 
 import kornia
-from kornia.core._compat import torch_version_le
 from kornia.core.exceptions import BaseError
 from kornia.feature import (
     DescriptorMatcher,
@@ -45,9 +45,15 @@ from kornia.feature import (
 )
 from kornia.feature.integrated import LocalFeatureMatcher
 from kornia.feature.scale_space_detector import get_default_detector_config
-from kornia.geometry import RANSAC, resize, transform_points
+from kornia.geometry import RANSAC, transform_points
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, supports_replicate_padding
+from testing.base import (
+    DYNAMO_UNAVAILABLE_REASON,
+    BaseTester,
+    dynamo_is_available,
+    supports_reflect_padding,
+    supports_replicate_padding,
+)
 from testing.casts import dict_to
 
 
@@ -72,6 +78,52 @@ class TestGetLAFDescriptors(BaseTester):
         descs_reference = sift(patches.view(B1 * N1, CH1, H1, W1)).view(B1, N1, -1)
         self.assert_close(descs_test_from_rgb, descs_reference)
         self.assert_close(descs_test_from_gray, descs_reference)
+
+    def test_empty_batch(self, device, dtype):
+        # Zero images with a (0, N) LAF set: N > 0 slots per image, none of which exists.
+        PS = 16
+        sift = SIFTDescriptor(PS).to(device, dtype)
+        img = torch.zeros(0, 1, 48, 64, device=device, dtype=dtype)
+        lafs = torch.zeros(0, 5, 2, 3, device=device, dtype=dtype)
+        descs = get_laf_descriptors(img, lafs, sift, PS)
+        assert descs.shape == (0, 5, 128)
+        assert descs.dtype == dtype
+
+    def test_empty_batch_gradients_reach_both_inputs(self, device, dtype):
+        # The patches of an empty batch are linked to the image and the LAFs, so a loss on the descriptors alone
+        # backpropagates (a zero gradient), also through a descriptor with no parameters.
+        PS = 16
+        sift = SIFTDescriptor(PS).to(device, dtype)
+        img = torch.zeros(0, 1, 48, 64, device=device, dtype=dtype, requires_grad=True)
+        lafs = torch.zeros(0, 5, 2, 3, device=device, dtype=dtype, requires_grad=True)
+        get_laf_descriptors(img, lafs, sift, PS).sum().backward()
+        assert img.grad is not None
+        assert lafs.grad is not None
+        assert img.grad.shape == img.shape
+        assert lafs.grad.shape == lafs.shape
+
+    @pytest.mark.parametrize("n_lafs", [0, 4])
+    @pytest.mark.parametrize("n_images", [0, 2])
+    @pytest.mark.parametrize("shape", [(64, 1), (), (3, 5)])
+    def test_the_width_is_everything_a_patch_descriptor_returns(self, device, dtype, shape, n_images, n_lafs):
+        # The descriptor width is the numel of what one patch yields, whatever the rank of the output, also when
+        # the batch of patches is empty and `-1` could not infer it.
+        class Stub(torch.nn.Module):
+            def forward(self, patches):
+                return patches.new_ones(patches.shape[0], *shape)
+
+        PS = 8
+        img = torch.rand(n_images, 1, 48, 64, device=device, dtype=dtype)
+        lafs = torch.zeros(n_images, n_lafs, 2, 3, device=device, dtype=dtype)
+        lafs[..., 0, 0] = 8.0
+        lafs[..., 1, 1] = 8.0
+        lafs[..., 0, 2] = 24.0
+        lafs[..., 1, 2] = 24.0
+        width = torch.Size(shape).numel()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # the empty-LAF warning
+            descs = get_laf_descriptors(img, lafs, Stub(), PS)
+        assert descs.shape == (n_images, n_lafs, width)
 
     def test_gradcheck(self, device):
         dtype = torch.float64
@@ -100,6 +152,48 @@ class TestGetLAFDescriptors(BaseTester):
             nondet_tol=1e-3,
         )
 
+    @pytest.mark.parametrize("layout", ["transposed", "channels_last"])
+    def test_non_contiguous_descriptor_output(self, device, dtype, layout):
+        # The per-patch output is flattened into (B, N, D). A `view` there refused an output whose trailing dimensions
+        # cannot be merged without a copy, such as a transposed block or a channels-last convolution.
+        B, N, PS = 2, 3, 16
+        img = torch.rand(B, 1, 48, 64, device=device, dtype=dtype)
+        lafs = torch.tensor(
+            [
+                [
+                    [[6.0, 2.0, 20.0], [-1.0, 5.0, 30.0]],
+                    [[4.0, -1.5, 41.0], [0.5, 7.0, 17.0]],
+                    [[8.0, 1.0, 33.0], [-3.0, 6.0, 25.0]],
+                ],
+                [
+                    [[5.0, 1.0, 12.0], [-2.0, 4.0, 36.0]],
+                    [[7.0, 2.5, 50.0], [1.5, 6.0, 22.0]],
+                    [[3.0, -0.5, 27.0], [1.0, 9.0, 14.0]],
+                ],
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        patches = extract_patches_from_pyramid(img, lafs, PS).view(B * N, 1, PS, PS)
+        if layout == "transposed":
+
+            class _TransposedBlock(nn.Module):
+                def forward(self, x):
+                    return x[..., :3, :5].transpose(-1, -2)
+
+            desc = _TransposedBlock()
+            expected = patches[..., :3, :5].transpose(-1, -2).reshape(B, N, 15)
+        else:
+
+            class _ChannelsLast(nn.Module):
+                def forward(self, x):
+                    return x.contiguous(memory_format=torch.channels_last)
+
+            conv = nn.Conv2d(1, 4, 5, stride=4).to(device, dtype)
+            desc = nn.Sequential(conv, _ChannelsLast())
+            expected = conv(patches).reshape(B, N, -1)
+        self.assert_close(get_laf_descriptors(img, lafs, desc, PS), expected)
+
 
 class TestGetLAFDescriptorsEmptyPath(BaseTester):
     """The empty-LAF result must agree with the non-empty one (see #4065)."""
@@ -124,7 +218,7 @@ class TestGetLAFDescriptorsEmptyPath(BaseTester):
 
     @pytest.mark.parametrize("descriptor", ["four_dim", "dense_sift"])
     def test_empty_matches_a_non_2d_descriptor(self, device, dtype, descriptor):
-        """The width must be what `.view(B, N, -1)` produces, not the probe's last dimension.
+        """The width must be what `.reshape(B, N, -1)` produces, not the probe's last dimension.
 
         The non-empty path flattens *everything* the descriptor produced per patch, so taking
         `probe.shape[-1]` agreed only for descriptors whose output is 2-D. `patch_descriptor` is
@@ -174,6 +268,28 @@ class TestLocalFeatureMatcherEmptyPath(BaseTester):
         # so indexing the batch works either way
         assert out["lafs0"][0].shape == (0, 2, 3)
         assert out["keypoints0"].shape == (0, 2)
+
+    @pytest.mark.applies_to(
+        when=lambda p: not (p["device_name"] == "mps" and p["dtype_name"] == "float64"), reason="MPS has no float64"
+    )
+    def test_no_match_keypoints_keep_the_laf_dtype(self, device, dtype):
+        # Kornia's detectors return float32 LAFs for a float16 or bfloat16 image; a pair without matches returns
+        # keypoints and LAFs in the dtype a matched pair has, so the two concatenate without a cast.
+        if not supports_replicate_padding(device, dtype):
+            pytest.skip(f"no replicate-padding kernel for {dtype} on {device.type}")
+        matcher = kornia.feature.LocalFeatureMatcher(
+            kornia.feature.SIFTFeature(50), kornia.feature.DescriptorMatcher("nn")
+        ).to(device, dtype)
+        g = torch.Generator().manual_seed(0)
+        img = torch.nn.functional.avg_pool2d(torch.rand(1, 1, 64, 80, generator=g), 3, 1, 1).to(device, dtype)
+        with torch.no_grad():
+            matched = matcher({"image0": img, "image1": img})
+            empty = matcher({"image0": torch.zeros_like(img), "image1": torch.zeros_like(img)})
+        assert matched["keypoints0"].shape[0] > 0
+        assert empty["keypoints0"].shape[0] == 0
+        for key in ("keypoints0", "keypoints1", "lafs0", "lafs1"):
+            assert matched[key].dtype == empty[key].dtype == torch.promote_types(dtype, torch.float32)
+        assert empty["confidence"].dtype == matched["confidence"].dtype == dtype
 
     def test_an_empty_side_never_reaches_the_matcher(self, device, dtype):
         # Filtering the zero-LAF padding can leave a side with no descriptor at all. `matcher` is an
@@ -287,10 +403,9 @@ class TestDescriptorModuleIsNotModified(BaseTester):
         B, N, C, H, W = patches.shape
         return ref(patches.view(B * N, C, H, W)).view(B, N, -1)
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS does not support float64")
     @pytest.mark.parametrize("train", [True, False])
     def test_module_is_unchanged_and_output_is_the_eval_cast_copy_5724(self, device, train):
-        if torch.device(device).type == "mps":
-            pytest.skip("MPS does not support float64")
         img, lafs = self._inputs(device, torch.float64)
         module = _TrainModeProbe().to(device).train(train)  # float32 module, float64 image
         before = self._state(module)
@@ -309,9 +424,8 @@ class TestDescriptorModuleIsNotModified(BaseTester):
         self._assert_state_equal(before, self._state(module))
         self.assert_close(out, self._reference(module, img, lafs, 16))
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS does not support float64")
     def test_float64_module_with_a_float32_image_5724(self, device):
-        if torch.device(device).type == "mps":
-            pytest.skip("MPS does not support float64")
         img, lafs = self._inputs(device, torch.float32)
         module = _TrainModeProbe().to(device, torch.float64).train()
         before = self._state(module)
@@ -321,9 +435,8 @@ class TestDescriptorModuleIsNotModified(BaseTester):
         assert out.dtype == torch.float32
         self.assert_close(out, self._reference(module, img, lafs, 16))
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS does not support float64")
     def test_gradients_reach_the_module_parameters_5724(self, device):
-        if torch.device(device).type == "mps":
-            pytest.skip("MPS does not support float64")
         img, lafs = self._inputs(device, torch.float64)
         module = _TrainModeProbe().to(device).eval()  # float32 parameters, float64 image
         get_laf_descriptors(img, lafs, module, 16).sum().backward()
@@ -333,11 +446,13 @@ class TestDescriptorModuleIsNotModified(BaseTester):
             assert torch.isfinite(p.grad).all()
         assert module.proj.weight.grad.abs().sum() > 0
 
+    @pytest.mark.applies_to(
+        when=lambda p: not (p["device_name"] == "mps" and p["image_dtype"] == torch.float64),
+        reason="MPS does not support float64",
+    )
     @pytest.mark.parametrize("kind", ["script_hardnet", "trace_sift"])
     @pytest.mark.parametrize("image_dtype", [torch.float32, torch.float64])
     def test_torchscript_descriptors_5724(self, device, kind, image_dtype):
-        if torch.device(device).type == "mps" and image_dtype == torch.float64:
-            pytest.skip("MPS does not support float64")
         img, lafs = self._inputs(device, image_dtype)
         patch = torch.rand(2, 1, 32, 32, device=device)
         if kind == "script_hardnet":
@@ -345,23 +460,17 @@ class TestDescriptorModuleIsNotModified(BaseTester):
         else:
             module = torch.jit.trace(SIFTDescriptor(32).to(device), patch)
         before = self._state(module)
-        if kind == "trace_sift" and image_dtype == torch.float64:
-            # the trace holds float32 constants, so a cast copy fails exactly as the module cast in place did
-            with pytest.raises(RuntimeError, match="Double but found Float"):
-                get_laf_descriptors(img, lafs, module, 32)
-            self._assert_state_equal(before, self._state(module))
-            return
         out = get_laf_descriptors(img, lafs, module, 32)
         self._assert_state_equal(before, self._state(module))
         reference = copy.deepcopy(module).to(img).eval()
         patches = extract_patches_from_pyramid(img, lafs, 32)
         B, N, C, H, W = patches.shape
         self.assert_close(out, reference(patches.view(B * N, C, H, W)).view(B, N, -1))
-        assert out.dtype == image_dtype
+        # the trace holds its float32 casts, so a float64 image gets a float32 descriptor
+        assert out.dtype == (torch.float32 if kind == "trace_sift" else image_dtype)
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS does not support float64")
     def test_empty_lafs_leave_the_module_alone_5724(self, device):
-        if torch.device(device).type == "mps":
-            pytest.skip("MPS does not support float64")
         img, _ = self._inputs(device, torch.float32)
         module = _TrainModeProbe().to(device, torch.float64).train()
         before = self._state(module)
@@ -371,12 +480,13 @@ class TestDescriptorModuleIsNotModified(BaseTester):
         assert out.shape == (1, 0, 5)
         assert out.dtype == torch.float32
 
-    def test_torchscript_gradients_reach_the_module_5724(self, device):
+    def test_torchscript_gradients_reach_the_module_5724(self, device, cudnn_tf32_follows_option):
         # a float32 CPU module: on the CPU the image is float64 (a dtype cast), elsewhere the module is on another
-        # device than the image (a device cast)
+        # device than the image (a device cast). On CUDA, cuDNN's default TF32 convolutions make even two eager
+        # backward passes differ by ~5e-5, so the fixture keeps them in float32 unless --tf32 is passed.
         image_dtype = torch.float64 if torch.device(device).type == "cpu" else torch.float32
         img, lafs = self._inputs(device, image_dtype)
-        plain = HardNet(False)
+        plain = HardNet(False).eval()
         scripted = torch.jit.script(copy.deepcopy(plain))
         before = self._state(scripted)
         get_laf_descriptors(img, lafs, plain, 32).sum().backward()
@@ -391,9 +501,8 @@ class TestDescriptorModuleIsNotModified(BaseTester):
             assert p.grad.device == torch.device("cpu")
             self.assert_close(p.grad, q.grad)
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS does not support float64")
     def test_dynamo_casts_a_module_of_another_dtype_5724(self, device, torch_optimizer):
-        if torch.device(device).type == "mps":
-            pytest.skip("MPS does not support float64")
         img, lafs = self._inputs(device, torch.float64)
         module = _TrainModeProbe().to(device).train()  # float32 module, float64 image
         before = self._state(module)
@@ -402,10 +511,9 @@ class TestDescriptorModuleIsNotModified(BaseTester):
         self._assert_state_equal(before, self._state(module))
         self.assert_close(out, expected)
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS does not support float64")
     @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
     def test_export_casts_a_module_of_another_dtype_5724(self, device):
-        if torch.device(device).type == "mps":
-            pytest.skip("MPS does not support float64")
         img, lafs = self._inputs(device, torch.float64)
         module = _TrainModeProbe().to(device)  # float32 module, float64 image
         expected = self._reference(module, img, lafs, 16)
@@ -432,11 +540,25 @@ class TestLocalFeature(BaseTester):
         with pytest.raises(ValueError, match="should be > 0"):
             LocalFeature(ScaleSpaceDetector(10), SIFTDescriptor(32), coef)
 
-    def test_smoke(self, device, dtype):
-        det = ScaleSpaceDetector(10)
-        desc = SIFTDescriptor(32)
-        local_feature = LocalFeature(det, desc).to(device, dtype)
-        assert local_feature is not None
+    def test_empty_batch(self, device, dtype):
+        # H != W; the detector and the descriptor both accept a batch of zero images.
+        PS, n = 16, 7
+        local_feature = LocalFeature(ScaleSpaceDetector(n), LAFDescriptor(SIFTDescriptor(PS), PS)).to(device, dtype)
+        one = local_feature(torch.rand(1, 1, 48, 64, device=device, dtype=dtype))
+        lafs, responses, descs = local_feature(torch.zeros(0, 1, 48, 64, device=device, dtype=dtype))
+        assert lafs.shape == (0, n, 2, 3)
+        assert responses.shape == (0, n)
+        assert descs.shape == (0, n, 128)
+        for actual, expected in zip((lafs, responses, descs), one):
+            assert actual.dtype == expected.dtype
+            assert actual.device == expected.device
+
+    def test_empty_batch_sift_feature_scale_space(self, device, dtype):
+        feature = kornia.feature.SIFTFeatureScaleSpace(7).to(device, dtype)
+        lafs, responses, descs = feature(torch.zeros(0, 1, 48, 64, device=device, dtype=dtype))
+        assert lafs.shape == (0, 7, 2, 3)
+        assert responses.shape == (0, 7)
+        assert descs.shape == (0, 7, 128)
 
     def test_same(self, device, dtype):
         B, C, H, W = 1, 1, 64, 64
@@ -480,17 +602,6 @@ class TestLocalFeature(BaseTester):
 
 class TestSIFTFeature(BaseTester):
     # The real test is in TestLocalFeatureMatcher
-    def test_smoke(self, device, dtype):
-        sift = SIFTFeature()
-        assert sift is not None
-
-    def test_pyramid_sift_opt_in(self, device, dtype):
-        image = torch.rand(1, 1, 64, 64, device=device, dtype=dtype)
-        lafs, responses, descriptors = SIFTFeature(2, descriptor_backend="pyramid").to(device, dtype)(image)
-        assert lafs.shape == (1, 2, 2, 3)
-        assert responses.shape == (1, 2)
-        assert descriptors.shape == (1, 2, 128)
-
     @staticmethod
     def _blobs(h, w, blobs, device, dtype, background=0.5):
         # Gaussian blobs (x, y, sigma, amplitude) on a constant background, built in float64 on the CPU.
@@ -542,11 +653,13 @@ class TestSIFTFeature(BaseTester):
             assert dist.numel() > 0, name
             assert bool((dist <= 3.0).all()), f"{name} blob: detections at distances {dist.tolist()}"
 
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"),
+        reason="the DoG is computed in the input dtype, which rounds an image and its negative differently",
+    )
     def test_frames_do_not_depend_on_polarity_5743(self, device, dtype):
         # DoG(1 - x) = -DoG(x): an image and its negative have the same extrema with the same magnitudes, so
         # upright SIFTFeature finds the same frames in both. Every pixel lies in [0.5, 1], where 1 - x is exact.
-        if dtype in (torch.float16, torch.bfloat16):
-            pytest.skip("the DoG is computed in the input dtype, which rounds an image and its negative differently")
         blobs = [(34.0, 30.0, 3.0, 0.2), (88.0, 42.0, 4.0, -0.2), (58.0, 66.0, 2.5, -0.15), (100.0, 70.0, 3.5, 0.12)]
         img = self._blobs(96, 128, blobs, device, dtype, background=0.75)
         feature = SIFTFeature(8, upright=True).to(device, dtype)
@@ -557,27 +670,19 @@ class TestSIFTFeature(BaseTester):
         self.assert_close(lafs_neg, lafs)
         self.assert_close(responses_neg, responses)
 
-    @pytest.mark.skip("jacobian not well computed")
-    def test_gradcheck(self, device):
-        B, C, H, W = 1, 1, 32, 32
-        img = torch.rand(B, C, H, W, device=device, dtype=torch.float64)
-        local_feature = SIFTFeature(2, True).to(device)
-        self.gradcheck(local_feature, img, eps=1e-4, atol=1e-4, fast_mode=False)
-
 
 class TestSIFTFeatureHalfPrecision(BaseTester):
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS autocast changes the effective dtype")
     def test_lafs_and_descriptors_are_finite(self, device):
         # The orienter's unguarded `sqrt`/`atan2` gave a NaN LAF at a *filled* slot, which the
         # padding mask cannot cover, and 128 NaN descriptor values in that row with it.
-        if device.type == "mps":
-            pytest.skip("MPS autocast changes the effective dtype")
         if not supports_replicate_padding(device, torch.float16):
             pytest.skip("no replicate-padding kernel for float16 on this device")
         torch.manual_seed(0)
         img = torch.rand(1, 1, 64, 64, device=device, dtype=torch.float16)
         with torch.no_grad():
             lafs, _, descs = SIFTFeature(50).to(device, torch.float16)(img)
-        assert lafs.dtype == torch.float16
+        assert lafs.dtype == torch.float32  # pixel coordinates are float32 for a half-precision image
         assert descs.dtype == torch.float16
         assert int(lafs[0].ne(0).any(dim=-1).any(dim=-1).sum()) > 0
         assert torch.isfinite(lafs).all()
@@ -587,18 +692,15 @@ class TestSIFTFeatureHalfPrecision(BaseTester):
 class TestKeyNetHardNetFeature(BaseTester):
     # The real test is in TestLocalFeatureMatcher
     def test_smoke(self, device, dtype):
-        sift = KeyNetHardNet(2).to(device, dtype)
-        B, C, H, W = 1, 1, 32, 32
-        img = torch.rand(B, C, H, W, device=device, dtype=dtype)
-        out = sift(img)
-        assert out is not None
-
-    @pytest.mark.skip("jacobian not well computed")
-    def test_gradcheck(self, device):
-        B, C, H, W = 1, 1, 32, 32
-        img = torch.rand(B, C, H, W, device=device, dtype=torch.float64)
-        local_feature = KeyNetHardNet(2, True).to(device).to(device)
-        self.gradcheck(local_feature, img, eps=1e-4, atol=1e-4, fast_mode=False)
+        feature = KeyNetHardNet(2).to(device, dtype)
+        img = torch.rand(1, 1, 32, 32, device=device, dtype=dtype)
+        lafs, responses, descriptors = feature(img)
+        assert lafs.shape == (1, 2, 2, 3)
+        assert responses.shape == (1, 2)
+        assert descriptors.shape == (1, 2, 128)
+        assert torch.isfinite(lafs).all()
+        assert torch.isfinite(responses).all()
+        assert torch.isfinite(descriptors).all()
 
 
 class TestGFTTAffNetHardNet(BaseTester):
@@ -606,13 +708,6 @@ class TestGFTTAffNetHardNet(BaseTester):
     def test_smoke(self, device, dtype):
         feat = GFTTAffNetHardNet().to(device, dtype)
         assert feat is not None
-
-    @pytest.mark.skip("jacobian not well computed")
-    def test_gradcheck(self, device):
-        B, C, H, W = 1, 1, 32, 32
-        img = torch.rand(B, C, H, W, device=device, dtype=torch.float64)
-        local_feature = GFTTAffNetHardNet(2, True).to(device, img.dtype)
-        self.gradcheck(local_feature, img, eps=1e-4, atol=1e-4, fast_mode=False)
 
 
 class TestDoGHardNet(BaseTester):
@@ -624,14 +719,14 @@ class TestDoGHardNet(BaseTester):
         from kornia.feature import HardNet, LAFAffNetShapeEstimator
 
         def affnet(pretrained=False, preserve_orientation=True):
-            module = LAFAffNetShapeEstimator(False, preserve_orientation)
+            module = LAFAffNetShapeEstimator(False, preserve_orientation).eval()
             head = module.features[-3]
             with torch.no_grad():
                 head.weight.zero_()
                 head.bias.copy_(torch.tensor([0.5, 0.3, -0.3]))
             return module
 
-        monkeypatch.setattr("kornia.feature.integrated.HardNet", lambda pretrained=False: HardNet(False))
+        monkeypatch.setattr("kornia.feature.integrated.HardNet", lambda pretrained=False: HardNet(False).eval())
         monkeypatch.setattr("kornia.feature.integrated.LAFAffNetShapeEstimator", affnet)
 
     @staticmethod
@@ -658,8 +753,9 @@ class TestDoGHardNet(BaseTester):
         assert lafs.shape == (2, 8, 2, 3)
         assert responses.shape == (2, 8)
         assert descriptors.shape == (2, 8, 128)
+        assert lafs.dtype == torch.promote_types(dtype, torch.float32)  # float32 coordinates for a half image
+        assert responses.dtype == descriptors.dtype == dtype
         for out in (lafs, responses, descriptors):
-            assert out.dtype == dtype
             assert out.device == image.device
 
     def test_lafs_are_twice_the_dog_frames(self, device, dtype):
@@ -669,8 +765,11 @@ class TestDoGHardNet(BaseTester):
         dog_lafs, dog_responses = self._dog_frames(image, 16)
         self.assert_close(responses, dog_responses)
         self.assert_close(get_laf_center(lafs), get_laf_center(dog_lafs))
-        # Orientations are estimated on the 6-sigma detections; only the returned frames are twice as large.
-        self.assert_close(get_laf_orientation(lafs), get_laf_orientation(dog_lafs))
+        # Orientations are estimated on the 6-sigma detections; only the returned frames are twice as large. The
+        # orienter computes in float32 but returns the angle in the patch dtype, so it is compared at that dtype's
+        # tolerance: on CUDA float16 the sampled patches differ slightly with and without cuDNN, and in some processes
+        # that moves an angle near 38 degrees by one float16 ulp (0.03125) between the two calls.
+        self.assert_close(get_laf_orientation(lafs).to(dtype), get_laf_orientation(dog_lafs).to(dtype))
         self.assert_close(get_laf_scale(lafs), 2.0 * get_laf_scale(dog_lafs))
         self.assert_close(descriptors, feature.descriptor(image, lafs))
 
@@ -736,11 +835,17 @@ class TestDoGHardNet(BaseTester):
             # Stands in for the network, whose construction downloads weights; the matcher only prepares its inputs.
             def __init__(self, *args, **kwargs):
                 super().__init__()
+                self.conf = SimpleNamespace(add_scale_ori=True)  # as the weights of both presets
 
             def forward(self, data):
                 seen.update(data)
                 matches = torch.full((1, data["image0"]["keypoints"].shape[1]), -1, device=device)
-                return {"matches0": matches, "matching_scores0": torch.zeros_like(matches, dtype=torch.float32)}
+                return {
+                    "matches0": matches,
+                    "matching_scores0": torch.zeros_like(matches, dtype=torch.float32),
+                    "matches": [torch.empty(0, 2, dtype=torch.long, device=device)],
+                    "scores": [torch.empty(0, device=device)],
+                }
 
         monkeypatch.setattr("kornia.feature.integrated.LightGlue", _RecordingLightGlue)
         image = self._image(device, dtype)
@@ -755,11 +860,47 @@ class TestDoGHardNet(BaseTester):
         self.assert_close(seen["image0"]["scales"] * scale_coef, expected, low_tolerance=preset == "DoGAffNetHardNet")
 
 
-class TestLocalFeatureMatcher(BaseTester):
-    def test_smoke(self, device):
-        matcher = LocalFeatureMatcher(SIFTFeature(5), DescriptorMatcher("snn", 0.8)).to(device)
-        assert matcher is not None
+class TestLightGlueMatcherBatch(BaseTester):
+    def test_batch_of_one_descriptors_match_like_unbatched(self, device, dtype, monkeypatch):
+        from kornia.feature import LightGlueMatcher
 
+        class _RecordingLightGlue(nn.Module):
+            # Stands in for the network, whose construction downloads weights. It pairs descriptors row by row, so
+            # both layouts return the same matches if they reach it.
+            def __init__(self, *args, **kwargs):
+                super().__init__()
+                self.conf = SimpleNamespace(add_scale_ori=False)  # as DISK's weights: no keypoint scales/orientations
+
+            def forward(self, data):
+                desc0 = data["image0"]["descriptors"]
+                desc1 = data["image1"]["descriptors"]
+                count = min(desc0.shape[1], desc1.shape[1])
+                matches0 = torch.full((desc0.shape[0], desc0.shape[1]), -1, device=desc0.device)
+                matches0[:, :count] = torch.arange(count, device=desc0.device)
+                pairs = torch.arange(count, device=desc0.device)[:, None].expand(-1, 2)
+                return {
+                    "matches0": matches0,
+                    "matching_scores0": torch.ones_like(matches0, dtype=torch.float32),
+                    "matches": [pairs] * desc0.shape[0],
+                    "scores": [torch.ones(count, device=desc0.device)] * desc0.shape[0],
+                }
+
+        monkeypatch.setattr("kornia.feature.integrated.LightGlue", _RecordingLightGlue)
+        matcher = LightGlueMatcher("disk")
+        centers = torch.rand(1, 5, 2, device=device, dtype=dtype)
+        lafs = kornia.feature.laf_from_center_scale_ori(centers)
+        descriptors = torch.rand(5, 8, device=device, dtype=dtype)
+        unbatched_scores, unbatched_matches = matcher(descriptors, descriptors, lafs, lafs, (10, 20), (10, 20))
+        batched_scores, batched_matches = matcher(descriptors[None], descriptors[None], lafs, lafs, (10, 20), (10, 20))
+        # (1, N, D) used to take the fewer-than-two-descriptors early exit, which read the batch size (1) as the
+        # descriptor count and silently returned no matches.
+        assert unbatched_matches.shape == (5, 2)
+        assert batched_matches.shape == unbatched_matches.shape
+        self.assert_close(batched_scores, unbatched_scores)
+        assert torch.equal(batched_matches, unbatched_matches)
+
+
+class TestLocalFeatureMatcher(BaseTester):
     @pytest.mark.parametrize("match_type", ["nn", "mnn"])
     def test_detector_padding_is_not_matched(self, device, dtype, match_type):
         # A fixed-shape detector with no maxima returns zero LAFs. Their descriptors are finite,
@@ -812,19 +953,7 @@ class TestLocalFeatureMatcher(BaseTester):
             out = matcher({"image0": data_dev["image0"], "image1": 0 * data_dev["image0"]})
         assert len(out["keypoints0"]) == 0
 
-    @pytest.mark.skip("Takes too long time (but works)")
-    def test_gradcheck(self, device):
-        matcher = LocalFeatureMatcher(SIFTFeature(5), DescriptorMatcher("nn", 1.0)).to(device)
-        patches = torch.rand(1, 1, 32, 32, device=device, dtype=torch.float64)
-        patches05 = resize(patches, (48, 48))
-
-        def proxy_forward(x, y):
-            return matcher({"image0": x, "image1": y})["keypoints0"]
-
-        self.gradcheck(proxy_forward, (patches, patches05), eps=1e-4, atol=1e-4)
-
     @pytest.mark.slow
-    @pytest.mark.skipif(torch_version_le(1, 9, 1), reason="Fails for bached torch.linalg.solve")
     @pytest.mark.parametrize("data", ["loftr_homo"], indirect=True)
     def test_real_sift(self, device, dtype, data):
         torch.random.manual_seed(0)
@@ -842,7 +971,6 @@ class TestLocalFeatureMatcher(BaseTester):
         self.assert_close(transform_points(homography[None], pts_src[None]), pts_dst[None], rtol=5e-2, atol=5)
 
     @pytest.mark.slow
-    @pytest.mark.skipif(torch_version_le(1, 9, 1), reason="Fails for bached torch.linalg.solve")
     @pytest.mark.parametrize("data", ["loftr_homo"], indirect=True)
     def test_real_sift_preextract(self, device, dtype, data):
         torch.random.manual_seed(0)
@@ -870,7 +998,6 @@ class TestLocalFeatureMatcher(BaseTester):
         self.assert_close(transform_points(homography[None], pts_src[None]), pts_dst[None], rtol=5e-2, atol=5)
 
     @pytest.mark.slow
-    @pytest.mark.skipif(torch_version_le(1, 9, 1), reason="Fails for bached torch.linalg.solve")
     @pytest.mark.skipif(sys.platform == "win32", reason="this test takes so much memory in the CI with Windows")
     @pytest.mark.parametrize("data", ["loftr_homo"], indirect=True)
     def test_real_gftt(self, device, dtype, data):
@@ -889,7 +1016,6 @@ class TestLocalFeatureMatcher(BaseTester):
         self.assert_close(transform_points(homography[None], pts_src[None]), pts_dst[None], rtol=5e-2, atol=5)
 
     @pytest.mark.slow
-    @pytest.mark.skipif(torch_version_le(1, 9, 1), reason="Fails for bached torch.linalg.solve")
     @pytest.mark.skipif(sys.platform == "win32", reason="this test takes so much memory in the CI with Windows")
     @pytest.mark.parametrize("data", ["loftr_homo"], indirect=True)
     def test_real_keynet(self, device, dtype, data):
@@ -906,20 +1032,6 @@ class TestLocalFeatureMatcher(BaseTester):
         assert inliers.sum().item() > 50  # we have enough inliers
         # Reprojection error of 5px is OK
         self.assert_close(transform_points(homography[None], pts_src[None]), pts_dst[None], rtol=5e-2, atol=5)
-
-    @pytest.mark.skip("ScaleSpaceDetector now is not jittable")
-    def test_jit(self, device, dtype):
-        B, C, H, W = 1, 1, 32, 32
-        patches = torch.rand(B, C, H, W, device=device, dtype=dtype)
-        patches2x = resize(patches, (48, 48))
-        inputs = {"image0": patches, "image1": patches2x}
-        model = LocalFeatureMatcher(SIFTDescriptor(32), DescriptorMatcher("snn", 0.8)).to(device).eval()
-        model_jit = torch.jit.script(model)
-
-        out = model(inputs)
-        out_jit = model_jit(inputs)
-        for k, v in out.items():
-            self.assert_close(v, out_jit[k])
 
 
 class TestSIFTPyramidBackend(BaseTester):
@@ -1046,3 +1158,197 @@ class TestSIFTDescriptorLayoutArgument(BaseTester):
     def test_invalid_layout(self, preset):
         with pytest.raises(ValueError, match="layout"):
             preset(descriptor_layout="vlfeat")
+
+
+class TestConventionsSIFTScaleSpaceKeypointSize(BaseTester):
+    @pytest.mark.parametrize("backend, backend_rtol", [("pyramid", 1e-3), ("patch", 2e-2)])
+    def test_convention_sift_scale_space_frames_are_three_times_the_opencv_keypoint_size(
+        self, device, dtype, backend, backend_rtol
+    ):
+        from testing.base import supports_reflect_padding
+
+        if backend == "patch" and not supports_reflect_padding(device, dtype):
+            pytest.skip("the patch backend's scale pyramid needs a reflection-padding kernel for this dtype")
+        # Four Gaussian blobs (sigma 2.5, 3.5, 5 and 4.2 px) at non-integer centres x != y of a 150 x 230 uint8 image.
+        # OpenCV 5.0.0 finds one keypoint on the sigma-5 blob, of size 2 sigma for its detection scale sigma:
+        #   cv2.SIFT_create(enable_precise_upscale=True).detect(img_u8, None) -> size 8.871075630187988
+        # (the same image built with numpy; pixel sum 97820). SIFTFeatureScaleSpace frames have scale 6 sigma, so its
+        # frame on that blob has scale 3 * size. The sigma-5 blob is the one both backends find in every dtype.
+        h, w, cx, cy = 150, 230, 186.25, 101.4
+        blobs = [(41.3, 37.6, 2.5), (118.7, 44.2, 3.5), (cx, cy, 5.0), (60.5, 110.8, 4.2)]
+        yy, xx = torch.meshgrid(
+            torch.arange(h, dtype=torch.float64), torch.arange(w, dtype=torch.float64), indexing="ij"
+        )
+        img = sum(torch.exp(-((xx - bx) ** 2 + (yy - by) ** 2) / (2.0 * s * s)) for bx, by, s in blobs)
+        img = (torch.round(img.clamp(0.0, 1.0) * 255.0) / 255.0)[None, None].to(device, dtype)
+        feature = kornia.feature.SIFTFeatureScaleSpace(64, descriptor_backend=backend).to(device, dtype).eval()
+        with torch.no_grad():
+            lafs, _, _ = feature(img)
+        centres = kornia.feature.get_laf_center(lafs)[0].cpu().double()
+        distance = (centres - torch.tensor([cx, cy], dtype=torch.float64)).norm(dim=-1)
+        nearest = int(distance.argmin())
+        assert distance[nearest] < 1.0
+        scale = kornia.feature.get_laf_scale(lafs)[0, nearest, 0, 0].cpu().double()
+        # the frame's own rounding on top of the backend's detection error
+        rtol = backend_rtol + 2.0 * torch.finfo(dtype).eps
+        self.assert_close(scale, torch.tensor(3.0 * 8.871075630187988, dtype=torch.float64), rtol=rtol, atol=0.0)
+
+
+class _PatchMeanDescriptor(nn.Module):
+    """A descriptor that does not normalise: the patch mean and a constant 1, so no patch maps to the zero vector."""
+
+    def forward(self, patches: torch.Tensor) -> torch.Tensor:
+        mean = patches.mean(dim=(1, 2, 3))
+        return torch.stack([mean, torch.ones_like(mean)], dim=-1)
+
+
+class TestConventionsLocalFeature(BaseTester):
+    @staticmethod
+    def _blobs(blobs, device, dtype, h=72, w=96):
+        # Bright Gaussian blobs (x, y, sigma) on a black H != W image, built in float64 on the CPU, then cast.
+        yy, xx = torch.meshgrid(
+            torch.arange(h, dtype=torch.float64), torch.arange(w, dtype=torch.float64), indexing="ij"
+        )
+        img = sum(torch.exp(-((xx - x0) ** 2 + (yy - y0) ** 2) / (2.0 * s * s)) for x0, y0, s in blobs)
+        return img[None, None].to(device, dtype)
+
+    def test_convention_local_feature_pads_every_image_to_num_features_with_zero_frames(self, device, dtype):
+        # Blobs at (30, 22) sigma 3 and (61, 47) sigma 4; the second image has the second blob only.
+        # ScaleSpaceDetector(8) finds one frame per blob, so the images fill 2 and 1 of the 8 slots: N is the detector's
+        # num_features for every image, not the largest count in the batch. The centres are checked to 0.1 px, and to
+        # 0.25 px in half precision, half of the 0.5 px offset of an edge-aligned frame.
+        if not (supports_reflect_padding(device, dtype) and supports_replicate_padding(device, dtype)):
+            pytest.skip("ScaleSpaceDetector and SIFTDescriptor need reflection and replication padding for this dtype")
+        img = torch.cat(
+            [
+                self._blobs([(30.0, 22.0, 3.0), (61.0, 47.0, 4.0)], device, dtype),
+                self._blobs([(61.0, 47.0, 4.0)], device, dtype),
+            ]
+        )
+        descriptor = LAFDescriptor(SIFTDescriptor(32), patch_size=32)
+        feature = LocalFeature(ScaleSpaceDetector(8), descriptor).to(device, dtype)
+        with torch.no_grad():
+            lafs, responses, descs = feature(img)
+            lafs_t, _, _ = feature(img.transpose(-1, -2).contiguous())
+            zero_frame = descriptor(img, lafs.new_zeros(2, 1, 2, 3))
+        assert lafs.shape == (2, 8, 2, 3)
+        assert responses.shape == (2, 8)
+        assert descs.shape == (2, 8, 128)
+        filled = laf_is_filled(lafs)
+        assert filled.sum(dim=-1).tolist() == [2, 1]
+        tol = 0.25 if dtype in (torch.float16, torch.bfloat16) else 0.1
+        blobs = torch.tensor([[30.0, 22.0], [61.0, 47.0]], dtype=torch.float64)
+        centres = get_laf_center(lafs).cpu().double()
+        self.assert_close(centres[0, filled[0].cpu()], blobs, rtol=0.0, atol=tol)
+        self.assert_close(centres[1, filled[1].cpu()], blobs[1:], rtol=0.0, atol=tol)
+        # relabelling: the transposed image gives the transposed centres
+        centres_t = get_laf_center(lafs_t).cpu().double()[0, laf_is_filled(lafs_t)[0].cpu()]
+        self.assert_close(centres_t, blobs.flip(-1), rtol=0.0, atol=tol)
+        # an unfilled slot is a zero LAF with a zero response ...
+        assert lafs[~filled].abs().max() == 0
+        assert responses[~filled].abs().max() == 0
+        # ... and every one of them carries the descriptor of a patch sampled at the origin, one vector per image.
+        # SIFT maps that constant patch to almost zero, so a descriptor that does not normalise shows it is described.
+        for b in range(2):
+            assert (descs[b, ~filled[b]] == descs[b, ~filled[b]][:1]).all()
+        self.assert_close(descs[0, ~filled[0]], zero_frame[0].expand(6, 128))
+        self.assert_close(descs[1, ~filled[1]], zero_frame[1].expand(7, 128))
+        # The same frames described on a ramp whose origin pixel differs from every other pixel and between the
+        # images: a zero LAF samples every patch pixel at the origin, so the patch mean is ramp[b, 0, 0, 0].
+        yy, xx = torch.meshgrid(torch.arange(72.0), torch.arange(96.0), indexing="ij")
+        ramp = ((xx + 100.0 * yy) / 8000.0 + torch.tensor([0.25, 0.5]).view(2, 1, 1, 1)).to(device, dtype)
+        mean_feature = LocalFeature(lambda im, mask=None: (lafs, responses), LAFDescriptor(_PatchMeanDescriptor(), 8))
+        with torch.no_grad():
+            _, _, mean_descs = mean_feature.to(device, dtype)(ramp)
+        origin = torch.stack([ramp[:, 0, 0, 0], torch.ones_like(ramp[:, 0, 0, 0])], dim=-1)
+        self.assert_close(mean_descs[0, ~filled[0]], origin[0].expand(6, 2))
+        self.assert_close(mean_descs[1, ~filled[1]], origin[1].expand(7, 2))
+
+    # preset: (detector, num_features, mr_size, response, orientation estimator and its patch size, affine shape,
+    # descriptor, patch size). mr_size multiplies the detection scale into the LAF scale: sigma for ScaleSpaceDetector,
+    # the pyramid level's pixel size for the multi-resolution detectors. The upright variants orient with PassLAF.
+    _PRESETS = {
+        "SIFTFeature": ("MultiResolutionDetector", 8000, 22.0, None, "PatchDominantGradientOrientation", 19, "PassLAF",
+                        "SIFTDescriptor", 41),
+        "SIFTFeatureScaleSpace": ("ScaleSpaceDetector", 8000, 6.0, "BlobDoG", "PatchDominantGradientOrientation", 19,
+                                  "PassLAF", "SIFTDescriptor", 41),
+        "GFTTAffNetHardNet": ("ScaleSpaceDetector", 8000, 6.0, "CornerGFTT", "PatchDominantGradientOrientation", 19,
+                              "LAFAffNetShapeEstimator", "HardNet", 32),
+        "HesAffNetHardNet": ("ScaleSpaceDetector", 2048, 6.0, "BlobHessian", "PatchDominantGradientOrientation", 19,
+                             "LAFAffNetShapeEstimator", "HardNet", 32),
+        "KeyNetHardNet": ("KeyNetDetector", 8000, 22.0, "KeyNet", "OriNet", 32, "PassLAF", "HardNet", 32),
+        "KeyNetAffNetHardNet": ("KeyNetDetector", 8000, 22.0, "KeyNet", "OriNet", 32, "LAFAffNetShapeEstimator",
+                                "HardNet", 32),
+    }  # fmt: skip
+
+    @pytest.mark.parametrize("preset", list(_PRESETS))
+    def test_convention_presets_compose_their_documented_modules(self, monkeypatch, preset):
+        # The presets load pretrained HardNet, AffNet, OriNet and KeyNet weights; random networks keep this offline.
+        # SIFTFeature's response, the magnitude of BlobDoGSingle(1.0, 1.6), is checked by TestSIFTFeature.
+        from kornia.feature import KeyNetDetector, LAFAffNetShapeEstimator, OriNet
+
+        integrated = "kornia.feature.integrated"
+        monkeypatch.setattr(f"{integrated}.HardNet", lambda pretrained=False: HardNet(False).eval())
+        monkeypatch.setattr(
+            f"{integrated}.LAFAffNetShapeEstimator",
+            lambda pretrained=False, preserve_orientation=True: LAFAffNetShapeEstimator(
+                False, preserve_orientation
+            ).eval(),
+        )
+        monkeypatch.setattr(f"{integrated}.OriNet", lambda pretrained=False, eps=1e-8: OriNet(False).eval())
+        monkeypatch.setattr(
+            f"{integrated}.KeyNetDetector", lambda pretrained=False, **kw: KeyNetDetector(False, **kw).eval()
+        )
+        spec = self._PRESETS[preset]
+        detector, num_features, mr_size, response, orienter, orienter_size, affine, descriptor, patch_size = spec
+        cls = getattr(kornia.feature, preset)
+        extra = {"scale_laf": 2.0} if preset.startswith("KeyNet") else {}
+        feature = cls(**extra)
+        det = feature.detector
+        assert type(det).__name__ == detector
+        assert det.num_features == num_features
+        assert det.mr_size == mr_size
+        if response is not None:
+            assert type(getattr(det, "resp", None) or det.model).__name__ == response
+        assert type(det.ori).__name__ == "LAFOrienter"
+        assert type(det.ori.angle_detector).__name__ == orienter
+        assert det.ori.patch_size == orienter_size
+        assert type(det.aff).__name__ == affine
+        if affine != "PassLAF":
+            # the detectors estimate the affine shape before the orientation, so AffNet's upright shape gets turned
+            assert det.aff.preserve_orientation is False
+        assert type(feature.descriptor).__name__ == "LAFDescriptor"
+        assert type(feature.descriptor.descriptor).__name__ == descriptor
+        assert feature.descriptor.patch_size == patch_size
+        # the KeyNet presets' scale_laf is LocalFeature's scaling_coef; every other preset keeps the detector frames
+        assert feature.scaling_coef == (2.0 if extra else 1.0)
+        assert type(cls(upright=True).detector.ori).__name__ == "PassLAF"
+
+    def test_convention_local_feature_ratio_tests_keep_a_single_padded_pair(self, device, dtype):
+        # A detector that filled num_features - 1 slots leaves one padded slot: a zero LAF with the descriptor of the
+        # origin patch. Image 0 has 4 real slots and 1 padded one, image 1 has 3 real and 1 padded. The padded pair is
+        # at distance 0 and each padded descriptor's second-nearest is a real one, so the ratio is 0: match_snn and
+        # match_smnn both report the pair, and filtering with laf_is_filled removes it.
+        gen = torch.Generator().manual_seed(3)
+        real = torch.nn.functional.normalize(torch.rand(7, 8, generator=gen, dtype=torch.float64), dim=-1)
+        pad = torch.nn.functional.normalize(
+            torch.tensor([[0.9, 0.1, 0.4, 0.2, 0.7, 0.3, 0.5, 0.6]], dtype=torch.float64), dim=-1
+        )
+        desc0 = torch.cat([real[:4], pad]).to(device, dtype)
+        desc1 = torch.cat([real[4:], pad]).to(device, dtype)
+        centres = torch.tensor([[[23.0, 11.0], [61.0, 17.0], [9.0, 40.0], [75.0, 33.0]]])
+        scales, oris = torch.full((1, 4, 1, 1), 6.0), torch.full((1, 4, 1), 17.0)
+        lafs = kornia.feature.laf_from_center_scale_ori(centres, scales, oris)
+        lafs0 = torch.cat([lafs, torch.zeros(1, 1, 2, 3)], dim=1).to(device, dtype)
+        lafs1 = torch.cat([lafs[:, :3], torch.zeros(1, 1, 2, 3)], dim=1).to(device, dtype)
+        filled0, filled1 = laf_is_filled(lafs0)[0], laf_is_filled(lafs1)[0]
+        assert filled0.tolist() == [True, True, True, True, False]
+        assert filled1.tolist() == [True, True, True, False]
+        for matcher, th in ((kornia.feature.match_snn, 0.8), (kornia.feature.match_smnn, 0.95)):
+            dists, idxs = matcher(desc0, desc1, th)
+            pairs = [tuple(pair) for pair in idxs.tolist()]
+            assert (4, 3) in pairs
+            assert dists[pairs.index((4, 3))].item() == 0.0
+            _, idxs_filled = matcher(desc0[filled0], desc1[filled1], th)
+            assert (idxs_filled[:, 0] < 4).all()
+            assert (idxs_filled[:, 1] < 3).all()

@@ -21,23 +21,42 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 import kornia
 from kornia.core.check import ShapeError
+from kornia.core.exceptions import BaseError
+from kornia.feature import BlobDoG, BlobHessian, CornerGFTT, CornerHarris, KeyNetDetector
 from kornia.feature.scale_space_detector import (
     MultiResolutionDetector,
     ScaleSpaceDetector,
+    _detects_float16_in_float32,
     _resize_mask,
     get_default_detector_config,
 )
-from kornia.geometry.subpix import AdaptiveQuadInterp3d, ConvQuadInterp3d, IterativeQuadInterp3d
+from kornia.geometry.subpix import AdaptiveQuadInterp3d, ConvQuadInterp3d, ConvSoftArgmax3d, IterativeQuadInterp3d
 from kornia.geometry.transform import ScalePyramid
 
 from testing.base import (
     DYNAMO_UNAVAILABLE_REASON,
     BaseTester,
+    deterministic_algorithms_on_cuda,
     dynamo_is_available,
     supports_conv2d,
+    supports_reflect_padding,
     supports_replicate_padding,
     supports_topk,
 )
+from testing.default_device import default_device
+
+
+class _RefinerWithState(ConvQuadInterp3d):
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("state", torch.ones(1))
+
+
+def _skip_without_half_padding(device: torch.device, dtype: torch.dtype) -> None:
+    # torch 2.5.1 has no float16 CPU reflection_pad2d or replication_pad2d; these pins blur (reflect) and take
+    # gradients (replicate).
+    if not (supports_reflect_padding(device, dtype) and supports_replicate_padding(device, dtype)):
+        pytest.skip(f"no reflection or replication padding kernel for {dtype} on {device.type}")
 
 
 def _require_affine_orientation_kernels(device: torch.device, dtype: torch.dtype) -> None:
@@ -92,18 +111,9 @@ class TestScaleSpaceDetector(BaseTester):
 
         # SIFTFeatureScaleSpace explicitly moves to CPU unless its device argument is given.
         constructor_kwargs = {"device": "meta"} if constructor is kornia.feature.SIFTFeatureScaleSpace else {}
-        original = torch.get_default_device()
-        try:
-            with NoDoubleOffCPU():
-                if use_set_default_device:
-                    torch.set_default_device("meta")
-                    module = constructor(**constructor_kwargs)
-                else:
-                    with torch.device("meta"):
-                        module = constructor(**constructor_kwargs)
-        finally:
-            if use_set_default_device:
-                torch.set_default_device(original)
+        # ``default_device`` leaves neither a DeviceContext mode nor a broken ``get_default_device`` behind (#5916).
+        with default_device("meta") if use_set_default_device else torch.device("meta"), NoDoubleOffCPU():
+            module = constructor(**constructor_kwargs)
 
         pyramids = [child for child in module.modules() if isinstance(child, ScalePyramid)]
         assert len(pyramids) == 1
@@ -124,6 +134,10 @@ class TestScaleSpaceDetector(BaseTester):
             assert kernel.device == expected_device
             assert kernel.dtype == torch.float32
 
+    @pytest.mark.applies_to(
+        when=lambda p: not (p["subpix_type"] is ConvQuadInterp3d and p["max_candidates"] is not None),
+        reason="ConvQuadInterp3d has no candidate cap",
+    )
     @pytest.mark.parametrize("subpix_type", [AdaptiveQuadInterp3d, ConvQuadInterp3d, IterativeQuadInterp3d])
     @pytest.mark.parametrize("batch", [1, 2])
     @pytest.mark.parametrize("max_candidates", [None, 3])
@@ -136,8 +150,6 @@ class TestScaleSpaceDetector(BaseTester):
         class SeparateSubpix(subpix_type):
             pass
 
-        if subpix_type is ConvQuadInterp3d and max_candidates is not None:
-            pytest.skip("ConvQuadInterp3d has no candidate cap")
         torch.manual_seed(17)
         img = torch.rand(batch, 1, 96, 99, device=device, dtype=dtype, requires_grad=True)
         mask = torch.rand(batch, 1, 96, 99, device=device, dtype=dtype).clamp_min(0.05)
@@ -172,35 +184,121 @@ class TestScaleSpaceDetector(BaseTester):
             kwargs["max_candidates"] = max_candidates
         joint, separate = subpix_type(**kwargs), SeparateSubpix(**kwargs)
         joint_calls, separate_calls = count_calls(joint), count_calls(separate)
-        actual = detector(joint)(img, mask)
-        expected = detector(separate)(img, mask)
-        assert actual[0].ne(0).any()
-        for a, e in zip(actual, expected):
-            self.assert_close(a, e)
-        # The subclass refines each sign of every octave in its own call. The built-in refiner
-        # stacks both signs into one call, unless a candidate cap keeps it on the separate path.
-        assert len(separate_calls) > 0
-        assert len(separate_calls) % 2 == 0
-        assert len(joint_calls) == (len(separate_calls) if max_candidates is not None else len(separate_calls) // 2)
-        actual_grad = torch.autograd.grad(sum(x.sum() for x in actual), img, retain_graph=True)[0]
-        expected_grad = torch.autograd.grad(sum(x.sum() for x in expected), img)[0]
+        # On CUDA the packed Cramer solve of `conv_quad_interp3d` selects its system entries with a repeated-index
+        # `index_select`, whose backward accumulates with atomics in no fixed order. One keypoint of the batch-1
+        # fixture has an ill-conditioned fit, and the reordering moves the float32 image gradient there by up to
+        # 4.3e-5 -- within that gradient's own float32 error against float64 (5.5e-5), but over the float32
+        # tolerance -- so about a third of the runs failed, the capped variant too, where both detectors take the
+        # same separate path. Deterministic algorithms give both passes one accumulation order: the two detectors
+        # then agree bit for bit on CUDA, as they do on CPU, and the default tolerance stands.
+        with deterministic_algorithms_on_cuda(device):
+            actual = detector(joint)(img, mask)
+            expected = detector(separate)(img, mask)
+            assert actual[0].ne(0).any()
+            for a, e in zip(actual, expected):
+                self.assert_close(a, e)
+            # The subclass refines each sign of every octave in its own call. The built-in refiner
+            # stacks both signs into one call, unless a candidate cap keeps it on the separate path.
+            assert len(separate_calls) > 0
+            assert len(separate_calls) % 2 == 0
+            assert len(joint_calls) == (len(separate_calls) if max_candidates is not None else len(separate_calls) // 2)
+            actual_grad = torch.autograd.grad(sum(x.sum() for x in actual), img, retain_graph=True)[0]
+            expected_grad = torch.autograd.grad(sum(x.sum() for x in expected), img)[0]
         self.assert_close(actual_grad, expected_grad)
 
-    def test_shape(self, device, dtype):
-        inp = torch.rand(1, 1, 32, 32, device=device, dtype=dtype)
-        n_feats = 10
-        det = ScaleSpaceDetector(n_feats).to(device, dtype)
-        lafs, resps = det(inp)
-        assert lafs.shape == torch.Size([1, n_feats, 2, 3])
-        assert resps.shape == torch.Size([1, n_feats])
+    @pytest.mark.parametrize("with_mask", [False, True])
+    @pytest.mark.parametrize("config", ["default", "minima", "scale_space_response", "conv_subpix"])
+    def test_empty_batch(self, device, dtype, with_mask, config):
+        # A batch of zero images returns empty outputs of the documented shapes, with the dtypes a one-image
+        # call returns in the same input dtype (LAFs float32 for a half image, responses in the image dtype),
+        # still linked to the input for autograd.
+        kwargs = {
+            "default": {},
+            "minima": {"minima_are_also_good": True},
+            "scale_space_response": {"scale_space_response": True, "resp_module": BlobDoG()},
+            "conv_subpix": {"subpix_module": ConvQuadInterp3d()},
+        }[config]
+        det = ScaleSpaceDetector(50, **kwargs).to(device, dtype)
+        ones = torch.ones(1, 1, 64, 80, device=device, dtype=dtype)
+        one_img = torch.rand(1, 1, 64, 80, device=device, dtype=dtype).requires_grad_(True)
+        one_lafs, one_resps = det(one_img, ones if with_mask else None)
+        empty = torch.zeros(0, 1, 64, 80, device=device, dtype=dtype).requires_grad_(True)
+        mask = torch.ones(0, 1, 64, 80, device=device, dtype=dtype) if with_mask else None
+        lafs, resps = det(empty, mask)
+        assert lafs.shape == torch.Size([0, 50, 2, 3])
+        assert resps.shape == torch.Size([0, 50])
+        assert lafs.dtype == one_lafs.dtype
+        assert lafs.device == one_lafs.device
+        assert resps.dtype == one_resps.dtype
+        assert resps.device == one_resps.device
+        # Both outputs stay linked to the input, and backward runs.
+        assert lafs.requires_grad
+        assert resps.requires_grad
+        (lafs.sum() + resps.sum()).backward()
+        assert empty.grad is not None
+        assert empty.grad.shape == empty.shape
+        # `detect` with an explicit `num_feats` returns the requested count; a mask of one broadcasts.
+        one_resps, one_lafs = det.detect(torch.zeros(1, 1, 64, 80, device=device, dtype=dtype), 7)
+        resps, lafs = det.detect(empty.detach(), 7, ones if with_mask else None)
+        assert resps.shape == torch.Size([0, 7])
+        assert lafs.shape == torch.Size([0, 7, 2, 3])
+        assert lafs.dtype == one_lafs.dtype
+        assert resps.dtype == one_resps.dtype
 
-    def test_shape_batch(self, device, dtype):
-        inp = torch.rand(7, 1, 32, 32, device=device, dtype=dtype)
-        n_feats = 10
-        det = ScaleSpaceDetector(n_feats).to(device, dtype)
-        lafs, resps = det(inp)
-        assert lafs.shape == torch.Size([7, n_feats, 2, 3])
-        assert resps.shape == torch.Size([7, n_feats])
+    def test_an_image_without_candidates_stays_linked_to_the_input(self, device, dtype):
+        # A DoG response is exactly zero everywhere on an all-zero image, so no octave has a candidate and every slot is
+        # unfilled; the empty selection must still be a function of the response, so a loss on it can backward.
+        det = ScaleSpaceDetector(10, scale_space_response=True, resp_module=BlobDoG()).to(device, dtype)
+        img = torch.zeros(1, 1, 64, 80, device=device, dtype=dtype, requires_grad=True)
+        lafs, resps = det(img)
+        assert torch.count_nonzero(resps) == 0
+        assert lafs.requires_grad
+        assert resps.requires_grad
+        (lafs.sum() + resps.sum()).backward()
+        assert img.grad is not None
+        # An image without candidates has no gradient to give.
+        assert torch.count_nonzero(img.grad) == 0
+
+    @pytest.mark.parametrize("subpix_type", [IterativeQuadInterp3d, ConvQuadInterp3d])
+    @pytest.mark.parametrize("image", ["flat", "ramp", "near-flat"])
+    def test_a_flat_image_has_a_finite_gradient(self, device, dtype, subpix_type, image):
+        # On a flat float32 image the Hessian entries of the sub-pixel fit are rounding noise of about 1e-15. Their
+        # determinants reach float32's smallest subnormal, under a relative floor that underflowed to 0, and the
+        # backward of the Cramer solve divided by them twice: the inf times a later mask's zero gradient made every
+        # pixel's gradient NaN.
+        _skip_without_half_padding(device, dtype)
+        generator = torch.Generator().manual_seed(0)
+        if image == "flat":
+            img = torch.full((1, 1, 64, 80), 0.5)
+        elif image == "ramp":
+            img = torch.linspace(0, 1, 80).expand(1, 1, 64, 80).clone()
+        else:
+            img = 0.5 + 1e-6 * torch.rand(1, 1, 64, 80, generator=generator)
+        img = img.to(device, dtype).requires_grad_()
+        det = ScaleSpaceDetector(10, subpix_module=subpix_type()).to(device, dtype)
+        lafs, resps = det(img)
+        (lafs.sum() + resps.sum()).backward()
+        assert bool(torch.isfinite(img.grad).all())
+
+    @pytest.mark.parametrize(
+        "img_tail, mask_shape, error",
+        [
+            ((3, 64, 80), None, BaseError),
+            ((64, 80), None, ValueError),
+            ((1, 64, 80), (1, 64, 80), BaseError),
+            ((1, 64, 80), (1, 3, 64, 80), BaseError),
+            ((1, 64, 80), (1, 1, 32, 80), BaseError),
+            ((1, 64, 80), (2, 1, 64, 80), BaseError),
+        ],
+        ids=["3-channels", "3-d-image", "mask-rank-3", "mask-3-channels", "mask-size", "mask-batch"],
+    )
+    def test_empty_batch_is_validated_like_a_non_empty_one(self, device, dtype, img_tail, mask_shape, error):
+        det = ScaleSpaceDetector(5).to(device, dtype)
+        mask = None if mask_shape is None else torch.ones(mask_shape, device=device, dtype=dtype)
+        for batch in (0, 1):
+            img = torch.zeros(batch, *img_tail, device=device, dtype=dtype)
+            with pytest.raises(error):
+                det(img, mask)
 
     def test_toy(self, device, dtype):
         inp = torch.zeros(1, 1, 33, 33, device=device, dtype=dtype)
@@ -208,7 +306,11 @@ class TestScaleSpaceDetector(BaseTester):
         n_feats = 1
         det = ScaleSpaceDetector(n_feats, resp_module=kornia.feature.BlobHessian(), mr_size=3.0).to(device, dtype)
         lafs, resps = det(inp)
-        expected_laf = torch.tensor([[[[8.4260, 0.0000, 16.0], [0.0, 8.4260, 16.0]]]], device=device, dtype=dtype)
+        expected_laf = torch.tensor(
+            [[[[8.4260, 0.0000, 16.0], [0.0, 8.4260, 16.0]]]],
+            device=device,
+            dtype=torch.promote_types(dtype, torch.float32),
+        )
         expected_resp = torch.tensor([[0.1159]], device=device, dtype=dtype)
         # The scale is `sigma * 2 ** (level / num_levels)` after a sub-pixel refinement; float16
         # resolves it to ~3e-3 and bfloat16, with its 8-bit mantissa, to ~3e-2.
@@ -226,7 +328,11 @@ class TestScaleSpaceDetector(BaseTester):
         n_feats = 1
         det = ScaleSpaceDetector(n_feats, resp_module=kornia.feature.BlobHessian(), mr_size=3.0).to(device, dtype)
         lafs, resps = det(inp, mask)
-        expected_laf = torch.tensor([[[[8.4260, 0.0000, 16.0], [0.0, 8.4260, 16.0]]]], device=device, dtype=dtype)
+        expected_laf = torch.tensor(
+            [[[[8.4260, 0.0000, 16.0], [0.0, 8.4260, 16.0]]]],
+            device=device,
+            dtype=torch.promote_types(dtype, torch.float32),
+        )
         expected_resp = torch.tensor([[0.1159]], device=device, dtype=dtype)
         # The scale is `sigma * 2 ** (level / num_levels)` after a sub-pixel refinement; float16
         # resolves it to ~3e-3 and bfloat16, with its 8-bit mantissa, to ~3e-2.
@@ -245,7 +351,7 @@ class TestScaleSpaceDetector(BaseTester):
         mask = torch.ones(1, 1, 32, 32, device=device, dtype=other)
         det = ScaleSpaceDetector(5).to(device, dtype)
         lafs, resps = det(inp, mask)
-        assert lafs.dtype == dtype
+        assert lafs.dtype == torch.promote_types(dtype, torch.float32)
         assert resps.dtype == dtype
 
     def test_mask_spatial_size_must_match_the_image(self, device, dtype):
@@ -291,6 +397,11 @@ class TestScaleSpaceDetector(BaseTester):
         assert torch.equal(resps_fwd, resps)
         assert torch.equal(lafs_fwd, lafs)
 
+    # The shifted response is flat at half precision and yields no maxima at all.
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"),
+        reason="a Hessian response offset by 1.0 has no resolution left in half precision",
+    )
     def test_negative_detections_sort_before_the_padding(self, device, dtype):
         # A signed response function can have every maximum below zero. The padding must still
         # come last: it is ranked with a sentinel and zeroed only afterwards.
@@ -302,9 +413,6 @@ class TestScaleSpaceDetector(BaseTester):
             def forward(self, x: torch.Tensor, sigmas: torch.Tensor) -> torch.Tensor:
                 return self.resp(x) - 1.0
 
-        if dtype in (torch.float16, torch.bfloat16):
-            # The shifted response is flat at half precision and yields no maxima at all.
-            pytest.skip("a Hessian response offset by 1.0 has no resolution left in half precision")
         # Gaussian blobs of increasing size give the Hessian one scale-space maximum per blob. Random noise
         # left one or two maxima whose survival depended on the exact response scale and on the dtype.
         # Built in float64 on the CPU so every device sees the same input: MPS has no float64.
@@ -443,7 +551,9 @@ class TestScaleSpaceDetector(BaseTester):
         mask[..., 31:] = True
         lafs, resps = det(img, mask)
         assert bool(resps[0, 0] > 0)
-        self.assert_close(lafs[0, 0, :, 2], torch.tensor([31.6, 48.0], device=device, dtype=dtype), atol=0.2, rtol=0)
+        self.assert_close(
+            lafs[0, 0, :, 2], torch.tensor([31.6, 48.0], device=device, dtype=lafs.dtype), atol=0.2, rtol=0
+        )
 
     def test_fill_sentinel_follows_the_response_dtype(self, device, dtype):
         # The top-K sentinel is written into the *response* tensor, so it must fit that dtype: a
@@ -472,6 +582,183 @@ class TestScaleSpaceDetector(BaseTester):
             filled = lafs.ne(0).any(dim=-1).any(dim=-1)
             assert 0 < int(filled[0].sum()) < 20
             assert bool((resps[~filled] == 0).all())
+
+    @pytest.mark.applies_to(
+        when=lambda p: not (p["device_name"] == "mps" and p["dtype_name"] == "float64"), reason="MPS has no float64"
+    )
+    def test_float_weights_are_cast_to_the_response_dtype(self, device, dtype):
+        # The refinement runs on a float32 copy of a half-precision response, but the weights are still cast to the
+        # response's dtype first: a weight of 1e-8 is zero in float16, where it suppresses, and positive otherwise.
+        _skip_without_half_padding(device, dtype)
+        g = torch.Generator().manual_seed(0)
+        img = torch.nn.functional.avg_pool2d(torch.rand(1, 1, 96, 128, generator=g), 5, 1, 2).to(device, dtype)
+        det = ScaleSpaceDetector(8).to(device, dtype)
+        assert bool(kornia.feature.laf_is_filled(det(img)[0]).any())
+        lafs, _ = det(img, torch.full((1, 1, 96, 128), 1e-8, device=device))
+        assert bool(kornia.feature.laf_is_filled(lafs).any()) == (dtype != torch.float16)
+
+    @pytest.mark.parametrize("subpix", [ConvQuadInterp3d, IterativeQuadInterp3d])
+    @pytest.mark.parametrize("convert_module", [False, True])
+    def test_float16_image_gradient_matches_float32_6143(self, device, subpix, convert_module):
+        # The true gradient of about 10 fits float16, but its way through the response does not: 4e4 * sigma ** 4.
+        image = torch.rand(1, 1, 64, 80, generator=torch.Generator().manual_seed(0))
+        gradients = {}
+        for image_dtype in (torch.float32, torch.float16):
+            det = ScaleSpaceDetector(10, subpix_module=subpix()).to(device)
+            if convert_module:
+                det = det.to(image_dtype)
+            x = image.to(device, image_dtype).clone().requires_grad_()
+            lafs, responses = det(x)
+            assert lafs.dtype == torch.float32
+            assert responses.dtype == image_dtype
+            gradients[image_dtype] = torch.autograd.grad(lafs.sum() + responses.sum(), x)[0]
+        assert gradients[torch.float16].isfinite().all()
+        # Rounding the image to float16 moves this gradient by up to 0.015 (CPU, CUDA).
+        self.assert_close(gradients[torch.float16].float(), gradients[torch.float32], rtol=0, atol=0.05)
+
+    def test_float16_image_fills_as_many_slots_as_float32_at_low_contrast(self, device):
+        # Rounding the response to float16 before NMS merges maxima closer than one float16 step: 4 slots here, not 7.
+        image = torch.rand(1, 1, 64, 80, generator=torch.Generator().manual_seed(0))
+        image = (0.5 + (image - 0.5) * 0.01).to(device)
+        filled = {}
+        for image_dtype in (torch.float32, torch.float16):
+            x = image.to(image_dtype).clone().requires_grad_()
+            lafs, responses = ScaleSpaceDetector(10, subpix_module=ConvQuadInterp3d()).to(device)(x)
+            filled[image_dtype] = int(kornia.feature.laf_is_filled(lafs).sum())
+            gradient = torch.autograd.grad(lafs.sum() + responses.sum(), x)[0]
+            assert gradient.isfinite().all()
+        assert filled[torch.float16] == filled[torch.float32]
+
+    def test_float16_custom_response_keeps_its_dtype_and_nms_precision(self, device):
+        # A custom response is not rounded to float16: an isolated peak of 1.0001 on a floor of 1.0 stays a maximum.
+        class WideResponse(torch.nn.Module):
+            def forward(self, x, sigmas=None):
+                out = torch.ones_like(x, dtype=torch.float32)
+                out[out.shape[0] // 2, :, out.shape[-2] // 2, out.shape[-1] // 2] = 1.0001
+                return out
+
+        _skip_without_half_padding(device, torch.float16)
+        det = ScaleSpaceDetector(3, resp_module=WideResponse()).to(device)
+        lafs, responses = det(torch.rand(1, 1, 64, 80, device=device, dtype=torch.float16))
+        assert responses.dtype == torch.float32
+        assert kornia.feature.laf_is_filled(lafs).any()
+
+    def test_float16_response_with_weights_gets_float16_input(self, device):
+        _skip_without_half_padding(device, torch.float16)
+
+        class LearnedResponse(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv = torch.nn.Conv2d(1, 1, 3, padding=1)
+
+            def forward(self, x, sigmas=None):
+                return self.conv(x)
+
+        resp = LearnedResponse().to(device, torch.float16)
+        det = ScaleSpaceDetector(5, resp_module=resp).to(device)
+        _, responses = det(torch.rand(1, 1, 64, 80, device=device, dtype=torch.float16))
+        assert responses.dtype == torch.float16
+
+    @pytest.mark.parametrize("subpix", [ConvQuadInterp3d, IterativeQuadInterp3d])
+    @pytest.mark.parametrize("region_dtype", [torch.float16, torch.bfloat16])
+    def test_float16_image_gradient_in_a_region_6143(self, device, subpix, region_dtype):
+        if device.type == "cuda" and region_dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+            pytest.skip("bfloat16 autocast is not supported on this CUDA device")
+        # Autocast would turn the float32 copy's convolutions back to its own dtype, and float16 overflows there too.
+        image = torch.rand(1, 1, 64, 80, generator=torch.Generator().manual_seed(0)).to(device)
+        reference = image.clone().requires_grad_()
+        lafs, responses = ScaleSpaceDetector(10, subpix_module=subpix()).to(device)(reference)
+        expected = torch.autograd.grad(lafs.sum() + responses.sum(), reference)[0]
+
+        x = image.to(torch.float16).clone().requires_grad_()
+        with torch.autocast(device.type, dtype=region_dtype):
+            lafs, responses = ScaleSpaceDetector(10, subpix_module=subpix()).to(device)(x)
+        assert lafs.dtype == torch.float32
+        assert responses.dtype == torch.float16
+        gradient = torch.autograd.grad(lafs.sum() + responses.sum(), x)[0]
+        assert gradient.isfinite().all()
+        # Rounding the image to float16 moves this gradient by up to 0.015 (CPU, CUDA).
+        self.assert_close(gradient.float(), expected, rtol=0, atol=0.05)
+
+    @pytest.mark.applies_to(
+        when=lambda p: not (p["response_dtype"] == torch.float64 and p["device_name"] == "mps"),
+        reason="MPS has no float64",
+    )
+    @pytest.mark.parametrize("response_dtype", [torch.float32, torch.float64])
+    def test_float16_image_keeps_a_wider_custom_response(self, device, response_dtype):
+        _skip_without_half_padding(device, torch.float16)
+        seen = []
+
+        class IsolatedPeak(torch.nn.Module):
+            def forward(self, x, sigmas=None):
+                seen.append(x.dtype)
+                response = torch.ones(x.shape[0], 1, *x.shape[-2:], device=x.device, dtype=response_dtype)
+                response[2, 0, x.shape[-2] // 2, x.shape[-1] // 2] = 1.0001  # one level; float16 rounds it to 1
+                return response
+
+        det = ScaleSpaceDetector(5, resp_module=IsolatedPeak(), subpix_module=ConvQuadInterp3d()).to(device)
+        _, responses = det(torch.rand(1, 1, 64, 80, device=device, dtype=torch.float16))
+        assert set(seen) == {torch.float16}
+        assert responses.dtype == response_dtype
+        assert responses[0, 0] > 1.0
+
+    def test_float16_image_reaches_a_custom_pyramid_with_float16_weights(self, device):
+        _skip_without_half_padding(device, torch.float16)
+
+        class LearnedPyramid(torch.nn.Module):
+            n_levels = 3
+
+            def __init__(self):
+                super().__init__()
+                self.conv = torch.nn.Conv2d(1, 1, 3, padding=1)
+                self.pyramid = ScalePyramid(3, 1.6, 15, extra_levels=2)
+
+            def forward(self, x):
+                return self.pyramid(self.conv(x))
+
+        det = ScaleSpaceDetector(5, scale_pyr_module=LearnedPyramid().to(device, torch.float16)).to(device)
+        lafs, responses = det(torch.rand(1, 1, 64, 80, device=device, dtype=torch.float16))
+        assert lafs.dtype == torch.float32
+        assert responses.dtype == torch.float16
+
+    @pytest.mark.parametrize(
+        "modules, scale_pyramid_input",
+        [
+            ({}, torch.float32),
+            ({"subpix_module": ConvSoftArgmax3d()}, torch.float32),
+            ({"subpix_module": type("Subclass", (ConvQuadInterp3d,), {})()}, torch.float32),
+            ({"resp_module": CornerHarris(0.04)}, torch.float32),
+            ({"resp_module": CornerGFTT()}, torch.float32),
+            (
+                {
+                    "resp_module": BlobDoG(),
+                    "scale_space_response": True,
+                    "scale_pyr_module": ScalePyramid(3, 1.6, 15, extra_levels=3),
+                },
+                torch.float32,
+            ),
+            ({"resp_module": type("Subclass", (BlobHessian,), {})()}, torch.float16),
+            ({"resp_module": CornerHarris(torch.full((1, 1, 1, 1), 0.04))}, torch.float16),
+            ({"subpix_module": _RefinerWithState()}, torch.float16),
+            ({"scale_pyr_module": type("Subclass", (ScalePyramid,), {})(3, 1.6, 15, extra_levels=2)}, torch.float16),
+        ],
+    )
+    def test_float16_image_goes_through_float32_only_when_modules_allow(self, device, modules, scale_pyramid_input):
+        if scale_pyramid_input == torch.float16:
+            _skip_without_half_padding(device, torch.float16)
+        seen = []
+        det = ScaleSpaceDetector(5, **modules).to(device)
+        hook = det.scale_pyr.register_forward_pre_hook(lambda _, args: seen.append(args[0].dtype))
+        try:
+            det(torch.rand(1, 1, 64, 80, device=device, dtype=torch.float16))
+        finally:
+            hook.remove()
+        assert seen == [scale_pyramid_input]
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+    def test_float16_detection_dtype_reads_through_a_wrapped_module(self):
+        pyramid, response, subpix = ScalePyramid(), BlobHessian(), ConvQuadInterp3d()
+        assert _detects_float16_in_float32(torch.compile(pyramid), torch.compile(response), torch.compile(subpix))
 
     def test_float_weights_above_one_are_clamped(self, device, dtype):
         # A float 0/255 mask -- an OpenCV mask after `.astype(np.float32)` -- is weights, and a weight
@@ -505,8 +792,8 @@ class TestScaleSpaceDetector(BaseTester):
         centers = lafs[0, :, :, 2]
         # The maximum sits at octave pixel W_o // 2 of the 96, 48 and 24 px octaves, which ScalePyramid's
         # align_corners=True resizes put at 48, 24 * 95 / 47 and 12 * 95 / 23 in the input.
-        expected = torch.tensor([48.0, 24 * 95 / 47, 12 * 95 / 23], device=device, dtype=dtype)
-        atol = {torch.float16: 0.02, torch.bfloat16: 0.13, torch.float32: 1e-4}.get(dtype, 1e-9)
+        expected = torch.tensor([48.0, 24 * 95 / 47, 12 * 95 / 23], device=device, dtype=centers.dtype)
+        atol = 1e-9 if dtype == torch.float64 else 1e-4  # float32 centres for float16 and bfloat16 images too
         found = torch.isclose(centers[:, None, :], expected[None, :, None], rtol=0.0, atol=atol).all(-1).any(0)
         assert bool(found.all()), f"expected the three maxima at {expected.tolist()}, got {centers.tolist()}"
 
@@ -564,8 +851,11 @@ class TestScaleSpaceDetector(BaseTester):
                 super().__init__()
                 self.response = kornia.feature.BlobHessian()
 
-            def forward(self, x: torch.Tensor, _sigmas: torch.Tensor) -> torch.Tensor:
-                return self.response(x.mean(dim=1, keepdim=True))
+            def forward(self, x: torch.Tensor, sigmas: torch.Tensor) -> torch.Tensor:
+                # Forward the sigmas as the default BlobHessian gets them. Without the sigma**4 normalisation the
+                # response falls with scale, so a candidate needs a noise feature that beats the level below it,
+                # and 8-18% of noise images had none; this seed's CUDA float64 draw was one of them.
+                return self.response(x.mean(dim=1, keepdim=True), sigmas)
 
         torch.manual_seed(3)
         inp = torch.rand(1, 3, 96, 96, device=device, dtype=dtype)
@@ -620,15 +910,15 @@ class TestScaleSpaceDetector(BaseTester):
         assert lafs.shape == torch.Size([1, n_feats, 2, 3])
         assert resps.shape == torch.Size([1, n_feats])
 
+    @pytest.mark.applies_to(
+        when=lambda p: p["dtype_name"] != "bfloat16",
+        reason="in bfloat16 the octave-1 copy of this blob does not survive NMS, with or without a spare level",
+    )
     @pytest.mark.parametrize("sigma", [2.016, 4.032])
     def test_octave_boundary_scale_is_detected_once_5670(self, device, dtype, sigma):
         # sigma = 1.6 * 2 ** (4 / 3) * 2 ** k is level 4 of one octave and level 1 of the next. With
         # extra_levels=3 a per-level response has a level 4 in every octave, but it is only the NMS neighbour of
         # level 3: searching it as well found this blob once in each octave.
-        if dtype == torch.bfloat16:
-            pytest.skip(
-                "in bfloat16 the octave-1 copy of this blob does not survive NMS, with or without a spare level"
-            )
         yy, xx = torch.meshgrid(
             torch.arange(160, dtype=torch.float64), torch.arange(200, dtype=torch.float64), indexing="ij"
         )
@@ -680,6 +970,10 @@ class TestScaleSpaceDetector(BaseTester):
         self.assert_close(lafs[1], lafs[0])
         self.assert_close(resps[1], resps[0])
 
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"),
+        reason="the sub-pixel refinement alone moves a half-precision centre by more than the tolerance",
+    )
     @pytest.mark.parametrize(
         "double_image, sigma, octave_div",
         [
@@ -698,8 +992,6 @@ class TestScaleSpaceDetector(BaseTester):
         # One blob per octave, far from the origin. ScalePyramid resizes with align_corners=True, so octave pixel u
         # is input pixel u * (W - 1) / (W_o - 1); mapping it by 2 ** o instead put the doubled octave ~0.4 px past
         # the blob and pulled every coarser octave towards the origin, by ~0.8 px at 1/2 and ~2.3 px at 1/4.
-        if dtype in (torch.float16, torch.bfloat16):
-            pytest.skip("the sub-pixel refinement alone moves a half-precision centre by more than the tolerance")
         h, w = 241, 320
         yy, xx = torch.meshgrid(
             torch.arange(h, dtype=torch.float64), torch.arange(w, dtype=torch.float64), indexing="ij"
@@ -723,16 +1015,6 @@ class TestScaleSpaceDetector(BaseTester):
         self.assert_close(
             frame[1, 1] / frame[0, 0], torch.tensor(sy / sx, device=device, dtype=dtype), rtol=1e-5, atol=0.0
         )
-
-    def test_few_detections_padding(self, device, dtype):
-        # Constant image → very few (possibly zero) NMS candidates; output must still
-        # have the requested shape because the detect() method pads with zeros.
-        inp = torch.ones(1, 1, 32, 32, device=device, dtype=dtype)
-        n_feats = 20
-        det = ScaleSpaceDetector(n_feats, subpix_module=ConvQuadInterp3d(10)).to(device, dtype)
-        lafs, resps = det(inp)
-        assert lafs.shape == torch.Size([1, n_feats, 2, 3])
-        assert resps.shape == torch.Size([1, n_feats])
 
     @pytest.mark.parametrize("x0", [80, 15])
     def test_frame_overhanging_the_border_between_boundary_samples_is_rejected_5733(self, device, dtype, x0):
@@ -760,6 +1042,65 @@ class TestScaleSpaceDetector(BaseTester):
                 torch.full((1, 1, 1, 1), radius, device=device, dtype=dtype),
             )
             assert bool(kornia.feature.laf_is_inside_image(half_frame, img, 5)[0, 0]) == kept
+
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS does not support float64 images")
+    def test_border_check_runs_in_the_frame_dtype_for_a_narrower_response(self, device):
+
+        # A response may return float32 for a float64 image. The frames are then float64, and a frame whose half
+        # extent is 5 + 1 float32 ulp at x = 85 reaches 90 + 2**-21 > 96 - 1 - 5 there, but exactly 90 in float32.
+        class Float32Peak(torch.nn.Module):
+            def forward(self, x: torch.Tensor, sigmas: torch.Tensor) -> torch.Tensor:
+                out = -torch.ones_like(x, dtype=torch.float32)
+                if x.shape[-1] == 96:  # the first octave only
+                    out[:, :, 2, 32, 85] = 0.0
+                return out
+
+        def detect(mr_size: float, dtype: torch.dtype) -> torch.Tensor:
+            det = ScaleSpaceDetector(
+                1,
+                resp_module=Float32Peak(),
+                scale_space_response=True,
+                mr_size=mr_size,
+                subpix_module=ConvQuadInterp3d(),
+            )
+            return det.to(device)(torch.zeros(1, 1, 64, 96, device=device, dtype=dtype))[0]
+
+        scale = detect(1.0, torch.float32)[0, 0, 0, 0]  # the float32 detection scale of the peak
+        target = torch.tensor(10.0, device=device).nextafter(torch.tensor(11.0, device=device))  # 10 + 1 ulp
+        mr = target / scale
+        for _ in range(4):  # the float32 multiplier whose product with the scale is exactly the target
+            if mr * scale != target:
+                mr = mr.nextafter(torch.where(mr * scale < target, mr + 1, mr - 1))
+        assert bool(mr * scale == target)
+        assert kornia.feature.laf_is_filled(detect(float(mr), torch.float32)).tolist() == [[True]]
+        assert kornia.feature.laf_is_filled(detect(float(mr), torch.float64)).tolist() == [[False]]
+
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS does not support float64 responses")
+    def test_border_check_preserves_a_wider_response_dtype(self, device):
+
+        class Float64Peak(torch.nn.Module):
+            def forward(self, x: torch.Tensor, sigmas: torch.Tensor) -> torch.Tensor:
+                out = -torch.ones_like(x, dtype=torch.float64)
+                if x.shape[-1] == 96:
+                    out[:, :, 2, 32, 85] = 0.0
+                return out
+
+        image = torch.zeros(1, 1, 64, 96, device=device, dtype=torch.float32)
+        detector = ScaleSpaceDetector(
+            1,
+            resp_module=Float64Peak(),
+            scale_space_response=True,
+            mr_size=1.0,
+            subpix_module=ConvQuadInterp3d(),
+        ).to(device)
+        scale = detector(image)[0][0, 0, 0, 0].item()
+        # The final float64 frame reaches 90 + 5e-8, beyond the allowed x <= 90.
+        # Narrowing its scale to float32 rounds that extent back onto the boundary.
+        for extent, kept in ((10.0 - 1e-7, True), (10.0 + 1e-7, False)):
+            detector.mr_size = extent / scale
+            frames, _ = detector(image)
+            assert frames.dtype == torch.float64
+            assert kornia.feature.laf_is_filled(frames).tolist() == [[kept]]
 
     @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
     def test_scale_space_detector_init_preserves_global_config_4095(self):
@@ -827,6 +1168,36 @@ class TestScaleSpaceDetector(BaseTester):
         det = ScaleSpaceDetector(2, subpix_module=ConvQuadInterp3d(10)).to(device)
         self.gradcheck(det, patches, nondet_tol=1e-4)
 
+    @pytest.mark.applies_to(dtypes=("float16", "bfloat16"), reason="half-precision rule")
+    @pytest.mark.parametrize("refiner", ["adaptive", "conv_quad", "iterative", "soft_argmax"])
+    def test_half_image_refines_coordinates_in_float32(self, refiner, device, dtype):
+        # R4 / plan review P2: the refiners write absolute coordinates into a tensor of the response's dtype, and
+        # bfloat16 holds no odd integer above 256 (torch.arange(257, 263, dtype=bfloat16) == [256, 258, 260, 260,
+        # 260, 262]); float16 holds only multiples of 0.25 in [256, 512). The refiner sees a float32 response, so the
+        # refined centres past x = 256 lie off that grid; a centre rounded through the half dtype in the image frame
+        # lies on it, whatever the LAF dtype.
+        _skip_without_half_padding(device, dtype)
+        refiners = {
+            "adaptive": AdaptiveQuadInterp3d,
+            "conv_quad": ConvQuadInterp3d,
+            "iterative": IterativeQuadInterp3d,
+            "soft_argmax": ConvSoftArgmax3d,
+        }
+        g = torch.Generator().manual_seed(0)
+        img = torch.nn.functional.avg_pool2d(torch.rand(1, 1, 300, 420, generator=g), 5, 1, 2).to(device, dtype)
+        det = ScaleSpaceDetector(200, subpix_module=refiners[refiner]()).to(device, dtype)
+        seen = []
+        det.subpix.register_forward_pre_hook(lambda mod, args: seen.append(args[0].dtype))
+        with torch.no_grad():
+            lafs, responses = det(img)
+        assert set(seen) == {torch.float32}
+        assert lafs.dtype == torch.float32
+        assert responses.dtype == dtype
+        x = lafs[0, :, 0, 2]
+        far = x[x > 256]
+        assert far.numel() > 20
+        assert (far != far.to(dtype).float()).float().mean() > 0.5
+
 
 class TestMultiResolutionDetector(BaseTester):
     def _make_detector(self, num_features: int = 50, **config_overrides):
@@ -834,50 +1205,18 @@ class TestMultiResolutionDetector(BaseTester):
         cfg.update(config_overrides)
         return MultiResolutionDetector(kornia.feature.BlobHessian(), num_features=num_features, config=cfg)
 
-    def test_shape(self, device, dtype):
-        inp = torch.rand(1, 1, 64, 64, device=device, dtype=dtype)
-        det = self._make_detector().to(device, dtype)
-        lafs, resps = det(inp)
-        assert lafs.shape == torch.Size([1, 50, 2, 3])
-        assert resps.shape == torch.Size([1, 50])
-
-    def test_shape_non_square(self, device, dtype):
-        inp = torch.rand(1, 1, 48, 96, device=device, dtype=dtype)
-        det = self._make_detector().to(device, dtype)
-        lafs, _ = det(inp)
-        assert lafs.shape == torch.Size([1, 50, 2, 3])
-
-    def test_lafs_inside_image(self, device, dtype):
-        # All detected LAF centers should lie within the image boundaries.
-        inp = torch.rand(1, 1, 64, 64, device=device, dtype=dtype)
-        det = self._make_detector(num_features=20).to(device, dtype)
-        lafs, _ = det(inp)
-        cx = lafs[0, :, 0, 2]
-        cy = lafs[0, :, 1, 2]
-        assert (cx >= 0).all()
-        assert (cx <= 64).all()
-        assert (cy >= 0).all()
-        assert (cy <= 64).all()
-
-    def test_no_upscale_levels(self, device, dtype):
-        # up_levels=0 disables the upsampling branch; should still produce valid output.
-        inp = torch.rand(1, 1, 64, 64, device=device, dtype=dtype)
-        cfg = get_default_detector_config()
-        cfg["up_levels"] = 0
-        cfg["pyramid_levels"] = 2
-        det = MultiResolutionDetector(kornia.feature.BlobHessian(), num_features=20, config=cfg).to(device, dtype)
-        lafs, _ = det(inp)
-        assert lafs.shape == torch.Size([1, 20, 2, 3])
-
-    def test_with_upscale_levels(self, device, dtype):
-        # up_levels > 0 exercises the upsampling code path.
-        inp = torch.rand(1, 1, 64, 64, device=device, dtype=dtype)
-        cfg = get_default_detector_config()
-        cfg["up_levels"] = 2
-        cfg["pyramid_levels"] = 1
-        det = MultiResolutionDetector(kornia.feature.BlobHessian(), num_features=20, config=cfg).to(device, dtype)
-        lafs, _ = det(inp)
-        assert lafs.shape == torch.Size([1, 20, 2, 3])
+    @pytest.mark.applies_to(dtypes=("float16", "bfloat16"), reason="half-precision rule")
+    def test_multi_resolution_half_image_gives_float32_lafs(self, device, dtype):
+        _skip_without_half_padding(device, dtype)
+        g = torch.Generator().manual_seed(0)
+        img = torch.nn.functional.avg_pool2d(torch.rand(1, 1, 300, 420, generator=g), 5, 1, 2).to(device, dtype)
+        torch.manual_seed(1)  # random KeyNet weights; those of seed 0 give no positive response maximum at all
+        lafs, responses = KeyNetDetector(False, num_features=100).eval().to(device, dtype)(img)
+        assert lafs.dtype == torch.float32
+        assert responses.dtype == dtype
+        x = lafs[0, :, 0, 2]
+        assert x[x > 256].numel() > 20
+        assert (x[x > 256] % 2 != 0).any()
 
     def test_score_threshold_reduces_detections(self, device, dtype):
         # A very high score_threshold should leave no real detections: every slot is padding,
@@ -983,7 +1322,7 @@ class TestMultiResolutionDetector(BaseTester):
         resp[0, 0, 32, 16], resp[0, 0, 32, 12], resp[0, 0, 32, 40] = 1.0, 2.0, 0.5
         lafs, resps = det(resp)
         self.assert_close(resps, torch.tensor([[0.5, 0.0]], device=device, dtype=dtype))
-        self.assert_close(lafs[0, 0, :, 2], torch.tensor([40.0, 32.0], device=device, dtype=dtype))
+        self.assert_close(lafs[0, 0, :, 2], torch.tensor([40.0, 32.0], device=device, dtype=lafs.dtype))
 
     def test_remove_borders_writes_an_exact_zero(self, device, dtype):
         # A 0/1 mask multiplied into the scores turns an infinite score inside the strip into NaN, which
@@ -1001,7 +1340,7 @@ class TestMultiResolutionDetector(BaseTester):
         assert torch.equal(det.remove_borders(score, borders=0), score)
         lafs, resps = det(score)
         self.assert_close(resps, torch.ones_like(resps))
-        self.assert_close(lafs[0, 0, :, 2], torch.tensor([32.0, 32.0], device=device, dtype=dtype))
+        self.assert_close(lafs[0, 0, :, 2], torch.tensor([32.0, 32.0], device=device, dtype=lafs.dtype))
 
     def test_thin_masked_stripe_survives_downsampling(self, device, dtype):
         # A two-pixel zero stripe is narrower than the sampling step of a coarse level, so an
@@ -1197,27 +1536,26 @@ class TestMultiResolutionDetector(BaseTester):
             pytest.skip(f"no replicate-padding kernel for {half_dtype} on {device.type}")
 
     @pytest.mark.parametrize("half_dtype", [torch.float16, torch.bfloat16])
-    def test_half_precision_dtype_is_preserved(self, device, half_dtype):
-        # `detect_features_on_single_level` used to hardcode `.float()` on the pixel
-        # coordinates, so half-precision input came back with float32 LAFs beside
-        # half-precision responses.
+    def test_half_precision_gives_float32_lafs_and_half_responses(self, device, half_dtype):
+        # Pixel coordinates are float32 for a half-precision image: bfloat16 holds no odd pixel above 256. The
+        # responses keep the response function's dtype.
         self._require_half_response(device, half_dtype)
         inp = torch.rand(1, 1, 64, 64, device=device, dtype=half_dtype)
         det = self._make_detector(num_features=20).to(device, half_dtype)
         lafs, resps = det(inp)
-        assert lafs.dtype == half_dtype
+        assert lafs.dtype == torch.float32
         assert resps.dtype == half_dtype
 
     @pytest.mark.parametrize("half_dtype", [torch.float16, torch.bfloat16])
     def test_mask_does_not_promote_the_response_dtype(self, device, half_dtype):
         # A float32 mask multiplied into a half-precision response map used to promote the
-        # responses to float32 while the LAFs stayed half.
+        # responses to float32. The LAFs are float32 for a half-precision image either way.
         self._require_half_response(device, half_dtype)
         inp = torch.rand(1, 1, 64, 64, device=device, dtype=half_dtype)
         mask = torch.ones(1, 1, 64, 64, device=device, dtype=torch.float32)
         det = self._make_detector(num_features=20).to(device, half_dtype)
         lafs, resps = det(inp, mask)
-        assert lafs.dtype == half_dtype
+        assert lafs.dtype == torch.float32
         assert resps.dtype == half_dtype
 
     def test_color_input_with_single_channel_response(self, device, dtype):
@@ -1369,7 +1707,7 @@ class TestMultiResolutionDetector(BaseTester):
             responses, _ = MultiResolutionDetector(Identity(), num_features=k, config=cfg).to(device, dtype).detect(img)
             self.assert_close(responses[0], reference[0, :k])
 
-    def test_negative_score_threshold_is_rejected(self, device, dtype):
+    def test_negative_score_threshold_is_rejected(self):
         # NMS writes an exact zero at every suppressed position, so a negative threshold would
         # admit all of them -- and collide with the zero response that marks an unfilled slot.
         with pytest.raises(ValueError):
@@ -1416,11 +1754,420 @@ class TestMultiResolutionDetector(BaseTester):
         with pytest.raises(TypeError):
             det(inp, torch.ones(1, 1, 64, 64, device=device, dtype=dtype))
 
-    def test_smoke_with_blob_image(self, device, dtype):
-        # Synthetic image with a bright blob — detector should find it.
-        inp = torch.zeros(1, 1, 64, 64, device=device, dtype=dtype)
-        inp[:, :, 28:36, 28:36] = 1.0
-        det = self._make_detector(num_features=5).to(device, dtype)
-        lafs, resps = det(inp)
-        assert lafs.shape == torch.Size([1, 5, 2, 3])
-        assert resps.abs().max().item() > 0
+
+def _conv_blob(x0: float, y0: float, sigma: float, height: int, width: int, device, dtype) -> torch.Tensor:
+    """Gaussian blob of ``sigma`` centred at pixel ``(x0, y0)`` (pixel centres at integers), ``(1, 1, H, W)``."""
+    yy, xx = torch.meshgrid(
+        torch.arange(height, dtype=torch.float64), torch.arange(width, dtype=torch.float64), indexing="ij"
+    )
+    blob = torch.exp(-((xx - x0) ** 2 + (yy - y0) ** 2) / (2 * sigma**2))
+    return blob.view(1, 1, height, width).to(device, dtype)
+
+
+class _TwoMaxima(torch.nn.Module):
+    """A scale-space response with two maxima at level 2 of the 64 x 96 octave: A at (40, 50), a weaker B at (30, 20).
+
+    ``pull`` sets A's right neighbour (41, 50) so that the sub-pixel step moves A's centre towards x = 41.
+    """
+
+    def __init__(self, pull: float | None = None) -> None:
+        super().__init__()
+        self.pull = pull
+
+    def forward(self, x: torch.Tensor, sigmas: torch.Tensor) -> torch.Tensor:
+        out = -torch.ones_like(x)
+        if x.shape[-1] == 96:  # the first octave only
+            out[:, :, 2, 50, 40] = 0.0
+            if self.pull is not None:
+                out[:, :, 2, 50, 41] = self.pull
+            out[:, :, 2, 20, 30] = -0.5
+        return out
+
+
+class _AsMinima(torch.nn.Module):
+    """``-inner - 1``: each maximum of ``inner`` becomes a minimum whose score, ``inner + 1``, is positive."""
+
+    def __init__(self, inner: torch.nn.Module) -> None:
+        super().__init__()
+        self.inner = inner
+
+    def forward(self, x: torch.Tensor, sigmas: torch.Tensor) -> torch.Tensor:
+        return -self.inner(x, sigmas) - 1.0
+
+
+class _Extrema(torch.nn.Module):
+    """A scale-space response on a constant background with single-voxel extrema at level 2 of the 64 x 96 octave.
+
+    ``items`` holds ``((u, v), value, box)``: the voxel's value and, unless ``box`` is None, the value of the rest of
+    its 3 x 3 x 3 neighbourhood.
+    """
+
+    def __init__(self, items: list, background: float) -> None:
+        super().__init__()
+        self.items = items
+        self.background = background
+
+    def forward(self, x: torch.Tensor, sigmas: torch.Tensor) -> torch.Tensor:
+        out = torch.full_like(x[:, :1], self.background)
+        if x.shape[-1] == 96:  # the first octave only
+            for (u, v), value, box in self.items:
+                if box is not None:
+                    out[:, :, 1:4, v - 1 : v + 2, u - 1 : u + 2] = box
+                out[:, :, 2, v, u] = value
+        return out
+
+
+class _QuadraticMinimum(torch.nn.Module):
+    """A scale-space response ``(d - 2.375)^2 + (y - 30.375)^2 + (x - 20.375)^2 - 0.3`` on the 64 x 96 octave.
+
+    Every other octave is 1. Its minimum, -0.3 at level 2.375 and pixel (20.375, 30.375), lies between samples: every
+    sampled value is at least 3 * 0.375^2 - 0.3 = 0.121875, at the strict minimum voxel (2, 30, 20). The offsets are
+    exact in bfloat16.
+    """
+
+    def forward(self, x: torch.Tensor, sigmas: torch.Tensor) -> torch.Tensor:
+        out = torch.ones_like(x[:, :1])
+        if x.shape[-1] == 96:  # the first octave only
+            d, y, xx = torch.meshgrid(
+                *(torch.arange(n, device=x.device, dtype=x.dtype) for n in out.shape[-3:]), indexing="ij"
+            )
+            out[:] = (d - 2.375) ** 2 + (y - 30.375) ** 2 + (xx - 20.375) ** 2 - 0.3
+        return out
+
+
+class _LevelPeaks(torch.nn.Module):
+    """A response map with one peak per pyramid level, looked up by the level's ``(H, W)``.
+
+    Each peak has one lower neighbour, ``0.9`` of it, at the offset ``(du, dv)`` = ``neighbour``. Non-maxima
+    suppression removes the neighbour, but it makes the peak asymmetric, so any sub-pixel step would move the peak
+    towards it (a parabolic fit by 0.41 pixel).
+    """
+
+    def __init__(self, peaks: dict, neighbour: tuple[int, int]) -> None:
+        super().__init__()
+        self.peaks = peaks
+        self.neighbour = neighbour
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = torch.zeros_like(x[:, :1])
+        peak = self.peaks.get(tuple(x.shape[-2:]))
+        if peak is not None:
+            (u, v), value = peak
+            out[..., v, u] = value
+            out[..., v + self.neighbour[1], u + self.neighbour[0]] = 0.9 * value
+        return out
+
+
+class TestConventionsScaleSpaceDetector(BaseTester):
+    def test_convention_scale_space_detector_centre_is_sub_pixel_in_the_laf_frame(self, device, dtype):
+        # A blob of sigma 2.5 centred at x = 25.4, y = 18.6 (pixel centres at integers, LAF frame) on a 48 x 72 image is
+        # found at its centre to sub-pixel accuracy, and the other 15 slots are padding: zero LAF, zero response.
+        # Measured on CPU: (25.4001, 18.5999) in float32 and float64. The centres are float32 for a half-precision
+        # image, and the half-precision response moves them by about 0.05 px in bfloat16 and 0.01 px in float16.
+        _skip_without_half_padding(device, dtype)
+        tol = 0.15 if dtype == torch.bfloat16 else 0.05
+        img = _conv_blob(25.4, 18.6, 2.5, 48, 72, device, dtype)
+        det = ScaleSpaceDetector(16).to(device, dtype)
+        # relabelling: the transposed image swaps the centre's coordinates
+        for image, centre in ((img, (25.4, 18.6)), (img.transpose(-1, -2).contiguous(), (18.6, 25.4))):
+            lafs, resps = det(image)
+            expected = torch.tensor(centre, device=device, dtype=lafs.dtype)
+            self.assert_close(lafs[0, 0, :, 2], expected, rtol=0.0, atol=tol)
+            assert resps[0, 0] > 0
+            assert bool((lafs[0, 1:] == 0).all())
+            assert bool((resps[0, 1:] == 0).all())
+
+    @pytest.mark.parametrize(
+        "sigma, centre, size",
+        [(2.5, (25.4, 18.6), (48, 72)), (6.0, (70.4, 52.6), (96, 128))],
+        ids=["octave0", "octave1"],
+    )
+    def test_convention_scale_space_detector_laf_scale_is_mr_size_times_the_detection_sigma(
+        self, device, dtype, sigma, centre, size
+    ):
+        # The LAF scale is mr_size times the scale the blob is detected at, in input pixels, also from octave 1. The
+        # detection scale of a blob of sigma s lies within [0.95 s, 1.15 s] (1.035 s and 1.042 s here, CPU float32),
+        # so the default mr_size = 6 gives a frame of about 6 s; OpenCV's KeyPoint.size is 2 s.
+        _skip_without_half_padding(device, dtype)
+        img = _conv_blob(*centre, sigma, *size, device, dtype)
+        scales = {}
+        for mr_size in (6.0, 1.0):
+            lafs, _ = ScaleSpaceDetector(16, mr_size=mr_size).to(device, dtype)(img)
+            assert int(kornia.feature.laf_is_filled(lafs)[0].sum()) == 1
+            frame = lafs[0, 0, :, :2]
+            assert frame[0, 1] == 0
+            assert frame[1, 0] == 0
+            scales[mr_size] = kornia.feature.get_laf_scale(lafs)[0, 0, 0, 0]
+        self.assert_close(scales[6.0], 6.0 * scales[1.0])
+        assert 0.95 <= scales[1.0].item() / sigma <= 1.15
+
+    # The same tie would hide the maximum that a reversed DoG makes of the bright blob, so the maxima-only case
+    # could not fail either.
+    @pytest.mark.applies_to(
+        when=lambda p: not (p["response"] == "dog" and p["polarity"] == "bright" and p["dtype_name"] == "bfloat16"),
+        reason="bfloat16 rounds the DoG minimum into a tie with a neighbour, and the 3x3x3 NMS is strict",
+    )
+    @pytest.mark.parametrize(
+        "response, polarity, minima_are_also_good, found",
+        [
+            ("hessian", "bright", False, True),
+            ("hessian", "dark", False, True),
+            ("dog", "dark", False, True),
+            ("dog", "bright", False, False),
+            ("dog", "bright", True, True),
+        ],
+    )
+    def test_convention_scale_space_detector_polarity_follows_the_response(
+        self, device, dtype, response, polarity, minima_are_also_good, found
+    ):
+        # The detector keeps response maxima, and minima only with minima_are_also_good. The Hessian determinant is a
+        # maximum at bright and dark blobs alike; DoG (coarser minus finer blur) is a maximum at a dark blob and a
+        # minimum at a bright one, which is detected only with minima_are_also_good, and a minimum's slot carries the
+        # negated response, so it is positive.
+        _skip_without_half_padding(device, dtype)
+        blob = _conv_blob(25.4, 18.6, 2.5, 48, 72, device, dtype)
+        img = blob if polarity == "bright" else 1.0 - blob
+        if response == "hessian":
+            det = ScaleSpaceDetector(8, minima_are_also_good=minima_are_also_good)
+        else:
+            det = ScaleSpaceDetector(
+                8,
+                resp_module=kornia.feature.BlobDoG(),
+                scale_space_response=True,
+                minima_are_also_good=minima_are_also_good,
+            )
+        lafs, resps = det.to(device, dtype)(img)
+        target = torch.tensor([25.4, 18.6], device=device, dtype=dtype)
+        near = kornia.feature.laf_is_filled(lafs)[0] & ((lafs[0, :, :, 2] - target).norm(dim=-1) < 1.0)
+        assert bool(near.any()) == found
+        if found:  # the strongest detection, with a positive response
+            assert bool(near[0])
+            assert resps[0, 0] > 0
+
+    @pytest.mark.parametrize("rejection", ["border", "mask"])
+    @pytest.mark.parametrize("batch_size", [1, 2])
+    @pytest.mark.parametrize(
+        "subpix", [AdaptiveQuadInterp3d, ConvQuadInterp3d, IterativeQuadInterp3d, ConvSoftArgmax3d]
+    )
+    @pytest.mark.parametrize("extremum", ["maximum", "minimum"])
+    def test_convention_scale_space_detector_validates_before_the_octave_top_k(
+        self, device, dtype, rejection, batch_size, subpix, extremum
+    ):
+        # The stronger A overhangs the border or its refined centre touches a masked pixel.
+        # The weaker, negative B must fill the budget even when only one feature was requested.
+        _skip_without_half_padding(device, dtype)
+        sigma = 1.6 * 2 ** (2 / 3)  # the scale of level 2 of the first octave
+        img = torch.zeros(batch_size, 1, 64, 96, device=device, dtype=dtype)
+        mask = None
+        if rejection == "border":
+            response, radius = _TwoMaxima(), 10.3
+        else:
+            response, radius = _TwoMaxima(pull=-0.5), 5.0
+            mask = torch.ones(1, 1, 64, 96, device=device, dtype=torch.bool)
+            mask[..., 50, 41] = False
+        # As minima (minima_are_also_good), the candidates are validated at their refined minimum, not at the
+        # coordinate the maxima refiner left at that voxel; the scores move up by one.
+        offset = 0.0
+        if extremum == "minimum":
+            response, offset = _AsMinima(response), 1.0
+        filled = {}
+        for n in (1, 2):
+            det = ScaleSpaceDetector(
+                n,
+                resp_module=response,
+                scale_space_response=True,
+                mr_size=2 * radius / sigma,
+                subpix_module=subpix(),
+                minima_are_also_good=extremum == "minimum",
+            )
+            lafs, resps = det.to(device, dtype)(img, mask)
+            valid = kornia.feature.laf_is_filled(lafs)
+            self.assert_close(valid, valid[:1].expand_as(valid))
+            filled[n] = valid[0].tolist()
+        assert filled[1] == [True]
+        assert filled[2] == [True, False]
+        self.assert_close(lafs[0, 0, :, 2], torch.tensor([30.0, 20.0], device=device, dtype=lafs.dtype))
+        assert bool((resps[:, 0] < offset).all())
+        if subpix is not ConvSoftArgmax3d:
+            self.assert_close(resps[:, 0], torch.full((batch_size,), offset - 0.5, device=device, dtype=dtype))
+        if batch_size == 2 and mask is not None:
+            # Each batch member has its own validity; an empty image must not borrow
+            # candidates from the other image or expose a top-k sentinel.
+            mask = mask.expand(batch_size, -1, -1, -1).clone()
+            mask[1] = False
+            lafs, resps = det(img, mask)
+            assert kornia.feature.laf_is_filled(lafs).tolist() == [[True, False], [False, False]]
+            self.assert_close(lafs[1], torch.zeros_like(lafs[1]))
+            self.assert_close(resps[1], torch.zeros_like(resps[1]))
+            # The refined centre is checked against each image's own mask: only the second image masks (41, 50),
+            # so the first keeps A and the second falls back to B.
+            mask = torch.ones(batch_size, 1, 64, 96, device=device, dtype=torch.bool)
+            mask[1, :, 50, 41] = False
+            det1 = ScaleSpaceDetector(
+                1,
+                resp_module=response,
+                scale_space_response=True,
+                mr_size=2 * radius / sigma,
+                subpix_module=subpix(),
+                minima_are_also_good=extremum == "minimum",
+            ).to(device, dtype)
+            lafs, _ = det1(img, mask)
+            assert kornia.feature.laf_is_filled(lafs).tolist() == [[True], [True]]
+            assert float(lafs[0, 0, 0, 2]) > 40.0
+            self.assert_close(lafs[1, 0, :, 2], torch.tensor([30.0, 20.0], device=device, dtype=lafs.dtype))
+
+    @pytest.mark.parametrize(
+        "sign, minima_are_also_good, centres, values",
+        [
+            (1.0, False, [[40.0, 30.0], [70.0, 45.0]], [0.8, -0.2]),
+            (1.0, True, [[40.0, 30.0], [25.0, 40.0], [70.0, 45.0]], [0.8, 0.7, -0.2]),
+            (-1.0, True, [[40.0, 30.0], [25.0, 40.0], [60.0, 25.0]], [0.8, 0.7, -0.3]),
+        ],
+        ids=["maxima", "minima", "minima-negated-response"],
+    )
+    def test_convention_scale_space_detector_takes_single_voxel_minima_below_zero_only(
+        self, device, dtype, sign, minima_are_also_good, centres, values
+    ):
+        # On a background of 0.5: maxima of 0.8 at (40, 30) and of -0.2 inside a -0.4 box at (70, 45), minima of -0.7
+        # at (25, 40) and of 0.3 at (60, 25). A strict maximum is a candidate whatever its sign; with
+        # minima_are_also_good a strict minimum is one when its refined negated response exceeds the response sampled
+        # there. Refinement leaves a single-voxel extremum at its sampled value, so such a minimum is one only below
+        # zero, and returns its negated response. So the minimum of 0.3 is not detected, and negating the response
+        # detects it (as a maximum of -0.3) instead of the maximum of -0.2 (now a minimum of 0.2).
+        _skip_without_half_padding(device, dtype)
+        items = [((40, 30), 0.8, None), ((70, 45), -0.2, -0.4), ((25, 40), -0.7, None), ((60, 25), 0.3, None)]
+        items = [(site, sign * value, None if box is None else sign * box) for site, value, box in items]
+        det = ScaleSpaceDetector(
+            8,
+            resp_module=_Extrema(items, background=sign * 0.5),
+            scale_space_response=True,
+            mr_size=1.0,
+            minima_are_also_good=minima_are_also_good,
+        )
+        lafs, resps = det.to(device, dtype)(torch.zeros(1, 1, 64, 96, device=device, dtype=dtype))
+        n = len(values)
+        assert kornia.feature.laf_is_filled(lafs)[0].tolist() == [True] * n + [False] * (8 - n)
+        self.assert_close(lafs[0, :n, :, 2], torch.tensor(centres, device=device, dtype=lafs.dtype))
+        self.assert_close(resps[0, :n], torch.tensor(values, device=device, dtype=dtype))
+
+    @pytest.mark.parametrize("minima_are_also_good", [False, True])
+    def test_convention_scale_space_detector_compares_a_refined_minimum_with_the_sampled_response(
+        self, device, dtype, minima_are_also_good
+    ):
+        # The selection compares a minimum after refinement: its refined negated response, 0.3, exceeds the 0.121875
+        # sampled at its voxel, so the minimum is a candidate although no sampled response is below zero. It is
+        # reported at its refined centre (20.375, 30.375) with response 0.3. The response has no strict maximum, so
+        # without minima_are_also_good there is no detection.
+        _skip_without_half_padding(device, dtype)
+        det = ScaleSpaceDetector(
+            2,
+            resp_module=_QuadraticMinimum(),
+            scale_space_response=True,
+            mr_size=1.0,
+            minima_are_also_good=minima_are_also_good,
+        )
+        lafs, resps = det.to(device, dtype)(torch.zeros(1, 1, 64, 96, device=device, dtype=dtype))
+        if not minima_are_also_good:
+            assert kornia.feature.laf_is_filled(lafs)[0].tolist() == [False, False]
+            return
+        assert kornia.feature.laf_is_filled(lafs)[0].tolist() == [True, False]
+        self.assert_close(lafs[0, 0, :, 2], torch.tensor([20.375, 30.375], device=device, dtype=lafs.dtype))
+        self.assert_close(resps[0, 0], torch.tensor(0.3, device=device, dtype=dtype))
+
+    def test_convention_scale_space_detector_masks_candidates_before_the_top_k(self, device, dtype):
+        # A mask drops a candidate at its integer site before the octave's top-k.
+        # A, the strongest maximum, at (40, 50) lies in a masked 5 x 5 region, so the only slot
+        # of num_features=1 goes to the weaker B at (30, 20); without the mask it goes to A.
+        _skip_without_half_padding(device, dtype)
+        img = torch.zeros(1, 1, 64, 96, device=device, dtype=dtype)
+        mask = torch.ones(1, 1, 64, 96, device=device, dtype=torch.bool)
+        mask[..., 48:53, 38:43] = False
+        det = ScaleSpaceDetector(1, resp_module=_TwoMaxima(), scale_space_response=True, mr_size=2.0).to(device, dtype)
+        lafs, resps = det(img, mask)
+        assert kornia.feature.laf_is_filled(lafs)[0].tolist() == [True]
+        self.assert_close(lafs[0, 0, :, 2], torch.tensor([30.0, 20.0], device=device, dtype=lafs.dtype))
+        self.assert_close(resps[0, 0], torch.tensor(-0.5, device=device, dtype=dtype))
+        lafs, _ = det(img)
+        self.assert_close(lafs[0, 0, :, 2], torch.tensor([40.0, 50.0], device=device, dtype=lafs.dtype))
+
+
+class TestConventionsMultiResolutionDetector(BaseTester):
+    @pytest.mark.parametrize("detector", ["MultiResolutionDetector", "KeyNetDetector"])
+    def test_convention_multi_resolution_detector_reports_the_level_pixel_centre(self, device, dtype, detector):
+        # A detection is an integer level pixel (u, v), reported at the centre of that pixel in the input,
+        # ((u + 0.5) * W / W_l - 0.5, (v + 0.5) * H / H_l - 0.5), with scale s_mult * mean(W / W_l, H / H_l),
+        # s_mult = 22 by default; there is no sub-pixel step. Level 1 of 69 x 128 at factor 2 is 34 x 64: pixel
+        # (20, 17) -> (20.5 * 2 - 0.5 = 40.5, 17.5 * 69 / 34 - 0.5 = 35.0147059), scale 22 * (2 + 69 / 34) / 2. The
+        # input's own level reports the pixel itself. Each peak's lower neighbour on its +x side (+y when transposed)
+        # would pull a sub-pixel step off the pixel.
+        _skip_without_half_padding(device, dtype)
+        cfg = get_default_detector_config()
+        cfg.update(pyramid_levels=1, up_levels=0, scale_factor_levels=2.0)
+        tol = 1e-3  # the LAFs are float32 for a half-precision image as well
+        for transposed in (False, True):
+            if transposed:  # relabelling: the transposed image reports swapped coordinates
+                size, peaks = (128, 69), {(128, 69): ((31, 45), 1.0), (64, 34): ((17, 20), 0.5)}
+                centres, neighbour = [[31.0, 45.0], [35.0147059, 40.5]], (0, 1)
+            else:
+                size, peaks = (69, 128), {(69, 128): ((45, 31), 1.0), (34, 64): ((20, 17), 0.5)}
+                centres, neighbour = [[45.0, 31.0], [40.5, 35.0147059]], (1, 0)
+            response = _LevelPeaks(peaks, neighbour)
+            if detector == "MultiResolutionDetector":
+                det = MultiResolutionDetector(response, num_features=4, config=cfg)
+            else:  # the KeyNet response is replaced by the same peaks through a forward hook
+                conf = {**kornia.feature.keynet.keynet_default_config, "Detector_conf": cfg}
+                det = kornia.feature.KeyNetDetector(False, num_features=4, keynet_conf=conf).eval()
+                det.model.register_forward_hook(lambda module, args, output, response=response: response(args[0]))
+            lafs, resps = det.to(device, dtype)(torch.zeros(1, 1, *size, device=device, dtype=dtype))
+            self.assert_close(resps, torch.tensor([[1.0, 0.5, 0.0, 0.0]], device=device, dtype=dtype))
+            expected = kornia.feature.laf_from_center_scale_ori(
+                torch.tensor([centres], device=device, dtype=lafs.dtype),
+                torch.tensor([22.0, 44.3235294], device=device, dtype=lafs.dtype).view(1, 2, 1, 1),
+            )
+            self.assert_close(lafs[:, :2], expected, rtol=0.0, atol=tol)
+            assert bool((lafs[0, 2:] == 0).all())
+
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"), reason="a half-precision ramp cannot hold a coordinate to a fraction of a pixel"
+    )
+    def test_convention_multi_resolution_detector_centre_is_what_the_level_pixel_sampled(self, device, dtype):
+        # No mapping is written here: the image's two channels hold its own x and y coordinates, the pyramid carries
+        # those ramps through the real `resize` and `pyrdown`, and the response reads them at its peak. Away from the
+        # padded border, what a level pixel holds is the input position it looks at, and that is what must be reported
+        # on each of the six default levels, whose W / W_l run from 0.71 to 4.03.
+        h, w = 240, 320
+        yy, xx = torch.meshgrid(
+            torch.arange(h, device=device, dtype=dtype), torch.arange(w, device=device, dtype=dtype), indexing="ij"
+        )
+        sampled = []
+
+        def response(level):
+            _, _, h_l, w_l = level.shape
+            v, u = 2 * h_l // 5, 3 * w_l // 5
+            sampled.append(level[0, :, v, u])
+            out = torch.zeros_like(level[:, :1])
+            out[0, 0, v, u] = 1.0 / len(sampled)  # the level order is the response order
+            return out
+
+        lafs, resps = MultiResolutionDetector(response, num_features=6)(torch.stack([xx, yy])[None])
+        assert len(sampled) == 6
+        assert bool((resps > 0).all())
+        self.assert_close(kornia.feature.get_laf_center(lafs)[0], torch.stack(sampled), rtol=0.0, atol=2e-3)
+
+    @pytest.mark.parametrize("backend", ["patch", "pyramid"])
+    def test_convention_sift_feature_detection_lands_on_a_blob_of_a_coarse_level(self, device, dtype, backend):
+        # A blob at (44.5, 30.5) of 64 x 96 is centred on pixel (22, 15) of the factor-2 level, and on no pixel of the
+        # input: only the pixel's centre can lie on it, and the old map u * W / W_l reports (44, 30), 0.71 px off.
+        _skip_without_half_padding(device, dtype)
+        yy, xx = torch.meshgrid(
+            torch.arange(64, device=device, dtype=dtype), torch.arange(96, device=device, dtype=dtype), indexing="ij"
+        )
+        img = torch.exp(-((xx - 44.5) ** 2 + (yy - 30.5) ** 2) / (2 * 3.0**2))[None, None]
+        cfg = get_default_detector_config()
+        cfg.update(pyramid_levels=1, up_levels=0, scale_factor_levels=2.0)
+        sift = kornia.feature.SIFTFeature(4, upright=True, config=cfg, descriptor_backend=backend).to(device, dtype)
+        lafs, _, _ = sift(img)
+        centres = kornia.feature.get_laf_center(lafs)[0, kornia.feature.laf_is_filled(lafs)[0]]
+        target = torch.tensor([44.5, 30.5], device=device, dtype=lafs.dtype)
+        nearest = (centres - target).norm(dim=-1).min()
+        self.assert_close(nearest, torch.zeros_like(nearest), rtol=0.0, atol=1e-4)

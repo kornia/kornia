@@ -16,10 +16,12 @@
 #
 
 import os
+import re
 
 import pytest
 import torch
 
+from kornia.core.exceptions import ValueCheckError
 from kornia.image import image_print, image_to_string, print_image
 from kornia.io import write_image
 
@@ -65,12 +67,6 @@ class TestImageToString:
         assert out == image_to_string(gray.repeat(3, 1, 1), max_width)
 
     def test_exception(self):
-        img = torch.rand(3, 15, 15)
-        image_to_string(img)
-
-        img = torch.rand(3, 15, 15)
-        image_to_string(img, max_width=12)
-
         from kornia.core.exceptions import ShapeError
 
         img = torch.rand(1, 3, 15, 15)
@@ -78,25 +74,14 @@ class TestImageToString:
             image_to_string(img)
         assert "Shape dimension mismatch" in str(errinfo.value) or "Expected shape" in str(errinfo.value)
 
-        from kornia.core.exceptions import ValueCheckError
-
-        img = torch.rand(3, 15, 15) * 10
-        with pytest.raises(ValueCheckError) as errinfo:
-            image_to_string(img)
-        assert "Value range mismatch" in str(errinfo.value) or "Invalid image value range" in str(errinfo.value)
-
         with pytest.raises(TypeError):
-            print_image([img])  # Do not accept list
+            print_image([torch.rand(3, 15, 15)])  # Do not accept list
 
     def test_rejects_a_tensor_that_is_not_a_color_or_gray_image(self):
         from kornia.core.exceptions import ImageError
 
         with pytest.raises(ImageError):
             image_to_string(torch.rand(6, 4, 4))
-
-    def test_print_smoke(self):
-        img = torch.rand(3, 15, 15)
-        print_image(img)
 
 
 class TestNearestXterm:
@@ -141,6 +126,16 @@ class TestNearestXterm:
         assert out == image_to_string(image)
         assert out.count("48;5;16m") < 20  # not every pixel black
 
+    def test_every_uint8_level_prints_like_its_cpu_copy(self, device):
+        # An integer image is matched at its exact 0-255 value on every device. Dividing by 255 and multiplying back
+        # moved 126 of the 256 levels off their integer on CUDA (a scalar division is a reciprocal multiplication
+        # there), so pixels at a colour boundary printed differently from the CPU copy.
+        levels = torch.arange(256, dtype=torch.uint8).reshape(16, 16)
+        image = torch.stack([levels, levels.flip(0), levels.t()])
+        assert image_to_string(image.to(device)) == image_to_string(image)
+        gray = levels[None]
+        assert image_to_string(gray.to(device)) == image_to_string(gray)
+
     def test_distances_are_computed_in_bounded_chunks(self, monkeypatch):
         # no (pixels, 240) distance matrix has more rows than _PIXELS_PER_CHUNK, whatever the image size
         sizes = []
@@ -173,3 +168,38 @@ class TestNearestXterm:
         out = capsys.readouterr().out
         assert out.count("\x1b[48;5;16m") == 6  # 2 x 3 black pixels
         assert out.count("\x1b[0m\n") == 2
+
+
+class TestConventionsPrint:
+    """Pins for the value ranges and the width defaults of the terminal printers."""
+
+    @pytest.mark.parametrize(
+        ("image", "expected_range"),
+        [
+            (torch.full((3, 2, 4), 1.5), "expected [0, 1]"),
+            (torch.full((3, 2, 4), -0.5), "expected [0, 1]"),
+            (torch.full((3, 2, 4), 256, dtype=torch.int64), "expected [0, 255]"),
+        ],
+        ids=["float-above-1", "float-below-0", "int-above-255"],
+    )
+    def test_convention_image_to_string_value_ranges(self, image, expected_range):
+        # A float image is read as [0, 1] and an integer one as [0, 255]; anything outside raises.
+        with pytest.raises(ValueCheckError, match=re.escape(expected_range)):
+            image_to_string(image)
+
+    @pytest.mark.parametrize("dtype", [torch.uint8, torch.int64])
+    def test_convention_image_to_string_integer_255_is_float_1(self, dtype):
+        # The accepted boundaries: integer 255 is the same colour as float 1.0, so integers are not read as [0, 1].
+        assert image_to_string(torch.full((3, 2, 4), 255, dtype=dtype)) == image_to_string(torch.ones(3, 2, 4))
+
+    def test_convention_print_max_width_defaults(self, capsys):
+        # image_to_string caps the width at 256 pixels by default and print_image at 96. Each printed pixel is one
+        # "\x1b[48;5;<code>m  " escape, so a 300-pixel-wide image prints 256 or 96 cells per row.
+        image = torch.zeros(3, 2, 300)
+        string = image_to_string(image)
+        assert string.count("\033[0m\n") == 1  # H = 2 shrinks to max(1, 2 * 256 // 300) = 1 row
+        assert string.count("\033[48;5;") == 256
+        print_image(image)
+        printed = capsys.readouterr().out
+        assert printed.count("\033[0m\n") == 1  # max(1, 2 * 96 // 300) = 1 row
+        assert printed.count("\033[48;5;") == 96

@@ -30,6 +30,7 @@ from kornia.augmentation._2d.intensity.color_jiggle import (
     _dispatch_color_steps,
     _Steps,
 )
+from kornia.core.utils import _clamp_unit_range
 from kornia.enhance import (
     adjust_brightness_accumulative,
     adjust_contrast_with_mean_subtraction,
@@ -59,12 +60,13 @@ def _apply_cond(order: Tuple[int, ...], input: torch.Tensor, factors: Tuple[torc
 
 
 class ColorJitter(_PicklableCompileMixin, IntensityAugmentationBase2D):
-    r"""Apply a random transformation to the brightness, contrast, saturation and hue of a torch.Tensor image.
+    r"""Randomly adjust brightness, contrast, saturation and hue using torchvision-compatible formulas.
 
-    The four steps are torchvision's formulas -- brightness multiplies the image by the factor, contrast blends it
-    with its grayscale mean, saturation with its grayscale, and hue is torchvision's ``adjust_hue`` shift -- so this
-    is the class to port ``torchvision.transforms.ColorJitter`` code to. It is not actively maintained; prefer
-    :class:`ColorJiggle` for new code.
+    ``output = ColorJitter(brightness, contrast, saturation, hue)(input)`` applies four sampled adjustments in a
+    sampled or fixed order using torchvision's formulas. Brightness multiplies the image by a factor, contrast
+    blends it with its grayscale mean, saturation blends it with its grayscale, and hue uses torchvision's
+    ``adjust_hue`` shift. Use this class to port ``torchvision.transforms.ColorJitter`` code; it is not actively
+    maintained, so prefer :class:`ColorJiggle` for new code.
 
     .. image:: _static/img/ColorJitter.png
 
@@ -85,10 +87,12 @@ class ColorJitter(_PicklableCompileMixin, IntensityAugmentationBase2D):
           The parameter generator still draws an ``order`` entry into ``_params``, and with a fixed order that
           entry is ignored, including on replay.
     Shape:
-        - Input: :math:`(C, H, W)` or :math:`(B, C, H, W)`, Optional: :math:`(B, 3, 3)`
-        - Output: :math:`(B, C, H, W)`
+        - Input: ``(C, H, W)`` or ``(B, C, H, W)``, Optional: ``(B, 3, 3)``
+        - Output: ``(B, C, H, W)``
 
     Convention:
+        - input values are clamped into ``[0, 1]`` before the operation, and the result is clamped
+          into the same range. This applies only to samples selected by the probability gate.
         - see :class:`ColorJiggle` for how the two classes relate. This class takes the brightness factor as
           drawn, a multiplier whose identity is ``1``, and a scalar ``brightness`` above ``1`` draws from
           ``[0, 1 + brightness]``, as torchvision does.
@@ -97,16 +101,16 @@ class ColorJitter(_PicklableCompileMixin, IntensityAugmentationBase2D):
           step runs on the whole batch, and the brightness, contrast and (three-channel) saturation steps clamp
           the whole batch into ``[0, 1]``. A fixed ``order`` without index ``0`` skips the brightness step.
 
-    .. warning::
-        Because the brightness, contrast and saturation steps clamp, an all-negative input can come back as an
-        all-zero image, depending on the draw and the order. Tracked in
-        `#4430 <https://github.com/kornia/kornia/issues/4430>`_.
-
     .. note::
         This function internally uses :func:`kornia.enhance.adjust_brightness_accumulative`,
         :func:`kornia.enhance.adjust_contrast_with_mean_subtraction`,
         :func:`kornia.enhance.adjust_saturation_with_gray_subtraction`,
         :func:`kornia.enhance.adjust_hue`.
+
+    See Also:
+        - :class:`ColorJiggle`: Kornia's alternative with additive brightness and raw-value contrast.
+        - :class:`RandomBrightness`: applies Kornia's additive brightness alone.
+        - :class:`RandomSaturation`: applies HSV saturation scaling alone.
 
     Examples:
         >>> rng = torch.manual_seed(0)
@@ -183,8 +187,11 @@ class ColorJitter(_PicklableCompileMixin, IntensityAugmentationBase2D):
     ) -> torch.Tensor:
         # The same branch-free dispatch as ColorJiggle for fixed RGB orders; other inputs use Python guards,
         # which accept any channel count for a skipped step.
+        input = _clamp_unit_range(input)
         steps: _Steps = (self._brightness_fn, self._contrast_fn, self._saturation_fn, self._adjust_hue_turns)
-        return _dispatch_color_steps(input, params, self._fixed_order, self._cond_fn, _NEUTRAL, steps)
+        return _clamp_unit_range(
+            _dispatch_color_steps(input, params, self._fixed_order, self._cond_fn, _NEUTRAL, steps)
+        )
 
     def _adjust_hue_turns(self, input: torch.Tensor, factor: torch.Tensor) -> torch.Tensor:
         return self._hue_fn(input, factor * 2 * math.pi)

@@ -15,13 +15,40 @@
 # limitations under the License.
 #
 
+"""Rotate, shift, zoom, shear or resize images, and warp them by an affine matrix at their size.
+
+The affine functions take ``(C, H, W)`` or ``(B, C, H, W)`` images, or ``(C, D, H, W)`` and ``(B, C, D, H, W)``
+volumes for the ``3d`` forms, keep the input size and warp with :func:`~kornia.geometry.transform.warp_affine` (or
+:func:`~kornia.geometry.transform.warp_affine3d`); all but ``affine`` and ``affine3d`` build the source→destination
+pixel matrix themselves. Centres and shifts are pixels in ``(x, y)`` (or ``(x, y, z)``) order, rotation angles are
+degrees (the shear angles of :class:`Affine` are radians), and a positive 2D angle turns counter-clockwise on
+screen. The resizes take ``(*, H, W)`` and change the size with :func:`torch.nn.functional.interpolate`. A module
+form stores its tensors as buffers, or as parameters when given a ``torch.nn.Parameter``, so they follow
+``Module.to``.
+
+Which function to use:
+
+- Warp by an affine matrix at the input size: :func:`affine` ``(B, 2, 3)``, :func:`affine3d` ``(B, 3, 4)``.
+  :class:`Affine` builds the 2D matrix from an angle, a translation, a scale and a shear in one module.
+- Rotate about the centre: :func:`rotate` and :class:`Rotate`; a volume by an axis-angle vector: :func:`rotate3d`.
+- Shift by pixels: :func:`translate` and :class:`Translate`. Zoom about the centre at the same size: :func:`scale`
+  and :class:`Scale`. Shear by raw factors: :func:`shear` and :class:`Shear`.
+- Change the size: to ``(h, w)`` or one side's length, :func:`resize` and :class:`Resize`; by a factor,
+  :func:`rescale` and :class:`Rescale`; to the nearest multiples of a factor, :func:`resize_to_be_divisible`.
+- For an output size other than the input's, warp by a matrix with :func:`~kornia.geometry.transform.warp_affine`
+  or :func:`~kornia.geometry.transform.warp_perspective`.
+"""
+
+import numbers
 from typing import Optional, Tuple, Union
 
 import torch
 from torch import nn
 
-from kornia.core.ops import eye_like
-from kornia.core.utils import _extract_device_dtype
+from kornia.core._compat import _emit_deprecation_warning, torch_version_ge
+from kornia.core.check import KORNIA_CHECK_SHAPE
+from kornia.core.ops import _device_literal, eye_like
+from kornia.core.utils import _extract_device_dtype, is_exporting
 from kornia.filters import gaussian_blur2d
 
 from .imgwarp import get_affine_matrix2d, get_projective_transform, get_rotation_matrix2d, warp_affine, warp_affine3d
@@ -59,18 +86,26 @@ def _register_transform_tensor(module: nn.Module, name: str, value: Optional[tor
 # utilities to compute affine matrices
 
 
-def _compute_tensor_center(tensor: torch.Tensor) -> torch.Tensor:
-    """Compute the center of tensor plane for (H, W), (C, H, W) and (B, C, H, W)."""
+def _compute_tensor_center(tensor: torch.Tensor, like: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """Compute the center of tensor plane for (H, W), (C, H, W) and (B, C, H, W).
+
+    The center is in the dtype of ``like`` when it is a floating-point tensor, the parameter it is combined with, so
+    that the default center gives the same matrix as one passed explicitly (#6545); otherwise in ``tensor``'s.
+    """
     if not 2 <= len(tensor.shape) <= 4:
         raise AssertionError(f"Must be a 3D tensor as HW, CHW and BCHW. Got {tensor.shape}.")
     height, width = tensor.shape[-2:]
     center_x: float = float(width - 1) / 2
     center_y: float = float(height - 1) / 2
-    center: torch.Tensor = torch.tensor([center_x, center_y], device=tensor.device, dtype=tensor.dtype)
-    return center
+    dtype = like.dtype if like is not None and like.is_floating_point() else tensor.dtype
+    # Filled on the device in eager mode: ``torch.tensor(..., device=cuda)`` copies from the host and waits for queued
+    # kernels. TorchScript, which cannot compile ``_device_literal``, keeps the host literal.
+    if torch.jit.is_scripting():
+        return torch.tensor([center_x, center_y], device=tensor.device, dtype=dtype)
+    return _device_literal([center_x, center_y], device=tensor.device, dtype=dtype)
 
 
-def _compute_tensor_center3d(tensor: torch.Tensor) -> torch.Tensor:
+def _compute_tensor_center3d(tensor: torch.Tensor, dtype: Optional[torch.dtype] = None) -> torch.Tensor:
     """Compute the center of tensor plane for (D, H, W), (C, D, H, W) and (B, C, D, H, W)."""
     if not 3 <= len(tensor.shape) <= 5:
         raise AssertionError(f"Must be a 3D tensor as DHW, CDHW and BCDHW. Got {tensor.shape}.")
@@ -78,8 +113,11 @@ def _compute_tensor_center3d(tensor: torch.Tensor) -> torch.Tensor:
     center_x: float = float(width - 1) / 2
     center_y: float = float(height - 1) / 2
     center_z: float = float(depth - 1) / 2
-    center: torch.Tensor = torch.tensor([center_x, center_y, center_z], device=tensor.device, dtype=tensor.dtype)
-    return center
+    dtype = tensor.dtype if dtype is None else dtype
+    # Filled on the device in eager mode, as in ``_compute_tensor_center``.
+    if torch.jit.is_scripting():
+        return torch.tensor([center_x, center_y, center_z], device=tensor.device, dtype=dtype)
+    return _device_literal([center_x, center_y, center_z], device=tensor.device, dtype=dtype)
 
 
 def _compute_rotation_matrix(angle: torch.Tensor, center: torch.Tensor) -> torch.Tensor:
@@ -150,7 +188,14 @@ def affine(
     padding_mode: str = "zeros",
     align_corners: bool = True,
 ) -> torch.Tensor:
-    r"""Apply an affine transformation to the image.
+    """Warp an image by a source→destination affine matrix, keeping its size.
+
+    ``out = affine(tensor, matrix)`` warps ``(C, H, W)`` or ``(B, C, H, W)`` images by ``(B, 2, 3)`` source→destination
+    pixel affine matrices and returns them at their own size: :func:`warp_affine` with ``dsize=(H, W)``, plus an
+    unbatched image and broadcasting. One matrix, ``(1, 2, 3)`` or ``(2, 3)``, serves every image of a batch, and one
+    image, unbatched or of batch 1, is warped by every matrix, so it returns ``(B, C, H, W)`` for ``B > 1`` matrices.
+    For another output size, use :func:`warp_affine`; to build the matrix from an angle, a shift, a scale and a shear,
+    use :class:`Affine`.
 
     .. image:: _static/img/warp_affine.png
 
@@ -158,19 +203,27 @@ def affine(
         See :doc:`Conventions & Pitfalls </get-started/conventions>` for the ``align_corners``
         defaults and sampling rules.
 
-        - ``matrix`` is the source→destination **pixel** affine matrix :math:`(B, 2, 3)`
+        - ``matrix`` is the source→destination **pixel** affine matrix ``(B, 2, 3)``; an unbatched ``(2, 3)`` matrix
+          is read as ``(1, 2, 3)``.
 
     Args:
         tensor: The image tensor to be warped in shapes of
-            :math:`(C, H, W)` or :math:`(B, C, H, W)`.
-        matrix: The 2x3 affine transformation matrix.
+            ``(C, H, W)`` or ``(B, C, H, W)``.
+        matrix: The 2x3 affine transformation matrices, with shape ``(B, 2, 3)``, or one ``(2, 3)`` matrix.
         mode: interpolation mode to calculate output values ``'bilinear'`` | ``'nearest'``.
         padding_mode: padding mode for outside grid values
           ``'zeros'`` | ``'border'`` | ``'reflection'``.
         align_corners: interpolation flag.
 
     Returns:
-        The warped image with the same shape as the input.
+        The warped image with the same shape as the input, except that one image warped by ``B > 1`` matrices
+        returns ``(B, C, H, W)``.
+
+    See Also:
+        - :func:`warp_affine`: the same warp with an explicit output size, for batched images.
+        - :func:`affine3d`: the same for volumes, by ``(B, 3, 4)`` matrices.
+        - :class:`Affine`: a module built from an angle, a translation, a scale and a shear instead of a matrix.
+        - :func:`rotate`: rotate about the centre without building the matrix.
 
     Example:
         >>> img = torch.rand(1, 2, 3, 5)
@@ -180,6 +233,12 @@ def affine(
         torch.Size([1, 2, 3, 5])
 
     """
+    # One (2, 3) matrix serves every image, as a (1, 2, 3) one does; read as a batch below, its 2 rows warped a single
+    # image twice (#6462).
+    if matrix.dim() == 2:
+        matrix = matrix.unsqueeze(0)
+    KORNIA_CHECK_SHAPE(matrix, ["B", "2", "3"])
+
     # warping needs data in the shape of BCHW
     is_unbatched: bool = tensor.dim() == 3
     if is_unbatched:
@@ -190,7 +249,10 @@ def affine(
     if tensor.shape[0] == 1 and matrix.shape[0] != 1:
         tensor = tensor.expand(matrix.shape[0], tensor.shape[1], tensor.shape[2], tensor.shape[3])
 
-    matrix = matrix.expand(tensor.shape[0], -1, -1)
+    # Keep a shared matrix singleton so warp_affine builds only one sampling grid.
+    # Keep parameter-gradient reductions in their original order, and retain batch validation.
+    if matrix.shape[0] != 1 or tensor.shape[0] == 0 or matrix.requires_grad:
+        matrix = matrix.expand(tensor.shape[0], -1, -1)
 
     # warp the input tensor
     height: int = tensor.shape[-2]
@@ -211,24 +273,34 @@ def affine3d(
     padding_mode: str = "zeros",
     align_corners: bool = False,
 ) -> torch.Tensor:
-    r"""Apply an affine transformation to the 3d volume.
+    """Warp a volume by a source→destination 3x4 affine matrix, keeping its size.
+
+    ``out = affine3d(tensor, matrix)`` warps ``(C, D, H, W)`` or ``(B, C, D, H, W)`` volumes by ``(B, 3, 4)``
+    source→destination voxel affine matrices and returns them at their own size, as :func:`warp_affine3d` with
+    ``dsize=(D, H, W)`` does; one matrix serves every volume of a batch. A translation of ``t`` voxels moves the
+    volume ``t`` voxels under either ``align_corners`` setting. For images, use :func:`affine`.
 
     Convention:
-        - ``matrix`` is the source→destination **pixel** affine matrix :math:`(B, 3, 4)`
+        - ``matrix`` is the source→destination **pixel** affine matrix ``(B, 3, 4)``
         - align_corners: ``False`` by default (the 2D :func:`affine` defaults to ``True``)
 
     Args:
         tensor: The image tensor to be warped in shapes of
-            :math:`(C, D, H, W)` or :math:`(B, C, D, H, W)`.
-        matrix: The affine transformation matrix with shape :math:`(B, 3, 4)`.
+            ``(C, D, H, W)`` or ``(B, C, D, H, W)``.
+        matrix: The affine transformation matrix with shape ``(B, 3, 4)``.
         mode: interpolation mode to calculate output values
           ``'bilinear'`` | ``'nearest'``.
         padding_mode: padding mode for outside grid values
-         `` 'zeros'`` | ``'border'`` | ``'reflection'``.
+          ``'zeros'`` | ``'border'`` | ``'reflection'``.
         align_corners: interpolation flag.
 
     Returns:
-        The warped image.
+        The warped image, with the shape of the input.
+
+    See Also:
+        - :func:`affine`: the 2D warp of images, which defaults to ``align_corners=True``.
+        - :func:`warp_affine3d`: the same warp with an explicit output size.
+        - :func:`rotate3d`: rotate a volume about its centre without building the matrix.
 
     Example:
         >>> img = torch.rand(1, 2, 4, 3, 5)
@@ -272,7 +344,13 @@ def rotate(
     padding_mode: str = "zeros",
     align_corners: bool = True,
 ) -> torch.Tensor:
-    r"""Rotate the tensor anti-clockwise about the center.
+    """Rotate an image counter-clockwise by an angle in degrees about its centre or a given point.
+
+    ``out = rotate(tensor, angle)`` rotates ``(C, H, W)`` or ``(B, C, H, W)`` images by ``angle`` degrees, ``(B,)`` or
+    one value for all, counter-clockwise as displayed, about ``center`` (``(B, 2)`` ``(x, y)`` pixels, by default the
+    image centre ``((W - 1) / 2, (H - 1) / 2)``), and returns them at their size; the uncovered corners are padded
+    by ``padding_mode``. For a stored angle, use :class:`Rotate`; for volumes, :func:`rotate3d`; for the matrix, to
+    compose or reuse it, :func:`get_rotation_matrix2d`.
 
     .. image:: _static/img/rotate.png
 
@@ -281,7 +359,7 @@ def rotate(
         - positive ``angle`` rotates counter-clockwise as displayed (y-down image axes)
 
     Args:
-        tensor: The image tensor to be warped in shapes of :math:`(B, C, H, W)`.
+        tensor: The image tensor to be warped in shapes of ``(C, H, W)`` or ``(B, C, H, W)``.
         angle: The angle through which to rotate. The tensor
           must have a shape of (B), where B is batch size.
         center: The center through which to rotate. The tensor
@@ -295,6 +373,13 @@ def rotate(
 
     Returns:
         The rotated tensor with shape as input.
+
+    See Also:
+        - :class:`Rotate`: the module form, with the angle stored.
+        - :func:`rotate3d`: rotate volumes by an axis-angle vector; a positive ``z`` angle turns clockwise on screen
+          (3D rotations are right-handed by design).
+        - :func:`get_rotation_matrix2d`: the ``(B, 2, 3)`` matrix of this rotation, with a scale.
+        - :func:`rot180`: a half turn by flipping both axes, without interpolation.
 
     .. note::
        See a working example `here <https://www.kornia.org/tutorials/nbs/rotate_affine.html>`__.
@@ -321,12 +406,25 @@ def rotate(
 
     # compute the rotation center
     if center is None:
-        center = _compute_tensor_center(tensor)
+        center = _compute_tensor_center(tensor, angle)
 
     # compute the rotation matrix
-    # TODO: add broadcasting to get_rotation_matrix2d for center
-    angle = angle.expand(tensor.shape[0])
-    center = center.expand(tensor.shape[0], -1)
+    # A singleton angle and center describe one transform shared by all images. Keep
+    # it singleton through affine so warp_affine can reuse its sampling grid. Trainable
+    # parameters keep the original reduction order, which matters for half-precision gradients.
+    batch = tensor.shape[0] if tensor.dim() == 4 else 1
+    if (
+        tensor.dim() == 4
+        and batch > 0
+        and angle.shape == (1,)
+        and not angle.requires_grad
+        and not center.requires_grad
+        and (center.shape == (2,) or center.shape == (1, 2))  # noqa: PLR1714 - TorchScript shape checks
+        and not torch.jit.is_tracing()
+    ):
+        batch = 1
+    angle = angle.expand(batch)
+    center = center.expand(batch, -1)
     rotation_matrix: torch.Tensor = _compute_rotation_matrix(angle, center)
 
     # warp using the affine transform
@@ -343,7 +441,13 @@ def rotate3d(
     padding_mode: str = "zeros",
     align_corners: bool = False,
 ) -> torch.Tensor:
-    r"""Rotate 3D the tensor anti-clockwise about the centre.
+    """Rotate a volume by an axis-angle vector of yaw, pitch and roll in degrees.
+
+    ``out = rotate3d(tensor, yaw, pitch, roll)`` rotates ``(C, D, H, W)`` or ``(B, C, D, H, W)`` volumes by the
+    axis-angle vector ``(yaw, pitch, roll)`` in degrees, ``(B,)`` each, about ``center`` (``(B, 3)`` ``(x, y, z)``
+    pixels, by default the volume centre), and returns them at their size. Positive angles follow the right-hand rule,
+    so a positive ``roll``, about ``z``, turns clockwise on screen, the opposite of :func:`rotate`
+    (3D rotations are right-handed by design). Both ``align_corners`` settings give the same rotation.
 
     Convention:
         - ``center`` is ``(x, y, z)`` in pixels, origin at the top-left of the first depth
@@ -360,7 +464,7 @@ def rotate3d(
         - align_corners: ``False`` by default (the 2D :func:`rotate` defaults to ``True``)
 
     Args:
-        tensor: The image tensor to be warped in shapes of :math:`(B, C, D, H, W)`.
+        tensor: The image tensor to be warped in shapes of ``(C, D, H, W)`` or ``(B, C, D, H, W)``.
         yaw: The ``rx`` component of the axis-angle vector. The tensor
           must have a shape of (B), where B is batch size.
         pitch: The ``ry`` component of the axis-angle vector. The tensor
@@ -378,6 +482,11 @@ def rotate3d(
 
     Returns:
         torch.Tensor: The rotated tensor with shape as input.
+
+    See Also:
+        - :func:`rotate`: the 2D rotation of images, counter-clockwise on screen.
+        - :func:`affine3d`: warp a volume by any ``(B, 3, 4)`` affine matrix.
+        - :func:`get_projective_transform`: the ``(B, 3, 4)`` matrix of this rotation, with a scale.
 
     """
     if not isinstance(tensor, torch.Tensor):
@@ -400,14 +509,18 @@ def rotate3d(
 
     # compute the rotation center
     if center is None:
-        center = _compute_tensor_center3d(tensor)
+        # The matrix builder combines the center with the concatenated angles, which promote their dtypes.
+        center_dtype: Optional[torch.dtype] = None
+        if yaw.is_floating_point() or pitch.is_floating_point() or roll.is_floating_point():
+            center_dtype = torch.promote_types(torch.promote_types(yaw.dtype, pitch.dtype), roll.dtype)
+        center = _compute_tensor_center3d(tensor, center_dtype)
 
     # compute the rotation matrix
-    # TODO: add broadcasting to get_rotation_matrix2d for center
-    yaw = yaw.expand(tensor.shape[0])
-    pitch = pitch.expand(tensor.shape[0])
-    roll = roll.expand(tensor.shape[0])
-    center = center.expand(tensor.shape[0], -1)
+    batch = tensor.shape[0] if tensor.dim() == 5 else 1
+    yaw = yaw.expand(batch)
+    pitch = pitch.expand(batch)
+    roll = roll.expand(batch)
+    center = center.expand(batch, -1)
     rotation_matrix: torch.Tensor = _compute_rotation_matrix3d(yaw, pitch, roll, center)
 
     # warp using the affine transform
@@ -421,7 +534,14 @@ def translate(
     padding_mode: str = "zeros",
     align_corners: bool = True,
 ) -> torch.Tensor:
-    r"""Translate the tensor in pixel units.
+    """Shift an image by a translation in pixels.
+
+    ``out = translate(tensor, translation)`` shifts ``(C, H, W)`` or ``(B, C, H, W)`` images by ``translation``
+    ``(B, 2)``, ``(dx, dy)`` in pixels, a positive ``dx`` to the right and a positive ``dy`` down, and returns them at
+    their size; a fractional shift interpolates, and the uncovered border is padded by ``padding_mode``. One
+    translation, ``(1, 2)`` or ``(2,)``, serves every image of a batch, and one image, unbatched or of batch 1, is
+    shifted by every translation. For a stored translation, use :class:`Translate`; for the matrix,
+    :func:`get_translation_matrix2d`.
 
     .. image:: _static/img/translate.png
 
@@ -429,10 +549,10 @@ def translate(
         - ``translation`` is ``(dx, dy)`` in pixels
 
     Args:
-        tensor: The image tensor to be warped in shapes of :math:`(B, C, H, W)`.
+        tensor: The image tensor to be warped in shapes of ``(C, H, W)`` or ``(B, C, H, W)``.
         translation: tensor containing the amount of pixels to
           translate in the x and y direction. The tensor must have a shape of
-          (B, 2), where B is batch size, last dimension contains dx dy.
+          (B, 2), where B is batch size, last dimension contains dx dy, or (2,) for one translation.
         mode: interpolation mode to calculate output values
           ``'bilinear'`` | ``'nearest'``.
         padding_mode: padding mode for outside grid values
@@ -440,7 +560,13 @@ def translate(
         align_corners: interpolation flag.
 
     Returns:
-        The translated tensor with shape as input.
+        The translated tensor with shape as input, except that one image shifted by ``B > 1`` translations returns
+        ``(B, C, H, W)``.
+
+    See Also:
+        - :class:`Translate`: the module form, with the translation stored.
+        - :func:`get_translation_matrix2d`: the ``(B, 3, 3)`` matrix of this shift.
+        - :func:`affine`: warp by any affine matrix at the input size.
 
     Example:
         >>> img = torch.rand(1, 3, 4, 4)
@@ -459,6 +585,11 @@ def translate(
     if len(tensor.shape) not in (3, 4):
         raise ValueError(f"Invalid tensor shape, we expect CxHxW or BxCxHxW. Got: {tensor.shape}")
 
+    # One (2,) translation serves every image, as a (1, 2) one does; its 2 components used to be read as a batch of 2
+    # and return one image twice (#6521).
+    if translation.dim() == 1:
+        translation = translation.unsqueeze(0)
+
     # compute the translation matrix
     translation_matrix: torch.Tensor = _compute_translation_matrix(translation)
 
@@ -474,7 +605,13 @@ def scale(
     padding_mode: str = "zeros",
     align_corners: bool = True,
 ) -> torch.Tensor:
-    r"""Scale the tensor by a factor.
+    """Zoom an image about its centre by a scale factor, keeping its size.
+
+    ``out = scale(tensor, scale_factor)`` scales the content of ``(C, H, W)`` or ``(B, C, H, W)`` images by
+    ``scale_factor``, ``(B,)`` for both axes or ``(B, 2)`` as ``(sx, sy)``, about ``center`` (``(B, 2)`` ``(x, y)``
+    pixels, by default the image centre), and returns them at their size: a factor above 1 zooms in and crops, one
+    below 1 shrinks the content and pads the border. To change the image size instead, use :func:`rescale` or
+    :func:`resize`; for a stored factor, :class:`Scale`.
 
     .. image:: _static/img/scale.png
 
@@ -482,7 +619,7 @@ def scale(
         - ``center`` is ``(x, y)`` in pixels, origin at top-left; defaults to the tensor center
 
     Args:
-        tensor: The image tensor to be warped in shapes of :math:`(B, C, H, W)`.
+        tensor: The image tensor to be warped in shapes of ``(C, H, W)`` or ``(B, C, H, W)``.
         scale_factor: The scale factor apply. The tensor
           must have a shape of (B) or (B, 2), where B is batch size.
           If (B), isotropic scaling will perform.
@@ -498,6 +635,11 @@ def scale(
 
     Returns:
         The scaled tensor with the same shape as the input.
+
+    See Also:
+        - :class:`Scale`: the module form, with the factor stored.
+        - :func:`rescale`: change the image size by a factor, given height first.
+        - :func:`get_rotation_matrix2d`: the matrix of this scaling, with a zero angle.
 
     Example:
         >>> img = torch.rand(1, 3, 4, 4)
@@ -515,16 +657,16 @@ def scale(
 
     if len(scale_factor.shape) == 1:
         # convert isotropic scaling to x-y direction
-        scale_factor = scale_factor.repeat(1, 2)
+        scale_factor = scale_factor.unsqueeze(-1)
 
     # compute the tensor center
     if center is None:
-        center = _compute_tensor_center(tensor)
+        center = _compute_tensor_center(tensor, scale_factor)
 
     # compute the rotation matrix
-    # TODO: add broadcasting to get_rotation_matrix2d for center
-    center = center.expand(tensor.shape[0], -1)
-    scale_factor = scale_factor.expand(tensor.shape[0], 2)
+    batch = tensor.shape[0] if tensor.dim() == 4 else 1
+    center = center.expand(batch, -1)
+    scale_factor = scale_factor.expand(batch, 2)
     scaling_matrix: torch.Tensor = _compute_scaling_matrix(scale_factor, center)
 
     # warp using the affine transform
@@ -538,7 +680,14 @@ def shear(
     padding_mode: str = "zeros",
     align_corners: bool = False,
 ) -> torch.Tensor:
-    r"""Shear the tensor.
+    """Shear an image by raw shear factors about pixel (0, 0).
+
+    ``out = shear(tensor, shear)`` shears ``(C, H, W)`` or ``(B, C, H, W)`` images by ``shear`` ``(B, 2)``, the raw
+    factors ``(shx, shy)`` described below, and returns them at their size. One pair of factors, ``(1, 2)`` or ``(2,)``,
+    serves every image of a batch, and one image, unbatched or of batch 1, is sheared by every pair. For shear angles in
+    radians, use :class:`Affine`, about the image centre by default, or :func:`get_shear_matrix2d`, about a centre you
+    pass; both shear by the negative tangent, so values below ``pi / 2`` in magnitude shear the other way there. For
+    stored factors, use :class:`Shear`.
 
     .. image:: _static/img/shear.png
 
@@ -552,10 +701,10 @@ def shear(
           :class:`Shear`, which default to ``True``)
 
     Args:
-        tensor: The image tensor to be skewed with shape of :math:`(B, C, H, W)`.
+        tensor: The image tensor to be skewed with shape of ``(C, H, W)`` or ``(B, C, H, W)``.
         shear: tensor containing raw shear factors
           in the x and y direction about pixel (0, 0). The tensor must have a shape of
-          (B, 2), where B is batch size, last dimension contains shx shy.
+          (B, 2), where B is batch size, last dimension contains shx shy, or (2,) for one pair.
         mode: interpolation mode to calculate output values
           ``'bilinear'`` | ``'nearest'``.
         padding_mode: padding mode for outside grid values
@@ -563,7 +712,14 @@ def shear(
         align_corners: interpolation flag.
 
     Returns:
-        The skewed tensor with shape same as the input.
+        The skewed tensor with shape same as the input, except that one image sheared by ``B > 1`` pairs of
+        factors returns ``(B, C, H, W)``.
+
+    See Also:
+        - :class:`Shear`: the module form, which defaults to ``align_corners=True``.
+        - :func:`get_shear_matrix2d`: a shear given as angles in radians about a centre, the reading of
+          :class:`Affine`.
+        - :func:`affine`: warp by any affine matrix at the input size.
 
     Example:
         >>> img = torch.rand(1, 3, 4, 4)
@@ -582,23 +738,82 @@ def shear(
     if len(tensor.shape) not in (3, 4):
         raise ValueError(f"Invalid tensor shape, we expect CxHxW or BxCxHxW. Got: {tensor.shape}")
 
-    # compute the translation matrix
+    # One (2,) pair serves every image, as a (1, 2) one does; its 2 factors used to be read as a batch of 2 and
+    # return one image twice (#6521).
+    if shear.dim() == 1:
+        shear = shear.unsqueeze(0)
+
+    # compute the shear matrix
     shear_matrix: torch.Tensor = _compute_shear_matrix(shear)
 
     # warp using the affine transform
     return affine(tensor, shear_matrix[..., :2, :3], mode, padding_mode, align_corners)
 
 
-def _side_to_image_size(side_size: int, aspect_ratio: float, side: str = "short") -> Tuple[int, int]:
+# From torch 2.8, min/max of symbolic sizes keep a dynamic-shape export valid for every orientation (export and Dynamo
+# trace them as torch.sym_min/sym_max). Up to 2.7, export resolves them from the example input and checks nothing at
+# run time, so the other orientation would silently get a wrong size; the ``^`` used there fails the export instead.
+_SYM_MIN_MAX_EXPORT = torch_version_ge(2, 8)
+
+
+def _side_to_image_size(side_size: int, height: int, width: int, side: str = "short") -> Tuple[int, int]:
     if side not in ("short", "long", "vert", "horz"):
         raise ValueError(f"side can be one of 'short', 'long', 'vert', and 'horz'. Got '{side}'")
-    if side == "vert":
-        return side_size, int(side_size * aspect_ratio)
-    if side == "horz":
-        return int(side_size / aspect_ratio), side_size
-    if (side == "short") ^ (aspect_ratio < 1.0):
-        return side_size, int(side_size * aspect_ratio)
-    return int(side_size / aspect_ratio), side_size
+    # Keep the ratio exact until truncation so an integral result cannot round down by one.
+    if _SYM_MIN_MAX_EXPORT and side in ("short", "long") and not torch.jit.is_tracing():
+        # Scaling both sides by the chosen one maps it exactly to ``side_size`` without comparing height and width, so
+        # a dynamic-shape export does not specialize on the orientation of its example input. Builtin min/max, not
+        # torch.sym_min/sym_max: torch 2.9's Dynamo cannot trace those on the plain ints of a static-shape compile.
+        # torch.jit.trace would record the example's orientation here, so it takes the branch below, which it rejects.
+        reference = min(height, width) if side == "short" else max(height, width)
+        return (side_size * height) // reference, (side_size * width) // reference
+    # ``^`` and not ``==``: up to torch 2.14, Dynamo mishandles ``bool == SymBool`` once the image shape changes between
+    # calls (a wrong size on 2.5 and 2.6, an error from 2.7). Up to 2.7, export rejects both on symbolic sizes.
+    resize_height = side == "vert" or (side in ("short", "long") and ((side == "short") ^ (height > width)))
+    if resize_height:
+        return side_size, (side_size * width) // height
+    return (side_size * height) // width, side_size
+
+
+def _integer_resize_sizes(
+    side_size: int, h: int, w: int, side: str, antialias: bool
+) -> Tuple[Tuple[int, int], Optional[Tuple[int, int]]]:
+    """Return the interpolation size and, when needed, the extent to keep after interpolation."""
+    if h <= 0 or w <= 0:
+        # A degenerate input has no aspect ratio from which to derive the other side.
+        raise ValueError(f"Input image size must be positive. Got height={h}, width={w}.")
+    size = _side_to_image_size(side_size, h, w, side)
+    if _SYM_MIN_MAX_EXPORT and side != "short" and not antialias and side_size > 0 and is_exporting():
+        # The derived side can truncate to zero. ONNX and torch.export on 2.8 drop the empty-output
+        # guard, so capturing that branch would expand zeros for every image (#6993). Keep a single
+        # interpolation and slice it to the requested extent until export preserves that guard.
+        # max(n, 2 - n) maps zero to two and leaves every positive size alone. Using one as the
+        # placeholder lets torch 2.8/2.9 specialize the nearest-exact index vector to length one.
+        return (max(size[0], 2 - size[0]), max(size[1], 2 - size[1])), size
+    return size, None
+
+
+def _require_fixed_spatial_size(input: torch.Tensor) -> None:
+    # ONNX drops the guards on the blur decision and kernel size. torch.export on 2.8 also accepts a
+    # downscale after an upscaling example and silently skips the blur (#6993). From 2.9 it checks the
+    # guard at runtime. Check the real export flag here since Dynamo also traces it as True in torch.compile.
+    unguarded_export = torch_version_ge(2, 8) and not torch_version_ge(2, 9) and is_exporting()
+    if (torch.onnx.is_in_onnx_export() or unguarded_export) and any(
+        isinstance(dim, torch.SymInt) for dim in input.shape[-2:]
+    ):
+        raise ValueError("Export with antialias=True requires a fixed input height and width on this backend.")
+
+
+@torch.jit.unused
+def _check_antialias_export(input: torch.Tensor) -> None:
+    # The strict ONNX retry traces is_in_onnx_export() as False and SymInt as int. Until Dynamo exposes
+    # both directly, inspect the fake tensor at capture time. Neither path adds ops to the graph.
+    from torch._dynamo.comptime import comptime
+
+    comptime(
+        lambda ctx: _require_fixed_spatial_size(ctx.get_local("input").as_fake()),
+        lambda: _require_fixed_spatial_size(input),
+    )
 
 
 def resize(
@@ -609,7 +824,14 @@ def resize(
     side: str = "short",
     antialias: bool = False,
 ) -> torch.Tensor:
-    r"""Resize the input torch.Tensor to the given size.
+    """Resize an image to a given size, or one side to a given length keeping the aspect ratio.
+
+    ``out = resize(input, size)`` resamples the last two dimensions of ``(*, H, W)`` tensors to ``size = (h, w)`` with
+    :func:`torch.nn.functional.interpolate` and returns ``(*, h, w)``. An ``int`` size sets the length of one side and
+    keeps the aspect ratio, truncating the other side to an integer: the shorter side by default, or the longer side,
+    the height or the width with ``side='long'``, ``'vert'`` or ``'horz'``. ``antialias=True`` blurs with a Gaussian
+    before downscaling. To scale by a factor, use :func:`rescale`; to zoom the content and keep the size,
+    :func:`scale`.
 
     .. image:: _static/img/resize.png
 
@@ -618,28 +840,35 @@ def resize(
         conventions. When resizing camera images, see
         :doc:`camera and world conventions </get-started/camera-conventions>` for matching intrinsics scaling.
 
-        - input: :math:`(*, H, W)`; ``size`` is ``(h, w)``
+        - input: ``(*, H, W)``; ``size`` is ``(h, w)``
         - align_corners: ``None`` by default (follows ``torch.nn.functional.interpolate``;
           note :func:`warp_perspective`/:func:`rotate` default ``True``)
         - ``side`` resizing preserves aspect ratio using the named side
 
     Args:
-        input: The image tensor to be skewed with shape of :math:`(..., H, W)`.
-            `...` means there can be any number of dimensions.
+        input: The image tensor to resize, with shape ``(*, H, W)``; ``*`` means any number of dimensions.
         size: Desired output size. If size is a sequence like (h, w),
-            output size will be matched to this. If size is an int, smaller edge of the image will
-            be matched to this number. i.e, if height > width, then image will be rescaled
+            output size will be matched to this. If size is an int, the side that ``side`` names will be matched to
+            this number; with the default ``side='short'``, if height > width, the image will be rescaled
             to (size * height / width, size)
-        interpolation:  algorithm used for upsampling: ``'nearest'`` | ``'nearest-exact'`` | ``'linear'`` |
-            ``'bilinear'`` | 'bicubic' | 'trilinear' | 'area'.
+        interpolation:  algorithm used for upsampling: ``'nearest'`` | ``'nearest-exact'`` | ``'bilinear'`` |
+            ``'bicubic'`` | ``'area'``.
         align_corners: interpolation flag.
         side: Corresponding side if ``size`` is an integer. Can be one of ``'short'``, ``'long'``, ``'vert'``,
             or ``'horz'``.
         antialias: if True, then image will be filtered with Gaussian before downscaling.
-            No effect for upscaling.
+            No effect for upscaling. With antialiasing, use a fixed input height and width for ONNX export
+            and for ``torch.export`` on PyTorch 2.8.
 
     Returns:
         The resized tensor with the shape as the specified size.
+
+    See Also:
+        - :class:`Resize`: the module form, with the size stored.
+        - :func:`rescale`: the output size as a factor of the input size.
+        - :func:`resize_to_be_divisible`: the nearest size whose sides are multiples of a factor.
+        - :func:`scale`: zoom the content about the centre and keep the size.
+        - :func:`crop_and_resize`: resamples a box of each image, not the whole image, to a fixed size.
 
     Example:
         >>> img = torch.rand(1, 3, 4, 4)
@@ -653,18 +882,22 @@ def resize(
 
     if len(input.shape) < 2:
         raise ValueError(f"Input tensor must have at least two dimensions. Got {len(input.shape)}")
+    # Every input is resampled as a 4-D (B, C, H, W) batch, for which F.interpolate rejects the 1-D and 3-D modes.
+    if interpolation in ("linear", "trilinear"):
+        raise ValueError(
+            f"interpolation={interpolation!r} is not supported: resize resamples (H, W), so use 'nearest', "
+            "'nearest-exact', 'bilinear', 'bicubic' or 'area'."
+        )
 
     original_shape = input.shape
     h, w = input.shape[-2:]
 
+    if antialias and is_exporting():
+        _check_antialias_export(input)
+
+    requested_size: Optional[Tuple[int, int]] = None
     if isinstance(size, int):
-        if h <= 0 or w <= 0:
-            # An int size names one side and takes the other from the aspect ratio, which a
-            # degenerate input does not have. Reject it with the message the warping ops use,
-            # rather than letting the division below fail with a bare ZeroDivisionError.
-            raise ValueError(f"Input image size must be positive. Got height={h}, width={w}.")
-        aspect_ratio = w / h
-        size = _side_to_image_size(size, aspect_ratio, side)
+        size, requested_size = _integer_resize_sizes(size, h, w, side, antialias)
     if len(original_shape) == 2:
         # (H, W) -> (1, 1, H, W)
         input = input.unsqueeze(0).unsqueeze(0)
@@ -702,6 +935,8 @@ def resize(
             ks = int(max(2.0 * 2 * sigmas[0], 3)), int(max(2.0 * 2 * sigmas[1], 3))
 
             ks = (ks[0] if ks[0] % 2 else ks[0] + 1, ks[1] if ks[1] % 2 else ks[1] + 1)
+            # A singleton axis has nothing to smooth and cannot accept reflection padding.
+            ks = (1 if h == 1 else ks[0], 1 if w == 1 else ks[1])
 
             input = gaussian_blur2d(input, ks, sigmas)
 
@@ -715,6 +950,9 @@ def resize(
         else:
             output = torch.nn.functional.interpolate(input, size=size, mode=interpolation, align_corners=align_corners)
 
+    if requested_size is not None:
+        size = requested_size
+        output = output[..., : size[0], : size[1]]
     if len(original_shape) == 2:
         output = output[0, 0]
     elif len(original_shape) == 3:
@@ -730,15 +968,22 @@ def resize_to_be_divisible(
     divisible_factor: int,
     interpolation: str = "bilinear",
     align_corners: Optional[bool] = None,
-    side: str = "short",
+    side: Optional[str] = None,
     antialias: bool = False,
 ) -> torch.Tensor:
-    """Resize the input tensor to be divisible by a certain factor.
+    """Resize an image so that its height and width are multiples of a factor.
+
+    ``out = resize_to_be_divisible(input, divisible_factor)`` resizes ``(*, H, W)`` tensors with :func:`resize` to the
+    nearest multiples of ``divisible_factor``, at least ``divisible_factor`` for a positive side, and returns
+    ``(*, h, w)``; an empty side stays empty. A side halfway between two multiples rounds as Python's :func:`round`
+    does, to an even quotient, so with a factor of 4 both 6 and 10 become 8. ``side`` is deprecated and has no effect.
+    For a given size, use :func:`resize`.
 
     Convention:
         - see the convention block of :func:`resize`
         - rounds ``height``/``width`` to the nearest multiple of ``divisible_factor`` before
-          delegating to :func:`resize`
+          delegating to :func:`resize`; a positive side becomes at least ``divisible_factor``, and an empty side
+          stays empty
 
     Args:
         input (torch.Tensor): Input tensor to be resized.
@@ -746,22 +991,43 @@ def resize_to_be_divisible(
         interpolation (str, optional): Interpolation flag. Defaults to "bilinear".
         align_corners (Optional[bool], optional):
             whether to align the corners of the input and output. Defaults to None.
-        side (str, optional): Side to resize. Defaults to "short".
+        side (str, optional): Deprecated and ignored. Both sides are rounded independently to a multiple of
+            ``divisible_factor``. In eager mode, any explicit non-None value emits a :class:`DeprecationWarning`.
+            Defaults to None. This argument will be removed in a future release.
         antialias (bool, optional):
             If True, then image will be filtered with Gaussian before downscaling. Defaults to False.
 
     Returns:
         torch.Tensor: The resized tensor.
 
-    """
-    if isinstance(input, torch.Tensor) and len(input.shape) == 4:
-        height, width = input.shape[2], input.shape[3]
-    if isinstance(input, torch.Tensor) and len(input.shape) == 3:
-        height, width = input.shape[1], input.shape[2]
+    Raises:
+        TypeError: If ``input`` is not a tensor.
+        ValueError: If ``input`` has fewer than two dimensions, or ``divisible_factor`` is not a positive integer.
 
-    height = round(height / divisible_factor) * divisible_factor
-    width = round(width / divisible_factor) * divisible_factor
-    return resize(input, (height, width), interpolation, align_corners, side, antialias)
+    See Also:
+        - :func:`resize`: resize to a given size or side length.
+        - :func:`rescale`: resize by a factor.
+
+    """
+    if not torch.jit.is_scripting():  # noqa: SIM102 - TorchScript needs a standalone guard.
+        if side is not None:
+            _emit_deprecation_warning(
+                "resize_to_be_divisible(..., side=...)",
+                None,
+                "0.9.1",
+                "The `side` argument has no effect. Both sides are rounded to a multiple of `divisible_factor`.",
+            )
+    if not isinstance(input, torch.Tensor):
+        raise TypeError(f"Input tensor type is not a torch.Tensor. Got {type(input)}")
+    if input.ndim < 2:
+        raise ValueError(f"Input tensor must have at least two dimensions. Got {input.ndim}")
+    if not isinstance(divisible_factor, numbers.Integral) or divisible_factor <= 0:
+        raise ValueError(f"divisible_factor must be a positive integer. Got {divisible_factor}")
+
+    height, width = input.shape[-2:]
+    height = max(1, round(height / divisible_factor)) * divisible_factor if height > 0 else 0
+    width = max(1, round(width / divisible_factor)) * divisible_factor if width > 0 else 0
+    return resize(input, (height, width), interpolation=interpolation, align_corners=align_corners, antialias=antialias)
 
 
 def rescale(
@@ -771,7 +1037,13 @@ def rescale(
     align_corners: Optional[bool] = None,
     antialias: bool = False,
 ) -> torch.Tensor:
-    r"""Rescale the input torch.Tensor with the given factor.
+    """Resize an image by a scale factor per side, given height first.
+
+    ``out = rescale(input, factor)`` resizes ``(*, H, W)`` tensors with :func:`resize` to
+    ``(int(H * factor_h), int(W * factor_w))``, truncating, and returns ``(*, h, w)``. ``factor`` is one ``float`` for
+    both sides or a pair ``(factor_h, factor_w)``, height first, unlike the ``(sx, sy)`` of :func:`scale`; a single
+    ``int`` raises ``TypeError``. To set the output size directly, use :func:`resize`; for a stored factor,
+    :class:`Rescale`.
 
     .. image:: _static/img/rescale.png
 
@@ -779,19 +1051,28 @@ def rescale(
         - ``factor`` is ``(factor_h, factor_w)`` when a pair — height first (contrast
           :func:`scale`, whose ``scale_factor`` is x-first)
         - delegates to :func:`resize` after converting ``factor`` to an output ``size``
+        - ONNX: an export with a dynamic height or width keeps it dynamic for the ``'nearest'``,
+          ``'bilinear'`` and ``'bicubic'`` modes without ``antialias``; the other modes keep the output size of
+          the traced input. The exported graph computes the size in float32, which can be one pixel off eager
+          when ``factor`` is not a power of two (``0.7`` at a side of 90 gives 63, eager 62)
 
     Args:
-        input: The image tensor to be scale with shape of :math:`(B, C, H, W)`.
+        input: The image tensor to be scale with shape of ``(*, H, W)``.
         factor: Desired scaling factor as ``(factor_h, factor_w)`` — height first. If a single
             float, the value is used for both height and width (an ``int`` raises ``TypeError``).
-        interpolation:  algorithm used for upsampling: ``'nearest'`` | ``'linear'`` | ``'bilinear'`` |
-            ``'bicubic'`` | ``'trilinear'`` | ``'area'``.
+        interpolation:  algorithm used for upsampling: ``'nearest'`` | ``'nearest-exact'`` | ``'bilinear'`` |
+            ``'bicubic'`` | ``'area'``.
         align_corners: interpolation flag.
         antialias: if True, then image will be filtered with Gaussian before downscaling.
             No effect for upscaling.
 
     Returns:
         The rescaled tensor with the shape as the specified size.
+
+    See Also:
+        - :class:`Rescale`: the module form, which defaults to ``align_corners=True``.
+        - :func:`resize`: the output size instead of a factor.
+        - :func:`scale`: zoom the content by a factor and keep the size.
 
     Example:
         >>> img = torch.rand(1, 3, 4, 4)
@@ -805,13 +1086,36 @@ def rescale(
     else:
         factor_vert, factor_horz = factor
 
+    if (
+        torch.onnx.is_in_onnx_export()
+        and not antialias
+        and interpolation in ("nearest", "bilinear", "bicubic")
+        and factor_vert > 0
+        and factor_horz > 0
+        and input.ndim == 4
+    ):
+        # ONNX export: keep the scale in the graph, so a dynamic height or width stays dynamic instead of freezing
+        # the traced output size. ``is_exporting()`` is not used: it is also true inside ``torch.compile`` on torch
+        # 2.5.1 and 2.9.1, where this path would skip ``resize``.
+        return torch.nn.functional.interpolate(
+            input,
+            scale_factor=(factor_vert, factor_horz),
+            mode=interpolation,
+            align_corners=align_corners,
+            recompute_scale_factor=True,
+        )
+
     height, width = input.size()[-2:]
     size = (int(height * factor_vert), int(width * factor_horz))
     return resize(input, size, interpolation=interpolation, align_corners=align_corners, antialias=antialias)
 
 
 class Resize(nn.Module):
-    r"""Resize the input torch.Tensor to the given size.
+    """Resize an image to a given size, or one side to a given length (module form).
+
+    Build ``resizer = Resize(size)`` with the arguments of :func:`resize`, then ``out = resizer(input)`` resizes
+    ``(*, H, W)`` tensors exactly as ``resize(input, size, ...)`` does. For a factor instead of a size, use
+    :class:`Rescale`; inside an augmentation pipeline, use :class:`~kornia.augmentation.Resize`.
 
     Convention:
         See :doc:`Conventions & Pitfalls </get-started/conventions>` for sampling and ``align_corners``
@@ -822,11 +1126,11 @@ class Resize(nn.Module):
 
     Args:
         size: Desired output size. If size is a sequence like (h, w),
-            output size will be matched to this. If size is an int, smaller edge of the image will
-            be matched to this number. i.e, if height > width, then image will be rescaled
+            output size will be matched to this. If size is an int, the side that ``side`` names will be matched to
+            this number; with the default ``side='short'``, if height > width, the image will be rescaled
             to (size * height / width, size)
-        interpolation:  algorithm used for upsampling: ``'nearest'`` | ``'linear'`` | ``'bilinear'`` |
-            'bicubic' | 'trilinear' | 'area'.
+        interpolation:  algorithm used for upsampling: ``'nearest'`` | ``'nearest-exact'`` | ``'bilinear'`` |
+            ``'bicubic'`` | ``'area'``.
         align_corners: interpolation flag.
         side: Corresponding side if ``size`` is an integer. Can be one of ``'short'``, ``'long'``, ``'vert'``,
             or ``'horz'``.
@@ -835,6 +1139,11 @@ class Resize(nn.Module):
 
     Returns:
         The resized tensor with the shape of the given size.
+
+    See Also:
+        - :func:`resize`: the one-call form.
+        - :class:`Rescale`: the module form of :func:`rescale`, a factor instead of a size.
+        - :class:`~kornia.augmentation.Resize`: the augmentation of the same name, for augmentation pipelines.
 
     Example:
         >>> img = torch.rand(1, 3, 4, 4)
@@ -863,7 +1172,7 @@ class Resize(nn.Module):
         """Resize the spatial dimensions of an image or feature tensor.
 
         Args:
-            input: Tensor with image-like layout :math:`(*, C, H, W)`, where
+            input: Tensor with image-like layout ``(*, C, H, W)``, where
                 ``*`` represents optional leading batch dimensions,
                 :math:`C` is channels, :math:`H` is height, and :math:`W` is
                 width.
@@ -884,7 +1193,15 @@ class Resize(nn.Module):
 
 
 class Affine(nn.Module):
-    r"""Apply multiple elementary affine transforms simultaneously.
+    """Warp an image by a rotation, a scale and a shear about a centre, then a translation (module form).
+
+    Build ``warper = Affine(angle, translation, scale_factor, shear, center)`` with at least one of the first four,
+    then ``out = warper(input)`` warps ``(B, C, H, W)`` images, or one ``(C, H, W)`` image, by the matrix of
+    :func:`get_affine_matrix2d`: a shear, a scale, a counter-clockwise rotation in degrees and a translation in pixels,
+    the first three about ``center`` (by default the image centre). The parameters, and ``center`` when given, share
+    one batch size ``P``. ``P`` and the input batch must be equal, or one of them 1, a ``(C, H, W)`` input counting
+    as 1: one parameter set warps every image, and ``P`` sets warp one image. For a matrix you already have, use
+    :func:`affine`; for one kind of warp, :class:`Rotate`, :class:`Translate`, :class:`Scale` or :class:`Shear`.
 
     Convention:
         - ``shear`` contains angles in radians, using the negative-tangent, x-then-y convention
@@ -914,13 +1231,25 @@ class Affine(nn.Module):
         align_corners: interpolation flag.
 
     Raises:
-        RuntimeError: If not one of ``angle``, ``translation``, ``scale_factor``, or ``shear`` is set.
+        RuntimeError: At construction, if not one of ``angle``, ``translation``, ``scale_factor``, or ``shear`` is
+            set, or if their batch sizes differ.
         DeviceError: If ``angle``, ``translation``, ``scale_factor`` and ``shear`` are not all on one device.
         TypeCheckError: If they are on one device but do not all have one dtype. The ones not given are
             created on that device and in that dtype.
+        ValueError: At the call, if ``center`` and the parameters have different batch sizes (construction does not
+            check ``center``), or if the parameter batch and the input batch differ and neither is 1, a
+            ``(C, H, W)`` input counting as 1.
 
     Returns:
-        The transformed tensor with same shape as input.
+        The transformed tensor with same shape as input, except that one image warped by ``P > 1`` parameter sets
+        returns ``(P, C, H, W)``.
+
+    See Also:
+        - :func:`get_affine_matrix2d`: the ``(B, 3, 3)`` matrix this module warps by, whose own angle turns clockwise
+          (`#4408 <https://github.com/kornia/kornia/issues/4408>`_).
+        - :func:`affine`: warp by an affine matrix you already have.
+        - :class:`Rotate`: a rotation alone.
+        - :class:`Shear`: raw shear factors about pixel ``(0, 0)``, which shear the other way below ``pi / 2``.
 
     Example:
         >>> img = torch.rand(1, 2, 3, 5)
@@ -985,44 +1314,68 @@ class Affine(nn.Module):
         passed to :func:`affine` for sampling.
 
         Args:
-            input: Image tensor with shape :math:`(B, C, H, W)`, where
+            input: Image tensor with shape ``(B, C, H, W)``, where
                 :math:`B` is batch size, :math:`C` is channel count,
                 :math:`H` is height, and :math:`W` is width.
 
         Returns:
-            Affine-warped tensor with shape :math:`(B, C, H, W)`. Values
-            sampled outside the input image are handled by ``self.padding_mode``.
+            Affine-warped tensor with the input's shape, except that one image warped by ``P > 1`` parameter sets
+            gives ``(P, C, H, W)``. Values sampled outside the input image are handled by ``self.padding_mode``.
         """
         if self.shear is None:
             sx = sy = None
         else:
             sx, sy = self.shear[..., 0], self.shear[..., 1]
 
-        center = _compute_tensor_center(input).expand(input.size()[0], -1) if self.center is None else self.center
+        batch = input.shape[0] if input.dim() == 4 else 1
+        params_batch = self.angle.shape[0]
+        # The default center is the same for every image, so it takes the parameters' batch: a batch-1 parameter set
+        # then warps every image, and B parameter sets warp one image, as with an explicit center.
+        center = (
+            _compute_tensor_center(input, self.angle).expand(params_batch, -1) if self.center is None else self.center
+        )
 
         matrix = get_affine_matrix2d(self.translation, center, self.scale_factor, -self.angle, sx=sx, sy=sy)
+        if params_batch not in (batch, 1) and batch != 1:
+            raise ValueError(
+                f"Affine has {params_batch} parameter sets for an input batch of {batch}: the two must match, or one "
+                "of them must be 1."
+            )
         return affine(input, matrix[..., :2, :3], self.mode, self.padding_mode, self.align_corners)
 
 
 class Rescale(nn.Module):
-    r"""Rescale the input torch.Tensor with the given factor.
+    """Resize an image by a stored scale factor per side, given height first (module form).
+
+    Build ``rescaler = Rescale(factor)``, then ``out = rescaler(input)`` resizes ``(*, H, W)`` tensors as
+    :func:`rescale` does, except that ``align_corners`` defaults to ``True`` here and to ``None`` in the function. For a
+    size instead of a factor, use :class:`Resize`.
 
     Convention:
         - align_corners: ``True`` by default (differs from function :func:`rescale`, whose default
-          is ``None``)
+          is ``None``). It applies to the ``'bilinear'`` and ``'bicubic'`` modes only. ``'nearest'``,
+          ``'nearest-exact'`` and ``'area'`` ignore it, an explicit ``align_corners=True`` included, because
+          ``torch.nn.functional.interpolate`` accepts no value but ``None`` for them; the function
+          :func:`rescale` raises ``ValueError`` for such a call.
         - See the convention block of :func:`rescale`.
 
     Args:
         factor: Desired scaling factor as ``(factor_h, factor_w)`` — height first. If a single
             float, the value is used for both height and width (an ``int`` raises ``TypeError``).
-        interpolation:  algorithm used for upsampling: ``'nearest'`` | ``'linear'`` | ``'bilinear'`` |
-            ``'bicubic'`` | ``'trilinear'`` | ``'area'``.
+        interpolation:  algorithm used for upsampling: ``'nearest'`` | ``'nearest-exact'`` | ``'bilinear'`` |
+            ``'bicubic'`` | ``'area'``.
         align_corners: interpolation flag.
         antialias: if True, then image will be filtered with Gaussian before downscaling.
             No effect for upscaling.
 
     Returns:
         The rescaled tensor with the shape according to the given factor.
+
+    See Also:
+        - :func:`rescale`: the one-call form, whose ``align_corners`` defaults to ``None``.
+        - :class:`Resize`: the output size instead of a factor.
+        - :class:`Scale`: zoom the content by a factor and keep the size.
+        - :class:`~kornia.enhance.Rescale`: multiplies the values by a factor instead of resizing.
 
     Example:
         >>> img = torch.rand(1, 3, 4, 4)
@@ -1049,7 +1402,7 @@ class Rescale(nn.Module):
         """Resize spatial dimensions by the stored scale factor.
 
         Args:
-            input: Tensor with shape :math:`(*, C, H, W)`, where ``*`` is any
+            input: Tensor with shape ``(*, C, H, W)``, where ``*`` is any
                 leading batch shape, :math:`C` is channels, :math:`H` is
                 height, and :math:`W` is width.
 
@@ -1057,13 +1410,21 @@ class Rescale(nn.Module):
             Tensor with the same leading and channel dimensions as ``input``.
             The output height and width are computed from ``self.factor``.
         """
-        return rescale(
-            input, self.factor, self.interpolation, align_corners=self.align_corners, antialias=self.antialias
+        # ``align_corners`` only applies to the interpolating modes: ``F.interpolate`` rejects any value but ``None``
+        # for ``nearest``, ``nearest-exact`` and ``area``, which the default ``True`` would otherwise make unusable.
+        align_corners = (
+            self.align_corners if self.interpolation in ("linear", "bilinear", "bicubic", "trilinear") else None
         )
+        return rescale(input, self.factor, self.interpolation, align_corners=align_corners, antialias=self.antialias)
 
 
 class Rotate(nn.Module):
-    r"""Rotate the tensor anti-clockwise about the centre.
+    """Rotate an image counter-clockwise by a stored angle in degrees (module form).
+
+    Build ``rotator = Rotate(angle)``, optionally with ``center``, then ``out = rotator(input)`` rotates ``(C, H, W)``
+    or ``(B, C, H, W)`` images as :func:`rotate` does: counter-clockwise as displayed, about the image centre by
+    default, at the input size. For volumes, use :func:`rotate3d`; to rotate, shift, scale and shear in one warp,
+    :class:`Affine`.
 
     Convention:
         - See the convention block of :func:`rotate`.
@@ -1082,6 +1443,11 @@ class Rotate(nn.Module):
 
     Returns:
         The rotated tensor with the same shape as the input.
+
+    See Also:
+        - :func:`rotate`: the one-call form.
+        - :class:`Affine`: a rotation with a translation, a scale and a shear in one warp.
+        - :class:`~kornia.geometry.transform.Rot180`: a half turn by flipping both axes, without interpolation.
 
     Example:
         >>> img = torch.rand(1, 3, 4, 4)
@@ -1111,12 +1477,12 @@ class Rotate(nn.Module):
         """Rotate an image batch around the configured center.
 
         Args:
-            input: Image tensor with shape :math:`(B, C, H, W)`, where
+            input: Image tensor with shape ``(B, C, H, W)``, where
                 :math:`B` is batch size, :math:`C` is channels, :math:`H` is
                 height, and :math:`W` is width.
 
         Returns:
-            Rotated tensor with shape :math:`(B, C, H, W)`. The image extent is
+            Rotated tensor with shape ``(B, C, H, W)``. The image extent is
             kept fixed; newly exposed pixels are filled according to
             ``self.padding_mode``.
         """
@@ -1124,7 +1490,11 @@ class Rotate(nn.Module):
 
 
 class Translate(nn.Module):
-    r"""Translate the tensor in pixel units.
+    """Shift an image by a stored translation in pixels (module form).
+
+    Build ``shifter = Translate(translation)``, then ``out = shifter(input)`` shifts ``(C, H, W)`` or ``(B, C, H, W)``
+    images by the ``(B, 2)`` translation ``(dx, dy)`` in pixels, as :func:`translate` does. To combine the shift with a
+    rotation, a scale and a shear, use :class:`Affine`.
 
     Convention:
         - See the convention block of :func:`translate`.
@@ -1140,7 +1510,12 @@ class Translate(nn.Module):
         align_corners: interpolation flag.
 
     Returns:
-        The translated tensor with the same shape as the input.
+        The translated tensor with the same shape as the input, except that one image shifted by ``B > 1``
+        translations returns ``(B, C, H, W)``.
+
+    See Also:
+        - :func:`translate`: the one-call form.
+        - :class:`Affine`: a translation with a rotation, a scale and a shear in one warp.
 
     Example:
         >>> img = torch.rand(1, 3, 4, 4)
@@ -1168,19 +1543,23 @@ class Translate(nn.Module):
         """Shift an image batch by the stored pixel translation.
 
         Args:
-            input: Image tensor with shape :math:`(B, C, H, W)`, where
+            input: Image tensor with shape ``(B, C, H, W)``, where
                 :math:`B` is batch size, :math:`C` is channels, :math:`H` is
                 height, and :math:`W` is width.
 
         Returns:
-            Translated tensor with shape :math:`(B, C, H, W)`. Translation is
+            Translated tensor with shape ``(B, C, H, W)``. Translation is
             measured in pixels along the x and y image axes.
         """
         return translate(input, self.translation, self.mode, self.padding_mode, self.align_corners)
 
 
 class Scale(nn.Module):
-    r"""Scale the tensor by a factor.
+    """Zoom an image about its centre by a stored scale factor, keeping its size (module form).
+
+    Build ``zoomer = Scale(scale_factor)``, optionally with ``center``, then ``out = zoomer(input)`` scales the content
+    of ``(C, H, W)`` or ``(B, C, H, W)`` images as :func:`scale` does, at the input size. To change the image size
+    instead, use :class:`Rescale` or :class:`Resize`.
 
     Convention:
         - See the convention block of :func:`scale`.
@@ -1201,6 +1580,11 @@ class Scale(nn.Module):
 
     Returns:
         The scaled tensor with the same shape as the input.
+
+    See Also:
+        - :func:`scale`: the one-call form.
+        - :class:`Rescale`: change the image size by a factor instead.
+        - :class:`Affine`: a scale with a rotation, a translation and a shear in one warp.
 
     Example:
         >>> img = torch.rand(1, 3, 4, 4)
@@ -1230,7 +1614,7 @@ class Scale(nn.Module):
         """Scale an image batch around the configured center point.
 
         Args:
-            input: Image tensor with shape :math:`(B, C, H, W)`, where
+            input: Image tensor with shape ``(B, C, H, W)``, where
                 :math:`B` is batch size, :math:`C` is channels, :math:`H` is
                 height, and :math:`W` is width.
 
@@ -1242,7 +1626,13 @@ class Scale(nn.Module):
 
 
 class Shear(nn.Module):
-    r"""Shear the tensor.
+    """Shear an image by stored raw shear factors about pixel (0, 0) (module form).
+
+    Build ``shearer = Shear(shear)``, then ``out = shearer(input)`` shears ``(C, H, W)`` or ``(B, C, H, W)`` images by
+    the ``(B, 2)`` raw factors ``(shx, shy)``, as :func:`shear` does, except that ``align_corners`` defaults to
+    ``True`` here and to ``False`` in the function. For shear angles in radians about the image centre, use
+    :class:`Affine`, which shears by their negative tangent, so values below ``pi / 2`` in magnitude shear the other
+    way there.
 
     Convention:
         - align_corners: ``True`` by default (differs from function :func:`shear`, whose default is
@@ -1260,7 +1650,13 @@ class Shear(nn.Module):
         align_corners: interpolation flag.
 
     Returns:
-        The skewed tensor with the same shape as the input.
+        The skewed tensor with the same shape as the input, except that one image sheared by ``B > 1`` pairs of
+        factors returns ``(B, C, H, W)``.
+
+    See Also:
+        - :func:`shear`: the one-call form, which defaults to ``align_corners=False``.
+        - :class:`Affine`: shear angles in radians about the image centre, which shear the other way below
+          ``pi / 2``.
 
     Example:
         >>> img = torch.rand(1, 3, 4, 4)
@@ -1284,12 +1680,12 @@ class Shear(nn.Module):
         """Skew an image batch with the configured x/y shear factors.
 
         Args:
-            input: Image tensor with shape :math:`(B, C, H, W)`, where
+            input: Image tensor with shape ``(B, C, H, W)``, where
                 :math:`B` is batch size, :math:`C` is channels, :math:`H` is
                 height, and :math:`W` is width.
 
         Returns:
-            Sheared tensor with shape :math:`(B, C, H, W)`. The output image
+            Sheared tensor with shape ``(B, C, H, W)``. The output image
             size is unchanged; pixels outside the sampled area use the
             configured padding mode.
         """

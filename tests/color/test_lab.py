@@ -25,11 +25,6 @@ from testing.base import BaseTester
 
 
 class TestRgbToLab(BaseTester):
-    def test_smoke(self, device, dtype):
-        C, H, W = 3, 4, 5
-        img = torch.rand(C, H, W, device=device, dtype=dtype)
-        assert isinstance(kornia.color.rgb_to_lab(img), torch.Tensor)
-
     @pytest.mark.parametrize("shape", [(1, 3, 4, 4), (2, 3, 2, 4), (3, 3, 4, 1), (3, 2, 1)])
     def test_cardinality(self, device, dtype, shape):
         img = torch.ones(shape, device=device, dtype=dtype)
@@ -48,9 +43,6 @@ class TestRgbToLab(BaseTester):
             assert kornia.color.rgb_to_lab(img)
 
     def test_unit(self, device, dtype):
-        if dtype == torch.float16:
-            pytest.skip("not work for half-precision")
-
         data = torch.tensor(
             [
                 [
@@ -102,45 +94,46 @@ class TestRgbToLab(BaseTester):
             dtype=dtype,
         )
 
+        if dtype in (torch.float16, torch.bfloat16):
+            # The literal reference above predates input quantization; isolate arithmetic error on half inputs.
+            expected = kornia.color.rgb_to_lab(data.cpu().double()).to(device=device, dtype=dtype)
         self.assert_close(kornia.color.rgb_to_lab(data), expected, low_tolerance=True)
 
     def test_forth_and_back(self, device, dtype):
-        if dtype == torch.float16:
-            pytest.skip("not work for half-precision")
-
         data = torch.rand(3, 4, 5, device=device, dtype=dtype)
         lab = kornia.color.rgb_to_lab
         rgb = kornia.color.lab_to_rgb
 
         data_out = lab(rgb(data, clip=False))
-        self.assert_close(data_out, data)
+        if dtype in (torch.float16, torch.bfloat16):
+            # Quantize the intermediate representation too: its loss cannot be undone by the inverse.
+            wide = data.cpu().double()
+            reference = lab(rgb(wide, clip=False).to(dtype).double()).to(device=device, dtype=dtype)
+            self.assert_close(data_out, reference)
+        else:
+            self.assert_close(data_out, data)
 
-    def test_gradcheck(self, device, dtype):
+    def test_gradcheck(self, device):
         B, C, H, W = 2, 3, 4, 4
         img = torch.rand(B, C, H, W, device=device, dtype=torch.float64, requires_grad=True)
         assert gradcheck(kornia.color.rgb_to_lab, (img,), raise_exception=True, fast_mode=True)
 
     def test_jit(self, device, dtype):
         B, C, H, W = 2, 3, 4, 4
-        img = torch.ones(B, C, H, W, device=device, dtype=dtype)
+        img = torch.rand(B, C, H, W, device=device, dtype=dtype)
         op = kornia.color.rgb_to_lab
         op_jit = torch.jit.script(op)
         self.assert_close(op(img), op_jit(img))
 
     def test_module(self, device, dtype):
         B, C, H, W = 2, 3, 4, 4
-        img = torch.ones(B, C, H, W, device=device, dtype=dtype)
+        img = torch.rand(B, C, H, W, device=device, dtype=dtype)
         ops = kornia.color.RgbToLab().to(device, dtype)
         fcn = kornia.color.rgb_to_lab
         self.assert_close(ops(img), fcn(img))
 
 
 class TestLabToRgb(BaseTester):
-    def test_smoke(self, device, dtype):
-        C, H, W = 3, 4, 5
-        img = torch.rand(C, H, W, device=device, dtype=dtype)
-        assert isinstance(kornia.color.lab_to_rgb(img), torch.Tensor)
-
     @pytest.mark.parametrize("shape", [(1, 3, 4, 4), (2, 3, 2, 4), (3, 3, 4, 1), (3, 2, 1)])
     def test_cardinality(self, device, dtype, shape):
         img = torch.ones(shape, device=device, dtype=dtype)
@@ -159,9 +152,6 @@ class TestLabToRgb(BaseTester):
             assert kornia.color.lab_to_rgb(img)
 
     def test_unit(self, device, dtype):
-        if dtype == torch.float16:
-            pytest.skip("not work for half-precision")
-
         data = torch.tensor(
             [
                 [
@@ -244,21 +234,28 @@ class TestLabToRgb(BaseTester):
             dtype=dtype,
         )
 
+        if dtype in (torch.float16, torch.bfloat16):
+            expected = kornia.color.lab_to_rgb(data.cpu().double()).to(device=device, dtype=dtype)
         self.assert_close(kornia.color.lab_to_rgb(data), expected)
+        if dtype in (torch.float16, torch.bfloat16):
+            expected_unclipped = kornia.color.lab_to_rgb(data.cpu().double(), clip=False).to(device=device, dtype=dtype)
         self.assert_close(kornia.color.lab_to_rgb(data, clip=False), expected_unclipped)
 
     def test_forth_and_back(self, device, dtype):
-        if dtype == torch.float16:
-            pytest.skip("not work for half-precision")
-
         data = torch.rand(3, 4, 5, device=device, dtype=dtype)
         lab = kornia.color.rgb_to_lab
         rgb = kornia.color.lab_to_rgb
 
         unclipped_data_out = rgb(lab(data), clip=False)
-        self.assert_close(unclipped_data_out, data)
+        if dtype in (torch.float16, torch.bfloat16):
+            # Quantize the intermediate representation too: its loss cannot be undone by the inverse.
+            wide = data.cpu().double()
+            reference = rgb(lab(wide).to(dtype).double(), clip=False).to(device=device, dtype=dtype)
+            self.assert_close(unclipped_data_out, reference)
+        else:
+            self.assert_close(unclipped_data_out, data)
 
-    def test_gradcheck(self, device, dtype):
+    def test_gradcheck(self, device):
         B, C, H, W = 2, 3, 4, 4
         img = torch.rand(B, C, H, W, device=device, dtype=torch.float64, requires_grad=True)
         img = kornia.color.rgb_to_lab(img)
@@ -266,14 +263,14 @@ class TestLabToRgb(BaseTester):
 
     def test_jit(self, device, dtype):
         B, C, H, W = 2, 3, 4, 4
-        img = torch.ones(B, C, H, W, device=device, dtype=dtype)
+        img = torch.rand(B, C, H, W, device=device, dtype=dtype)
         op = kornia.color.lab_to_rgb
         op_jit = torch.jit.script(op)
         self.assert_close(op(img), op_jit(img))
 
     def test_module(self, device, dtype):
         B, C, H, W = 2, 3, 4, 4
-        img = torch.ones(B, C, H, W, device=device, dtype=dtype)
+        img = torch.rand(B, C, H, W, device=device, dtype=dtype)
         ops = kornia.color.LabToRgb().to(device, dtype)
         fcn = kornia.color.lab_to_rgb
         self.assert_close(ops(img), fcn(img))

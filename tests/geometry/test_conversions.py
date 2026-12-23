@@ -28,13 +28,15 @@ from types import TracebackType
 import numpy as np
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 import kornia
 from kornia.core.check import KORNIA_CHECK, KORNIA_CHECK_SHAPE, are_checks_enabled, disable_checks, enable_checks
-from kornia.core.exceptions import BaseError, ShapeError
+from kornia.core.exceptions import BaseError, ShapeError, TypeCheckError
 from kornia.core.ops import eye_like
 from kornia.geometry.conversions import (
     ARKitQTVecs_to_ColmapQTVecs,
+    ColmapQTVecs_to_ARKitQTVecs,
     Rt_to_matrix4x4,
     axis_angle_to_rotation_matrix,
     camtoworld_graphics_to_vision_4x4,
@@ -42,8 +44,12 @@ from kornia.geometry.conversions import (
     camtoworld_to_worldtocam_Rt,
     camtoworld_vision_to_graphics_4x4,
     camtoworld_vision_to_graphics_Rt,
+    denormalize_homography,
+    denormalize_homography3d,
     euler_from_quaternion,
     matrix4x4_to_Rt,
+    normalize_homography,
+    normalize_homography3d,
     quaternion_from_euler,
     worldtocam_to_camtoworld_Rt,
 )
@@ -56,6 +62,7 @@ from testing.base import (
     assert_close,
     dynamic_export_is_available,
     dynamo_is_available,
+    skip_unsupported_autocast,
 )
 
 
@@ -66,17 +73,22 @@ def seed_rng() -> None:
 
 @pytest.fixture
 def atol(device, dtype):
-    """Lower tolerance for cuda-float16 only."""
-    if "cuda" in device.type and dtype == torch.float16:
-        return 1.0e-3
+    """One eps of a half dtype, whose rounding alone moves the O(1) values of these tests that far; 1e-4 otherwise.
+
+    The rotation conversions compute float16 and bfloat16 in float32 and round once, so a half-precision result is
+    within rounding of the exact one for its rounded input; the input, the expected literal and each intermediate
+    conversion of a round trip round once more. A wrong sign or a factor of 2 misses by a sizeable fraction of 1.
+    """
+    if dtype in (torch.float16, torch.bfloat16):
+        return torch.finfo(dtype).eps
     return 1.0e-4
 
 
 @pytest.fixture
 def rtol(device, dtype):
-    """Lower tolerance for cuda-float16 only."""
-    if "cuda" in device.type and dtype == torch.float16:
-        return 1.0e-3
+    """One eps of a half dtype, relative, as for ``atol``; 1e-4 otherwise."""
+    if dtype in (torch.float16, torch.bfloat16):
+        return torch.finfo(dtype).eps
     return 1.0e-4
 
 
@@ -185,8 +197,8 @@ def _raised_by_a_kornia_guard(err: BaseException) -> bool:
     # semantic -- it would miss `raise(RuntimeError(...))`, whose missing space before the
     # parenthesis is not a semantic difference.
     # Both directions are exercised: test_guard_classifier_reads_the_raising_instruction below
-    # covers the classifier itself, the #3960 convention pin asserts this is True (in any guard
-    # style), and the #3959 warts assert it is False.
+    # covers the classifier itself, the #3960 convention pin and the Rt side of the int64 Rt wart
+    # (#3959) assert this is True (in any guard style), and every other #3959 wart asserts it is False.
     # The instruction DECIDES; the type tuple is only the fallback for a frame whose instruction
     # cannot be read. ORing the two instead of falling back would make the instruction check
     # unreachable for exactly the types kornia's guards raise, so it would score any downstream
@@ -256,15 +268,15 @@ def test_guard_classifier_reads_the_raising_instruction():
         # ValueError, but raised by UNPACK_SEQUENCE rather than by a `raise`.
         first, second, third = [1, 2]  # noqa: F841
 
-    for guard in (
-        spaced_raise,
-        parenthesised_raise,
-        raise_a_bound_name,
-        kornia_shape_check,
-        kornia_value_check,
-        hand_rolled_value_error,
+    for guard, error_type in (
+        (spaced_raise, RuntimeError),
+        (parenthesised_raise, RuntimeError),
+        (raise_a_bound_name, RuntimeError),
+        (kornia_shape_check, ShapeError),
+        (kornia_value_check, BaseError),
+        (hand_rolled_value_error, ValueError),
     ):
-        with pytest.raises(Exception) as excinfo:
+        with pytest.raises(error_type) as excinfo:
             guard()
         assert _raised_by_a_kornia_guard(excinfo.value), (
             f"{guard.__name__} rejects the input on kornia's side and must classify as a guard"
@@ -283,6 +295,7 @@ _WRONG_SIZE_CASES = [
     ("normalize_homography", 4),
     ("denormalize_homography", 4),
     ("normalize_homography3d", 3),
+    ("denormalize_homography3d", 3),
 ]
 _WRONG_SIZE_IDS = [op_name.replace("_homography", "") for op_name, _ in _WRONG_SIZE_CASES]
 
@@ -316,6 +329,24 @@ def _asymmetric_pose(device: torch.device, dtype: torch.dtype) -> tuple[torch.Te
     )
 
 
+_MATMUL_OPS = frozenset({"mm", "bmm", "baddbmm", "addmm", "addbmm", "matmul", "mv", "dot"})
+
+
+class _RecordMatmulOps(TorchDispatchMode):
+    # Records the matmul-family aten ops dispatched under it. CUDA has no integer kernel for any of them, so an
+    # integer pose that reaches one raises there; recording the dispatch lets a CPU run, which has the kernels and
+    # returns the right values regardless, see the same defect.
+    def __init__(self) -> None:
+        super().__init__()
+        self.matmul_ops: set[str] = set()
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        name = func.overloadpacket.__name__
+        if name in _MATMUL_OPS:
+            self.matmul_ops.add(name)
+        return func(*args, **(kwargs or {}))
+
+
 # Shared inputs for the same reason as _ASYMMETRIC_R above: pins cross-reference each other as
 # using "the same input", and a shared definition makes that true by construction instead of by
 # inspection of copied literals. Plain nested lists, materialised per test, no tensor shared.
@@ -327,6 +358,10 @@ def _asymmetric_pose(device: torch.device, dtype: torch.dtype) -> tuple[torch.Te
 # worked example cannot leave one pin silently testing a different pose.
 _DIRECTION_H = [[[2.0, 0.5, 2.0], [-0.25, 1.0, 1.0], [0.0, 0.0, 1.0]]]
 _ROUND_TRIP_H = [[[1.25, 0.25, 4.0], [-0.5, 0.75, 2.0], [0.0625, 0.125, 1.0]]]
+_DIRECTION_H3D = [[[2.0, 0.5, 0.25, 2.0], [-0.25, 1.0, 0.5, 1.0], [0.125, -0.5, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0]]]
+_ROUND_TRIP_H3D = [
+    [[1.25, 0.25, 0.5, 4.0], [-0.5, 0.75, 0.25, 2.0], [0.25, -0.125, 1.5, 1.0], [0.0625, 0.125, 0.03125, 1.0]]
+]
 _ARKIT_WORKED_QVEC = [[0.0, 1.0, 0.0, 1.0]]
 _ARKIT_WORKED_TVEC = [[[1.0], [1.0], [1.0]]]
 
@@ -473,6 +508,10 @@ class TestAngleAxisToQuaternion(BaseTester):
         expected = torch.tensor((np.cos(0.5), np.sin(0.5), 0.0, 0.0), device=device, dtype=quaternion.dtype)
         self.assert_close(quaternion, expected, atol=1.0e-4, rtol=1.0e-4)
 
+    @pytest.mark.applies_to(
+        when=lambda p: not (p["device_name"] == "mps" and p["input_dtype"] == torch.float64),
+        reason="MPS does not support float64",
+    )
     @pytest.mark.parametrize("input_dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
     def test_convention_float_input_keeps_its_dtype_3948(self, input_dtype, device):
         # The other side of the #3948 buffer change, and the regression it could have introduced:
@@ -481,8 +520,6 @@ class TestAngleAxisToQuaternion(BaseTester):
         # torch.float32 buffer would silently upcast them, which is exactly the half-precision
         # surface kornia treats as its own. The tolerance is set for float16, the widest of the
         # four; the float32/float64 values are pinned exactly by the numerical tests above.
-        if device.type == "mps" and input_dtype == torch.float64:
-            pytest.skip("MPS does not support float64")
         axis_angle = torch.tensor((1.0, 0.0, 0.0), device=device, dtype=input_dtype)
         quaternion = kornia.geometry.conversions.axis_angle_to_quaternion(axis_angle)
         assert quaternion.dtype == input_dtype
@@ -497,29 +534,31 @@ class TestAngleAxisToQuaternion(BaseTester):
         # fixed 1e-9 would underflow to 0 in float16. The zero rotation itself is pinned by
         # test_convention_gradients_at_the_identity_are_finite_3949.
         eps = torch.finfo(dtype).eps
+        # float16 and bfloat16 run in float32 and round once, so the unguarded formula does too
+        work = torch.promote_types(dtype, torch.float32)
         if op_name == "axis_angle_to_quaternion":
             x = torch.tensor(
                 ((0.1, 0.2, 0.3), (1.0, 0.0, 0.0), (3.0, -2.0, 0.5), (eps, 0.0, 0.0)), device=device, dtype=dtype
             )
-            a0, a1, a2 = x[..., 0:1], x[..., 1:2], x[..., 2:3]
+            a0, a1, a2 = x[..., 0:1].to(work), x[..., 1:2].to(work), x[..., 2:3].to(work)
             theta = torch.sqrt(a0 * a0 + a1 * a1 + a2 * a2)
             half_theta = theta * 0.5
             k = torch.sin(half_theta) / theta
-            expected = torch.cat((torch.cos(half_theta), a0 * k, a1 * k, a2 * k), dim=-1)
+            expected = torch.cat((torch.cos(half_theta), a0 * k, a1 * k, a2 * k), dim=-1).to(dtype)
         else:
             x = torch.tensor(
                 ((0.9, 0.1, 0.2, 0.3), (0.0, 1.0, 0.0, 0.0), (0.5, 3.0, -2.0, 0.5), (1.0, eps, 0.0, 0.0)),
                 device=device,
                 dtype=dtype,
             )
-            cos_theta = x[..., 0]
-            q1, q2, q3 = x[..., 1], x[..., 2], x[..., 3]
+            cos_theta = x[..., 0].to(work)
+            q1, q2, q3 = x[..., 1].to(work), x[..., 2].to(work), x[..., 3].to(work)
             sin_theta = torch.sqrt(q1 * q1 + q2 * q2 + q3 * q3)
             two_theta = 2.0 * torch.where(
                 cos_theta < 0.0, torch.atan2(-sin_theta, -cos_theta), torch.atan2(sin_theta, cos_theta)
             )
             k = two_theta / sin_theta
-            expected = torch.stack((q1 * k, q2 * k, q3 * k), dim=-1)
+            expected = torch.stack((q1 * k, q2 * k, q3 * k), dim=-1).to(dtype)
 
         assert torch.equal(getattr(kornia.geometry.conversions, op_name)(x), expected)
 
@@ -881,8 +920,9 @@ class TestQuaternionToAngleAxis(BaseTester):
         # property of atan2 plus the 2*theta/||v|| factor, not of the particular numbers (verified
         # bit-identical in 500/500 random float64 quaternions, seeded torch.Generator(7), for both
         # factors -- a non-power-of-two factor such as 3 is invariant to rounding only, 82/500).
-        # Contrast quaternion_exp_to_log, which does NOT normalise and is silently wrong on a
-        # non-unit input.
+        # quaternion_exp_to_log does not normalise and is invariant to a positive scale (for ||u|| >= eps), for the
+        # same reason: atan2(||u||, w) and u / ||u|| do not depend on the scale (q = (1, 2, 3, 4) scaled by 3, 1e-3
+        # or 1e3 stays within 2.2e-16 of the unscaled log in float64).
         quaternion = torch.tensor([1.0, 2.0, 3.0, 4.0], device=device, dtype=dtype)
 
         axis_angle = kornia.geometry.conversions.quaternion_to_axis_angle(quaternion)
@@ -1036,15 +1076,20 @@ class TestRotationMatrixToQuaternion(BaseTester):
         # evaluate function gradient
         self.gradcheck(partial(kornia.geometry.conversions.rotation_matrix_to_quaternion, eps=eps), (matrix,))
 
-    def test_dynamo(self, device, dtype, torch_optimizer):
-        quaternion = torch.tensor((0.0, 0.0, 1.0), device=device, dtype=dtype)
-        op = kornia.geometry.conversions.quaternion_log_to_exp
+    def test_dynamo(self, device, dtype, torch_optimizer, optimizer_backend):
+        if optimizer_backend == "jit":
+            pytest.skip("rotation_matrix_to_quaternion defines a nested helper, which TorchScript rejects")
+        # Identity and half turns exercise all four matrix-to-quaternion branches.
+        matrix = torch.diag_embed(
+            torch.tensor(
+                [[1.0, 1.0, 1.0], [1.0, -1.0, -1.0], [-1.0, 1.0, -1.0], [-1.0, -1.0, 1.0]],
+                device=device,
+                dtype=dtype,
+            )
+        )
+        op = kornia.geometry.conversions.rotation_matrix_to_quaternion
         op_optimized = torch_optimizer(op)
-
-        actual = op_optimized(quaternion)
-        expected = op(quaternion)
-
-        self.assert_close(actual, expected)
+        self.assert_close(op_optimized(matrix), op(matrix))
 
     def test_float16_gradient_eye3_4623(self, device):
         # Issue #4623: float16 gradient of rotation_matrix_to_quaternion at eye(3) must be finite and value-correct.
@@ -1358,34 +1403,14 @@ class TestQuaternionToRotationMatrix(BaseTester):
 
         assert_close(out, torch.tensor([1.0, 0.0, 0.0, 0.0], device=device, dtype=torch.float16))
 
-    @pytest.mark.xfail(
-        raises=AssertionError,
-        reason="normalize_quaternion returns a non-unit quaternion below eps -- kornia#3952",
-        strict=True,
-    )
-    def test_convention_normalize_quaternion_is_unit_below_eps_3952(self, device, dtype):
-        # Intended behavior: a unit quaternion, or an error. Below eps the output is scaled by
-        # ||q|| / eps instead (norm 0.1 at ||q|| = 1e-13, eps = 1e-12). Companion wart:
-        # test_wart_normalize_quaternion_scales_by_norm_over_eps_3952.
-        if dtype == torch.float16:
-            pytest.skip("float16 cannot represent the non-zero 1e-13 input used to pin the sub-eps behavior")
-
-        quaternion = torch.tensor([1e-13, 0.0, 0.0, 0.0], device=device, dtype=dtype)
-
-        out = kornia.geometry.conversions.normalize_quaternion(quaternion, eps=1e-12)
-
-        assert abs(out.norm().item() - 1.0) < 1e-2, (
-            "kornia#3952: normalize_quaternion returned a non-unit quaternion below eps"
-        )
-
     @pytest.mark.parametrize("quaternion_dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
-    def test_wart_normalize_quaternion_scales_by_norm_over_eps_3952(self, device, quaternion_dtype):
-        # Wart pin for kornia#3952, companion to the strict xfail above. Two cells, each flipping
-        # under a different fix shape:
+    def test_convention_normalize_quaternion_floors_the_norm_at_eps_3952(self, device, quaternion_dtype):
+        # Convention (kornia#3952, kept by maintainer decision): the divisor is the norm floored at
+        # eps, so a quaternion below eps comes back as q / eps rather than a unit quaternion, and the
+        # zero quaternion comes back as zeros. Two cells:
         #   (1) ||q|| = 1e-13 with eps = 1e-12 comes back as [0.1, 0, 0, 0] (not float16, which
         #       cannot represent the input);
-        #   (2) the zero quaternion comes back as zeros -- a "leave sub-eps input alone" fix would
-        #       fix (1) and not this one.
+        #   (2) the zero quaternion comes back as zeros.
         # The dtypes are hardcoded so the float16 cell runs in every test configuration.
         # Snippet used to generate expected (torch, cpu, float64):
         #   normalize_quaternion(torch.tensor([1e-13, 0., 0., 0.], dtype=torch.float64), eps=1e-12)
@@ -1400,7 +1425,7 @@ class TestQuaternionToRotationMatrix(BaseTester):
             assert_close(
                 sub_eps,
                 torch.tensor([0.1, 0.0, 0.0, 0.0], device=device, dtype=quaternion_dtype),
-                msg=_issue_msg("kornia#3952: a sub-eps quaternion is no longer scaled by ||q|| / eps"),
+                msg=_issue_msg("kornia#3952 convention: a sub-eps quaternion must come back as q / eps"),
             )
         zero = torch.zeros(4, device=device, dtype=quaternion_dtype)
         assert_close(
@@ -1408,7 +1433,7 @@ class TestQuaternionToRotationMatrix(BaseTester):
             zero,
             atol=0.0,
             rtol=0.0,
-            msg=_issue_msg("kornia#3952: the zero quaternion no longer passes through unchanged"),
+            msg=_issue_msg("kornia#3952 convention: the zero quaternion must pass through unchanged"),
         )
 
     @pytest.mark.parametrize("quaternion_dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
@@ -1455,7 +1480,7 @@ class TestQuaternionToRotationMatrix(BaseTester):
         assert torch.isfinite(q.grad).all()
         self.assert_close(q.grad, expected, atol=1e-3, rtol=1e-3)
 
-        # Confirm zeros(4) with eps=0.0 still returns all-NaN on the forward pass (pre-existing issue #3952 behavior).
+        # Confirm zeros(4) with eps=0.0 still returns all-NaN on the forward pass (the documented eps=0.0 behavior).
         zero_out = kornia.geometry.conversions.normalize_quaternion(torch.zeros(4, device=device, dtype=dtype), eps=0.0)
         assert torch.isnan(zero_out).all()
 
@@ -1467,16 +1492,12 @@ class TestQuaternionToRotationMatrix(BaseTester):
         assert torch.isnan(kornia.geometry.conversions.normalize_quaternion(q, eps=eps)).all()
         assert torch.isnan(kornia.geometry.conversions.quaternion_to_rotation_matrix(q)).all()
 
-    def test_wart_zero_quaternion_becomes_the_identity_matrix_3952(self, device, dtype):
-        # Wart pin for the downstream consequence of kornia#3952: because normalize_quaternion
-        # returns the zero vector unchanged for a zero input (cell 2 of the wart above),
+    def test_convention_zero_quaternion_gives_the_identity_matrix_3952(self, device, dtype):
+        # Convention (kornia#3952, kept by maintainer decision): normalize_quaternion returns the zero
+        # vector unchanged for a zero input (cell 2 of the convention above), so
         # quaternion_to_rotation_matrix(zeros(4)) evaluates 1 - 0 on the diagonal and returns the
-        # IDENTITY -- the zero quaternion, which is not a rotation at all, silently becomes "no
-        # rotation". Pinned separately from the normalize_quaternion cells because it flips under
-        # two independent fixes: fixing #3952 in normalize_quaternion, or giving
-        # quaternion_to_rotation_matrix its own guard while normalize_quaternion stays as it is.
-        # If it fails, one of those happened -- flip/remove the #3952 strict xfail above and check
-        # which. NOT a contract that the zero quaternion must map to the identity.
+        # identity rather than raising. Pinned separately from the normalize_quaternion cells because
+        # quaternion_to_rotation_matrix could also change it with a guard of its own.
         # Snippet used to generate expected (torch only, executed on cpu at every floating dtype):
         #   quaternion_to_rotation_matrix(torch.zeros(4, dtype=torch.float64))
         #     -> [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]
@@ -1485,7 +1506,7 @@ class TestQuaternionToRotationMatrix(BaseTester):
         assert_close(
             out,
             torch.eye(3, device=device, dtype=dtype),
-            msg=_issue_msg("kornia#3952: the zero quaternion no longer maps to the identity matrix"),
+            msg=_issue_msg("kornia#3952 convention: the zero quaternion must map to the identity matrix"),
         )
 
 
@@ -1744,6 +1765,53 @@ class TestQuaternionExpToLog(BaseTester):
         ).to(dtype)
         self.assert_close(fn(near_boundary), unguarded)
 
+    @pytest.mark.parametrize("w", [1.0, 2.0, 0.5])
+    def test_gradient_at_a_zero_vector_part_is_the_limit_6207(self, device, w):
+        # At v = 0 the log was v * 0 / eps, so its gradient with respect to v was 0 instead of the limit I / w of the
+        # map log(q) ~ v / w: a rotation fitted through the log map from the identity never moved.
+        _skip_if_dtype_unavailable(device, torch.float64)
+        quaternion = torch.tensor([w, 0.0, 0.0, 0.0], device=device, dtype=torch.float64)
+        jac = torch.autograd.functional.jacobian(kornia.geometry.conversions.quaternion_exp_to_log, quaternion)
+        expected = torch.cat([torch.zeros(3, 1, dtype=torch.float64), torch.eye(3, dtype=torch.float64) / w], dim=1)
+        self.assert_close(jac, expected.to(device), atol=0, rtol=0)
+
+    @pytest.mark.parametrize("x", [1e-12, 1e-9, 9.9e-9])
+    def test_eps_band_keeps_value_and_gradient_6207(self, device, x):
+        # Below eps the clamp returned v * theta / eps, so (1, 1e-9, 0, 0) gave 1e-10 with d log_x / dx = 0.2. For
+        # w = 1 the log of (1, x, 0, 0) is atan(x) along x, which is x to float64 precision here, with derivative 1.
+        _skip_if_dtype_unavailable(device, torch.float64)
+        quaternion = torch.tensor([1.0, x, 0.0, 0.0], device=device, dtype=torch.float64)
+        log = kornia.geometry.conversions.quaternion_exp_to_log(quaternion)
+        self.assert_close(log, torch.tensor([x, 0.0, 0.0], device=device, dtype=torch.float64), atol=0, rtol=1e-12)
+        jac = torch.autograd.functional.jacobian(kornia.geometry.conversions.quaternion_exp_to_log, quaternion)
+        self.assert_close(jac[:, 1:], torch.eye(3, device=device, dtype=torch.float64), atol=1e-12, rtol=0)
+        self.gradcheck(kornia.geometry.conversions.quaternion_exp_to_log, (quaternion[None],))
+
+    def test_eps_still_clamps_for_non_positive_w_6207(self, device, dtype):
+        # The clamp is kept for w <= 0: the antipode of the identity still comes back as the identity's log.
+        _skip_if_dtype_unavailable(device, dtype)
+        quaternion = torch.tensor([-1.0, 0.0, 0.0, 0.0], device=device, dtype=dtype)
+        log = kornia.geometry.conversions.quaternion_exp_to_log(quaternion)
+        self.assert_close(log, torch.zeros(3, device=device, dtype=dtype))
+
+    def test_gradcheck_at_the_identity_6207(self, device):
+        quaternion = torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=device, dtype=torch.float64)
+        self.gradcheck(kornia.geometry.conversions.quaternion_exp_to_log, (quaternion,))
+
+    @pytest.mark.applies_to(dtypes=("float32", "float64"), reason="the fit needs float32 or float64 steps")
+    def test_fit_from_the_identity_moves_6207(self, device, dtype):
+        _skip_if_dtype_unavailable(device, dtype)
+        target = torch.tensor([0.1, -0.2, 0.3], device=device, dtype=dtype)
+        quaternion = torch.tensor([1.0, 0.0, 0.0, 0.0], device=device, dtype=dtype, requires_grad=True)
+        optimizer = torch.optim.SGD([quaternion], lr=0.5)
+        for _ in range(50):
+            optimizer.zero_grad()
+            ((kornia.geometry.conversions.quaternion_exp_to_log(quaternion) - target) ** 2).sum().backward()
+            optimizer.step()
+        self.assert_close(
+            kornia.geometry.conversions.quaternion_exp_to_log(quaternion.detach()), target, atol=1e-4, rtol=0
+        )
+
     def test_dynamo(self, device, dtype, torch_optimizer):
         quaternion = torch.tensor((0.0, 0.0, 1.0, 0.0), device=device, dtype=dtype)
         op = kornia.geometry.conversions.quaternion_exp_to_log
@@ -1759,8 +1827,9 @@ class TestQuaternionExpToLog(BaseTester):
         # axis-angle vector -- so quaternion_exp_to_log(q) == quaternion_to_axis_angle(q) / 2, but
         # ONLY on the w >= 0 half. The two functions treat the double cover differently:
         # quaternion_to_axis_angle collapses q and -q onto the same |theta| <= pi vector, while
-        # quaternion_exp_to_log takes acos(w) at face value and returns (pi - theta/2) along the
-        # negated axis for w < 0. The second half of this pin states that divergence explicitly,
+        # quaternion_exp_to_log takes the angle atan2(||u||, w) of the quaternion as given (acos(w) for
+        # a unit one, u the vector part) and returns (pi - theta/2) along the negated axis for w < 0.
+        # The second half of this pin states that divergence explicitly,
         # because "log is half the axis-angle" is false without the restriction: over 500 random
         # float64 unit quaternions (seeded torch.Generator(3)) the two agree to 4.44e-16 on the
         # 243 with w >= 0 and disagree by up to 3.1367975802888637 on the 257 with w < 0.
@@ -2375,12 +2444,14 @@ class TestRotationMatrixToAngleAxis(BaseTester):
         )
 
     def test_convention_axis_angle_matrix_roundtrip_is_accurate_in_float64(self, device):
-        # rotation_matrix_to_axis_angle(axis_angle_to_rotation_matrix(v)) returns v to roundoff,
-        # except on the low-angle Taylor branch (theta**2 <= 1e-6), whose second-order truncation
-        # leaves about theta**3 / 6 (1.2e-10 at the 9e-4 row). 1e-9 keeps ~8x headroom over that
-        # and would catch a first-order branch (theta**2 / 2 = 4e-7). Measured over 2e5 float64
-        # axis-angles drawn in float64 (uniform, log-spaced small and near-pi angles): 1.6e-10 max,
-        # at theta just under 1e-3; 1.3e-15 max for theta near pi.
+        # rotation_matrix_to_axis_angle(axis_angle_to_rotation_matrix(v)) returns v to roundoff, the
+        # low-angle Taylor branch (theta**2 <= 1e-6) included: that branch keeps the theta**2 terms of
+        # both series (kornia#4838), so its truncation is theta**5 / 120, below float64 rounding (the
+        # second-order branch it replaced left theta**3 / 6, 1.2e-10 at the 9e-4 row, which
+        # test_convention_low_angle_branch_matches_quaternion_route_4838 pins). 1e-9 catches a
+        # first-order branch (theta**2 / 2 = 4e-7). Measured over 2e5 float64 axis-angles drawn in
+        # float64 (uniform, log-spaced small and near-pi angles): 7.9e-18 max on the Taylor branch, at
+        # theta just under 1e-3; 1.6e-15 max, for theta near pi.
         # Snippet used to generate the inputs (stdlib only):
         #   n = math.sqrt(14.0); axis = (1 / n, 2 / n, 3 / n)
         #   [[theta * a for a in axis] for theta in (9e-4, 1e-3, 0.7, 2.0, math.pi)]
@@ -2444,6 +2515,10 @@ class TestRadDegConversions(BaseTester):
         x_deg = 180.0 * torch.rand(batch_shape, device=device, dtype=torch.float64)
         self.gradcheck(kornia.geometry.conversions.deg2rad, (x_deg,))
 
+    @pytest.mark.applies_to(
+        when=lambda p: p["device_name"] != "mps",
+        reason="MPS has no float64, and this pin is float64-only by construction",
+    )
     @pytest.mark.parametrize(
         ("op_name", "arg", "expected"),
         [
@@ -2458,9 +2533,6 @@ class TestRadDegConversions(BaseTester):
         # so a 90-degree input should produce the expected quarter-turn matrix without
         # the previous float32 pi bias.
         # float64 is hardcoded because this regression specifically checks double precision.
-
-        if device.type == "mps":
-            pytest.skip("MPS has no float64, and this pin is float64-only by construction")
 
         op = getattr(kornia.geometry.conversions, op_name)
 
@@ -2600,20 +2672,11 @@ class TestPolCartConversions(BaseTester):
         rho_origin = kornia.geometry.conversions.cart2pol(zero, zero)[0]
         self.assert_close(rho_origin, zero, atol=0.0, rtol=0.0)
 
-        # Use float64 for the tiny-radius regression where supported so the
-        # sqrt(x**2) round-trip is not dominated by float32 precision.
-        tiny_dtype = torch.float32 if device.type == "mps" else torch.float64
-        tiny_rtol = 2e-3 if tiny_dtype == torch.float32 else 1e-12
-        tiny_atol = 1e-7 if tiny_dtype == torch.float32 else 1e-15
-
-        x = torch.tensor(5.0e-5, device=device, dtype=tiny_dtype)
-        y = torch.tensor(0.0, device=device, dtype=tiny_dtype)
-        rho_sub_eps = kornia.geometry.conversions.cart2pol(x, y)[0]
-        self.assert_close(rho_sub_eps, x, rtol=tiny_rtol, atol=tiny_atol)
-
-        x = torch.tensor(1.0e-4, device=device, dtype=tiny_dtype)
-        rho_at_eps = kornia.geometry.conversions.cart2pol(x, y)[0]
-        self.assert_close(rho_at_eps, x, rtol=tiny_rtol, atol=tiny_atol)
+        # inside the eps neighbourhood and at its edge the radius is |x| exactly, in the test dtype; it used to be
+        # (rho + 1) - 1, which this test tolerated with float64 and rtol=2e-3 (#6440)
+        x = torch.tensor([5.0e-5, 1.0e-4], device=device, dtype=dtype)
+        rho_sub_eps = kornia.geometry.conversions.cart2pol(x, torch.zeros_like(x))[0]
+        self.assert_close(rho_sub_eps, x, atol=0.0, rtol=0.0)
 
         x = torch.tensor(3.0, device=device, dtype=dtype)
         y = torch.tensor(4.0, device=device, dtype=dtype)
@@ -2627,6 +2690,137 @@ class TestPolCartConversions(BaseTester):
 
         self.assert_close(rho, torch.tensor(0.0, device=device, dtype=torch.float32))
         self.assert_close(xy.grad, torch.zeros_like(xy))
+
+    @pytest.mark.parametrize(
+        "rho_dtype, x, y",
+        [
+            # a float16 x**2 + y**2 overflows from a radius of about 256 (#6414); float32 holds it
+            (torch.float16, 300.0, 150.0),
+            (torch.float16, 60000.0, 30000.0),
+            # a float16 x**2 + y**2 underflows: the radius came back inexact
+            (torch.float16, 2e-4, 0.0),
+        ],
+    )
+    def test_cart2pol_rho_is_correctly_rounded_when_square_sum_is_not_representable(self, rho_dtype, x, y, device):
+        # Expected: the float64 hypot of the dtype-rounded inputs, rounded once to the dtype.
+        xt = torch.tensor(x, device=device, dtype=rho_dtype)
+        yt = torch.tensor(y, device=device, dtype=rho_dtype)
+        # rounded to rho_dtype on the CPU before it moves, so no float64 tensor reaches the device (MPS has none)
+        expected = torch.tensor(math.hypot(xt.item(), yt.item()), dtype=torch.float64).to(rho_dtype).to(device)
+
+        rho = kornia.geometry.conversions.cart2pol(xt, yt)[0]
+
+        self.assert_close(rho, expected, atol=0.0, rtol=0.0)
+
+    def test_cart2pol_float16_rho_with_a_0d_float32_operand_is_formed_in_float32(self, device):
+        # rho is float16 under torch's rank-aware promotion, so its square sum must still be formed in float32 (#6414):
+        # promote_types(float16, float32) would say float32 and skip that
+        x = torch.tensor([300.0], device=device, dtype=torch.float16)
+        y = torch.tensor(150.0, device=device, dtype=torch.float32)
+
+        rho = kornia.geometry.conversions.cart2pol(x, y)[0]
+
+        assert rho.dtype == torch.float16
+        self.assert_close(rho, torch.tensor([335.5], device=device, dtype=torch.float16), atol=0.0, rtol=0.0)
+
+    @pytest.mark.parametrize("radius", [1e-4, 5e-5, 1e-5, 1e-6, 5e-8])
+    def test_cart2pol_rho_is_exact_inside_eps_6440(self, radius, device, dtype):
+        # Inside the eps neighbourhood rho was computed as (rho + 1) - 1, which rounded it to a multiple of the
+        # spacing at 1 (#6440); it is now the exact square root, sqrt(x ** 2) = |x|.
+        x = torch.tensor([radius, -radius], device=device, dtype=dtype)
+
+        rho = kornia.geometry.conversions.cart2pol(x, torch.zeros_like(x))[0]
+
+        self.assert_close(rho, x.abs(), atol=0.0, rtol=0.0)
+
+    def test_cart2pol_rho_gradient_is_finite_for_a_large_radius(self, device):
+        # d rho / d (x, y) = (x, y) / rho = (2, 1) / sqrt(5), also where the float16 x**2 + y**2 overflows.
+        rho_dtype = torch.float16
+        xy = torch.tensor([300.0, 150.0], device=device, dtype=rho_dtype, requires_grad=True)
+
+        kornia.geometry.conversions.cart2pol(xy[0], xy[1])[0].backward()
+
+        expected = torch.tensor([2.0, 1.0], device=device, dtype=torch.float32) / math.sqrt(5.0)
+        self.assert_close(xy.grad.float(), expected, atol=1e-2, rtol=1e-2)
+
+    @pytest.mark.parametrize("rho_dtype", [torch.float16, torch.bfloat16, torch.float32])
+    def test_cart2pol_rho_gradient_does_not_overflow_for_a_large_upstream_gradient(self, rho_dtype, device):
+        # The backward pass must not form upstream * x before dividing by rho: in float16 a 30000 upstream
+        # gradient times x = 3 overflows although the result, 30000 * (0.6, 0.8), is representable.
+        xy = torch.tensor([3.0, 4.0], device=device, dtype=rho_dtype, requires_grad=True)
+
+        rho = kornia.geometry.conversions.cart2pol(xy[0], xy[1])[0]
+        rho.backward(torch.tensor(30000.0, device=device, dtype=rho_dtype))
+
+        expected = torch.tensor([18000.0, 24000.0], device=device, dtype=torch.float32)
+        self.assert_close(xy.grad.float(), expected, atol=0.0, rtol=1e-2)
+
+    @pytest.mark.applies_to(
+        when=lambda p: not (p["device_name"] == "mps" and torch.float64 in (p["x_dtype"], p["y_dtype"])),
+        reason="MPS does not support float64",
+    )
+    @pytest.mark.parametrize(
+        "x_dtype, x_shape, y_dtype, y_shape, expected",
+        [
+            (torch.float32, (3,), torch.float64, (), torch.float32),
+            (torch.float16, (3,), torch.float32, (), torch.float16),
+            (torch.float64, (), torch.float32, (3,), torch.float32),
+            (torch.int64, (3,), torch.int64, (3,), None),  # None: the default float dtype
+        ],
+    )
+    def test_cart2pol_rho_dtype_follows_torch_promotion_like_phi(
+        self, x_dtype, x_shape, y_dtype, y_shape, expected, device
+    ):
+        # rho has the dtype of sqrt(x**2 + y**2) under torch's rank-aware promotion, as phi = atan2(y, x) does: a 0-d
+        # operand does not decide it, and integer input gives the default float dtype.
+        expected = torch.get_default_dtype() if expected is None else expected
+        x = torch.full(x_shape, 3, device=device, dtype=x_dtype)
+        y = torch.full(y_shape, 4, device=device, dtype=y_dtype)
+
+        rho, phi = kornia.geometry.conversions.cart2pol(x, y)
+
+        assert rho.dtype == phi.dtype == expected
+        self.assert_close(rho, torch.full_like(rho, 5.0))
+
+    def test_cart2pol_torchscript_matches_eager(self, device, dtype):
+        # cart2pol is reached from scripted code (kornia.feature.mkd), so it must stay scriptable. (300, 150) and
+        # (1e4, 5e3) overflow a float16 square sum, 5e-5 lies inside eps, and (0, 0) is the origin.
+        x = torch.tensor([3.0, 0.0, 300.0, 1e4, 5e-5], device=device, dtype=dtype)
+        y = torch.tensor([4.0, 0.0, 150.0, 5e3, 0.0], device=device, dtype=dtype)
+        scripted = torch.jit.script(kornia.geometry.conversions.cart2pol)
+
+        rho, phi = scripted(x, y)
+
+        expected_rho, expected_phi = kornia.geometry.conversions.cart2pol(x, y)
+        self.assert_close(rho, expected_rho, atol=0.0, rtol=0.0)
+        self.assert_close(phi, expected_phi, atol=0.0, rtol=0.0)
+
+    @pytest.mark.applies_to(dtypes=("float32",), reason="the exported graph is checked once, in float32")
+    @pytest.mark.device_agnostic
+    def test_cart2pol_onnx_export_legacy_matches_eager(self, dtype):
+        # cart2pol must stay exportable: 5e-5 takes the inside-eps branch and (0, 0) is the origin, the rest the
+        # outside one.
+        pytest.importorskip("onnx")
+        ort = pytest.importorskip("onnxruntime")
+
+        class Cart2Pol(torch.nn.Module):
+            def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+                return torch.stack(kornia.geometry.conversions.cart2pol(x, y), -1)
+
+        x = torch.tensor([3.0, 0.0, 300.0, 5e-5, -2.0], dtype=dtype)
+        y = torch.tensor([4.0, 0.0, 150.0, 0.0, -1.0], dtype=dtype)
+        model = Cart2Pol()
+        buffer = io.BytesIO()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            torch.onnx.export(model, (x, y), buffer, input_names=["x", "y"], opset_version=17, dynamo=False)
+        session = ort.InferenceSession(buffer.getvalue(), providers=["CPUExecutionProvider"])
+        exported = torch.from_numpy(session.run(None, {"x": x.numpy(), "y": y.numpy()})[0])
+        eager = model(x, y)
+        self.assert_close(exported[:, 0], eager[:, 0])
+        # phi is compared off the origin only: the exported atan2(0, 0) is nan, independently of the radius
+        off_origin = (x != 0) | (y != 0)
+        self.assert_close(exported[off_origin, 1], eager[off_origin, 1])
 
     def test_convention_positive_rotation_decreases_cart2pol_phi(self, device, dtype):
         # Cross-symbol convention pin: enforces the opposite-sense relation between
@@ -2801,6 +2995,25 @@ class TestConvertAtoH(BaseTester):
         )
         self.assert_close(out, expected)
 
+    @pytest.mark.parametrize(
+        "op,shape",
+        [
+            (kornia.geometry.conversions.convert_affinematrix_to_homography, (1, 2, 3)),
+            (kornia.geometry.conversions.convert_affinematrix_to_homography3d, (1, 3, 4)),
+        ],
+    )
+    @pytest.mark.parametrize("int_dtype", [torch.int64, torch.int32, torch.bool])
+    def test_exception_rejects_non_floating_input(self, op, shape, int_dtype, device):
+        # Integer or bool input used to surface as a bare torch RuntimeError from the in-place
+        # "+= 1.0" on the padded homography ("result type Float can't be cast to the desired
+        # output type Long"), naming no kornia argument. Now rejected up front by name.
+        # Snippet used to generate the old behaviour (torch only):
+        #   convert_affinematrix_to_homography(torch.ones(1, 2, 3, dtype=torch.int64))
+        #     -> RuntimeError: result type Float can't be cast to the desired output type Long
+        A = torch.ones(shape, device=device, dtype=int_dtype)
+        with pytest.raises(ValueError, match=rf"floating point or complex.*{int_dtype}"):
+            op(A)
+
 
 class TestConvertPointsFromHomogeneous(BaseTester):
     @pytest.mark.parametrize("batch_shape", [(2, 3), (1, 2, 3), (2, 3, 3), (5, 5, 3)])
@@ -2861,6 +3074,10 @@ class TestConvertPointsFromHomogeneous(BaseTester):
 
         self.assert_close(actual, expected)
 
+    @pytest.mark.applies_to(
+        dtypes=("bfloat16", "float32", "float64"),
+        reason="float16 underflows w=2e-8 to 0, which takes the |w| <= eps passthrough branch instead",
+    )
     def test_convention_divides_by_exactly_w(self, device, dtype):
         # For |w| > eps the point is divided by exactly w, matching OpenCV's
         # convertPointsFromHomogeneous (scale = fabs(w) > FLT_EPSILON ? 1./w : 1.), see
@@ -2868,8 +3085,6 @@ class TestConvertPointsFromHomogeneous(BaseTester):
         # which made the result 33 % low here (#3938).
         # Snippet used to generate expected (by hand):
         #   2 / 2e-8, 4 / 2e-8 -> [1e8, 2e8]
-        if dtype == torch.float16:
-            pytest.skip("float16 underflows w=2e-8 to 0, which takes the |w| <= eps passthrough branch instead")
 
         points = torch.tensor([[2.0, 4.0, 2e-8]], device=device, dtype=dtype)
 
@@ -2878,6 +3093,10 @@ class TestConvertPointsFromHomogeneous(BaseTester):
         expected = torch.tensor([[1e8, 2e8]], device=device, dtype=dtype)
         self.assert_close(out, expected)
 
+    @pytest.mark.applies_to(
+        dtypes=("bfloat16", "float32", "float64"),
+        reason="float16 underflows w=2**-26 to 0 (the |w| <= eps passthrough branch) and overflows 2**27",
+    )
     def test_division_is_exact_for_both_signs_of_w(self, device, dtype):
         # Companion to the test above: the same small |w| in both signs. The division used to
         # be by w + eps, which is not sign-aware, so it grew a small positive denominator and
@@ -2889,8 +3108,6 @@ class TestConvertPointsFromHomogeneous(BaseTester):
         # literals do not silently track a later change to the default.
         # Snippet used to generate expected (by hand, all values exact in binary):
         #   2 / 2 ** -26 -> 2 ** 27 = 134217728.0,  4 / 2 ** -26 -> 2 ** 28 = 268435456.0
-        if dtype == torch.float16:
-            pytest.skip("float16 underflows w=2**-26 to 0 (the |w| <= eps passthrough branch) and overflows 2**27")
 
         cpfh = kornia.geometry.conversions.convert_points_from_homogeneous
         w = 2.0**-26
@@ -2998,6 +3215,27 @@ class TestNormalizePixelCoordinates(BaseTester):
         expected = torch.tensor([[-1.0, -1.0], [-0.33333333, -0.33333333], [1.0, 1.0]], device=device, dtype=dtype)
         self.assert_close(out, expected)
 
+    def test_convention_half_pixel_formula(self, device, dtype):
+        # Convention pin: align_corners=False maps x -> (2*x + 1)/W - 1, the convention of grid_sample's own
+        # default, which then reads the first and last pixel centres back at those pixels.
+        # Snippet used to generate expected (stdlib only):
+        #   H = 3, W = 5: (2 * 0 + 1) / 5 - 1, (2 * 0 + 1) / 3 - 1, (2 * 4 + 1) / 5 - 1, (2 * 2 + 1) / 3 - 1
+        #   -> -0.8, -0.6666666666666667, 0.8, 0.6666666666666667
+        #   H = 2, W = 4, img = arange(1, 9).view(2, 4): img[0, 0], img[1, 3] -> 1.0, 8.0
+        # The read-back uses H = 2, W = 4, whose corners (+-0.75, +-0.5) are exact in every dtype: float16 rounds
+        # -0.8 to -0.7998, and on MPS grid_sample then reads pixel (0, 0) of a 3 x 5 ramp 0.0017 off.
+        pts = torch.tensor([[0.0, 0.0], [4.0, 2.0]], device=device, dtype=dtype)
+
+        out = kornia.geometry.conversions.normalize_pixel_coordinates(pts, 3, 5, align_corners=False)
+
+        expected = torch.tensor([[-0.8, -2.0 / 3.0], [0.8, 2.0 / 3.0]], device=device, dtype=dtype)
+        self.assert_close(out, expected)
+        corners = torch.tensor([[0.0, 0.0], [3.0, 1.0]], device=device, dtype=dtype)
+        grid = kornia.geometry.conversions.normalize_pixel_coordinates(corners, 2, 4, align_corners=False)
+        img = torch.arange(1.0, 9.0, device=device, dtype=dtype).view(1, 1, 2, 4)
+        sampled = torch.nn.functional.grid_sample(img, grid.view(1, 1, 2, 2), align_corners=False).flatten()
+        self.assert_close(sampled, torch.tensor([1.0, 8.0], device=device, dtype=dtype), atol=0.0, rtol=0.0)
+
     def test_convention_positional_order_is_height_then_width(self, device, dtype):
         # Convention pin: the positional signature is (pixel_coordinates, height, width), which is
         # the reverse of the per-point (x, y) -> (width, height) scaling order: slot 0 is scaled by
@@ -3098,7 +3336,10 @@ class TestNormalizePixelCoordinates(BaseTester):
             runtime = torch.zeros(1, 1, runtime_height, 4, device=device, dtype=dtype)
             convert = Convert()
             traced = torch.jit.trace(convert, (example, coords))
-            actual = traced(runtime, coords)
+            # TorchScript's CUDA fuser keeps a half chain in float32 and rounds once, one ulp from eager; the
+            # comparison is about the traced shape, so it runs unfused.
+            with torch.jit.fuser("none"):
+                actual = traced(runtime, coords)
             expected = convert(runtime, coords)
             self.assert_close(actual[0], expected[0], atol=0.0, rtol=0.0)
             self.assert_close(actual[1], expected[1], atol=0.0, rtol=0.0)
@@ -3117,7 +3358,8 @@ class TestNormalizePixelCoordinates(BaseTester):
             runtime = torch.zeros(1, 1, runtime_depth, 3, 4, device=device, dtype=dtype)
             convert = Convert3d()
             traced = torch.jit.trace(convert, (example, coords3d))
-            actual = traced(runtime, coords3d)
+            with torch.jit.fuser("none"):
+                actual = traced(runtime, coords3d)
             expected = convert(runtime, coords3d)
             self.assert_close(actual[0], expected[0], atol=0.0, rtol=0.0)
             self.assert_close(actual[1], expected[1], atol=0.0, rtol=0.0)
@@ -3418,6 +3660,43 @@ def test_normal_transform_capture_matches_eager_bitwise(align_corners, size):
     assert_close(exported(runtime), ExportTransform()(runtime), atol=0.0, rtol=0.0)
 
 
+@pytest.mark.parametrize("align_corners", [True, False])
+@pytest.mark.parametrize("size", [3, 11, 31, 251, 4051])
+@pytest.mark.skipif(not dynamic_export_is_available(), reason=DYNAMIC_EXPORT_UNAVAILABLE_REASON)
+def test_normal_transform3d_capture_matches_eager_bitwise(align_corners, size):
+    """The 3-D twin of the test above (#4503): the same single-division offset, the same sizes.
+
+    All three spatial dims are dynamic, so the depth and height offsets round under capture as well;
+    with only the width symbolic, a two-step ``ty``/``tz`` offset passes every size here.
+    """
+
+    class ExportTransform(torch.nn.Module):
+        def forward(self, volume):
+            return kornia.geometry.normal_transform_pixel3d(
+                volume.shape[-3], volume.shape[-2], volume.shape[-1], device=volume.device, align_corners=align_corners
+            )
+
+    example = torch.zeros(1, 1, 2, 4, 2)
+    exported = torch.export.export(
+        ExportTransform(),
+        (example,),
+        dynamic_shapes=(
+            {
+                2: torch.export.Dim("depth", min=1, max=size + 1),
+                3: torch.export.Dim("height", min=1, max=size + 1),
+                4: torch.export.Dim("width", min=1, max=size + 1),
+            },
+        ),
+    ).module()
+
+    # Each axis takes the probed size in turn while the other two stay at a mixed static-looking
+    # shape, so every offset is exercised at the size where the two-step form diverged, and the
+    # 4051 row stays cheap (no size**3 volume is ever allocated).
+    for shape in [(size, 4, 2), (2, size, 4), (4, 2, size), (size, size, 3), (3, size, size)]:
+        runtime = torch.zeros(1, 1, *shape)
+        assert_close(exported(runtime), ExportTransform()(runtime), atol=0.0, rtol=0.0)
+
+
 class TestNormalTransformPixel(BaseTester):
     # normal_transform_pixel and normal_transform_pixel3d have no test class of their own in this
     # file -- their existing coverage lives in tests/geometry/transform/test_homography_warper.py.
@@ -3713,10 +3992,10 @@ class TestNormalTransformPixel(BaseTester):
 
 
 class TestNormalizeHomography(BaseTester):
-    # normalize_homography, denormalize_homography and normalize_homography3d have no test class of
-    # their own in this file -- their existing coverage lives in
-    # tests/geometry/transform/test_homography_warper.py. The convention pins live here, next to
-    # normal_transform_pixel, whose corner-aligned convention all three inherit.
+    # normalize_homography, denormalize_homography, normalize_homography3d and
+    # denormalize_homography3d have no test class of their own in this file -- their existing
+    # coverage lives in tests/geometry/transform/test_homography_warper.py. The convention pins live
+    # here, next to normal_transform_pixel, whose corner-aligned convention all four inherit.
     # The CONVENTION pins below (composition, direction, round-trip, batching, 3-D) use sizes of
     # the form 2**k + 1 (3, 5, 9, 17) so that every 2/(size - 1) is exact in every dtype and those
     # pins compare at atol=rtol=0. The exactness invariant is theirs alone -- the numerical pins below
@@ -3727,24 +4006,23 @@ class TestNormalizeHomography(BaseTester):
     # pivots -- surviving BOTH inverse routes actually in play (the functions do NOT share one):
     # normalize_homography inverts through _inverse_3x3_closed_form (cofactor arithmetic, in
     # float32 for half dtypes -- products and sums of dyadic values, then division by a
-    # power-of-two determinant, all exact), while denormalize_homography and
-    # normalize_homography3d go through _torch_inverse_cast (torch.linalg.inv in eager mode,
+    # power-of-two determinant, all exact), while denormalize_homography and both 3-D functions
+    # go through _torch_inverse_cast (torch.linalg.inv in eager mode,
     # rounding-free on such triangular matrices, with a float32 upcast for half dtypes and a
     # closed-form 3x3 fallback under tracing -- each exactness-preserving on these values). A
     # future non-triangular normalization (a #3904 align_corners variant, say) voids the atol=0
     # claim on EVERY route and needs a tolerance instead.
-    # No pin asserts anything about kornia#3962 (no denormalize_homography3d, no
-    # ColmapQTVecs_to_ARKitQTVecs) -- a missing symbol is a scope question, not a defect.
     # NOTE: kornia#3904 landed and moved none of these. normalize_homography and
     # denormalize_homography now take an align_corners argument and forward it to
     # normal_transform_pixel, but it defaults to True, so the composition, direction, round-trip,
     # batching and 3-D pins here -- and the #3957 singleton pin -- still see the
-    # corner-aligned 2/(size - 1) constants they were written against. normalize_homography3d has no
-    # such argument at all. A change to that default, not the parameter, is what would flip them.
+    # corner-aligned 2/(size - 1) constants they were written against. normalize_homography3d and
+    # denormalize_homography3d take the same argument with the same default since #4503. A change to
+    # that default, not the parameter, is what would flip them.
     # They record current default behavior; none of them ratifies that choice as contract.
 
     def test_gradcheck(self, device):
-        # The three functions are on the warp_perspective path and are differentiable in their
+        # The four functions are on the warp paths and are differentiable in their
         # homography argument, and nothing in the suite checked that: neither this file nor
         # test_homography_warper.py had a gradcheck for any of them before this pin
         # (`grep -rn "normalize_homography" tests/ | grep gradcheck` was empty). Each is linear in
@@ -3771,6 +4049,46 @@ class TestNormalizeHomography(BaseTester):
             partial(kornia.geometry.conversions.normalize_homography3d, dsize_src=(2, 4, 5), dsize_dst=(3, 8, 9)),
             (homography3d,),
         )
+        self.gradcheck(
+            partial(kornia.geometry.conversions.denormalize_homography3d, dsize_src=(2, 4, 5), dsize_dst=(3, 8, 9)),
+            (homography3d,),
+        )
+
+    @pytest.mark.parametrize("int_dtype", [torch.int64, torch.int32, torch.uint8, torch.bool])
+    @pytest.mark.parametrize("dsize_dst", [(2, 2, 2), (2, 2, 5)])
+    def test_exception_denormalize_homography3d_rejects_integer_homography(self, device, int_dtype, dsize_dst):
+        # An integer homography used to cast the normalization matrices back to integers:
+        # torch.eye(4, dtype=int64) with sizes (2, 2, 2) returned diag(0, 0, 0, 1) and with
+        # dst (2, 2, 5) raised a singular-matrix error from the integer-truncated inverse.
+        # The function rejects the dtype up front; the caller casts (see #3959 for the siblings).
+        # Snippet used to generate the old behaviour (torch only):
+        #   denormalize_homography3d(torch.eye(4, dtype=torch.int64), (2, 2, 2), (2, 2, 2)) -> diag(0, 0, 0, 1)
+        #   denormalize_homography3d(torch.eye(4, dtype=torch.int64), (2, 2, 2), (2, 2, 5)) -> _LinAlgError
+        homography = torch.eye(4, device=device).to(int_dtype)
+        with pytest.raises(TypeCheckError, match=r"dst_pix_trans_src_pix.*floating point.*" + str(int_dtype)):
+            kornia.geometry.conversions.denormalize_homography3d(homography, (2, 2, 2), dsize_dst)
+        with pytest.raises(TypeError):
+            kornia.geometry.conversions.denormalize_homography3d(homography[None], (2, 2, 2), dsize_dst)
+
+    @pytest.mark.parametrize("complex_dtype", [torch.complex64, torch.complex128])
+    def test_exception_denormalize_homography3d_rejects_complex_homography(self, complex_dtype):
+        # CPU tensors: the guard runs before any arithmetic and MPS has no complex128.
+        # _torch_inverse_cast inverts complex matrices in float32, so complex128 lost ~7e-8 on an
+        # identity transform (equal sizes, (8, 8, 8)). Only real floating point is accepted.
+        # Snippet used to generate the old behaviour (torch only):
+        #   H = torch.eye(4, dtype=torch.complex128)
+        #   (denormalize_homography3d(H, (8, 8, 8), (8, 8, 8)) - H).abs().max() -> 6.8e-08
+        homography = torch.eye(4, dtype=complex_dtype)
+        with pytest.raises(TypeCheckError, match=r"dst_pix_trans_src_pix.*real floating point.*" + str(complex_dtype)):
+            kornia.geometry.conversions.denormalize_homography3d(homography, (8, 8, 8), (8, 8, 8))
+
+    def test_dynamo_denormalize_homography3d(self, device, dtype, torch_optimizer):
+        homography = torch.eye(4, device=device, dtype=dtype)[None] + 0.125
+        op = partial(kornia.geometry.conversions.denormalize_homography3d, dsize_src=(3, 5, 9), dsize_dst=(5, 9, 17))
+        actual = torch_optimizer(op)(homography)
+        expected = op(homography)
+
+        self.assert_close(actual, expected)
 
     def test_convention_maps_normalized_src_to_normalized_dst(self, device, dtype):
         # Convention pin: the returned matrix has the SAME src -> dst direction as its input,
@@ -3940,18 +4258,7 @@ class TestNormalizeHomography(BaseTester):
         #     -> [[4.0, 0.5, 0.125, 4.125], [-1.0, 2.0, 0.5, 1.0],
         #         [1.0, -2.0, 4.0, 5.0], [0.0, 0.0, 0.0, 1.0]]
         _skip_if_dtype_unavailable(device, dtype)
-        homography = torch.tensor(
-            [
-                [
-                    [2.0, 0.5, 0.25, 2.0],
-                    [-0.25, 1.0, 0.5, 1.0],
-                    [0.125, -0.5, 2.0, 3.0],
-                    [0.0, 0.0, 0.0, 1.0],
-                ]
-            ],
-            device=device,
-            dtype=dtype,
-        )
+        homography = torch.tensor(_DIRECTION_H3D, device=device, dtype=dtype)
 
         normalized = kornia.geometry.conversions.normalize_homography3d(homography, (3, 5, 9), (5, 9, 17))
         swapped = kornia.geometry.conversions.normalize_homography3d(homography, (5, 9, 17), (3, 5, 9))
@@ -3991,6 +4298,84 @@ class TestNormalizeHomography(BaseTester):
             rtol=0.0,
         )
 
+    def test_convention_3d_denormalize_is_the_mirror_composition(self, device, dtype):
+        # Convention pin: denormalize_homography3d(H, dsize_src, dsize_dst) composes
+        # N(dsize_dst)^-1 @ H @ N(dsize_src) -- the mirror of normalize_homography3d, with the same
+        # (depth, height, width) argument roles. Pinned on the same input and sizes as the 3-D
+        # normalize pin above, and with the size arguments exchanged, so the pin is about direction
+        # as well as values.
+        # Snippet used to generate expected (torch only, executed on cpu float64; the closed form
+        # inv(N_dst) @ H @ N_src with N = normal_transform_pixel3d matches it to 0.0):
+        #   H = [[2, 0.5, 0.25, 2], [-0.25, 1, 0.5, 1], [0.125, -0.5, 2, 3], [0, 0, 0, 1]]
+        #   denormalize_homography3d(H, (3, 5, 9), (5, 9, 17))
+        #     -> [[4.0, 2.0, 2.0, 2.0], [-0.25, 2.0, 2.0, 3.0],
+        #         [0.0625, -0.5, 4.0, 4.75], [0.0, 0.0, 0.0, 1.0]]
+        #   denormalize_homography3d(H, (5, 9, 17), (3, 5, 9))
+        #     -> [[1.0, 0.5, 0.5, 1.0], [-0.0625, 0.5, 0.5, 1.5],
+        #         [0.015625, -0.125, 1.0, 2.375], [0.0, 0.0, 0.0, 1.0]]
+        _skip_if_dtype_unavailable(device, dtype)
+        homography = torch.tensor(_DIRECTION_H3D, device=device, dtype=dtype)
+
+        denormalized = kornia.geometry.conversions.denormalize_homography3d(homography, (3, 5, 9), (5, 9, 17))
+        swapped = kornia.geometry.conversions.denormalize_homography3d(homography, (5, 9, 17), (3, 5, 9))
+
+        self.assert_close(
+            denormalized,
+            torch.tensor(
+                [[[4.0, 2.0, 2.0, 2.0], [-0.25, 2.0, 2.0, 3.0], [0.0625, -0.5, 4.0, 4.75], [0.0, 0.0, 0.0, 1.0]]],
+                device=device,
+                dtype=dtype,
+            ),
+            atol=0.0,
+            rtol=0.0,
+        )
+        self.assert_close(
+            swapped,
+            torch.tensor(
+                [
+                    [
+                        [1.0, 0.5, 0.5, 1.0],
+                        [-0.0625, 0.5, 0.5, 1.5],
+                        [0.015625, -0.125, 1.0, 2.375],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ]
+                ],
+                device=device,
+                dtype=dtype,
+            ),
+            atol=0.0,
+            rtol=0.0,
+        )
+
+    def test_convention_3d_normalize_and_denormalize_round_trip(self, device, dtype):
+        # Convention pin: the 3-D leg of test_convention_normalize_and_denormalize_round_trip, with
+        # the same two-leg structure and the same tolerance reasoning -- both compositions, bitwise
+        # at dyadic sizes on a literal whose intermediates are exact, and within atol = 32 * eps,
+        # rtol = 8 * eps at non-dyadic sizes, where each entry passes through four matrix products
+        # and two 4x4 inverses (both through _torch_inverse_cast here). Measured float32 deviations
+        # against a bound of 3.8e-06: 4.77e-07 for denormalize(normalize(H)) and 2.38e-07 for the
+        # reverse.
+        # Snippet used to generate expected (torch only, executed on cpu at every dtype):
+        #   H = [[1.25, 0.25, 0.5, 4], [-0.5, 0.75, 0.25, 2], [0.25, -0.125, 1.5, 1],
+        #        [0.0625, 0.125, 0.03125, 1]]
+        #   denormalize_homography3d(normalize_homography3d(H, s, d), s, d) == H  (bitwise)
+        #   normalize_homography3d(denormalize_homography3d(H, s, d), s, d) == H  (bitwise)
+        #   with s = (3, 5, 9), d = (5, 9, 17)
+        _skip_if_dtype_unavailable(device, dtype)
+        normalize_homography3d = kornia.geometry.conversions.normalize_homography3d
+        denormalize_homography3d = kornia.geometry.conversions.denormalize_homography3d
+        homography = torch.tensor(_ROUND_TRIP_H3D, device=device, dtype=dtype)
+
+        for src, dst, atol, rtol in (
+            ((3, 5, 9), (5, 9, 17), 0.0, 0.0),
+            ((4, 5, 7), (6, 8, 11), 32.0 * torch.finfo(dtype).eps, 8.0 * torch.finfo(dtype).eps),
+        ):
+            denorm_of_norm = denormalize_homography3d(normalize_homography3d(homography, src, dst), src, dst)
+            norm_of_denorm = normalize_homography3d(denormalize_homography3d(homography, src, dst), src, dst)
+
+            self.assert_close(denorm_of_norm, homography, atol=atol, rtol=rtol)
+            self.assert_close(norm_of_denorm, homography, atol=atol, rtol=rtol)
+
     def test_convention_float64_input_gets_float64_normalization_constants(self, device):
         # A float64 homography is normalized with float64 constants, so the entries carry float64
         # accuracy. For sizes (4, 4) -> (6, 6) the (0, 0) entry is mathematically
@@ -4015,6 +4400,7 @@ class TestNormalizeHomography(BaseTester):
             ("normalize_homography", (4, 4), (6, 6)),
             ("denormalize_homography", (4, 4), (6, 6)),
             ("normalize_homography3d", (4, 4, 7), (6, 6, 9)),
+            ("denormalize_homography3d", (4, 4, 7), (6, 6, 9)),
         ],
     )
     def test_scripted_normalization_constants_match_eager(self, device, dtype, op_name, src, dst):
@@ -4055,7 +4441,7 @@ class TestNormalizeHomography(BaseTester):
 
     @pytest.mark.parametrize(("op_name", "wrong_size"), _WRONG_SIZE_CASES, ids=_WRONG_SIZE_IDS)
     def test_convention_the_shape_guard_accepts_rank_2_and_3_only_3960(self, op_name, wrong_size, device):
-        # Each of the three functions carries its own copy of the shape guard. It accepts an
+        # Each of the four functions carries its own copy of the shape guard. It accepts an
         # unbatched (N, N) or a batched (B, N, N) matrix -- both come back as (1, N, N) here -- and
         # rejects a wrong-sized matrix and a rank-4 one itself, with a ValueError naming the
         # argument and the expected BxNxN shape. _raised_by_a_kornia_guard tells that apart from a
@@ -4070,7 +4456,7 @@ class TestNormalizeHomography(BaseTester):
 
         wrong_sized = torch.eye(wrong_size, device=device, dtype=torch.float32)[None]
         for rejected in (wrong_sized, eye.expand(2, 1, size, size)):
-            with pytest.raises(Exception) as excinfo:
+            with pytest.raises(ValueError) as excinfo:
                 op(rejected, *sizes)
             assert _raised_by_a_kornia_guard(excinfo.value), (
                 f"kornia#3960: {op_name} did not reject a {tuple(rejected.shape)} matrix in its guard"
@@ -4088,6 +4474,8 @@ class TestNormalizeHomography(BaseTester):
             kornia.geometry.conversions.denormalize_homography(identity, (4, 5), (4, 1)),
             kornia.geometry.conversions.normalize_homography3d(identity3d, (1, 4, 5), (3, 8, 9)),
             kornia.geometry.conversions.normalize_homography3d(identity3d, (3, 8, 9), (1, 4, 5)),
+            kornia.geometry.conversions.denormalize_homography3d(identity3d, (1, 4, 5), (3, 8, 9)),
+            kornia.geometry.conversions.denormalize_homography3d(identity3d, (3, 8, 9), (1, 4, 5)),
         ]
         assert all(torch.isfinite(output).all() for output in outputs)
 
@@ -4115,55 +4503,6 @@ class TestNormalizeHomography(BaseTester):
         runtime = torch.arange(float(runtime_height * 5), device=device).view(1, 1, runtime_height, 5)
         traced = torch.jit.trace(WarpPerspective(), (example, identity))
         self.assert_close(traced(runtime, identity), WarpPerspective()(runtime, identity), atol=0.0, rtol=0.0)
-
-
-class TestProjectPoints(BaseTester):
-    def test_smoke(self, device, dtype):
-        point_3d = torch.zeros(1, 3, device=device, dtype=dtype)
-        camera_matrix = torch.eye(3, device=device, dtype=dtype).expand(1, -1, -1)
-        point_2d = kornia.geometry.camera.project_points(point_3d, camera_matrix)
-        assert point_2d.shape == (1, 2)
-
-    def test_smoke_batch(self, device, dtype):
-        point_3d = torch.zeros(2, 3, device=device, dtype=dtype)
-        camera_matrix = torch.eye(3, device=device, dtype=dtype).expand(2, -1, -1)
-        point_2d = kornia.geometry.camera.project_points(point_3d, camera_matrix)
-        assert point_2d.shape == (2, 2)
-
-    def test_smoke_batch_multi(self, device, dtype):
-        point_3d = torch.zeros(2, 4, 3, device=device, dtype=dtype)
-        camera_matrix = torch.eye(3, device=device, dtype=dtype).expand(2, 4, -1, -1)
-        point_2d = kornia.geometry.camera.project_points(point_3d, camera_matrix)
-        assert point_2d.shape == (2, 4, 2)
-
-    def test_project_and_unproject(self, device, dtype):
-        point_3d = torch.tensor([[10.0, 2.0, 30.0]], device=device, dtype=dtype)
-        depth = point_3d[..., -1:]
-        camera_matrix = torch.tensor(
-            [[[2746.0, 0.0, 991.0], [0.0, 2748.0, 619.0], [0.0, 0.0, 1.0]]], device=device, dtype=dtype
-        )
-        point_2d = kornia.geometry.camera.project_points(point_3d, camera_matrix)
-        point_3d_hat = kornia.geometry.camera.unproject_points(point_2d, depth, camera_matrix)
-        self.assert_close(point_3d, point_3d_hat, atol=1e-4, rtol=1e-4)
-
-    def test_gradcheck(self, device):
-        # TODO: point [0, 0, 0] crashes
-        points_3d = torch.ones(1, 3, device=device, dtype=torch.float64)
-        camera_matrix = torch.eye(3, device=device, dtype=torch.float64).expand(1, -1, -1)
-
-        # evaluate function gradient
-        self.gradcheck(kornia.geometry.camera.project_points, (points_3d, camera_matrix))
-
-    def test_dynamo(self, device, dtype, torch_optimizer):
-        points_3d = torch.zeros(1, 3, device=device, dtype=dtype)
-        camera_matrix = torch.eye(3, device=device, dtype=dtype).expand(1, -1, -1)
-        op = kornia.geometry.camera.project_points
-        op_optimized = torch_optimizer(op)
-
-        actual = op_optimized(points_3d, camera_matrix)
-        expected = op(points_3d, camera_matrix)
-
-        self.assert_close(actual, expected)
 
 
 class TestDenormalizePointsWithIntrinsics(BaseTester):
@@ -4483,27 +4822,65 @@ class TestRt2Extrinsics(BaseTester):
 
         self.assert_close(extrinsics[0, :3, 3], torch.zeros(3, device=device, dtype=torch.float32), atol=0.0, rtol=0.0)
 
+    @pytest.mark.parametrize(
+        "requested_dtype", [torch.bool, torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64]
+    )
+    def test_Rt_rejects_nonfloating_dtype_3959(self, device, requested_dtype):
+        _skip_if_dtype_unavailable(device, requested_dtype)
+        rotation = torch.eye(3, device=device).to(requested_dtype)[None]
+        translation = torch.ones(1, 3, 1, device=device, dtype=requested_dtype)
+        with pytest.raises(ValueError, match="R and t must promote to a floating point or complex dtype") as excinfo:
+            Rt_to_matrix4x4(rotation, translation)
+        assert str(excinfo.value).endswith(f"Got {requested_dtype}.")
+
+    def test_Rt_names_the_promoted_dtype_3959(self, device):
+        # uint8 and int8 promote to int16, the dtype of neither input, so the message must name the promoted dtype.
+        rotation = torch.eye(3, device=device).to(torch.uint8)[None]
+        translation = torch.ones(1, 3, 1, device=device, dtype=torch.int8)
+        with pytest.raises(ValueError, match=r"Got torch\.int16\.$"):
+            Rt_to_matrix4x4(rotation, translation)
+
+    @pytest.mark.parametrize(
+        "rotation_dtype,translation_dtype",
+        [
+            (torch.int64, torch.float32),
+            (torch.bool, torch.float32),
+            (torch.float32, torch.int64),
+            (torch.float32, torch.float64),
+            (torch.complex64, torch.float32),
+            (torch.float32, torch.complex64),
+        ],
+    )
+    def test_Rt_preserves_promoted_dtype_3959(self, device, rotation_dtype, translation_dtype):
+        _skip_if_dtype_unavailable(device, rotation_dtype)
+        _skip_if_dtype_unavailable(device, translation_dtype)
+        try:  # MPS (torch 2.14, macOS 26.5) has no kernel to cat complex with real tensors
+            torch.cat([torch.zeros(1, device=device, dtype=d) for d in (rotation_dtype, translation_dtype)])
+        except RuntimeError as err:
+            pytest.skip(f"torch.cat cannot mix {rotation_dtype} and {translation_dtype} on {device}: {err}")
+        rotation = torch.eye(3, device=device, dtype=rotation_dtype)[None]
+        translation = torch.ones(1, 3, 1, device=device, dtype=translation_dtype)
+        expected_dtype = torch.promote_types(rotation_dtype, translation_dtype)
+        expected = torch.eye(4, device=device, dtype=expected_dtype)[None]
+        expected[:, :3, 3:] = translation.to(expected_dtype)
+        self.assert_close(Rt_to_matrix4x4(rotation, translation), expected, atol=0.0, rtol=0.0)
+
     def test_wart_int64_Rt_raises_while_4x4_and_pose_forms_accept_3959(self, device):
-        # Wart pin for kornia#3959: no function in this family guards against an int64 pose.
-        # Rt_to_matrix4x4 and the two frame functions built on it fail inside torch (the appended
-        # float row cannot be cast to Long), while the _4x4 forms and the pose pair return int64
-        # wherever the backend has integer batched matmul, and fail inside torch elsewhere. Every
-        # failure is classified by _raised_by_a_kornia_guard rather than by its type or message, so
-        # the pin flips when a guard is added to either side or when integers are promoted.
-        # Snippet used to generate expected (torch only, executed on cpu):
-        #   Rt_to_matrix4x4(eye(3, int64)[None], ones(1, 3, 1, int64)) -> RuntimeError
-        #   camtoworld_graphics_to_vision_4x4(eye(4, int64)[None]).dtype -> torch.int64
-        #   camtoworld_to_worldtocam_Rt(eye(3, int64)[None], ones(1, 3, 1, int64)) -> (int64, int64)
+        _skip_if_dtype_unavailable(device, torch.int64)
+        # Wart pin for kornia#3959: Rt_to_matrix4x4 and the two frame functions built on it reject an int64
+        # pose in a kornia guard, while the _4x4 forms of the same map and the pose pair return int64 on every
+        # backend, CUDA (no integer matmul kernels) included. The pin flips when the _4x4 side gains a guard
+        # (classified by _raised_by_a_kornia_guard), fails inside torch, or promotes integers.
         rotation = torch.eye(3, device=device, dtype=torch.int64)[None]
         translation = torch.ones(1, 3, 1, device=device, dtype=torch.int64)
         extrinsics = torch.eye(4, device=device, dtype=torch.int64)[None]
 
         for op in (Rt_to_matrix4x4, camtoworld_graphics_to_vision_Rt, camtoworld_vision_to_graphics_Rt):
-            with pytest.raises(Exception) as excinfo:
+            with pytest.raises(
+                ValueError, match="R and t must promote to a floating point or complex dtype"
+            ) as excinfo:
                 op(rotation, translation)
-            assert not _raised_by_a_kornia_guard(excinfo.value), (
-                f"kornia#3959: {op.__name__} now rejects int64 (R, t) in a guard of its own -- update the warning"
-            )
+            assert _raised_by_a_kornia_guard(excinfo.value)
 
         accepting = [
             (camtoworld_graphics_to_vision_4x4, (extrinsics,)),
@@ -4511,8 +4888,7 @@ class TestRt2Extrinsics(BaseTester):
             (camtoworld_to_worldtocam_Rt, (rotation, translation)),
             (worldtocam_to_camtoworld_Rt, (rotation, translation)),
         ]
-        # Preserve both backend outcomes: an int64 result or a torch error is valid,
-        # while a new Kornia guard must still fail the pin after the except block.
+        # Any raise fails the pin; a kornia guard fails it with the message naming the warning to update.
         for op, args in accepting:
             error: Exception | None = None
             try:
@@ -4523,11 +4899,11 @@ class TestRt2Extrinsics(BaseTester):
                 assert not _raised_by_a_kornia_guard(error), (
                     f"kornia#3959: {op.__name__} now rejects int64 input in a guard of its own -- update the warning"
                 )
-            else:
-                outputs = out if isinstance(out, tuple) else (out,)
-                assert all(o.dtype == torch.int64 for o in outputs), (
-                    f"kornia#3959: {op.__name__} no longer returns int64 for int64 input"
-                )
+                raise AssertionError(f"{op.__name__} no longer accepts int64 input on {device}") from error
+            outputs = out if isinstance(out, tuple) else (out,)
+            assert all(o.dtype == torch.int64 for o in outputs), (
+                f"kornia#3959: {op.__name__} no longer returns int64 for int64 input"
+            )
 
     @pytest.mark.parametrize(
         ("op_name", "shapes"),
@@ -4601,7 +4977,7 @@ class TestRt2Extrinsics(BaseTester):
         checks_were_enabled = are_checks_enabled()
         disable_checks()
         try:
-            with pytest.raises(Exception) as excinfo:
+            with pytest.raises(RuntimeError) as excinfo:
                 Rt_to_matrix4x4(R, t)
         finally:
             if checks_were_enabled:
@@ -4615,6 +4991,9 @@ class TestCamtoworldGraphicsToVision(BaseTester):
         # generate input data
         t_vis = torch.tensor([2, 3, 4], device=device, dtype=dtype).view(1, 3, 1).repeat(batch_size, 1, 1)
         angles = torch.tensor([0, kornia.pi / 2.0, 0.0], device=device, dtype=dtype)[None]
+        # pi / 2 rounds to 1.5703125 in float16 and bfloat16, 4.8e-4 short, so the zero entries of R are 4.8e-4: one eps
+        # of either dtype holds that and the rounding of the unit entries
+        rtol, atol = (torch.finfo(dtype).eps,) * 2 if dtype in (torch.float16, torch.bfloat16) else (1e-4, 1e-5)
         R_vis = kornia.geometry.axis_angle_to_rotation_matrix(angles).repeat(batch_size, 1, 1)
         K_vis = Rt_to_matrix4x4(R_vis, t_vis)
         K_graf = camtoworld_vision_to_graphics_4x4(K_vis)
@@ -4623,22 +5002,22 @@ class TestCamtoworldGraphicsToVision(BaseTester):
             [[0, 0, -1, 2], [0, -1, 0, 3], [-1, 0, 0, 4], [0, 0, 0, 1]], device=device, dtype=dtype
         )[None].repeat(batch_size, 1, 1)
 
-        self.assert_close(K_graf, expected, rtol=1e-4, atol=1e-5)
+        self.assert_close(K_graf, expected, rtol=rtol, atol=atol)
         R_graf, t_graf = camtoworld_vision_to_graphics_Rt(R_vis, t_vis)
         expected_R = torch.tensor([[0, 0, -1], [0, -1, 0], [-1, 0, 0]], device=device, dtype=dtype)[None].repeat(
             batch_size, 1, 1
         )
         expected_t = torch.tensor([2, 3, 4], device=device, dtype=dtype).reshape(1, 3, 1).repeat(batch_size, 1, 1)
 
-        self.assert_close(t_graf, expected_t, rtol=1e-4, atol=1e-5)
-        self.assert_close(R_graf, expected_R, rtol=1e-4, atol=1e-5)
+        self.assert_close(t_graf, expected_t, rtol=rtol, atol=atol)
+        self.assert_close(R_graf, expected_R, rtol=rtol, atol=atol)
 
         Kvis_back = camtoworld_graphics_to_vision_4x4(K_graf)
-        self.assert_close(Kvis_back, K_vis, rtol=1e-4, atol=1e-5)
+        self.assert_close(Kvis_back, K_vis, rtol=rtol, atol=atol)
 
         R_vis_back, t_vis_back = camtoworld_graphics_to_vision_Rt(R_graf, t_graf)
-        self.assert_close(R_vis_back, R_vis, rtol=1e-4, atol=1e-5)
-        self.assert_close(t_vis_back, t_vis, rtol=1e-4, atol=1e-5)
+        self.assert_close(R_vis_back, R_vis, rtol=rtol, atol=atol)
+        self.assert_close(t_vis_back, t_vis, rtol=rtol, atol=atol)
 
     @pytest.mark.parametrize("batch_size", [4])
     def test_gradcheck(self, batch_size, device):
@@ -4742,6 +5121,32 @@ class TestCamtoworldGraphicsToVision(BaseTester):
             rtol=0.0,
         )
 
+    @pytest.mark.parametrize("op_name", ["camtoworld_graphics_to_vision_4x4", "camtoworld_vision_to_graphics_4x4"])
+    @pytest.mark.parametrize("int_dtype", [torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64])
+    def test_integer_input_keeps_its_dtype(self, op_name, int_dtype, device):
+        # An integer matrix is flipped in its own dtype on every device. CUDA has no integer matmul kernels, so
+        # extrinsics @ diag(1, -1, -1, 1) used to raise there ("baddbmm_cuda" not implemented for 'Long') while
+        # CPU returned this result. uint8 wraps the negated entries (-2 -> 254, -1 -> 255), like the
+        # int64 -> uint8 cast of the literal below. No matmul kernel may be dispatched, so CPU, which has
+        # integer matmul, fails where CUDA would.
+        # Snippet used to generate expected (torch only, executed on cpu, int64 matmul):
+        #   M = [[1, 2, 0, 1], [0, 1, 1, 2], [3, 0, 1, 3], [0, 0, 0, 1]]
+        #   M @ diag(1, -1, -1, 1) -> [[1, -2, 0, 1], [0, -1, -1, 2], [3, 0, -1, 3], [0, 0, 0, 1]]
+        op = getattr(kornia.geometry.conversions, op_name)
+        extrinsics = torch.tensor([[[1, 2, 0, 1], [0, 1, 1, 2], [3, 0, 1, 3], [0, 0, 0, 1]]], device=device)
+
+        recorder, float_recorder = _RecordMatmulOps(), _RecordMatmulOps()
+        with recorder:
+            flipped = op(extrinsics.to(int_dtype))
+        with float_recorder:  # the recorder sees the matmul that floating point input keeps
+            op(extrinsics.to(torch.float32))
+
+        expected = torch.tensor([[[1, -2, 0, 1], [0, -1, -1, 2], [3, 0, -1, 3], [0, 0, 0, 1]]], device=device)
+        assert recorder.matmul_ops == set()
+        assert float_recorder.matmul_ops != set()
+        assert flipped.dtype == int_dtype
+        assert torch.equal(flipped, expected.to(int_dtype))
+
     @pytest.mark.parametrize(
         ("forward_name", "backward_name"),
         [
@@ -4781,6 +5186,9 @@ class TestCamtoworldRtToPoseRt(BaseTester):
         # generate input data
         t = torch.tensor([2, 3, 4], device=device, dtype=dtype).view(1, 3, 1).repeat(batch_size, 1, 1)
         angles = torch.tensor([0, kornia.pi / 2.0, 0.0], device=device, dtype=dtype)[None]
+        # pi / 2 rounds to 1.5703125 in float16 and bfloat16, 4.8e-4 short, so the zero entries of R are 4.8e-4: one eps
+        # of either dtype holds that and the rounding of the unit entries
+        rtol, atol = (torch.finfo(dtype).eps,) * 2 if dtype in (torch.float16, torch.bfloat16) else (1e-4, 1e-5)
         R = kornia.geometry.axis_angle_to_rotation_matrix(angles).repeat(batch_size, 1, 1)
 
         Rp, tp = camtoworld_to_worldtocam_Rt(R, t)
@@ -4789,12 +5197,12 @@ class TestCamtoworldRtToPoseRt(BaseTester):
             batch_size, 1, 1
         )
         expected_tp = torch.tensor([4, -3, -2], device=device, dtype=dtype).view(1, 3, 1).repeat(batch_size, 1, 1)
-        self.assert_close(Rp, expected_Rp, rtol=1e-4, atol=1e-5)
-        self.assert_close(tp, expected_tp, rtol=1e-4, atol=1e-5)
+        self.assert_close(Rp, expected_Rp, rtol=rtol, atol=atol)
+        self.assert_close(tp, expected_tp, rtol=rtol, atol=atol)
 
         Rback, tback = worldtocam_to_camtoworld_Rt(Rp, tp)
-        self.assert_close(Rback, R, rtol=1e-4, atol=1e-5)
-        self.assert_close(tback, t, rtol=1e-4, atol=1e-5)
+        self.assert_close(Rback, R, rtol=rtol, atol=atol)
+        self.assert_close(tback, t, rtol=rtol, atol=atol)
 
     @pytest.mark.parametrize("batch_size", [4])
     def test_gradcheck(self, batch_size, device):
@@ -4982,6 +5390,60 @@ class TestCamtoworldRtToPoseRt(BaseTester):
             fn(rotation, translation, check_rotation=True)
 
     @pytest.mark.parametrize("fn", [camtoworld_to_worldtocam_Rt, worldtocam_to_camtoworld_Rt])
+    @pytest.mark.parametrize("int_dtype", [torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64])
+    def test_integer_input_keeps_its_dtype(self, fn, int_dtype, device):
+        # An integer pose is computed in its own dtype on every device. CUDA has no integer matmul kernels, so
+        # -R^T @ t used to raise there ("baddbmm_cuda" not implemented for 'Long') while CPU returned this
+        # result. R is not a permutation, so every row of -R^T @ t sums several products; all values fit int8,
+        # and uint8 wraps -(10, 4, 5) to (246, 252, 251), like the int64 -> uint8 cast of the literal below.
+        # No matmul kernel may be dispatched, so CPU, which has integer matmul, fails where CUDA would.
+        # Snippet used to generate expected (torch only, executed on cpu, int64 matmul):
+        #   R = [[1, 2, 0], [0, 1, 1], [3, 0, 1]], t = (1, 2, 3)
+        #   -R.transpose(1, 2) @ t -> (-10, -4, -5)
+        rotation = torch.tensor([[[1, 2, 0], [0, 1, 1], [3, 0, 1]]], device=device).to(int_dtype)
+        translation = torch.tensor([[[1], [2], [3]]], device=device).to(int_dtype)
+        recorder, float_recorder = _RecordMatmulOps(), _RecordMatmulOps()
+        with recorder:
+            out_R, out_t = fn(rotation, translation)
+        with float_recorder:  # the recorder sees the matmul that floating point input keeps
+            fn(rotation.to(torch.float32), translation.to(torch.float32))
+        assert recorder.matmul_ops == set()
+        assert float_recorder.matmul_ops != set()
+        assert out_R.dtype == int_dtype
+        assert out_t.dtype == int_dtype
+        assert torch.equal(out_R, rotation.transpose(1, 2))
+        assert torch.equal(out_t, torch.tensor([[[-10], [-4], [-5]]], device=device).to(int_dtype))
+
+    @pytest.mark.parametrize("fn", [camtoworld_to_worldtocam_Rt, worldtocam_to_camtoworld_Rt])
+    @pytest.mark.parametrize(("r_dtype", "t_dtype"), [(torch.int64, torch.float32), (torch.int32, torch.int64)])
+    def test_mixed_dtype_pair_keeps_the_matmul_error(self, fn, r_dtype, t_dtype, device):
+        # Only a pair of one integer dtype is summed in that dtype. A mixed pair keeps -R^T @ t and the error torch
+        # raises for it, rather than an int64 R truncating a float32 t.
+        rotation = torch.tensor(_ASYMMETRIC_R, device=device).to(r_dtype)
+        translation = torch.tensor(_ASYMMETRIC_T, device=device).to(t_dtype)
+        with pytest.raises(RuntimeError) as excinfo:
+            fn(rotation, translation)
+        assert not _raised_by_a_kornia_guard(excinfo.value)
+
+    @pytest.mark.parametrize("fn", [camtoworld_to_worldtocam_Rt, worldtocam_to_camtoworld_Rt])
+    @pytest.mark.parametrize("pair_dtype", [torch.int64, torch.float32])
+    def test_row_translation_raises_with_checks_disabled(self, fn, pair_dtype, device):
+        # disable_checks() turns the shape guards off, so a (1, 1, 3) row translation reaches -R^T @ t, whose inner
+        # sizes (3 and 1) do not match. Integer input must raise there like float input does, instead of
+        # broadcasting the size-1 dimension into a (1, 3, 3) "translation".
+        rotation = torch.tensor(_ASYMMETRIC_R, device=device).to(pair_dtype)
+        translation = torch.tensor(_ASYMMETRIC_T, device=device).to(pair_dtype).transpose(1, 2)
+        checks_were_enabled = are_checks_enabled()
+        disable_checks()
+        try:
+            with pytest.raises(RuntimeError) as excinfo:
+                fn(rotation, translation)
+        finally:
+            if checks_were_enabled:
+                enable_checks()
+        assert not _raised_by_a_kornia_guard(excinfo.value)
+
+    @pytest.mark.parametrize("fn", [camtoworld_to_worldtocam_Rt, worldtocam_to_camtoworld_Rt])
     @pytest.mark.parametrize(
         "matrix",
         [
@@ -5049,8 +5511,15 @@ class TestCARKitToColmap(BaseTester):
         expected_angles = torch.tensor([[116.8870620728, 0.0, -71.7524719238]], device=device, dtype=dtype)
         expected_t = torch.tensor([[[-0.5256], [0.3558], [0.7727]]], device=device, dtype=dtype)
 
-        self.assert_close(angles_colmap, expected_angles, rtol=1e-4, atol=1e-5)
-        self.assert_close(t_colmap, expected_t, rtol=1e-4, atol=1e-5)
+        if dtype in (torch.float16, torch.bfloat16):
+            # Four conversions each round once: the quaternions carry eps / 2 into the angles, and the 117 degree angle
+            # rounds by up to half an ULP of 64-128 on top, 0.03 in float16 and 0.25 in bfloat16: 2 eps relative.
+            eps = torch.finfo(dtype).eps
+            self.assert_close(angles_colmap, expected_angles, rtol=2 * eps, atol=eps)
+            self.assert_close(t_colmap, expected_t, rtol=eps, atol=eps)
+        else:
+            self.assert_close(angles_colmap, expected_angles, rtol=1e-4, atol=1e-5)
+            self.assert_close(t_colmap, expected_t, rtol=1e-4, atol=1e-5)
 
     def test_convention_quaternion_order_is_w_x_y_z_on_both_sides(self, device, dtype):
         # Convention pin: the real part comes FIRST on both sides of this function -- the input
@@ -5156,10 +5625,8 @@ class TestCARKitToColmap(BaseTester):
         # Convention pin: the input quaternion does not have to be unit -- the pipeline normalizes
         # it -- and q and -q describe the same rotation, so both give the same pose. Two legs
         # because they are independent: scaling exercises the normalizer, negating exercises the
-        # double cover. What this pin does NOT decide is the zero quaternion, which is absorbed by
-        # the normalizer's eps guard and silently produces a plausible pose (documented, not pinned:
-        # the intended answer there is a maintainer decision, tracked in kornia#3952 -- this is the
-        # downstream reach of that issue's sub-eps clamp).
+        # double cover. The zero quaternion, which the normalizer's eps floor absorbs into the
+        # identity's pose, has its own convention pin below (kornia#3952).
         # Snippet used to generate expected (torch only, executed on cpu float32):
         #   ARKitQTVecs_to_ColmapQTVecs(q * 1000, t) == ARKitQTVecs_to_ColmapQTVecs(q, t)  (0.0 diff)
         #   ARKitQTVecs_to_ColmapQTVecs(-q, t)       == ARKitQTVecs_to_ColmapQTVecs(q, t)  (0.0 diff)
@@ -5176,20 +5643,17 @@ class TestCARKitToColmap(BaseTester):
         self.assert_close(q_negated, q_reference)
         self.assert_close(t_negated, t_reference)
 
-    def test_wart_zero_quaternion_is_absorbed_3952(self, device, dtype):
-        # Wart pin for the downstream reach of kornia#3952 into this function, companion to its
-        # zero-quaternion warning: the all-zero input is not rejected. normalize_quaternion's
-        # ‖q‖ < eps clamp absorbs the zero at every dtype, the internal rotation comes back as the
-        # identity, and the call returns exactly what the IDENTITY quaternion returns -- a
-        # plausible pose, silently, for an input that is not a rotation at all.
+    def test_convention_zero_quaternion_is_absorbed_3952(self, device, dtype):
+        # Convention pin (kornia#3952, kept by maintainer decision), companion to the docstring's
+        # zero-quaternion bullet: the all-zero input is not rejected. normalize_quaternion's eps
+        # floor keeps the zero at every dtype, the internal rotation comes back as the identity,
+        # and the call returns exactly what the IDENTITY quaternion returns.
         # The first two legs assert against the IDENTITY input's own output rather than against a
         # literal, so the claim the docstring makes -- "the same answer as the identity input" --
         # is what runs, at every dtype and on every backend, with no constant to re-measure per
-        # build. The third leg pins the one value the warning quotes outright, t = (-1, 1, 1),
+        # build. The third leg pins the one value the docstring quotes outright, t = (-1, 1, 1),
         # which is exact in every dtype here; without it the first two would still pass if BOTH
         # routes moved together.
-        # If this fails, #3952 was (partly) fixed, or this function grew a guard -- check which.
-        # NOT a contract that absorbing the zero quaternion is correct.
         # Snippet used to generate expected (torch only, executed on cpu):
         #   ARKitQTVecs_to_ColmapQTVecs(torch.zeros(1, 4), torch.ones(1, 3, 1))
         #     -> q [0., 1., 0., 0.], t [-1., 1., 1.]         (float64 q_x: 1.0000000012499999)
@@ -5207,21 +5671,21 @@ class TestCARKitToColmap(BaseTester):
             q_identity,
             atol=0.0,
             rtol=0.0,
-            msg=_issue_msg("kornia#3952: the zero quaternion no longer gives the identity input's rotation"),
+            msg=_issue_msg("kornia#3952 convention: the zero quaternion must give the identity input's rotation"),
         )
         assert_close(
             t_zero,
             t_identity,
             atol=0.0,
             rtol=0.0,
-            msg=_issue_msg("kornia#3952: the zero quaternion no longer gives the identity input's translation"),
+            msg=_issue_msg("kornia#3952 convention: the zero quaternion must give the identity input's translation"),
         )
         assert_close(
             t_zero,
             torch.tensor([[[-1.0], [1.0], [1.0]]], device=device, dtype=dtype),
             atol=0.0,
             rtol=0.0,
-            msg=_issue_msg("kornia#3952: the absorbed zero quaternion no longer produces the documented pose"),
+            msg=_issue_msg("kornia#3952 convention: the absorbed zero quaternion must produce the documented pose"),
         )
 
     def test_convention_input_is_camtoworld_graphics_and_output_is_worldtocam_vision(self, device, dtype):
@@ -5271,31 +5735,217 @@ class TestCARKitToColmap(BaseTester):
         self.assert_close(q_colmap[1:], single_q, atol=0.0, rtol=0.0)
         self.assert_close(t_colmap[1:], single_t, atol=0.0, rtol=0.0)
 
-    def test_convention_shapes_are_strictly_batched(self, device):
+    @pytest.mark.parametrize("op", [ARKitQTVecs_to_ColmapQTVecs, ColmapQTVecs_to_ARKitQTVecs])
+    def test_convention_shapes_are_strictly_batched(self, op, device):
         # Convention pin: the inputs are strictly qvec (B, 4) and tvec (B, 3, 1) -- an unbatched
         # (4,) quaternion is rejected, and so is a flat (B, 3) translation. The two rejections come
-        # from different guards, which the pin keeps visible: both ShapeErrors are raised by
-        # camtoworld_graphics_to_vision_Rt's OWN KORNIA_CHECK_SHAPE guards (traceback-verified:
-        # ARKitQTVecs_to_ColmapQTVecs -> camtoworld_graphics_to_vision_Rt -> KORNIA_CHECK_SHAPE;
+        # from different guards, which the pin keeps visible: both ShapeErrors are raised by the
+        # first Rt conversion's OWN KORNIA_CHECK_SHAPE guards (traceback-verified:
+        # ARKitQTVecs_to_ColmapQTVecs -> camtoworld_graphics_to_vision_Rt -> KORNIA_CHECK_SHAPE, and
+        # ColmapQTVecs_to_ARKitQTVecs -> worldtocam_to_camtoworld_Rt -> KORNIA_CHECK_SHAPE;
         # Rt_to_matrix4x4 is never reached -- its guards do not back these rejections and cannot be
         # deduplicated on the strength of this pin), while a (B, 3) quaternion is caught even
         # earlier by quaternion_to_rotation_matrix's own "(*, 4)" ValueError.
         # float32 is hardcoded and the dtype fixture dropped because these guards run before any
         # arithmetic and cannot depend on the dtype.
-        # Snippet used to generate expected (torch only, executed on cpu float32):
-        #   ARKitQTVecs_to_ColmapQTVecs(torch.zeros(4), torch.ones(1, 3, 1))   -> ShapeError
-        #   ARKitQTVecs_to_ColmapQTVecs(torch.zeros(1, 4), torch.ones(1, 3))   -> ShapeError
-        #   ARKitQTVecs_to_ColmapQTVecs(torch.zeros(1, 3), torch.ones(1, 3, 1))
+        # Snippet used to generate expected (torch only, executed on cpu float32), for either op:
+        #   op(torch.zeros(4), torch.ones(1, 3, 1))   -> ShapeError
+        #   op(torch.zeros(1, 4), torch.ones(1, 3))   -> ShapeError
+        #   op(torch.zeros(1, 3), torch.ones(1, 3, 1))
         #     -> ValueError: Input must be a tensor of shape (*, 4). Got torch.Size([1, 3])
         quaternion = torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=device, dtype=torch.float32)
         translation = torch.ones(1, 3, 1, device=device, dtype=torch.float32)
 
         with pytest.raises(ShapeError):
-            ARKitQTVecs_to_ColmapQTVecs(quaternion[0], translation)
+            op(quaternion[0], translation)
         with pytest.raises(ShapeError):
-            ARKitQTVecs_to_ColmapQTVecs(quaternion, translation[..., 0])
+            op(quaternion, translation[..., 0])
         with pytest.raises(ValueError, match=r"shape \(\*, 4\)"):
-            ARKitQTVecs_to_ColmapQTVecs(quaternion[:, :3], translation)
+            op(quaternion[:, :3], translation)
+
+    @pytest.mark.parametrize("int_dtype", [torch.int64, torch.int32, torch.bool])
+    @pytest.mark.parametrize("which", ["qvec", "tvec"])
+    def test_exception_colmap_to_arkit_rejects_non_floating_inputs(self, device, int_dtype, which):
+        # Integer or bool inputs used to surface as a bare torch RuntimeError from linalg.vector_norm
+        # ("Expected a floating point or complex tensor") or from the matmul dtype mismatch, naming
+        # no kornia argument. Both arguments are now rejected up front by name.
+        # Snippet used to generate the old behaviour (torch only):
+        #   ColmapQTVecs_to_ARKitQTVecs(torch.tensor([[1, 0, 0, 0]]), torch.ones(1, 3, 1)) -> RuntimeError
+        #   ColmapQTVecs_to_ARKitQTVecs(torch.tensor([[1., 0, 0, 0]]), torch.ones(1, 3, 1, dtype=torch.int64))
+        #     -> RuntimeError: expected scalar type Float but found Long
+        qvec = torch.tensor([[1, 0, 0, 0]], device=device).to(torch.float32)
+        tvec = torch.ones(1, 3, 1, device=device, dtype=torch.float32)
+        if which == "qvec":
+            qvec = qvec.to(int_dtype)
+        else:
+            tvec = tvec.to(int_dtype)
+        with pytest.raises(TypeCheckError, match=rf"{which}.*floating point.*{int_dtype}"):
+            ColmapQTVecs_to_ARKitQTVecs(qvec, tvec)
+
+    @pytest.mark.parametrize("complex_dtype", [torch.complex64, torch.complex128])
+    @pytest.mark.parametrize("which", ["qvec", "tvec"])
+    def test_exception_colmap_to_arkit_rejects_complex_inputs(self, complex_dtype, which):
+        # CPU tensors: the guard runs before any arithmetic and MPS has no complex128.
+        qvec = torch.tensor([[1.0, 0.0, 0.0, 0.0]])
+        tvec = torch.ones(1, 3, 1)
+        if which == "qvec":
+            qvec = qvec.to(complex_dtype)
+        else:
+            tvec = tvec.to(complex_dtype)
+        with pytest.raises(TypeCheckError, match=rf"{which}.*real floating point.*{complex_dtype}"):
+            ColmapQTVecs_to_ARKitQTVecs(qvec, tvec)
+
+    @pytest.mark.parametrize("int_dtype", [torch.int64, torch.int32, torch.bool])
+    def test_exception_arkit_to_colmap_rejects_non_floating_qvec(self, device, int_dtype):
+        # The forward conversion had no dtype guard and an integer qvec surfaced a bare torch
+        # RuntimeError from linalg.vector_norm instead of naming the argument.
+        # Snippet used to generate the old behaviour (torch only):
+        #   ARKitQTVecs_to_ColmapQTVecs(torch.tensor([[0, 1, 0, 1]]), torch.ones(1, 3, 1, dtype=torch.int64))
+        #     -> RuntimeError: linalg.vector_norm: Expected a floating point or complex tensor as input. Got Long
+        qvec = torch.tensor([[1, 0, 0, 0]], device=device, dtype=int_dtype)
+        tvec = torch.ones(1, 3, 1, device=device, dtype=torch.float32)
+        with pytest.raises(TypeCheckError, match=rf"qvec.*floating point.*{int_dtype}"):
+            ARKitQTVecs_to_ColmapQTVecs(qvec, tvec)
+
+    @pytest.mark.parametrize("int_dtype", [torch.int64, torch.int32, torch.bool])
+    def test_arkit_to_colmap_integer_tvec_promotes(self, device, dtype, int_dtype):
+        # An integer tvec with a floating qvec has always promoted to qvec's dtype and given the
+        # float result; the qvec guard must not reject it.
+        qvec = torch.tensor([[0.5, 0.5, 0.5, 0.5], [0.0, 1.0, 0.0, 1.0]], device=device, dtype=dtype)
+        tvec = torch.tensor([[[1], [0], [3]], [[0], [1], [1]]], device=device, dtype=int_dtype)
+        q_int, t_int = ARKitQTVecs_to_ColmapQTVecs(qvec, tvec)
+        q_ref, t_ref = ARKitQTVecs_to_ColmapQTVecs(qvec, tvec.to(dtype))
+        assert t_int.dtype == dtype
+        self.assert_close(q_int, q_ref, atol=0.0, rtol=0.0)
+        self.assert_close(t_int, t_ref, atol=0.0, rtol=0.0)
+
+    @pytest.mark.parametrize("complex_dtype", [torch.complex64, torch.complex128])
+    @pytest.mark.parametrize("which", ["qvec", "tvec"])
+    def test_exception_arkit_to_colmap_rejects_complex_inputs(self, complex_dtype, which):
+        # CPU tensors: the guard runs before any arithmetic and MPS has no complex128.
+        qvec = torch.tensor([[1.0, 0.0, 0.0, 0.0]])
+        tvec = torch.ones(1, 3, 1)
+        if which == "qvec":
+            qvec = qvec.to(complex_dtype)
+        else:
+            tvec = tvec.to(complex_dtype)
+        with pytest.raises(TypeCheckError, match=rf"{which}.*real.*{complex_dtype}"):
+            ARKitQTVecs_to_ColmapQTVecs(qvec, tvec)
+
+    def test_dynamo_colmap_to_arkit(self, device, dtype, torch_optimizer):
+        qvec = torch.tensor([[0.7071, 0.0, 0.7071, 0.0], [1.0, 0.0, 0.0, 0.0]], device=device, dtype=dtype)
+        tvec = torch.tensor([[[1.0], [2.0], [3.0]], [[-1.0], [0.5], [2.0]]], device=device, dtype=dtype)
+        actual = torch_optimizer(ColmapQTVecs_to_ARKitQTVecs)(qvec, tvec)
+        expected = ColmapQTVecs_to_ARKitQTVecs(qvec, tvec)
+
+        self.assert_close(actual[0], expected[0])
+        self.assert_close(actual[1], expected[1])
+
+    def test_convention_reverse_input_is_worldtocam_vision_and_output_is_camtoworld_graphics(self, device, dtype):
+        # Convention pin for ColmapQTVecs_to_ARKitQTVecs: the frames are the forward's, exchanged.
+        # The input is a WORLDTOCAM pose in the VISION frame and the output a CAMTOWORLD pose in
+        # the GRAPHICS frame, so the output translation is the camera centre -R^T @ t and the
+        # output rotation is R^T @ diag(1, -1, -1). The input rotation is the 120-degree turn about
+        # (1, 1, 1) -- q = [0.5, 0.5, 0.5, 0.5], exact in every dtype and NOT symmetric, so a
+        # missing transpose or a flip on the wrong side gives a different matrix -- and the
+        # translation is asymmetric. The output quaternion is not asserted: its sign is not part of
+        # the contract (see test_convention_output_quaternion_sign_is_not_canonical).
+        # Snippet used to generate expected (stdlib only, q = [0.5]*4 wxyz, t = (1, 2, 3)):
+        #   R_colmap = [[0, 0, 1], [1, 0, 0], [0, 1, 0]]
+        #   R_arkit  = R_colmap.T @ diag(1, -1, -1) = [[0, -1, 0], [0, 0, -1], [1, 0, 0]]
+        #   t_arkit  = -R_colmap.T @ (1, 2, 3) = (-2, -3, -1)
+        _skip_if_dtype_unavailable(device, dtype)
+        qvec = torch.tensor([[0.5, 0.5, 0.5, 0.5]], device=device, dtype=dtype)
+        tvec = torch.tensor([[[1.0], [2.0], [3.0]]], device=device, dtype=dtype)
+
+        q_arkit, t_arkit = ColmapQTVecs_to_ARKitQTVecs(qvec, tvec)
+        rotation = kornia.geometry.conversions.quaternion_to_rotation_matrix(q_arkit)
+
+        self.assert_close(
+            rotation,
+            torch.tensor([[[0.0, -1.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]]], device=device, dtype=dtype),
+        )
+        self.assert_close(t_arkit, torch.tensor([[[-2.0], [-3.0], [-1.0]]], device=device, dtype=dtype))
+        _assert_proper_rotation(rotation)
+
+    @pytest.mark.parametrize("batch_size", [1, 3])
+    def test_round_trip(self, batch_size, device, dtype):
+        # The two conversions invert each other in both orders. Rotations are compared, not raw
+        # quaternions: the output sign is not canonical, and a random pose comes back with the
+        # opposite sign about half the time (35 of 64 at float64).
+        _skip_if_dtype_unavailable(device, dtype)
+        q_arkit = kornia.geometry.axis_angle_to_quaternion(
+            torch.tensor([[0.4, -0.6, 0.8]], device=device, dtype=dtype).repeat(batch_size, 1)
+        )
+        t_arkit = torch.tensor([[[1.0], [-2.0], [3.0]]], device=device, dtype=dtype).repeat(batch_size, 1, 1)
+
+        q_colmap, t_colmap = ARKitQTVecs_to_ColmapQTVecs(q_arkit, t_arkit)
+        q_arkit_back, t_arkit_back = ColmapQTVecs_to_ARKitQTVecs(q_colmap, t_colmap)
+
+        assert q_arkit_back.shape == (batch_size, 4)
+        assert t_arkit_back.shape == (batch_size, 3, 1)
+        self.assert_close(
+            kornia.geometry.quaternion_to_rotation_matrix(q_arkit_back),
+            kornia.geometry.quaternion_to_rotation_matrix(q_arkit),
+        )
+        self.assert_close(t_arkit_back, t_arkit)
+
+        q_colmap_back, t_colmap_back = ARKitQTVecs_to_ColmapQTVecs(q_arkit_back, t_arkit_back)
+        self.assert_close(
+            kornia.geometry.quaternion_to_rotation_matrix(q_colmap_back),
+            kornia.geometry.quaternion_to_rotation_matrix(q_colmap),
+        )
+        self.assert_close(t_colmap_back, t_colmap)
+
+    def test_convention_reverse_zero_quaternion_is_absorbed_3952(self, device, dtype):
+        # Convention pin (kornia#3952, kept by maintainer decision) for ColmapQTVecs_to_ARKitQTVecs,
+        # companion to its zero-quaternion docstring bullet; same mechanism and same structure as
+        # test_convention_zero_quaternion_is_absorbed_3952 above. The documented pose
+        # t = (-1, -1, -1) is exact in every dtype.
+        # Snippet used to generate expected (torch only, executed on cpu):
+        #   ColmapQTVecs_to_ARKitQTVecs(torch.zeros(1, 4), torch.ones(1, 3, 1))
+        #     -> q [0., 1., 0., 0.], t [-1., -1., -1.]
+        _skip_if_dtype_unavailable(device, dtype)
+        zeros = torch.zeros(1, 4, device=device, dtype=dtype)
+        identity = torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=device, dtype=dtype)
+        tvec = torch.tensor(_ARKIT_WORKED_TVEC, device=device, dtype=dtype)
+
+        q_zero, t_zero = ColmapQTVecs_to_ARKitQTVecs(zeros, tvec)
+        q_identity, t_identity = ColmapQTVecs_to_ARKitQTVecs(identity, tvec)
+
+        assert_close(
+            q_zero,
+            q_identity,
+            atol=0.0,
+            rtol=0.0,
+            msg=_issue_msg("kornia#3952 convention: the zero quaternion must give the identity input's rotation"),
+        )
+        assert_close(
+            t_zero,
+            t_identity,
+            atol=0.0,
+            rtol=0.0,
+            msg=_issue_msg("kornia#3952 convention: the zero quaternion must give the identity input's translation"),
+        )
+        assert_close(
+            t_zero,
+            torch.tensor([[[-1.0], [-1.0], [-1.0]]], device=device, dtype=dtype),
+            atol=0.0,
+            rtol=0.0,
+            msg=_issue_msg("kornia#3952 convention: the absorbed zero quaternion must produce the documented pose"),
+        )
+
+    @pytest.mark.parametrize("op", [ARKitQTVecs_to_ColmapQTVecs, ColmapQTVecs_to_ARKitQTVecs])
+    def test_gradcheck(self, op, device):
+        # Both conversions are differentiable in the quaternion and the translation; the pose is
+        # the generic axis-angle one of test_round_trip.
+        _skip_if_dtype_unavailable(device, torch.float64)
+        qvec = kornia.geometry.axis_angle_to_quaternion(
+            torch.tensor([[0.4, -0.6, 0.8]], device=device, dtype=torch.float64)
+        )
+        tvec = torch.tensor([[[1.0], [-2.0], [3.0]]], device=device, dtype=torch.float64)
+
+        self.gradcheck(op, (qvec, tvec))
 
 
 def _euler_roundtrip_rotation_error(quaternion, euler) -> torch.Tensor:
@@ -5333,7 +5983,9 @@ class TestEulerFromQuaternion(BaseTester):
     def test_exception(self, device, dtype):
         q = Quaternion.random(batch_size=2)
         q = q.to(device, dtype)
-        with pytest.raises(Exception):
+        with pytest.raises(
+            BaseError, match=r"w, x, y and z must have the same shape, got \[2\], \[1\], \[2\] and \[2\]"
+        ):
             euler_from_quaternion(q.w, torch.rand(1), q.y, q.z)
 
     def test_gradcheck(self, device):
@@ -5541,6 +6193,9 @@ class TestEulerFromQuaternion(BaseTester):
         for got, expected in zip(negated, (roll, pitch, yaw)):
             assert torch.equal(got, expected), "kornia#3950: q and -q return different triples at gimbal lock"
 
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"), reason="the snap band is only characterised for float32 and float64"
+    )
     @pytest.mark.parametrize("sign", [1.0, -1.0], ids=["pitch_plus_pi_over_2", "pitch_minus_pi_over_2"])
     def test_convention_gimbal_lock_snap_band_is_narrow_3950(self, device, dtype, sign):
         # Convention pin for the width of the gimbal-lock band, which is cos(pitch) < 2 * sqrt(eps). A pitch inside
@@ -5555,8 +6210,6 @@ class TestEulerFromQuaternion(BaseTester):
         #            than no fix at float32 d = 1e-3.
         # Only float32 and float64 are characterised: the band is a few ulps wide in the half dtypes.
         _skip_if_dtype_unavailable(device, dtype)
-        if dtype not in (torch.float32, torch.float64):
-            pytest.skip("the snap band is only characterised for float32 and float64")
         inside, tol_inside, outside, tol_outside = (
             (1e-4, 4e-4, 1e-3, 6e-4) if dtype == torch.float32 else (1e-8, 2e-8, 5e-8, 3e-8)
         )
@@ -5630,12 +6283,11 @@ class TestEulerFromQuaternion(BaseTester):
 
         self.gradcheck(euler_from_quaternion, (w, x, y, z), eps=1e-9, atol=1e-5, rtol=1e-4)
 
+    @pytest.mark.applies_to(dtypes=("float32",), reason="the exported graph is checked once, in float32")
     @pytest.mark.device_agnostic
     def test_onnx_export_legacy_matches_eager_at_gimbal_lock_3950(self, dtype):
         # The gimbal check must stay exportable: neither ONNX exporter supports torch.hypot, which an earlier
         # version of this fix used (kornia#3993).
-        if dtype != torch.float32:
-            pytest.skip("the exported graph is checked once, in float32")
         pytest.importorskip("onnx")
         ort = pytest.importorskip("onnxruntime")
 
@@ -5721,7 +6373,9 @@ class TestQuaternionFromEuler(BaseTester):
 
     def test_exception(self, device, dtype):
         _, pitch, yaw = torch.rand(3, 2, device=device, dtype=dtype)
-        with pytest.raises(Exception):
+        with pytest.raises(
+            BaseError, match=r"roll, pitch and yaw must have the same shape, got \[1\], \[2\] and \[2\]"
+        ):
             quaternion_from_euler(torch.rand(1), pitch, yaw)
 
     def test_gradcheck(self, device):
@@ -5781,7 +6435,21 @@ class TestQuaternionFromEuler(BaseTester):
         euler = euler_from_quaternion(qw, qx, qy, qz)
         euler = torch.stack(euler, -1)
 
-        self.assert_close(euler, euler_expected, 1e-4, 1e-4)
+        if dtype in (torch.float16, torch.bfloat16):
+            # Once the angles and the quaternion round to the dtype, each row is within about eps of its triple, except
+            # that roll and yaw of the third row, at cos(pitch) = 0.17, amplify the eps / 2 rounding of the quaternion
+            # about 6x. In bfloat16 that row is inside the gimbal-lock snap of euler_from_quaternion,
+            # cos(pitch) < 2 * sqrt(eps) = 0.177, which returns roll 0 and pitch -pi / 2 instead of the triple.
+            eps = torch.finfo(dtype).eps
+            near_pole = 2
+            if dtype == torch.bfloat16:
+                snapped = torch.tensor([0.0, -math.pi / 2], device=device, dtype=dtype)
+                self.assert_close(euler[near_pole, :2], snapped, rtol=0.0, atol=0.0)
+                keep = [i for i in range(euler.shape[0]) if i != near_pole]
+                euler, euler_expected = euler[keep], euler_expected[keep]
+            self.assert_close(euler, euler_expected, rtol=0.0, atol=3 * eps)
+        else:
+            self.assert_close(euler, euler_expected, 1e-4, 1e-4)
 
         # this test is passing: pip install transforms3d
         # import transforms3d as tf3
@@ -5887,6 +6555,44 @@ def test_vector_to_skew_symmetric_matrix(batch_size, device, dtype):
     skew = kornia.geometry.conversions.vector_to_skew_symmetric_matrix(v)
     expected_cross = torch.tensor([-3.0, 6.0, -3.0], device=device, dtype=dtype)
     assert_close(skew @ x, expected_cross)
+
+
+class TestHalfPrecisionRotationConversions(BaseTester):
+    @pytest.mark.applies_to(
+        dtypes=("float16", "bfloat16"), reason="only float16 and bfloat16 inputs are computed in float32"
+    )
+    @pytest.mark.parametrize(
+        "op_name, input_name",
+        [
+            ("axis_angle_to_rotation_matrix", "axis_angle"),
+            ("rotation_matrix_to_quaternion", "rotation_matrix"),
+            ("rotation_matrix_to_axis_angle", "rotation_matrix"),
+            ("quaternion_to_rotation_matrix", "quaternion"),
+        ],
+    )
+    def test_half_precision_is_within_half_an_ulp_of_float64(self, op_name, input_name, device, dtype):
+        # A float16 or bfloat16 input is converted in float32 and rounded once, so the result is within half an ulp of
+        # the float64 map of the same rounded input. The reference is not rounded: a float32 result that lies on a
+        # half-precision rounding tie (one axis_angle_to_rotation_matrix entry in float16 on x86) rounds the other way
+        # than the rounded float64 value would. On this seeded set the fix is at most 0.497 eps (relative to the
+        # reference) off on CPU and CUDA, while half-precision arithmetic is 1.2 to 1024 eps off (closest:
+        # rotation_matrix_to_axis_angle, 1.78), so half an eps tells them apart. 2**-24 absolute covers entries near 0.
+        generator = torch.Generator().manual_seed(0)
+        axis_angle = torch.randn(512, 3, generator=generator, dtype=torch.float64)
+        inputs = {
+            "axis_angle": axis_angle,
+            "rotation_matrix": kornia.geometry.conversions.axis_angle_to_rotation_matrix(axis_angle),
+            "quaternion": kornia.geometry.conversions.axis_angle_to_quaternion(axis_angle),
+        }
+        x = inputs[input_name].to(device=device, dtype=dtype)
+        op = getattr(kornia.geometry.conversions, op_name)
+        # the reference runs on the CPU, since MPS has no float64
+        expected = op(x.cpu().double())
+        actual = op(x)
+        assert actual.dtype == dtype
+        err = (actual.cpu().double() - expected).abs()
+        bound = 0.5 * torch.finfo(dtype).eps * expected.abs() * (1 + 2**-10) + 2**-24
+        assert (err <= bound).all(), f"max error / bound: {(err / bound).max().item():.3f}"
 
 
 class TestAxisAngleToRotationMatrix:
@@ -6035,3 +6741,63 @@ class TestRotationMatrixToAxisAngleCheckRotation:
         batch = torch.cat([good, bad, good]).reshape(3, 1, 3, 3)
         with pytest.raises(ValueError, match="reflection"):
             fn(batch, check_rotation=True)
+
+
+class TestHomographyNormalizationAutocast(BaseTester):
+    """A caller's autocast region does not reach the chained products of the (de)normalization (#6601)."""
+
+    # Exact: in and out of the region run the same arithmetic on one device.
+
+    @staticmethod
+    def _cases(device, dtype):
+        theta = torch.tensor(0.4363)
+        planar = torch.tensor([[theta.cos(), -theta.sin(), 50.0], [theta.sin(), theta.cos(), 20.0], [1e-3, 2e-3, 1.0]])
+        spatial = torch.eye(4)
+        spatial[:2, :2] = planar[:2, :2]
+        spatial[:3, 3] = torch.tensor([3.3, -2.7, 5.1])
+        planar, spatial = planar[None].to(device=device, dtype=dtype), spatial[None].to(device=device, dtype=dtype)
+        size, size3d = (256, 256), (32, 32, 32)
+        return {
+            "normalize_homography": (normalize_homography, (planar, size, size)),
+            "denormalize_homography": (denormalize_homography, (planar, size, size)),
+            "normalize_homography3d": (normalize_homography3d, (spatial, size3d, size3d)),
+            "denormalize_homography3d": (denormalize_homography3d, (spatial, size3d, size3d)),
+        }
+
+    _names = ("normalize_homography", "denormalize_homography", "normalize_homography3d", "denormalize_homography3d")
+
+    @pytest.mark.parametrize("name", _names)
+    @pytest.mark.parametrize("autocast_dtype", ["bfloat16", "float16"])
+    def test_region_does_not_change_the_matrix_6601(self, name, autocast_dtype, device):
+        # denormalize_homography of a float32 matrix was up to 0.63 off in bfloat16, and returned bfloat16.
+        skip_unsupported_autocast(device, autocast_dtype)
+        op, args = self._cases(device, torch.float32)[name]
+        expected = op(*args)
+        with torch.autocast(device.type, dtype=getattr(torch, autocast_dtype)):
+            actual = op(*args)
+        assert actual.dtype == torch.float32
+        self.assert_close(actual, expected, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("name", _names)
+    def test_still_scriptable_6601(self, name, device, dtype):
+        # TorchScript has no context managers, so a scripted call skips the autocast guard; it must keep scripting.
+        op, args = self._cases(device, dtype)[name]
+        self.assert_close(torch.jit.script(op)(*args), op(*args))
+
+    @pytest.mark.applies_to(
+        when=lambda p: p["optimizer_backend"] != "jit",
+        reason="a scripted call keeps the caller's precision; test_still_scriptable_6601 covers TorchScript",
+    )
+    @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+    @pytest.mark.parametrize("name", _names)
+    def test_dynamo_in_a_region_6601(self, name, device, torch_optimizer, optimizer_backend):
+        skip_unsupported_autocast(device, "bfloat16")
+        if device.type == "mps":
+            pytest.skip("under torch.compile on MPS, a nested autocast(enabled=False) has no effect (#6601)")
+        op, args = self._cases(device, torch.float32)[name]
+        compiled = torch_optimizer(lambda matrix: op(matrix, *args[1:]))
+        expected = op(*args)
+        with torch.autocast(device.type, dtype=torch.bfloat16):
+            actual = compiled(args[0])
+        assert actual.dtype == torch.float32
+        self.assert_close(actual, expected, rtol=1e-3, atol=1e-3)

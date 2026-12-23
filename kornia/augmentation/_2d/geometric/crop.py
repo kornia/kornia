@@ -26,7 +26,7 @@ from kornia.augmentation._2d.geometric.base import GeometricAugmentationBase2D
 from kornia.augmentation.base import _mixed_gate_shape_error
 from kornia.augmentation.utils.helpers import _constant_tensor, _pad_with_fill
 from kornia.constants import Resample
-from kornia.core.utils import is_compiling, is_exporting
+from kornia.core.utils import _to_device_nonblocking, is_compiling, is_exporting
 from kornia.geometry.boxes import Boxes
 from kornia.geometry.keypoints import Keypoints
 from kornia.geometry.transform import crop_by_indices, crop_by_transform_mat
@@ -34,10 +34,30 @@ from kornia.geometry.transform._crop import _compiled_slice_resize
 from kornia.geometry.transform.crop2d import _crop_translation
 
 
-class RandomCrop(GeometricAugmentationBase2D):
-    r"""Crop random patches of a torch.Tensor image on a given size.
+def _remove_padding(
+    input: torch.Tensor, padding: List[int], fill: Union[float, Sequence[float], torch.Tensor], padding_mode: str
+) -> torch.Tensor:
+    """Undo ``precrop_padding`` with its ``[left, right, top, bottom]`` padding.
 
-    .. image:: _static/img/RandomCrop.png
+    A border the forward call added is sliced off, which needs no fill: an image's per-channel ``fill`` does not
+    fit a one-channel mask. A negative entry cropped the input, and that border is padded back as the forward call
+    pads; a per-channel ``fill`` that does not match the channels (a mask) pads it with zeros.
+    """
+    left, right, top, bottom = (max(side, 0) for side in padding)
+    output = input[..., top : input.shape[-2] - bottom, left : input.shape[-1] - right]
+    regrow = [max(-side, 0) for side in padding]
+    if any(regrow):
+        if not isinstance(fill, (int, float)) and torch.as_tensor(fill).numel() != output.shape[1]:
+            fill = 0.0
+        output = _pad_with_fill(output, regrow, fill, padding_mode)
+    return output
+
+
+class RandomCrop(GeometricAugmentationBase2D):
+    r"""Crop random image patches to a requested size, applied to a batch with probability ``p`` (default 1.0).
+
+    ``output = RandomCrop(size, ...)(input)`` chooses crop positions in images of shape ``(B, C, H, W)`` and returns
+    patches of ``size``. Use :class:`RandomResizedCrop` to resize the sampled patch.
 
     Args:
         size: Desired output size (out_h, out_w) of the crop.
@@ -66,12 +86,12 @@ class RandomCrop(GeometricAugmentationBase2D):
                        differentiability.
 
     Shape:
-        - Input: :math:`(C, H, W)` or :math:`(B, C, H, W)`, Optional: :math:`(B, 3, 3)`
-        - Output: :math:`(B, C, out_h, out_w)`
+        - Input: ``(C, H, W)`` or ``(B, C, H, W)``, Optional: ``(B, 3, 3)``
+        - Output: ``(B, C, out_h, out_w)``
 
     Note:
         Input torch.Tensor must be float and normalized into [0, 1] for the best differentiability support.
-        Additionally, this function accepts another transformation torch.Tensor (:math:`(B, 3, 3)`), then the
+        Additionally, this function accepts another transformation torch.Tensor (``(B, 3, 3)``), then the
         applied transformation will be merged int to the input transformation torch.Tensor and returned.
 
     Convention:
@@ -88,24 +108,33 @@ class RandomCrop(GeometricAugmentationBase2D):
         and the mask is padded with zero unless ``extra_args[DataKey.MASK]`` sets its ``fill``; a scalar ``fill``
         applies to both.
 
-        With ``pad_if_needed=False``, an oversized request does not raise: slice mode resizes the available slice,
-        and resample mode uses a mis-scaled warp that rescales both matrix axes and can blend in zero padding
-        (`#4414 <https://github.com/kornia/kornia/issues/4414>`_). Slice mode scales only the matrix axes along
-        which the request exceeds the canvas, as its resize does, and on the resize's half-pixel grid:
-        ``x' = (x + 0.5) * W_out / W_in - 0.5`` along a stretched axis (likewise for ``y``). The scale is computed
-        against the padded canvas, so a crop that fits after explicit padding gets no scale correction.
+        With ``pad_if_needed=False``, a ``size`` larger than the canvas after explicit ``padding`` raises
+        ``ValueError`` on either axis, whether or not the batch is selected; it used to return an upscale of the
+        input. A crop that fits once padded is unaffected. Replayed ``params`` whose ``src`` box exceeds the canvas
+        are not checked: slice mode resizes the available slice and scales only the matrix axes along which the box
+        exceeds the canvas, on the resize's half-pixel grid, ``x' = (x + 0.5) * W_out / W_in - 0.5`` along a
+        stretched axis (likewise for ``y``), and resample mode uses a warp that rescales both matrix axes and can
+        blend in zero padding.
 
         Slice mode uses :func:`~kornia.geometry.transform.crop_by_indices` with its own defaults and ignores this
         class's ``resample`` and ``align_corners``. Resample mode uses the configured interpolation and
         ``align_corners`` and maps constant, replicate and reflect pre-padding to zero, border and reflection
-        sampler padding. Only resample mode supports :meth:`inverse`, which removes the pre-crop padding but cannot
-        restore cropped or interpolated content.
+        sampler padding. Both modes support ``inverse()``, for images, masks, boxes and keypoints: it warps with
+        the inverse of the mode's ``transform_matrix``, removes the pre-crop padding, and cannot restore cropped or
+        interpolated content.
         For an empty batch, ``forward_input_shape`` records the original, unpadded canvas for inverse replay.
 
     Note:
         Compiled slice-mode interpolation matches eager execution to floating-point tolerance,
         not bitwise. Eager execution retains native slicing and resizing for performance;
         the tensorized compiled path avoids recompilation as crop coordinates change.
+
+    .. image:: _static/img/RandomCrop.png
+
+    See Also:
+        - :class:`CenterCrop`: extracts the deterministic centered patch.
+        - :class:`RandomResizedCrop`: samples a crop and resizes it to the requested output size.
+        - :class:`RandomCrop3D`: samples a fixed-size subvolume.
 
     Examples:
         >>> import torch
@@ -203,13 +232,16 @@ class RandomCrop(GeometricAugmentationBase2D):
         if is_exporting() or not isinstance(padding, torch.Tensor):
             # Recompute the canvas from the module flags, as ``precrop_padding`` does for the pixels.
             padding = _constant_tensor(tuple(self.compute_padding(tuple(input.shape))), dtype=torch.long)[None]
-        return padding[:, ::2].to(input)
+        return _to_device_nonblocking(padding[:, ::2], input.device, input.dtype)
 
     def compute_transformation(
         self, input: torch.Tensor, params: Dict[str, torch.Tensor], flags: Dict[str, Any]
     ) -> torch.Tensor:
-        transform = self._compute_crop_transformation(input, params, flags)
-        # Column vectors: M = crop @ padding, including the existing oversized-crop scale.
+        # The crop is built on the CPU when the parameters are there and copied to the input's device once: on MPS
+        # each of its small operations costs a kernel launch, 1.0 ms in all at any batch size against 0.16 ms (#4531).
+        transform = _to_device_nonblocking(self._compute_crop_transformation(input, params, flags), input.device)
+        # Column vectors: M = crop @ padding, including the existing oversized-crop scale. The padding term stays on
+        # the input's device, where ``apply_transform`` removes it again: under autocast both products round alike.
         offset = self._padding_offset(input, params)
         transform[:, :2, 2] += (transform[:, :2, :2] @ offset[..., None]).squeeze(-1)
         return transform
@@ -218,8 +250,11 @@ class RandomCrop(GeometricAugmentationBase2D):
         self, input: torch.Tensor, params: Dict[str, torch.Tensor], flags: Dict[str, Any]
     ) -> torch.Tensor:
         if flags["cropping_mode"] in ("resample", "slice"):
-            src = params["src"].to(input)
-            dst = params["dst"].to(input)
+            # Parameters on another device, such as a replay of MPS parameters on a float64 CPU input, are moved to
+            # the input's device as before.
+            device = params["src"].device if params["src"].device.type == "cpu" else input.device
+            src = _to_device_nonblocking(params["src"], device, input.dtype)
+            dst = _to_device_nonblocking(params["dst"], device, input.dtype)
             transform = _crop_translation(src, dst)
 
             # Scale against the canvas represented by the effective replay parameters.
@@ -244,9 +279,17 @@ class RandomCrop(GeometricAugmentationBase2D):
                     transform[:, 1, 1] *= h_out / h
                 return transform
 
-            padding_size = padding_size.to(device=input.device)
-            padded_h = input.shape[-2] + padding_size[:, 2] + padding_size[:, 3]
-            padded_w = input.shape[-1] + padding_size[:, 0] + padding_size[:, 1]
+            padding_size = _to_device_nonblocking(padding_size, device)
+            canvas = params.get("forward_input_shape")
+            if isinstance(canvas, torch.Tensor) and input.shape[0] > 0:
+                # The recorded padded canvas: an inverse passes the crop output as ``input``, and its shape would
+                # lose the scale of an oversized crop. A forward call records the canvas it is given, so it agrees.
+                canvas = _to_device_nonblocking(canvas, device)
+                padded_h = canvas[-2].expand(input.shape[0])
+                padded_w = canvas[-1].expand(input.shape[0])
+            else:
+                padded_h = input.shape[-2] + padding_size[:, 2] + padding_size[:, 3]
+                padded_w = input.shape[-1] + padding_size[:, 0] + padding_size[:, 1]
             h_out, w_out = flags["size"]
             needs_scale = (h_out > padded_h) | (w_out > padded_w)
             scale_w = torch.where(
@@ -309,7 +352,9 @@ class RandomCrop(GeometricAugmentationBase2D):
             offset = self._padding_offset(input, params).to(transform)
             if not (self.p == 1.0 and self.p_batch == 1.0):
                 # Only selected matrices include padding. Keep skipped rows as identity.
-                applied = torch.atleast_1d(params["batch_prob"] > 0.5).to(offset)
+                applied = _to_device_nonblocking(
+                    torch.atleast_1d(params["batch_prob"] > 0.5), offset.device, offset.dtype
+                )
                 applied = applied if applied.shape[0] == transform.shape[0] else applied.any()
                 offset = offset * applied.reshape(-1, 1)
             transform = transform.clone()
@@ -351,10 +396,6 @@ class RandomCrop(GeometricAugmentationBase2D):
         transform: Optional[torch.Tensor] = None,
         size: Optional[Tuple[int, int]] = None,
     ) -> torch.Tensor:
-        if flags["cropping_mode"] != "resample":
-            raise NotImplementedError(
-                f"`inverse` is only applicable for resample cropping mode. Got {flags['cropping_mode']}."
-            )
         if size is None:
             raise RuntimeError("`size` has to be a tuple. Got None.")
         if not isinstance(transform, torch.Tensor):
@@ -385,23 +426,20 @@ class RandomCrop(GeometricAugmentationBase2D):
         transform: Optional[torch.Tensor] = None,
         **kwargs: Any,
     ) -> torch.Tensor:
-        if flags["cropping_mode"] != "resample":
-            raise NotImplementedError(
-                f"`inverse` is only applicable for resample cropping mode. Got {flags['cropping_mode']}."
-            )
         if isinstance(transform, torch.Tensor):
             # The inverse matrix returns original coordinates. The image inverse still renders
             # onto forward_input_shape (the padded canvas), then removes its border below.
             transform = transform.clone()
-            transform[:, :2, 2] += params["padding_size"][:, ::2].to(transform)
-        to_apply = torch.atleast_1d(params["batch_prob"] > 0.5)
+            transform[:, :2, 2] += _to_device_nonblocking(
+                params["padding_size"][:, ::2], transform.device, transform.dtype
+            )
+        to_apply = self._gate(params)
         if not to_apply.any():
             return super().inverse_inputs(input, params, flags, transform, **kwargs)
         padding_size = params["padding_size"].unique(dim=0).cpu().squeeze().tolist()
-        unpadding = [-padding_size[0], -padding_size[1], -padding_size[2], -padding_size[3]]
         if to_apply.all():
             out = super().inverse_inputs(input, params, flags, transform, **kwargs)
-            return self.precrop_padding(out, unpadding)
+            return _remove_padding(out, padding_size, flags["fill"], flags["padding_mode"])
         # A mixed gate: the applied rows come back at the unpadded input size, so invert and unpad them on
         # their own, and judge the shape change the caller sees, not the padded canvas.
         in_tensor = self.transform_tensor(input)
@@ -414,36 +452,8 @@ class RandomCrop(GeometricAugmentationBase2D):
         applied_transform = transform[to_apply] if isinstance(transform, torch.Tensor) else transform
         out = super().inverse_inputs(in_tensor[to_apply], applied_params, flags, applied_transform, **kwargs)
         output = in_tensor.clone()
-        output[to_apply] = self.precrop_padding(out, unpadding)
+        output[to_apply] = _remove_padding(out, padding_size, flags["fill"], flags["padding_mode"])
         return output
-
-    def inverse_boxes(
-        self,
-        input: Boxes,
-        params: Dict[str, torch.Tensor],
-        flags: Dict[str, Any],
-        transform: Optional[torch.Tensor] = None,
-        **kwargs: Any,
-    ) -> Boxes:
-        if flags["cropping_mode"] != "resample":
-            raise NotImplementedError(
-                f"`inverse` is only applicable for resample cropping mode. Got {flags['cropping_mode']}."
-            )
-        return super().inverse_boxes(input, params, flags, transform, **kwargs)
-
-    def inverse_keypoints(
-        self,
-        input: Keypoints,
-        params: Dict[str, torch.Tensor],
-        flags: Dict[str, Any],
-        transform: Optional[torch.Tensor] = None,
-        **kwargs: Any,
-    ) -> Keypoints:
-        if flags["cropping_mode"] != "resample":
-            raise NotImplementedError(
-                f"`inverse` is only applicable for resample cropping mode. Got {flags['cropping_mode']}."
-            )
-        return super().inverse_keypoints(input, params, flags, transform, **kwargs)
 
     # Override parameters for precrop
     def forward_parameters(self, batch_shape: Tuple[int, ...]) -> Dict[str, torch.Tensor]:
@@ -455,6 +465,23 @@ class RandomCrop(GeometricAugmentationBase2D):
                 batch_shape[3] + input_pad[0] + input_pad[1],  # original width + left + right padding
             )
         )
+        size = self.flags["size"]
+        # A malformed ``size`` is left to the crop generator, whose message names the argument. With
+        # ``pad_if_needed=True``, negative explicit padding can still leave the canvas short of ``size``; that case
+        # keeps its resize, as before.
+        if (
+            not self.flags["pad_if_needed"]
+            and isinstance(size, (tuple, list))
+            and len(size) == 2
+            and (size[0] > batch_shape_new[2] or size[1] > batch_shape_new[3])
+        ):
+            # A crop box past the canvas would be resampled into an upscale of the whole input.
+            raise ValueError(
+                f"RandomCrop size {tuple(size)} is larger than the input "
+                f"{tuple(batch_shape[2:4])} (padded canvas {tuple(batch_shape_new[2:4])}) with "
+                "pad_if_needed=False. Pass pad_if_needed=True to pad the input up to the crop size, "
+                "or crop to a smaller size."
+            )
         padding_size = _constant_tensor(tuple(input_pad), dtype=torch.long).expand(batch_shape[0], -1)
         # An empty batch has no padding rows and no pixels to pad. Keep its original canvas for inverse replay.
         _params = super().forward_parameters(batch_shape if batch_shape[0] == 0 else batch_shape_new)
