@@ -409,8 +409,8 @@ INHERENT_SITES: dict[str, str] = {
         "`inverse()` inverts the user-visible transformation matrix with `torch.linalg.inv`, which raises for a "
         "singular matrix (decision D1)"
     ),
-    "geometry/transform/imgwarp.py:warp_affine3d": (
-        "the public 3D warp inverts the caller's affine matrix with `torch.linalg.inv`, which raises for a singular "
+    "geometry/transform/imgwarp.py:_warp_affine3d_with_grid": (
+        "`warp_affine3d` inverts the caller's affine matrix with `torch.linalg.inv`, which raises for a singular "
         "matrix (decision D1)"
     ),
     "geometry/transform/imgwarp.py:_transform_warp_impl3d": (
