@@ -22,6 +22,7 @@ import pytest
 import torch
 
 import kornia
+from kornia.core.exceptions import TypeCheckError
 from kornia.geometry.camera.pinhole import PinholeCamerasList
 from kornia.geometry.camera.utils import (
     create_extrinsics_with_rotation,
@@ -866,6 +867,28 @@ class TestPinholeCamera(BaseTester):
             ).intrinsics_inverse()
 
         self.gradcheck(inverse, (intrinsics,))
+
+    @pytest.mark.parametrize("camera_dtype", [torch.uint8, torch.int32, torch.int64])
+    def test_integer_camera_is_not_inverted(self, device, camera_dtype):
+        # The inverse was truncated to integers, 1 / 200 to 0: every pixel unprojected onto the optical axis.
+        k = [[[200, 0, 32, 0], [0, 200, 24, 0], [0, 0, 1, 0], [0, 0, 0, 1]]]
+        k = torch.tensor(k, device=device, dtype=camera_dtype)
+        eye = torch.eye(4, device=device, dtype=camera_dtype)[None]
+        size = torch.tensor([64], device=device)
+        pixel, depth = torch.tensor([[[42.0, 44.0]]], device=device), torch.tensor([[[2.0]]], device=device)
+        message = f"must be floating point to be inverted; got {camera_dtype}.*float"
+
+        camera = kornia.geometry.camera.PinholeCamera(k, eye, size, size)
+        with pytest.raises(TypeCheckError, match=message):
+            camera.intrinsics_inverse()
+        with pytest.raises(TypeCheckError, match=message):
+            camera.unproject(pixel, depth)
+        with pytest.raises(TypeCheckError, match=message):
+            kornia.geometry.camera.PinholeCamera(k.float(), eye, size, size).unproject(pixel, depth)
+
+        # (42 - 32) * 2 / 200 and (44 - 24) * 2 / 200
+        world = kornia.geometry.camera.PinholeCamera(k.float(), eye.float(), size, size).unproject(pixel, depth)
+        self.assert_close(world, torch.tensor([[[0.1, 0.2, 2.0]]], device=device))
 
     def test_wart_scale_rescales_the_principal_point_by_the_half_pixel_rule_4263(self, device, dtype):
         # Wart pin for #4263: scale(s) gives cx' = s * cx (2.0 for cx = 4, s = 0.5), the half-pixel rule, while

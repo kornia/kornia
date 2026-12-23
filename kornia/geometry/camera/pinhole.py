@@ -23,6 +23,7 @@ from typing import Iterable, List, Union
 import torch
 
 from kornia.core.check import KORNIA_CHECK_SAME_DEVICE
+from kornia.core.exceptions import TypeCheckError
 from kornia.core.utils import _autocast_disabled, _reconcile_under_autocast, _torch_inverse_cast, is_compiling
 from kornia.geometry.conversions import convert_points_from_homogeneous, convert_points_to_homogeneous
 from kornia.geometry.linalg import transform_points
@@ -34,6 +35,17 @@ def _embed_intrinsics(camera_matrix: torch.Tensor) -> torch.Tensor:
     intrinsics[..., :3, :3] = camera_matrix
     intrinsics[..., 3, 3] = 1.0
     return intrinsics
+
+
+def _check_invertible_dtype(*matrices: torch.Tensor) -> None:
+    """Reject integer camera matrices, whose inverse would be truncated to integers: ``1 / fx`` to zero."""
+    for matrix in matrices:
+        if not (matrix.is_floating_point() or matrix.is_complex()):
+            raise TypeCheckError(
+                f"The camera matrices must be floating point to be inverted; got {matrix.dtype}. "
+                "Convert the intrinsics and extrinsics first, for example with `.float()`.",
+                actual_type=matrix.dtype,
+            )
 
 
 class PinholeCamera:
@@ -348,7 +360,11 @@ class PinholeCamera:
         Returns:
             torch.Tensor of shape ``(B, 4, 4)``.
 
+        Raises:
+            TypeCheckError: if the intrinsics have an integer dtype.
+
         """
+        _check_invertible_dtype(self._intrinsics)
         return _embed_intrinsics(_torch_inverse_cast(self.camera_matrix))
 
     def scale(self, scale_factor: torch.Tensor) -> "PinholeCamera":
@@ -470,6 +486,9 @@ class PinholeCamera:
         Returns:
             torch.Tensor of (x, y, z) world coordinates with shape ``(*, 3)``.
 
+        Raises:
+            TypeCheckError: if the intrinsics or extrinsics have an integer dtype.
+
         Example:
             >>> _ = torch.manual_seed(0)
             >>> x = torch.rand(1, 2)
@@ -483,6 +502,7 @@ class PinholeCamera:
             tensor([[0.4963, 0.7682, 1.0000]])
 
         """
+        _check_invertible_dtype(self._intrinsics, self._extrinsics)
         P_inv = _torch_inverse_cast(self._projection_matrix())
         return transform_points(P_inv, convert_points_to_homogeneous(point_2d) * depth)
 

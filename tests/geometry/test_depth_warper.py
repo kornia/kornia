@@ -19,6 +19,7 @@ import pytest
 import torch
 
 import kornia
+from kornia.core.exceptions import TypeCheckError
 from kornia.geometry.conversions import normalize_pixel_coordinates
 
 from testing.base import BaseTester
@@ -244,6 +245,23 @@ class TestDepthWarper(BaseTester):
         step = warper.compute_subpixel_step()
         assert step.dtype == torch.float32
         self.assert_close(step.item(), self.STEP_A, rtol=1e-4, atol=0.0)
+
+    @pytest.mark.parametrize("integer", ["src_intrinsics", "src_extrinsics", "dst_intrinsics", "dst_extrinsics", "all"])
+    def test_integer_cameras_are_rejected(self, device, integer):
+        # The truncated inverse sampled one place for every pixel. One integer matrix is enough to be refused, and at
+        # setup: warp_grid is the first to invert the source intrinsics.
+        k = torch.tensor([[[200, 0, 32, 0], [0, 200, 24, 0], [0, 0, 1, 0], [0, 0, 0, 1]]], device=device)
+        eye = torch.eye(4, device=device, dtype=k.dtype)[None]
+        size = torch.tensor([64], device=device)
+
+        def camera(side):
+            matrices = {"intrinsics": k, "extrinsics": eye}
+            matrices = {n: m if integer in ("all", f"{side}_{n}") else m.float() for n, m in matrices.items()}
+            return kornia.geometry.camera.PinholeCamera(**matrices, height=size, width=size)
+
+        warper = kornia.geometry.depth.DepthWarper(camera("dst"), 64, 64)
+        with pytest.raises(TypeCheckError, match="must be floating point to be inverted"):
+            warper.compute_projection_matrix(camera("src"))
 
     def test_compute_projection_value_6603(self, device, dtype):
         # The centre pixel of the source camera at inverse depth 1 lands f * b = 50 pixels to the left. The baseline
