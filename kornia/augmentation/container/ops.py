@@ -322,14 +322,35 @@ class AugmentationSequentialOps:
         """
         _data_keys = self.preproc_datakeys(data_keys)
 
-        if type(module) is K.RandomHorizontalFlip3D and _data_keys == [DataKey.INPUT, DataKey.MASK]:
+        if type(module) is K.RandomAffine3D and _data_keys == [DataKey.INPUT, DataKey.MASK]:
             volume, mask = arg
             if isinstance(volume, torch.Tensor) and isinstance(mask, torch.Tensor):
                 image, labels = module._transform_pair(
                     volume,
                     mask,
                     InputSequentialOps.get_instance_module_param(param),
+                    _filter_child_options(module, extra_args.get(DataKey.INPUT), param),
+                    _filter_child_options(module, extra_args.get(DataKey.MASK), param),
                 )
+                return [image, labels]
+
+        if type(module) is K.RandomHorizontalFlip3D and _data_keys == [DataKey.INPUT, DataKey.MASK]:
+            volume, mask = arg
+            if isinstance(volume, torch.Tensor) and isinstance(mask, torch.Tensor):
+                if (
+                    volume.ndim != 5
+                    or mask.shape != (volume.shape[0], 1, *volume.shape[-3:])
+                    or mask.device != volume.device
+                ):
+                    raise ValueError(
+                        "A volume mask must have shape (B, 1, D, H, W) matching the volume on the same device."
+                    )
+                raw_params = InputSequentialOps.get_instance_module_param(param)
+                input_args = _filter_child_options(module, extra_args.get(DataKey.INPUT), param)
+                # Keep the volume on the normal module call path so child hooks and input overrides run.
+                image = InputSequentialOps.transform(volume, module=module, param=param, extra_args=input_args)
+                effective_params = override_parameters(raw_params, input_args, in_place=False)
+                labels = module._apply_paired_mask(mask, effective_params)
                 return [image, labels]
 
         if isinstance(module, K.RandomTransplantation):

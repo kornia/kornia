@@ -33,7 +33,7 @@ from kornia.geometry.boxes import Boxes
 from kornia.geometry.transform import resize
 
 from testing.augmentation.utils import oversized_random_crop_params, reproducibility_test
-from testing.base import BaseTester, assert_close, autocast_for, supports_bilinear_2d_grid_sample
+from testing.base import BaseTester, assert_close, autocast_for, raises_value_check, supports_bilinear_2d_grid_sample
 
 
 class TestAugmentationSequential:
@@ -556,6 +556,19 @@ class TestAugmentationSequential:
         with pytest.raises(ValueError, match="5D"):
             aug(image, mask)
 
+    def test_transplantation3d_replay_single_mask_uses_the_recorded_batch(self, device, dtype):
+        volume = torch.rand(3, 1, 6, 8, 10, device=device, dtype=dtype)
+        mask = torch.randint(0, 4, volume.shape, device=device)
+        aug = K.AugmentationSequential(K.RandomTransplantation3D(p=1.0), data_keys=["input", "mask"])
+        aug(volume, mask)
+        params = aug._params
+
+        single = mask[:1]
+        replay = aug(single, params=params, data_keys=["mask"])
+        expected = aug(single.expand_as(mask).clone(), params=params, data_keys=["mask"])
+        assert replay.shape == mask.shape
+        assert_close(replay, expected)
+
     def test_3d_augmentation_replay_mask_keeps_its_own_error_5624(self, device, dtype):
         # A 3D augmentation's own "not yet supported" mask error must still surface on replay, not the
         # video/5D-mask ValueError meant for a video (3D volumes and videos are both 5D).
@@ -581,10 +594,10 @@ class TestAugmentationSequential:
         saved_params = copy.deepcopy(aug._params)
         saved_params[0].data["batch_prob"] = torch.tensor([1.0, 0.0], device=device)
         out_vol, out_mask = aug(volume, mask, params=saved_params)
-        assert torch.equal(out_mask[0], mask[0].flip(-1))
-        assert torch.equal(out_vol[0], volume[0].flip(-1))
-        assert torch.equal(out_mask[1], mask[1])
-        assert torch.equal(out_vol[1], volume[1])
+        assert_close(out_mask[0], mask[0].flip(-1), rtol=0, atol=0)
+        assert_close(out_vol[0], volume[0].flip(-1), rtol=0, atol=0)
+        assert_close(out_mask[1], mask[1], rtol=0, atol=0)
+        assert_close(out_vol[1], volume[1], rtol=0, atol=0)
         assert (out_mask[0, ..., 15] == 2).all()
         assert (out_mask[0, ..., 0] == 0).all()
         assert (out_mask[1, ..., 0] == 2).all()
@@ -599,8 +612,35 @@ class TestAugmentationSequential:
         assert not torch.equal(other_vol, out_vol)
 
         rep_vol, rep_mask = aug(volume, mask, params=saved_params)
-        assert torch.equal(rep_vol, out_vol)
-        assert torch.equal(rep_mask, out_mask)
+        assert_close(rep_vol, out_vol, rtol=0, atol=0)
+        assert_close(rep_mask, out_mask, rtol=0, atol=0)
+
+    def test_random_horizontal_flip_3d_paired_mask_hooks_and_input_override_7113(self, device, dtype):
+        mask = torch.zeros(2, 1, 2, 4, 8, device=device, dtype=torch.long)
+        mask[..., 0] = 5
+        volume = mask.to(dtype)
+        flip = K.RandomHorizontalFlip3D(p=0.5)
+        hook_events = []
+        pre_handle = flip.register_forward_pre_hook(lambda _mod, _inp: hook_events.append("pre"))
+        post_handle = flip.register_forward_hook(lambda _mod, _inp, _out: hook_events.append("post"))
+        try:
+            aug = K.AugmentationSequential(
+                flip,
+                data_keys=["input", "mask"],
+                extra_args={DataKey.INPUT: {"batch_prob": torch.tensor([0.0, 1.0], device=device)}},
+            )
+            params = aug.forward_parameters(volume.shape)
+            params[0].data["batch_prob"] = torch.tensor([1.0, 0.0], device=device)
+            out_vol, out_mask = aug(volume, mask, params=params)
+        finally:
+            pre_handle.remove()
+            post_handle.remove()
+
+        assert hook_events == ["pre", "post"]
+        assert_close(out_vol[0], volume[0], rtol=0, atol=0)
+        assert_close(out_mask[0], mask[0], rtol=0, atol=0)
+        assert_close(out_vol[1], volume[1].flip(-1), rtol=0, atol=0)
+        assert_close(out_mask[1], mask[1].flip(-1), rtol=0, atol=0)
 
     @pytest.mark.parametrize("p", [0.0, 1.0], ids=["all_skipped", "all_flipped"])
     def test_random_horizontal_flip_3d_paired_mask_all_or_none_7113(self, p, device, dtype):
@@ -611,8 +651,8 @@ class TestAugmentationSequential:
         out_vol, out_mask = aug(volume, mask)
         expected_mask = mask.flip(-1) if p == 1.0 else mask
         expected_vol = volume.flip(-1) if p == 1.0 else volume
-        assert torch.equal(out_mask, expected_mask)
-        assert torch.equal(out_vol, expected_vol)
+        assert_close(out_mask, expected_mask, rtol=0, atol=0)
+        assert_close(out_vol, expected_vol, rtol=0, atol=0)
         assert out_mask.dtype == torch.long
         if p == 1.0:
             assert (out_mask[..., 15] == 2).all()
@@ -621,18 +661,25 @@ class TestAugmentationSequential:
             assert (out_mask[..., 0] == 2).all()
             assert (out_mask[..., 15] == 0).all()
 
-    def test_random_horizontal_flip_3d_paired_mask_preserves_unrepresentable_int64_7113(self, device, dtype):
+    @pytest.mark.parametrize("with_identity", [False, True], ids=["flip_only", "with_identity"])
+    @pytest.mark.parametrize("mask_dtype", [torch.int64, torch.float64], ids=["int64", "float64"])
+    def test_random_horizontal_flip_3d_paired_mask_preserves_unrepresentable_labels_7113(
+        self, with_identity, mask_dtype, device, dtype
+    ):
         label = 16_777_217  # Not exactly representable in float32.
-        mask = torch.zeros(2, 1, 2, 4, 8, device=device, dtype=torch.int64)
+        mask = torch.zeros(2, 1, 2, 4, 8, device=device, dtype=mask_dtype)
         mask[..., 0] = label
         volume = torch.zeros(2, 1, 2, 4, 8, device=device, dtype=dtype)
         volume[..., 0] = 1
-        aug = K.AugmentationSequential(K.RandomHorizontalFlip3D(p=1.0), data_keys=["input", "mask"])
+        children = [K.RandomHorizontalFlip3D(p=1.0)]
+        if with_identity:
+            children.append(torch.nn.Identity())
+        aug = K.AugmentationSequential(*children, data_keys=["input", "mask"])
         out_vol, out_mask = aug(volume, mask)
-        assert out_mask.dtype == torch.int64
+        assert out_mask.dtype == mask_dtype
         assert (out_mask[..., 7] == label).all()
         assert (out_mask[..., 0] == 0).all()
-        assert torch.equal(out_vol, volume.flip(-1))
+        assert_close(out_vol, volume.flip(-1), rtol=0, atol=0)
 
     def test_random_horizontal_flip_3d_paired_mask_dict_and_empty_batch_7113(self, device, dtype):
         mask = torch.zeros(2, 1, 2, 4, 8, device=device, dtype=torch.long)
@@ -640,8 +687,8 @@ class TestAugmentationSequential:
         volume = mask.to(dtype)
         aug = K.AugmentationSequential(K.RandomHorizontalFlip3D(p=1.0), data_keys=None)
         out = aug({"mask": mask, "image": volume})
-        assert torch.equal(out["mask"], mask.flip(-1))
-        assert torch.equal(out["image"], volume.flip(-1))
+        assert_close(out["mask"], mask.flip(-1), rtol=0, atol=0)
+        assert_close(out["image"], volume.flip(-1), rtol=0, atol=0)
         assert out["mask"].dtype == torch.long
 
         empty_vol = torch.empty(0, 2, 2, 4, 8, device=device, dtype=dtype)
@@ -1316,6 +1363,112 @@ class TestAugmentationSequential:
         assert outputs[3].dtype == dtype, "Output keypoints dtype should match the input dtype"
 
 
+@pytest.mark.usefixtures("restore_torch_rng")
+class TestVolumeMaskAffine(BaseTester):
+    @pytest.mark.parametrize("align_corners", [False, True])
+    def test_convention_affine_mask_and_replay(self, device, dtype, align_corners):
+        # A shift of 3/4 voxel splits the image impulse 1:3. Its label moves one voxel to the right.
+        image = torch.zeros(2, 2, 3, 4, 5, device=device, dtype=dtype)
+        image[..., 1] = 1
+        mask = torch.zeros(2, 1, 3, 4, 5, device=device, dtype=torch.long)
+        mask[..., 1] = 257
+        affine = K.RandomAffine3D(0.0, p=0.5, align_corners=align_corners)
+        aug = K.AugmentationSequential(affine, data_keys=None)
+        params = aug.forward_parameters(image.shape)
+        params[0].data["translations"][:, 0] = 0.75
+        params[0].data["batch_prob"][:] = params[0].data["batch_prob"].new_tensor([1.0, 0.0])
+
+        expected_image = image.clone()
+        expected_image[0, ..., 1:3] = image.new_tensor([0.25, 0.75])
+        expected_mask = mask.clone()
+        expected_mask[0, ..., 1] = 0
+        expected_mask[0, ..., 2] = 257
+        out, labels = aug(image, mask, params=params, data_keys=["input", "mask"])
+        self.assert_close(out, expected_image)
+        self.assert_close(labels, expected_mask, atol=0, rtol=0)
+        assert labels.dtype == mask.dtype
+        expected_matrix = torch.eye(4, device=device, dtype=dtype).repeat(2, 1, 1)
+        expected_matrix[0, 0, 3] = 0.75
+        self.assert_close(affine.transform_matrix, expected_matrix)
+        # Another draw must not change replay. The mask can come first in a dictionary.
+        aug(image, mask, data_keys=["input", "mask"])
+        replay = aug({"mask": mask, "image": image}, params=params)
+        self.assert_close(replay["image"], out)
+        self.assert_close(replay["mask"], labels, atol=0, rtol=0)
+
+    def test_one_image_grid_for_integer_labels(self, device, dtype):
+        # The translation rounds to an exact tie in both half dtypes.
+        # An independent float32 transform for the mask would move the marker differently in half precision.
+        image = torch.zeros(1, 1, 3, 3, 5, device=device, dtype=dtype)
+        image[..., 2] = 1
+        mask = image.long() * 257
+        affine = K.RandomAffine3D(0.0, resample="nearest", align_corners=True, p=1.0)
+        aug = K.AugmentationSequential(affine, data_keys=["input", "mask"])
+        params = aug.forward_parameters(image.shape)
+        params[0].data["translations"][:, 0] = 0.5001
+        with patch.object(torch.nn.functional, "affine_grid", wraps=torch.nn.functional.affine_grid) as grid:
+            out, labels = aug(image, mask, params=params)
+        self.assert_close(labels, out.long() * 257, atol=0, rtol=0)
+        assert grid.call_count == 1
+
+    @pytest.mark.cuda_device_assert
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS does not support float64")
+    def test_label_precision_after_volume_cast(self, device, capfd):
+        # A plain child can change the image dtype after the container's integer label check.
+        class ToFloat(torch.nn.Module):
+            def forward(self, image):
+                return image.float()
+
+        image = torch.ones(1, 1, 3, 3, 5, device=device, dtype=torch.float64)
+        mask = torch.full_like(image, 2**24 + 2, dtype=torch.long)
+        aug = K.AugmentationSequential(ToFloat(), K.RandomAffine3D(0.0, p=1.0), data_keys=["input", "mask"])
+        self.assert_close(aug(image, mask)[1], mask, atol=0, rtol=0)
+        with raises_value_check(device, "must be exactly representable", capfd):
+            aug(image, mask - 1)
+
+    def test_singleton_depth_and_skipped_gradient(self, device, dtype):
+        # With align_corners=True, a singleton axis needs the same zero pad on the image and the mask.
+        # Moving the only slice by one voxel takes the whole first sample out of the output.
+        image = torch.ones(2, 1, 1, 3, 5, device=device, dtype=dtype, requires_grad=True)
+        mask = torch.full_like(image, 257, dtype=torch.float32)
+        aug = K.AugmentationSequential(K.RandomAffine3D(0.0, p=0.5, align_corners=True), data_keys=["input", "mask"])
+        params = aug.forward_parameters(image.shape)
+        params[0].data["translations"][:, 2] = 1
+        params[0].data["batch_prob"][:] = params[0].data["batch_prob"].new_tensor([1.0, 0.0])
+        out, labels = aug(image, mask, params=params)
+        expected = torch.ones_like(image)
+        expected[0] = 0
+        self.assert_close(out, expected)
+        self.assert_close(labels, expected.float() * 257, atol=0, rtol=0)
+        self.assert_close(torch.autograd.grad(out.sum(), image)[0], expected)
+
+    def test_empty_batch(self, device, dtype):
+        image = torch.empty(0, 1, 3, 4, 5, device=device, dtype=dtype, requires_grad=True)
+        mask = torch.empty_like(image, dtype=torch.bool)
+        aug = K.AugmentationSequential(K.RandomAffine3D(15.0), data_keys=["input", "mask"])
+        out, labels = aug(image, mask)
+        assert labels.shape == mask.shape
+        assert labels.dtype == mask.dtype
+        assert out.shape == image.shape
+        assert torch.autograd.grad(out.sum(), image)[0].shape == image.shape
+
+    @pytest.mark.parametrize("options", [{"align_corners": True}, {"resample": Resample.BILINEAR}])
+    def test_reject_conflicting_mask_options(self, device, dtype, options):
+        aug = K.AugmentationSequential(
+            K.RandomAffine3D(0.0, align_corners=False), data_keys=["input", "mask"], extra_args={DataKey.MASK: options}
+        )
+        image = torch.ones(1, 1, 3, 4, 5, device=device, dtype=dtype)
+        with pytest.raises(ValueError, match="nearest sampling"):
+            aug(image, image.bool())
+
+    @pytest.mark.parametrize("shape", [(1, 1, 3, 4, 5), (2, 1, 4, 4, 5), (2, 3, 4, 5), (2, 2, 3, 4, 5)])
+    def test_reject_mismatched_mask(self, device, dtype, shape):
+        aug = K.AugmentationSequential(K.RandomAffine3D(0.0, p=1.0), data_keys=["input", "mask"])
+        image = torch.zeros(2, 1, 3, 4, 5, device=device, dtype=dtype)
+        with pytest.raises(ValueError, match="volume mask"):
+            aug(image, torch.zeros(shape, device=device, dtype=torch.long))
+
+
 class _FailingInverseCrop(K.RandomResizedCrop):
     # A crop whose image and mask inverse raises, to check what an exception inside inverse leaves behind.
     def inverse_transform(self, *args, **kwargs):
@@ -1698,6 +1851,32 @@ class TestConventionAugmentationSequential(BaseTester):
         _, inverse_tensor = seq.inverse(output, tensor_mask, params=params)
         for i, mask in enumerate(inverse_list):
             self.assert_close(mask, inverse_tensor[i : i + 1].expand(-1, i + 1, -1, -1))
+
+    @pytest.mark.parametrize(
+        "make_resize",
+        [
+            lambda: K.Resize((2, 3)),
+            lambda: K.LongestMaxSize(3),
+            lambda: K.RandomResizedCrop((2, 3), scale=(1.0, 1.0), ratio=(1.5, 1.5)),
+        ],
+        ids=["Resize", "LongestMaxSize", "RandomResizedCrop"],
+    )
+    def test_mask_list_resize_without_instances(self, device, dtype, make_resize):
+        # Only the first image has no annotated objects. Each channel represents one instance.
+        image = torch.rand(2, 3, 4, 6, device=device, dtype=dtype)
+        empty = torch.empty(0, 4, 6, device=device, dtype=torch.uint8)
+        expected = torch.tensor([[[0, 1, 0], [1, 1, 0]]], device=device, dtype=torch.uint8)
+        annotated = expected.repeat_interleave(2, -2).repeat_interleave(2, -1)
+        seq = K.AugmentationSequential(make_resize(), data_keys=["input", "mask"], keepdim=True)
+        out, masks = seq(image, [empty, annotated])
+        assert masks[0].shape == (0, 2, 3)
+        assert masks[0].dtype == empty.dtype
+        assert masks[0].device == empty.device
+        self.assert_close(masks[1], expected)
+
+        _, restored = seq.inverse(out, masks, params=seq._params)
+        self.assert_close(restored[0], empty)
+        self.assert_close(restored[1], annotated)
 
     def test_empty_mask_list_4477(self, device, dtype):
         image = torch.rand(0, 1, 4, 6, device=device, dtype=dtype)

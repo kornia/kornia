@@ -17,11 +17,13 @@
 
 from __future__ import annotations
 
+import copy
 import math
 from typing import Any, Dict, Optional
 
 import torch
 from torch import Tensor, nn
+from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
 
 from kornia.core.check import KORNIA_CHECK
 from kornia.core.download import download_file_from_url
@@ -245,9 +247,12 @@ class EfficientLoFTR(nn.Module):
 
     def load_state_dict(self, state_dict: Dict[str, Any], *args: Any, **kwargs: Any) -> Any:
         """Load ``state_dict``, also with the ``matcher.`` key prefix of the upstream training checkpoints."""
-        for k in list(state_dict.keys()):
-            if k.startswith("matcher."):
-                state_dict[k.replace("matcher.", "", 1)] = state_dict.pop(k)
+        # Adapt keys and module versions without changing a checkpoint the caller may reuse.
+        state_dict = copy.copy(state_dict)
+        if hasattr(state_dict, "_metadata"):
+            # PyTorch writes assign=True into each module's local metadata during loading.
+            state_dict._metadata = {key: copy.copy(value) for key, value in state_dict._metadata.items()}
+        consume_prefix_in_state_dict_if_present(state_dict, "matcher.")
         # A pretrained model fuses its RepVGG blocks, so its state_dict holds rbr_reparam instead of the branches.
         if any(".rbr_reparam." in k for k in state_dict):
             reparameter(self)

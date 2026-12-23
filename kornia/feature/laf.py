@@ -597,7 +597,8 @@ def laf_to_boundary_points(LAF: torch.Tensor, n_pts: int = 50) -> torch.Tensor:
     # Multiplying by the (2, 3) LAF directly skips both the appended row and that division, and it
     # keeps `bmm`'s M dimension at 2: measured on torch 2.14 / Apple M1, a `(B, 3, 3)` operand
     # costs 23x a `(B, 2, 3)` one for 1.5x the arithmetic. See benchmarks/README.md.
-    return torch.bmm(LAF.view(-1, 2, 3), pts).permute(0, 2, 1).reshape(B, N, n_pts, 2)
+    # A per-image feature slice may leave gaps between batches; reshape keeps a view when the layout allows it.
+    return torch.bmm(LAF.reshape(-1, 2, 3), pts).permute(0, 2, 1).reshape(B, N, n_pts, 2)
 
 
 def get_laf_pts_to_draw(LAF: torch.Tensor, img_idx: int = 0) -> Tuple[List[List[float]], List[List[float]]]:

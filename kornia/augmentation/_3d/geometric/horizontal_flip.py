@@ -15,14 +15,13 @@
 # limitations under the License.
 #
 
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional
 
 import torch
 from torch import Tensor
 
 from kornia.augmentation._3d.geometric.base import GeometricAugmentationBase3D
 from kornia.core.ops import _device_literal
-from kornia.core.utils import is_autocast_enabled
 
 
 class RandomHorizontalFlip3D(GeometricAugmentationBase3D):
@@ -111,21 +110,9 @@ class RandomHorizontalFlip3D(GeometricAugmentationBase3D):
     ) -> Tensor:
         return torch.flip(input, [-1])
 
-    def _transform_pair(self, input: Tensor, mask: Tensor, params: Dict[str, Tensor]) -> Tuple[Tensor, Tensor]:
-        """Flip a volume and its categorical mask horizontally with the same per-sample gate."""
-        if input.ndim != 5 or mask.shape != (input.shape[0], 1, *input.shape[-3:]) or mask.device != input.device:
-            raise ValueError("A volume mask must have shape (B, 1, D, H, W) matching the volume on the same device.")
-        self.validate_tensor(input)
-        matrix = self.generate_transformation_matrix(input, params, self.flags)
-        flipped_volume = self.apply_transform(input, params, self.flags, transform=matrix)
+    def _apply_paired_mask(self, mask: Tensor, params: Dict[str, Tensor]) -> Tensor:
+        """Flip a paired categorical mask horizontally using the volume's effective per-sample gate."""
         flipped_mask = torch.flip(mask, [-1])
         if self.p == 1.0 and self.p_batch == 1.0:
-            volume, labels = flipped_volume, flipped_mask
-        else:
-            gate = self._gate(params)
-            volume = self._blend_by_prob(flipped_volume, input, gate)
-            labels = self._blend_by_prob(flipped_mask, mask, gate)
-        if is_autocast_enabled():
-            volume = volume.type(input.dtype)
-        self._commit_state(params=params, transform_matrix=matrix)
-        return volume, labels
+            return flipped_mask
+        return self._blend_by_prob(flipped_mask, mask, self._gate(params))

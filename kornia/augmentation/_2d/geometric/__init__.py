@@ -20,6 +20,7 @@ from kornia.augmentation._2d.geometric.center_crop import CenterCrop
 from kornia.augmentation._2d.geometric.crop import RandomCrop
 from kornia.augmentation._2d.geometric.elastic_transform import RandomElasticTransform
 from kornia.augmentation._2d.geometric.fisheye import RandomFisheye
+from kornia.augmentation._2d.geometric.grid_distortion import RandomGridDistortion
 from kornia.augmentation._2d.geometric.horizontal_flip import RandomHorizontalFlip
 from kornia.augmentation._2d.geometric.pad import PadTo
 from kornia.augmentation._2d.geometric.perspective import RandomPerspective

@@ -25,6 +25,7 @@ from torch import nn
 from kornia.augmentation._2d.base import RigidAffineAugmentationBase2D, _InputMetadata
 from kornia.augmentation._2d.geometric.elastic_transform import RandomElasticTransform
 from kornia.augmentation._2d.geometric.fisheye import RandomFisheye
+from kornia.augmentation._2d.geometric.grid_distortion import RandomGridDistortion
 from kornia.augmentation._2d.geometric.thin_plate_spline import RandomThinPlateSpline
 from kornia.augmentation._3d.base import AugmentationBase3D, RigidAffineAugmentationBase3D
 from kornia.augmentation._3d.geometric.horizontal_flip import RandomHorizontalFlip3D
@@ -66,7 +67,7 @@ _IMG_OPTIONS = (DataKey.INPUT, DataKey.IMAGE)
 _MSK_OPTIONS = (DataKey.MASK,)
 _CLS_OPTIONS = (DataKey.CLASS, DataKey.LABEL)
 # Warps without a transformation matrix: they move the image but not keypoints or boxes (#4420).
-_NON_RIGID_WARPS = (RandomElasticTransform, RandomFisheye, RandomThinPlateSpline)
+_NON_RIGID_WARPS = (RandomElasticTransform, RandomFisheye, RandomGridDistortion, RandomThinPlateSpline)
 
 MaskDataType = Union[torch.Tensor, List[torch.Tensor]]
 
@@ -186,7 +187,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           masks is not repeated. A single ``(1, T, C, H, W)`` mask is repeated the same way next to a
           ``(B, T, C, H, W)`` video. Next to a BTCHW video a ``(B, T, H, W)`` mask is read with one channel and
           returned as ``(B, T, 1, H, W)``, and a single ``(1, T, H, W)`` mask is repeated too. Any other mask rank
-          next to a video, or a 5D mask next to a non-video image, raises ``ValueError`` instead of guessing. A
+          next to a video, or a 5D mask next to a 2D image, raises ``ValueError`` instead of guessing. A
           replay with no image (``params=`` given, no ``INPUT`` key) reads the batch to repeat to from the recorded
           params instead. A wrong input rank raises :class:`~kornia.core.exceptions.InputRankError` with the message
           a bare augmentation gives; next to a video or 3D child it lists the shapes the container runs, the
@@ -242,6 +243,10 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           The mask limitations above apply; a handler the subclass does not implement raises
           ``NotImplementedError``. A non-rigid warp child has no matrix, so the coordinate keys are refused; see
           the note below.
+        - a direct :class:`~kornia.augmentation.RandomAffine3D` child accepts a ``(B, C, D, H, W)`` volume
+          paired with one ``(B, 1, D, H, W)`` categorical mask on the same device. Forward and paired replay
+          use one grid, the image's ``align_corners`` and nearest sampling for the mask. The mask keeps its
+          dtype. Mask-only replay, mask lists and independent mask transforms are unsupported for this child.
         - a direct :class:`~kornia.augmentation.RandomHorizontalFlip3D` child accepts one ``(B, C, D, H, W)``
           volume paired with one ``(B, 1, D, H, W)`` categorical mask on the same device for forward and paired
           replay. The mask reuses the volume's per-sample flip decisions, reverses the width axis exactly, and
@@ -260,12 +265,14 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           mode still rejects a plain image sequence, and ``skip`` records no matrix.
 
     .. note::
-        :class:`~kornia.augmentation.RandomElasticTransform`, :class:`~kornia.augmentation.RandomThinPlateSpline`
+        :class:`~kornia.augmentation.RandomElasticTransform`, :class:`~kornia.augmentation.RandomGridDistortion`,
+        :class:`~kornia.augmentation.RandomThinPlateSpline`
         and :class:`~kornia.augmentation.RandomFisheye` warp the image without a transformation matrix, so a
         keypoint or box data key raises ``NotImplementedError`` when any of them is in the pipeline, nested
         containers included. The check reads the pipeline, not the sampled gates: it raises at ``p=0`` and when
         ``random_apply`` does not draw the warp. A ``mask`` key follows the image through
-        :class:`~kornia.augmentation.RandomElasticTransform` and raises on the other two
+        :class:`~kornia.augmentation.RandomElasticTransform` and :class:`~kornia.augmentation.RandomGridDistortion`
+        and raises on the other two
         (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
 
     .. note::
@@ -468,7 +475,6 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 )
             if isinstance(arg, VideoSequential):
                 self.contains_video_sequential = True
-            # A direct RandomHorizontalFlip3D child accepts a paired 5D volume mask without casting.
             if _contains_3d_augmentation(arg):
                 self.contains_3d_augmentation = True
         self._transform_matrix = None
@@ -808,12 +814,16 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     self.contains_3d_augmentation
                     and isinstance(arg, torch.Tensor)
                     and arg.ndim == 5
-                    and all(type(child) is RandomHorizontalFlip3D for child in self.children())
+                    and all(type(child) in (RandomHorizontalFlip3D, nn.Identity) for child in self.children())
                 ):
-                    # Exact width reversal needs no float conversion or rounding check on mask labels.
+                    # Exact width reversal (and nn.Identity) needs no float conversion or rounding check.
                     inp.append(arg)
                 else:
-                    inp.append(self._preproc_mask(arg, working_dtype, image_batch))
+                    mask_dtype = working_dtype
+                    if self.contains_3d_augmentation and isinstance(arg, torch.Tensor) and arg.ndim == 5:
+                        # The half-precision volume warp uses a float32 grid. Keep its labels at that precision too.
+                        mask_dtype = _normalize_to_float32_or_float64(working_dtype)
+                    inp.append(self._preproc_mask(arg, mask_dtype, image_batch))
             elif DataKey.get(dcate) in _KEYPOINTS_OPTIONS:
                 inp.append(self._preproc_keypoints(arg, dcate))
             elif DataKey.get(dcate) in _BOXES_OPTIONS:
