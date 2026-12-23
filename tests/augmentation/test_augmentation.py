@@ -5496,6 +5496,43 @@ class TestResize:
         torch.testing.assert_close(aug.transform_matrix, expected.to(device, dtype))
         assert torch.isfinite(aug.inverse(out)).all()
 
+    @pytest.mark.parametrize("align_corners", [False, True])
+    @pytest.mark.parametrize(
+        "src_size, dst_size", [((4, 4), (2, 2)), ((1, 4), (1, 2))], ids=["4x4_to_2x2", "1x4_to_1x2"]
+    )
+    def test_inverse_bicubic_preserves_constant_image_7111(self, align_corners, src_size, dst_size, device, dtype):
+        img = torch.ones(1, 1, *src_size, device=device, dtype=dtype)
+        op = Resize(dst_size, resample="bicubic", align_corners=align_corners)
+        small = op(img)
+        restored = op.inverse(small)
+        torch.testing.assert_close(restored, torch.ones_like(img))
+
+    @pytest.mark.parametrize("align_corners", [False, True])
+    def test_inverse_bicubic_matches_interpolate_7111(self, align_corners, device, dtype):
+        img = torch.arange(35, device=device, dtype=dtype).reshape(1, 1, 5, 7)
+        op = Resize((3, 4), resample="bicubic", align_corners=align_corners)
+        small = op(img)
+        restored = op.inverse(small)
+        expected = torch.nn.functional.interpolate(small, size=(5, 7), mode="bicubic", align_corners=align_corners)
+        tol = 1e-2 if dtype in (torch.float16, torch.bfloat16) else 1e-5
+        torch.testing.assert_close(restored, expected, rtol=tol, atol=tol)
+
+    @pytest.mark.parametrize(
+        "src_size, dst_size, axis",
+        [((6, 7), (1, 7), -2), ((6, 7), (1, 4), -2), ((6, 7), (4, 1), -1)],
+        ids=["one_row_same_w", "one_row_scaled_w", "one_col_scaled_h"],
+    )
+    def test_inverse_bicubic_one_pixel_axis_preserves_6655_7111(self, src_size, dst_size, axis, device, dtype):
+        img = torch.ones(1, 2, *src_size, device=device, dtype=dtype)
+        op = Resize(dst_size, resample="bicubic", align_corners=True)
+        restored = op.inverse(op(img))
+        if axis == -2:
+            torch.testing.assert_close(restored[..., 0, :], torch.ones_like(restored[..., 0, :]))
+            assert (restored[..., 1:, :] == 0).all()
+        else:
+            torch.testing.assert_close(restored[..., :, 0], torch.ones_like(restored[..., :, 0]))
+            assert (restored[..., :, 1:] == 0).all()
+
 
 class TestSmallestMaxSize:
     def test_smoke(self, device, dtype):

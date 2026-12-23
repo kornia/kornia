@@ -165,6 +165,27 @@ class Resize(GeometricAugmentationBase2D):
             # ``nearest-exact``, so invert a resize with the same interpolation rule.
             return resize(input, size, interpolation="nearest-exact")
 
+        if flags["resample"] == Resample.BICUBIC:
+            # Bicubic's 4x4 kernel reaches past the image border for both ``align_corners``
+            # settings; border padding matches ``F.interpolate(..., mode="bicubic")`` (#7111).
+            out = crop_by_transform_mat(
+                input,
+                transform[:, :2, :],
+                size,
+                "bicubic",
+                "border",
+                flags["align_corners"],
+            )
+            if flags["align_corners"]:
+                # Preserve #6655: along a one-pixel output axis, restore pixel 0 and zero the rest.
+                if input.shape[-2] == 1 and size[0] > 1:
+                    rows = torch.arange(size[0], device=out.device) == 0
+                    out = torch.where(rows[:, None], out, torch.zeros((), device=out.device, dtype=out.dtype))
+                if input.shape[-1] == 1 and size[1] > 1:
+                    cols = torch.arange(size[1], device=out.device) == 0
+                    out = torch.where(cols, out, torch.zeros((), device=out.device, dtype=out.dtype))
+            return out
+
         return crop_by_transform_mat(
             input,
             transform[:, :2, :],
