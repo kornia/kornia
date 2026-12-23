@@ -30,6 +30,66 @@ from testing.reference_data import load_reference_data
 
 
 class TestELoFTR(BaseTester):
+    @pytest.mark.parametrize("prefixed", [False, True])
+    @pytest.mark.parametrize("assign", [False, True])
+    @pytest.mark.parametrize("fused", [False, True])
+    def test_checkpoint_can_be_reused(self, device, dtype, prefixed, assign, fused):
+        parent = torch.nn.Module()
+        parent.matcher = EfficientLoFTR(None).to(device, dtype)
+        if fused:
+            reparameter(parent.matcher)
+        source = parent if prefixed else parent.matcher
+        state = source.state_dict()
+        entries = tuple(state.items())
+        expected = dict(entries)
+        metadata = copy.deepcopy(state._metadata)
+
+        restored = EfficientLoFTR(None).to(device, dtype)
+        restored.load_state_dict(state, assign=assign)
+        for name, value in restored.state_dict().items():
+            key = f"matcher.{name}" if prefixed else name
+            self.assert_close(value, expected[key], rtol=0, atol=0)
+            if assign:
+                assert value.data_ptr() == expected[key].data_ptr()
+        assert tuple(state) == tuple(key for key, _ in entries)
+        assert all(state[key] is value for key, value in entries)
+        assert state._metadata == metadata
+        source.load_state_dict(state)
+
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_failed_checkpoint_load_preserves_mapping(self, device, dtype, strict):
+        state = {
+            f"matcher.{name}": value for name, value in EfficientLoFTR(None).to(device, dtype).state_dict().items()
+        }
+        del state["matcher.backbone.layer0.rbr_dense.conv.weight"]
+        entries = tuple(state.items())
+        restored = EfficientLoFTR(None).to(device, dtype)
+        if strict:
+            with pytest.raises(RuntimeError, match=r"backbone\.layer0\.rbr_dense\.conv\.weight"):
+                restored.load_state_dict(state)
+        else:
+            result = restored.load_state_dict(state, strict=False)
+            assert result.missing_keys == ["backbone.layer0.rbr_dense.conv.weight"]
+            assert result.unexpected_keys == []
+        assert tuple(state) == tuple(key for key, _ in entries)
+        assert all(state[key] is value for key, value in entries)
+
+    @pytest.mark.parametrize("legacy", [False, True])
+    def test_checkpoint_batchnorm_version(self, device, dtype, legacy):
+        parent = torch.nn.Module()
+        parent.matcher = EfficientLoFTR(None).to(device, dtype)
+        state = parent.state_dict()
+        assert state._metadata["matcher.backbone.layer0.rbr_dense.bn"]["version"] == 2
+        del state["matcher.backbone.layer0.rbr_dense.bn.num_batches_tracked"]
+        if legacy:
+            state = dict(state)
+        restored = EfficientLoFTR(None).to(device, dtype)
+        if legacy:
+            restored.load_state_dict(state)
+        else:
+            with pytest.raises(RuntimeError, match=r"backbone\.layer0\.rbr_dense\.bn\.num_batches_tracked"):
+                restored.load_state_dict(state)
+
     @pytest.mark.parametrize("shape1", [(64, 88), (56, 96)])
     def test_image_sides_must_be_divisible_by_32(self, device, dtype, shape1):
         # The coarse features are 1/8 of the image, and the attention aggregates 4x4 of them: 88 and 56 are multiples
