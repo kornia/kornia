@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import copy
 from functools import partial
 from unittest.mock import patch
 
@@ -566,6 +567,101 @@ class TestAugmentationSequential:
 
         with pytest.raises(NotImplementedError, match="3d mask"):
             aug(mask, params=aug._params, data_keys=["mask"])
+
+    def test_random_horizontal_flip_3d_paired_mask_mixed_batch_and_replay_7113(self, device, dtype):
+        mask = torch.zeros(2, 1, 4, 16, 16, device=device, dtype=torch.long)
+        mask[..., 0] = 2
+        volume = mask.to(dtype) / 2
+        aug = K.AugmentationSequential(K.RandomHorizontalFlip3D(p=0.5), data_keys=["input", "mask"])
+
+        # Verify a deterministic mixed decision (sample 0 flips, sample 1 stays) without relying on RNG order.
+        torch.manual_seed(0)
+        aug(volume, mask)
+        saved_params = copy.deepcopy(aug._params)
+        saved_params[0].data["batch_prob"] = torch.tensor([1.0, 0.0], device=device)
+        out_vol, out_mask = aug(volume, mask, params=saved_params)
+        assert torch.equal(out_mask[0], mask[0].flip(-1))
+        assert torch.equal(out_vol[0], volume[0].flip(-1))
+        assert torch.equal(out_mask[1], mask[1])
+        assert torch.equal(out_vol[1], volume[1])
+        assert (out_mask[0, ..., 15] == 2).all()
+        assert (out_mask[0, ..., 0] == 0).all()
+        assert (out_mask[1, ..., 0] == 2).all()
+        assert (out_mask[1, ..., 15] == 0).all()
+        assert out_mask.dtype == torch.long
+
+        # Trigger a different intervening draw, then replay the saved decision.
+        forced_other = copy.deepcopy(saved_params)
+        forced_other[0].data["batch_prob"] = torch.tensor([0.0, 1.0], device=device)
+        other_vol, other_mask = aug(volume, mask, params=forced_other)
+        assert not torch.equal(other_mask, out_mask)
+        assert not torch.equal(other_vol, out_vol)
+
+        rep_vol, rep_mask = aug(volume, mask, params=saved_params)
+        assert torch.equal(rep_vol, out_vol)
+        assert torch.equal(rep_mask, out_mask)
+
+    @pytest.mark.parametrize("p", [0.0, 1.0], ids=["all_skipped", "all_flipped"])
+    def test_random_horizontal_flip_3d_paired_mask_all_or_none_7113(self, p, device, dtype):
+        mask = torch.zeros(2, 1, 4, 16, 16, device=device, dtype=torch.long)
+        mask[..., 0] = 2
+        volume = mask.to(dtype) / 2
+        aug = K.AugmentationSequential(K.RandomHorizontalFlip3D(p=p), data_keys=["input", "mask"])
+        out_vol, out_mask = aug(volume, mask)
+        expected_mask = mask.flip(-1) if p == 1.0 else mask
+        expected_vol = volume.flip(-1) if p == 1.0 else volume
+        assert torch.equal(out_mask, expected_mask)
+        assert torch.equal(out_vol, expected_vol)
+        assert out_mask.dtype == torch.long
+        if p == 1.0:
+            assert (out_mask[..., 15] == 2).all()
+            assert (out_mask[..., 0] == 0).all()
+        else:
+            assert (out_mask[..., 0] == 2).all()
+            assert (out_mask[..., 15] == 0).all()
+
+    def test_random_horizontal_flip_3d_paired_mask_preserves_unrepresentable_int64_7113(self, device, dtype):
+        label = 16_777_217  # Not exactly representable in float32.
+        mask = torch.zeros(2, 1, 2, 4, 8, device=device, dtype=torch.int64)
+        mask[..., 0] = label
+        volume = torch.zeros(2, 1, 2, 4, 8, device=device, dtype=dtype)
+        volume[..., 0] = 1
+        aug = K.AugmentationSequential(K.RandomHorizontalFlip3D(p=1.0), data_keys=["input", "mask"])
+        out_vol, out_mask = aug(volume, mask)
+        assert out_mask.dtype == torch.int64
+        assert (out_mask[..., 7] == label).all()
+        assert (out_mask[..., 0] == 0).all()
+        assert torch.equal(out_vol, volume.flip(-1))
+
+    def test_random_horizontal_flip_3d_paired_mask_dict_and_empty_batch_7113(self, device, dtype):
+        mask = torch.zeros(2, 1, 2, 4, 8, device=device, dtype=torch.long)
+        mask[..., 0] = 3
+        volume = mask.to(dtype)
+        aug = K.AugmentationSequential(K.RandomHorizontalFlip3D(p=1.0), data_keys=None)
+        out = aug({"mask": mask, "image": volume})
+        assert torch.equal(out["mask"], mask.flip(-1))
+        assert torch.equal(out["image"], volume.flip(-1))
+        assert out["mask"].dtype == torch.long
+
+        empty_vol = torch.empty(0, 2, 2, 4, 8, device=device, dtype=dtype)
+        empty_mask = torch.empty(0, 1, 2, 4, 8, device=device, dtype=torch.long)
+        aug_pos = K.AugmentationSequential(K.RandomHorizontalFlip3D(p=0.5), data_keys=["input", "mask"])
+        ev, em = aug_pos(empty_vol, empty_mask)
+        assert ev.shape == empty_vol.shape
+        assert em.shape == empty_mask.shape
+        assert em.dtype == torch.long
+
+    @pytest.mark.parametrize(
+        "mask_shape",
+        [(2, 2, 2, 4, 8), (2, 1, 3, 4, 8), (1, 1, 2, 4, 8), (2, 4, 8)],
+        ids=["multi_channel", "wrong_depth", "wrong_batch", "wrong_rank"],
+    )
+    def test_random_horizontal_flip_3d_paired_mask_invalid_shape_7113(self, mask_shape, device, dtype):
+        volume = torch.zeros(2, 1, 2, 4, 8, device=device, dtype=dtype)
+        mask = torch.zeros(*mask_shape, device=device, dtype=torch.long)
+        aug = K.AugmentationSequential(K.RandomHorizontalFlip3D(p=1.0), data_keys=["input", "mask"])
+        with pytest.raises(ValueError, match="volume mask"):
+            aug(volume, mask)
 
     def test_call_time_data_keys_are_restored_after_forward_exception(self, device, dtype):
         image = torch.rand(1, 3, 16, 20, device=device, dtype=dtype)

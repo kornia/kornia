@@ -322,6 +322,16 @@ class AugmentationSequentialOps:
         """
         _data_keys = self.preproc_datakeys(data_keys)
 
+        if type(module) is K.RandomHorizontalFlip3D and _data_keys == [DataKey.INPUT, DataKey.MASK]:
+            volume, mask = arg
+            if isinstance(volume, torch.Tensor) and isinstance(mask, torch.Tensor):
+                image, labels = module._transform_pair(
+                    volume,
+                    mask,
+                    InputSequentialOps.get_instance_module_param(param),
+                )
+                return [image, labels]
+
         if isinstance(module, K.RandomTransplantation):
             # This child reads the mask while drawing params, before the list-mask handler can reject it.
             for inp, dcate in zip(arg, _data_keys):

@@ -27,6 +27,7 @@ from kornia.augmentation._2d.geometric.elastic_transform import RandomElasticTra
 from kornia.augmentation._2d.geometric.fisheye import RandomFisheye
 from kornia.augmentation._2d.geometric.thin_plate_spline import RandomThinPlateSpline
 from kornia.augmentation._3d.base import AugmentationBase3D, RigidAffineAugmentationBase3D
+from kornia.augmentation._3d.geometric.horizontal_flip import RandomHorizontalFlip3D
 from kornia.augmentation.base import _AugmentationBase
 from kornia.augmentation.utils.box_frames import _BOX_KEYS, _KEYPOINT_KEYS, _box_key, _warn_about_frames
 from kornia.augmentation.utils.helpers import _boxes_to_padded_tensor, _raise_input_rank_error, _video_boxes
@@ -241,6 +242,11 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           The mask limitations above apply; a handler the subclass does not implement raises
           ``NotImplementedError``. A non-rigid warp child has no matrix, so the coordinate keys are refused; see
           the note below.
+        - a direct :class:`~kornia.augmentation.RandomHorizontalFlip3D` child accepts one ``(B, C, D, H, W)``
+          volume paired with one ``(B, 1, D, H, W)`` categorical mask on the same device for forward and paired
+          replay. The mask reuses the volume's per-sample flip decisions, reverses the width axis exactly, and
+          keeps its labels and dtype without casting or interpolation. Mask-only replay, mask lists, inverse and
+          other 3D transforms remain unsupported.
         - ``.inverse()`` undoes the 2D geometric steps and leaves intensity, custom rigid and non-rigid steps
           applied. 3D geometric children raise ``NotImplementedError``, mix children ``RuntimeError``. Tensor
           boxes come back as axis-aligned enclosures; pass :class:`~kornia.geometry.boxes.Boxes` to keep rotated
@@ -462,7 +468,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 )
             if isinstance(arg, VideoSequential):
                 self.contains_video_sequential = True
-            # NOTE: only for images are supported for 3D.
+            # A direct RandomHorizontalFlip3D child accepts a paired 5D volume mask without casting.
             if _contains_3d_augmentation(arg):
                 self.contains_3d_augmentation = True
         self._transform_matrix = None
@@ -798,7 +804,16 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                             self.mask_dtype = arg[0].dtype
                     else:
                         self.mask_dtype = cast(torch.Tensor, arg).dtype
-                inp.append(self._preproc_mask(arg, working_dtype, image_batch))
+                if (
+                    self.contains_3d_augmentation
+                    and isinstance(arg, torch.Tensor)
+                    and arg.ndim == 5
+                    and all(type(child) is RandomHorizontalFlip3D for child in self.children())
+                ):
+                    # Exact width reversal needs no float conversion or rounding check on mask labels.
+                    inp.append(arg)
+                else:
+                    inp.append(self._preproc_mask(arg, working_dtype, image_batch))
             elif DataKey.get(dcate) in _KEYPOINTS_OPTIONS:
                 inp.append(self._preproc_keypoints(arg, dcate))
             elif DataKey.get(dcate) in _BOXES_OPTIONS:
