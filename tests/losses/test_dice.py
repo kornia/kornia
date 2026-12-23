@@ -555,7 +555,7 @@ class TestDiceLoss(BaseTester):
 
     @pytest.mark.applies_to(devices=("cpu",), dtypes=("float32", "float64"), reason="the path without a one-hot target")
     @pytest.mark.parametrize("average", ["micro", "macro"])
-    def test_copies_the_logits_only_when_a_pixel_is_ignored(self, device, dtype, average):
+    def test_fills_the_logits_only_when_an_ignored_pixel_needs_it(self, device, dtype, average):
         class CountFills(TorchFunctionMode):
             fills = 0
 
@@ -565,12 +565,17 @@ class TestDiceLoss(BaseTester):
 
         logits = torch.rand((2, 3, 128, 128), device=device, dtype=dtype)
         target = torch.randint(0, 3, (2, 128, 128), device=device)
-        for ignored, expected in ((False, 0), (True, 1)):
-            if ignored:
-                target[:, :4] = -100
+
+        def fills() -> int:
             with CountFills() as mode:
                 kornia.losses.dice_loss(logits, target, average=average)
-            assert mode.fills == expected
+            return mode.fills
+
+        assert fills() == 0
+        target[:, :4] = -100
+        assert fills() == 0
+        logits[0, 1, 2, 3] = float("nan")
+        assert fills() == 1
 
 
 class TestConventionsDiceLoss(BaseTester):

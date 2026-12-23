@@ -116,10 +116,13 @@ def _dice_loss_cpu(
     if weight is not None:
         _check_weight(pred, weight)
 
-    # Ignored logits can be NaN or Inf, which the softmax would spread to the loss and its gradient. The filled copy is
-    # full size, so eager code skips it when no pixel is ignored: 1.4x at batch 32, forward + backward, micro. This
-    # function only sees CPU tensors, so reading the mask does not wait for a device.
-    if target_mask is not None and (is_compiling() or not bool(target_mask.all())):
+    # Ignored logits can be NaN or Inf, which the softmax would spread to the loss and its gradient. Filling them is a
+    # full-size copy with a full-size backward (1.4x the micro loss at batch 32) and changes nothing for finite logits,
+    # so eager code fills only when a pixel is ignored and the sum over all logits, NaN or Inf if any logit is, says
+    # that one may need it. This function only sees CPU tensors, so reading the two values does not wait for a device.
+    if target_mask is not None and (
+        is_compiling() or not (bool(target_mask.all()) or bool(pred.detach().sum().isfinite()))
+    ):
         pred = pred.masked_fill(~target_mask.unsqueeze(1), 0.0)
 
     pred_soft = pred.softmax(1)
@@ -297,6 +300,7 @@ def dice_loss(
         pred_soft = pred_soft * target_mask
 
     # compute the actual dice score
+    weighted = weight is not None
     if weight is not None:
         KORNIA_CHECK_IS_TENSOR(weight, "weight must be torch.Tensor or None.")
         KORNIA_CHECK(
@@ -322,9 +326,10 @@ def dice_loss(
     if average == "micro":
         dims = (1, *dims)
 
-        weight = weight.view(-1, 1, 1)
-        pred_soft = pred_soft * weight
-        target_one_hot = target_one_hot * weight
+        if weighted:  # the default weight is 1: skip two full-size products and a backward
+            weight = weight.view(-1, 1, 1)
+            pred_soft = pred_soft * weight
+            target_one_hot = target_one_hot * weight
 
     # Half-precision pixel counts can overflow before the Dice ratio is formed.
     reduction_dtype = torch.float32 if pred_soft.dtype in (torch.float16, torch.bfloat16) else pred_soft.dtype
