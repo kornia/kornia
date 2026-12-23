@@ -23,6 +23,7 @@ import torch
 
 from kornia.augmentation._2d.mix.base import MixAugmentationBaseV2
 from kornia.constants import DataKey
+from kornia.core.utils import _to_device_nonblocking
 
 
 class TokenMix(MixAugmentationBaseV2):
@@ -36,8 +37,9 @@ class TokenMix(MixAugmentationBaseV2):
     The number of tokens replaced is controlled by a Beta-distributed mixing coefficient
     ``lam``, so that ``alpha`` has a meaningful effect on the strength of mixing.
 
-    Implements the image-mixing component of `TokenMix: Rethinking Image Mixing
-    for Data Augmentation in Vision Transformers` :cite:`ji2022tokenmix`.
+    Implements the random-mask image-mixing variant of `TokenMix: Rethinking Image Mixing
+    for Data Augmentation in Vision Transformers` :cite:`ji2022tokenmix` (sampling
+    individual token positions rather than contiguous blocks).
     The paper's teacher-activation-based target generation is not implemented.
     Only images are accepted; callers must construct the training targets separately.
     The sampled ``lam`` controls the token count, not a content-aware target weight.
@@ -64,10 +66,14 @@ class TokenMix(MixAugmentationBaseV2):
         - Only image input is implemented.
 
     Inputs:
-        - Input image tensors, shape of :math:`(B, C, H, W)`.
+        - Input image tensors, shape of ``(B, C, H, W)``.
 
     Returns:
-        torch.Tensor: Augmented images with shape :math:`(B, C, H, W)`.
+        torch.Tensor: Augmented images with shape ``(B, C, H, W)``.
+
+    See Also:
+        - :class:`PatchMix`: replaces a single square patch from a paired image.
+        - :class:`RandomCutMixV2`: replaces a sampled rectangle and mixes class labels.
 
     Examples:
         >>> aug = TokenMix(alpha=1.0, num_tokens=4)
@@ -228,14 +234,13 @@ class TokenMix(MixAugmentationBaseV2):
         if H % self.num_tokens != 0 or W % self.num_tokens != 0:
             raise ValueError(f"TokenMix: input size (H={H}, W={W}) must be divisible by num_tokens={self.num_tokens}.")
 
-        idx = params["batch_perm"].to(input.device)
-        num_mix_tokens = params["num_mix_tokens"].to(input.device)
+        idx = _to_device_nonblocking(params["batch_perm"], input.device)
 
         shuffled = input[idx]
         out = input.clone()
 
         if "token_mask" in params:
-            token_mask = params["token_mask"].to(device=input.device)
+            token_mask = _to_device_nonblocking(params["token_mask"], input.device)
             for ty in range(self.num_tokens):
                 y = ty * token_h
                 for tx in range(self.num_tokens):
@@ -247,6 +252,7 @@ class TokenMix(MixAugmentationBaseV2):
                         out[:, :, y : y + token_h, x : x + token_w],
                     )
         else:
+            num_mix_tokens = _to_device_nonblocking(params["num_mix_tokens"], input.device)
             token_idx = 0
             for ty in range(self.num_tokens):
                 y = ty * token_h

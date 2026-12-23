@@ -272,6 +272,7 @@ def _mix_cases() -> list[AugCase]:
             FORWARD_P,
         ),
         _aug(K.RandomTransplantation, p=1.0, kind="mix", cases=FORWARD_P),
+        _aug(K.TokenMix, num_tokens=4, p=1.0, kind="mix", cases=FORWARD_P),
     ]
 
 

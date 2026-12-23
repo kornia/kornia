@@ -89,6 +89,7 @@ Mixing and rearranging images:
     - ``RandomMixUpV2``: blend paired images and return label weights when requested.
     - ``RandomCutMixV2``: copy sampled rectangles from paired images.
     - ``PatchMix``: copy a fixed-size square from a paired image.
+    - ``TokenMix``: replace randomly selected grid patches with patches from a paired image.
     - ``RandomMosaic``: assemble tiles from several batch images.
     - ``RandomJigsaw``: permute an image's grid patches.
     - ``RandomTransplantation``: copy regions selected by a donor segmentation mask.
