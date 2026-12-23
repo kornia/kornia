@@ -191,9 +191,9 @@ class TestELoFTR(BaseTester):
             block.switch_to_deploy()
             actual = block(x)
         assert block.rbr_reparam.weight.dtype == block.rbr_reparam.bias.dtype == dtype
-        # The fused convolution rounds once where the branches round three times: in bfloat16 that moves the outputs
-        # by up to two units in the last place, while both stay as close to a float64 run.
-        self.assert_close(actual, expected, low_tolerance=dtype == torch.bfloat16)
+        # The fused convolution rounds once where the branches round three times: in half precision that moves the
+        # outputs by up to two units in the last place, while both stay as close to a float64 run.
+        self.assert_close(actual, expected, low_tolerance=dtype in (torch.float16, torch.bfloat16))
 
     @pytest.mark.slow
     def test_pretrained_outdoor_smoke(self, device, dtype):

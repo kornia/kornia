@@ -349,7 +349,10 @@ class AugmentationSequentialOps:
                 input_args = _filter_child_options(module, extra_args.get(DataKey.INPUT), param)
                 # Keep the volume on the normal module call path so child hooks and input overrides run.
                 image = InputSequentialOps.transform(volume, module=module, param=param, extra_args=input_args)
-                effective_params = override_parameters(raw_params, input_args, in_place=False)
+                # Read the params committed by the child so a with_kwargs=True pre-hook replacement also gates
+                # the mask; fall back to raw_params under torch.export where _commit_state skips writing _params.
+                used_params = raw_params if is_exporting() else module._params
+                effective_params = override_parameters(used_params, input_args, in_place=False)
                 labels = module._apply_paired_mask(mask, effective_params)
                 return [image, labels]
 
@@ -485,10 +488,12 @@ class InputSequentialOps(SequentialOpsInterface[torch.Tensor]):
                 if matrix is not None:
                     param.matrix = matrix.clone()
         elif isinstance(module, (K.container.ImageSequentialBase,)):
+            input_dtype = input.dtype
             input = module.transform_inputs(input, params=cls.get_sequential_module_param(param), extra_args=extra_args)
             if isinstance(param, _ImageDraw) and isinstance(module, K.AugmentationSequential):
-                # Only the original parameters belong in replay state.
-                module._params = param.original.data
+                # Strip temporary matrix snapshots but retain this invocation's replay precision.
+                original = cls.get_sequential_module_param(param.original)
+                module._params = module._record_fisheye_replay_dtypes(module, original, [input_dtype])
         elif isinstance(module, (K.auto.operations.OperationBase,)):
             input = module(input, params=cls.get_instance_module_param(param))
         else:
