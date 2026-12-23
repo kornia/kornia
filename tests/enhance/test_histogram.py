@@ -396,19 +396,34 @@ class TestImageHistogram2d(BaseTester):
         centers = torch.linspace(0.1, 0.8, 11, device=device, dtype=dtype) if explicit_centers else None
         weight = torch.arange(1.0, 12.0, device=device)
         module = importlib.import_module("kornia.enhance.histogram")
+        kernel_sums = module._kernel_sums
+        steps = []
 
+        def record(image, centers, *args):
+            steps.append(centers.shape[0])
+            return kernel_sums(image, centers, *args)
+
+        monkeypatch.setattr(module, "_kernel_sums", record)
         results = []
-        for limit in (image.numel() * 11, image.numel() * 4):  # all 11 bins at once, then 4, 4 and 3
+        # All 11 bins at once, then 4, 4 and 3, then one bin per step for a budget below one image.
+        for limit, expected_steps in (
+            (image.numel() * 11, [11]),
+            (image.numel() * 4, [4, 4, 3]),
+            (image.numel() - 1, [1] * 11),
+        ):
             monkeypatch.setattr(module, "_MAX_KERNEL_VALUES", limit)
+            steps.clear()
             x = image.clone().requires_grad_()
             hist, pdf = TestImageHistogram2d.fcn(x, 0.0, 1.0, 11, None, centers, True, kernel)
+            assert steps == expected_steps
             grad = torch.zeros_like(x)
             if kernel != "uniform":
                 (grad,) = torch.autograd.grad((hist * weight).sum(), x)
             results.append((hist, pdf, grad))
 
-        for chunked, single in zip(results[1], results[0]):
-            self.assert_close(chunked, single)
+        for chunked in results[1:]:
+            for actual, single in zip(chunked, results[0]):
+                self.assert_close(actual, single)
 
     @pytest.mark.applies_to(devices=("cpu",), reason="measures CPU allocations with the profiler")
     def test_cpu_allocations_do_not_grow_with_the_bins(self, device, dtype):
