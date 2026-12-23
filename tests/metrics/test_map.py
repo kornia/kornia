@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import importlib
 import platform
 
 import pytest
@@ -269,6 +270,88 @@ class TestMeanAveragePrecision(BaseTester):
         self.assert_close(
             torch.tensor(ap[1], device=device, dtype=dtype), torch.tensor(8.0 / 11.0, device=device, dtype=dtype)
         )
+        self.assert_close(ap[2], 1.0)
+
+    def test_overlap_with_another_class_is_not_a_match(self, device, dtype):
+        # Both detections lie exactly on the object of class 2. Class 1 has an object elsewhere in the image, so its
+        # detection is a false positive and misses it (AP 0), while the detection of class 2 is a match (AP 1).
+        gt_boxes = torch.tensor([[50.0, 50.0, 60.0, 60.0], [0.0, 0.0, 10.0, 10.0]], device=device, dtype=dtype)
+        boxes = gt_boxes[[1, 1]]
+        labels = torch.tensor([1, 2], device=device)
+        scores = torch.tensor([0.9, 0.8], device=device, dtype=dtype)
+
+        mean_ap, ap = kornia.metrics.mean_average_precision([boxes], [labels], [scores], [gt_boxes], [labels], 3)
+
+        self.assert_close(mean_ap, torch.tensor(0.5, device=device, dtype=dtype))
+        assert ap[1] == 0.0
+        self.assert_close(ap[2], 1.0)
+
+    def test_boxes_without_a_counterpart_are_not_validated(self, device, dtype):
+        # A zero-width box raises only where it is compared: here one is background, one is a detection of a class
+        # without objects in the image, and one is an object of a class without detections in it.
+        box, empty = [0.0, 0.0, 10.0, 10.0], [5.0, 5.0, 5.0, 9.0]
+        boxes = torch.tensor([box, empty, empty], device=device, dtype=dtype)
+        labels = torch.tensor([1, 0, 2], device=device)
+        scores = torch.tensor([0.9, 0.8, 0.7], device=device, dtype=dtype)
+        gt_boxes = torch.tensor([box, empty, empty], device=device, dtype=dtype)
+        gt_labels = torch.tensor([1, 0, 3], device=device)
+
+        _, ap = kornia.metrics.mean_average_precision([boxes], [labels], [scores], [gt_boxes], [gt_labels], 4)
+        self.assert_close(ap[1], 1.0)
+        assert ap[2] == -1.0
+        assert ap[3] == 0.0
+
+        with pytest.raises(AssertionError, match="contains invalid boxes"):
+            kornia.metrics.mean_average_precision([boxes], [labels], [scores], [gt_boxes], [labels], 4)
+
+    def test_negative_threshold_needs_an_object_in_the_image(self, device, dtype):
+        # The second image has no object, so its detection stays a false positive even where every overlap exceeds the
+        # threshold. It has the higher score, so the only object is found at precision 1 / 2 and the AP is 0.5.
+        box = torch.tensor([[0.0, 0.0, 10.0, 10.0]], device=device, dtype=dtype)
+        label = torch.tensor([1], device=device)
+        scores = [torch.tensor([s], device=device, dtype=dtype) for s in (0.8, 0.9)]
+
+        _, ap = kornia.metrics.mean_average_precision(
+            [box, box], [label, label], scores, [box, box[:0]], [label, label[:0]], 2, threshold=-0.5
+        )
+
+        self.assert_close(ap[1], 0.5)
+
+    def test_labels_and_scores_on_the_cpu(self, device, dtype):
+        # Labels and scores may stay on the CPU while the boxes are on an accelerator. The better detection of class 1
+        # misses its object, the other one finds it: AP 0.5. The detection of class 2 is a match: AP 1.
+        gt_boxes = torch.tensor([[0.0, 0.0, 10.0, 10.0], [20.0, 20.0, 30.0, 30.0]], device=device, dtype=dtype)
+        boxes = torch.cat([gt_boxes[1:], gt_boxes])
+        scores = torch.tensor([0.9, 0.8, 0.7], dtype=dtype)
+
+        _, ap = kornia.metrics.mean_average_precision(
+            [boxes], [torch.tensor([1, 1, 2])], [scores], [gt_boxes], [torch.tensor([1, 2])], 3
+        )
+
+        self.assert_close(ap[1], 0.5)
+        self.assert_close(ap[2], 1.0)
+
+    def test_matching_in_blocks(self, device, dtype, monkeypatch):
+        # Blocks of one detection must keep each overlap with its own detection, over images too. Class 1: a miss, then
+        # the objects of both images, so the precision reaches 2 / 3 at full recall. Class 2: one match.
+        module = importlib.import_module("kornia.metrics.mean_average_precision")
+        monkeypatch.setattr(module, "_MAX_IOU_PAIRS", 1)
+        gt_boxes = torch.tensor([[0.0, 0.0, 10.0, 10.0], [20.0, 20.0, 30.0, 30.0]], device=device, dtype=dtype)
+        gt_labels = torch.tensor([1, 2], device=device)
+        labels = torch.tensor([1, 1, 2], device=device)
+        scores = torch.tensor([0.9, 0.8, 0.7], device=device, dtype=dtype)
+
+        _, ap = kornia.metrics.mean_average_precision(
+            [torch.cat([gt_boxes[1:], gt_boxes]), gt_boxes[:1]],
+            [labels, labels[:1]],
+            [scores, scores[2:] - 0.1],
+            [gt_boxes, gt_boxes[:1]],
+            [gt_labels, gt_labels[:1]],
+            3,
+        )
+
+        # As tensors, for the tolerance of the dtype the AP is rounded to.
+        self.assert_close(torch.tensor(ap[1], dtype=dtype), torch.tensor(2 / 3, dtype=dtype))
         self.assert_close(ap[2], 1.0)
 
     def test_raise(self, device, dtype):
