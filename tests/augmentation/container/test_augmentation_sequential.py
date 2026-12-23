@@ -15,7 +15,6 @@
 # limitations under the License.
 #
 
-import copy
 from functools import partial
 from unittest.mock import patch
 
@@ -569,6 +568,8 @@ class TestAugmentationSequential:
             aug(mask, params=aug._params, data_keys=["mask"])
 
     def test_random_horizontal_flip_3d_paired_mask_mixed_batch_and_replay_7113(self, device, dtype):
+        import copy
+
         mask = torch.zeros(2, 1, 4, 16, 16, device=device, dtype=torch.long)
         mask[..., 0] = 2
         volume = mask.to(dtype) / 2
