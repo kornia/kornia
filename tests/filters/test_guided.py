@@ -461,6 +461,26 @@ class TestGuidedBlur(BaseTester):
             guided_blur(torch.rand(1, 1, 5, 5), torch.rand(2, 1, 5, 5), 3, 0.1)
         assert "same batch size and spatial dimensions" in str(errinfo.value)
 
+    @pytest.mark.parametrize("eps", [0, 0.0, -1.0, float("nan"), False, True])
+    def test_invalid_scalar_eps_raises(self, eps):
+        from kornia.core.exceptions import BaseError
+
+        inp = torch.full((1, 1, 5, 5), 0.5)
+        with pytest.raises(BaseError, match="eps must be positive"):
+            guided_blur(inp, inp, 3, eps)
+
+    @pytest.mark.parametrize(
+        "eps",
+        [torch.tensor(0.0), torch.tensor(-0.5), torch.tensor([0.1, 0.0]), torch.tensor(float("nan"))],
+        ids=["zero", "negative", "mixed", "nan"],
+    )
+    def test_invalid_tensor_eps_raises(self, eps):
+        from kornia.core.exceptions import AsyncCheckError
+
+        inp = torch.full((2, 1, 5, 5), 0.5)
+        with pytest.raises(AsyncCheckError, match="eps must be positive"):
+            guided_blur(inp, inp, 3, eps)
+
     def test_noncontiguous(self, device, dtype):
         batch_size = 3
         guide = torch.rand(3, 5, 5, device=device, dtype=dtype).expand(batch_size, -1, -1, -1)
