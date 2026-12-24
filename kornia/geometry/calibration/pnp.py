@@ -308,10 +308,12 @@ def solve_pnp_dlt(
         )
         linear = solution[:, :, :3] * world_scale[:, None, None]
 
-        # Choose the sign and scale of the homogeneous solution using the rotation.
+        # Choose the sign and scale of the homogeneous solution using the rotation. The rows of the linear part belong
+        # to the camera axes, so unlike a column they give a scale that does not depend on the choice of world axes.
+        # The depth row is not used: for objects that are small in the image, noisy pixels constrain it least.
         det = torch.det(linear)
         sign = torch.where(det < 0, -torch.ones_like(det), torch.ones_like(det))
-        factor = (sign / linear[:, :, 0].norm(dim=1))[:, None, None]
+        factor = (sign * 2**0.5 / linear[:, :2].flatten(1).norm(dim=1))[:, None, None]
 
         rotation = _closest_rotation(linear * factor)
         translation = solution[:, :, 3:] * factor - rotation @ world_center.mT

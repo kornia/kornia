@@ -493,19 +493,20 @@ class TestPnpWorldOrigin(BaseTester):
         weights = None
         # Reference: use numpy.average with squared weights for Hartley normalization. Assemble the two DLT
         # rows per point, scale them by the weights, and take np.linalg.svd(A)[2][-1]. Undo image normalization,
-        # fix the sign and scale using the linear part, then use U @ Vt from its SVD in the centered world frame.
+        # fix the sign and scale using the linear part (determinant, and root mean square norm of its first two rows),
+        # then use U @ Vt from its SVD in the centered world frame.
         if weighted:
             weights = torch.tensor([[0, 1, 2, 1, 2, 1, 2, 1]], device=device, dtype=dtype).expand(3, -1)
             expected = [
-                [0.9998154615, 0.0105472050, -0.0160561303, 0.3051930441],
-                [-0.0103288414, 0.9998538575, 0.0136227256, -0.5424153286],
-                [0.0161974655, -0.0134543705, 0.9997782864, 7.9993472933],
+                [0.9998154615, 0.0105472050, -0.0160561303, 0.2980337763],
+                [-0.0103288414, 0.9998538575, 0.0136227256, -0.5386774150],
+                [0.0161974655, -0.0134543705, 0.9997782864, 8.1054877161],
             ]
         else:
             expected = [
-                [0.9995968892, 0.0085074326, -0.0270865784, 0.3355096301],
-                [-0.0077932069, 0.9996219916, 0.0263655048, -0.5751383814],
-                [0.0273006422, -0.0261437853, 0.9992853333, 8.0505131143],
+                [0.9995968892, 0.0085074326, -0.0270865784, 0.3377374108],
+                [-0.0077932069, 0.9996219916, 0.0263655048, -0.5752154691],
+                [0.0273006422, -0.0261437853, 0.9992853333, 8.1367891503],
             ]
         origins = world.new_tensor([[0, 0, 0], [32, -16, 8], [-128, 64, 16]]).unsqueeze(1)
         world_shifted = world + origins
@@ -516,6 +517,48 @@ class TestPnpWorldOrigin(BaseTester):
         # Undoing the shift in the final pose incurs rounding proportional to the size of the translation.
         atol = 3e-5 if dtype == torch.float32 else 2e-9
         self.assert_close(pose_local, world.new_tensor(expected).expand_as(pose_local), atol=atol, rtol=0.0)
+
+
+class TestPnpWorldAxes(BaseTester):
+    @pytest.mark.applies_to(dtypes=("float32", "float64"), reason="test the pose before half-output rounding")
+    @pytest.mark.parametrize("weighted", [False, True])
+    def test_convention_noisy_correspondences_are_invariant_to_world_rotation(self, device, dtype, weighted):
+        # Noisy pixels make the linear solution differ from a rotation, by a different amount along each world axis.
+        # The points spread five times less along x than along y and z.
+        world = torch.tensor(
+            [
+                [-0.2, -1, -1],
+                [0.2, -1, -0.8],
+                [-0.1, 1, -1],
+                [0.1, 0.9, -1],
+                [-0.2, -1, 1],
+                [0.2, -0.8, 1],
+                [-0.1, 1, 0.9],
+                [0.2, 1, 1],
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        intrinsics = torch.tensor([[[400, 0, 320], [0, 400, 200], [0, 0, 1]]], device=device, dtype=dtype)
+        projected = (world + world.new_tensor([0.25, -0.5, 4])) @ intrinsics[0].T
+        noise = world.new_tensor([[1, 0], [-2, 2], [0, -1], [1, -2], [0, 2], [-1, 0], [1, 1], [0, -2]]) / 2
+        pixels = projected[:, :2] / projected[:, 2:] + noise
+        weights = None
+        if weighted:
+            weights = world.new_tensor([[2, 1, 2, 1, 2, 1, 2, 1]]).expand(3, -1)
+        # The original axes, the axes renamed (x, y, z) -> (y, z, x), and a rotation by 3-4-5 angles about z and x.
+        axes = world.new_tensor(
+            [
+                [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                [[0, 1, 0], [0, 0, 1], [1, 0, 0]],
+                [[0.6, -0.8, 0], [0.48, 0.36, -0.8], [0.64, 0.48, 0.6]],
+            ]
+        )
+        pose = kornia.geometry.solve_pnp_dlt(world @ axes.mT, pixels.expand(3, -1, -1), intrinsics, weights)
+        pose_original_axes = torch.cat((pose[:, :, :3] @ axes, pose[:, :, 3:]), dim=-1)
+
+        atol = 1e-3 if dtype == torch.float32 else 1e-10
+        self.assert_close(pose_original_axes, pose_original_axes[:1].expand(3, -1, -1), atol=atol, rtol=0.0)
 
 
 class TestNormalization(BaseTester):
