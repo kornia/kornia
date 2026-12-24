@@ -24,6 +24,7 @@ import pytest
 import torch
 
 import kornia
+from kornia.core._compat import torch_version_ge
 from kornia.core.check import are_checks_enabled, disable_checks, enable_checks
 from kornia.core.exceptions import DeviceError, ShapeError, TypeCheckError
 
@@ -116,6 +117,87 @@ class TestResize(BaseTester):
             resized, kornia.geometry.transform.resize(image, expected, interpolation="nearest"), atol=0, rtol=0
         )
 
+    @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+    @pytest.mark.skipif(
+        not torch_version_ge(2, 8), reason="export resolves min/max of symbolic sizes statically before 2.8"
+    )
+    @pytest.mark.parametrize("side", ["short", "long", "vert", "horz"])
+    def test_integer_side_dynamic_export_follows_each_input(self, side, device, dtype):
+        # The example is landscape; portrait and square inputs must not hit a guard on the orientation.
+        class IntSideResize(torch.nn.Module):
+            def forward(self, image: torch.Tensor) -> torch.Tensor:
+                return kornia.geometry.transform.resize(image, 16, side=side, interpolation="nearest")
+
+        module = IntSideResize()
+        dims = {2: torch.export.Dim("h", min=8, max=128), 3: torch.export.Dim("w", min=8, max=128)}
+        example = torch.rand(1, 1, 24, 40, device=device, dtype=dtype)
+        exported = torch.export.export(module, (example,), dynamic_shapes={"image": dims}, strict=False).module()
+        for shape in [(24, 40), (30, 32), (40, 24), (21, 21)]:
+            image = torch.rand(1, 1, *shape, device=device, dtype=dtype)
+            self.assert_close(exported(image), module(image), atol=0, rtol=0)
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+    @pytest.mark.skipif(not torch_version_ge(2, 8) or torch_version_ge(2, 9), reason="torch 2.8 drops the empty guard")
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_integer_side_export_empty_example(self, strict, device, dtype):
+        model = kornia.geometry.transform.Resize(4, side="long")
+        dims = {2: torch.export.Dim("h", min=8, max=128), 3: torch.export.Dim("w", min=8, max=128)}
+        image = torch.ones(1, 3, 8, 40, device=device, dtype=dtype)
+        exported = torch.export.export(model, (image,), dynamic_shapes=(dims,), strict=strict).module()
+        # The example has zero output rows. A 24x40 input has two and must keep its constant value.
+        self.assert_close(exported(image), image.new_empty((1, 3, 0, 4)))
+        self.assert_close(exported(image.new_ones((1, 3, 24, 40))), image.new_ones((1, 3, 2, 4)))
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+    @pytest.mark.skipif(
+        not torch_version_ge(2, 8) or torch_version_ge(2, 9), reason="torch 2.8 omits the antialias guard"
+    )
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_integer_side_antialias_dynamic_export_torch_2_8(self, strict, device, dtype):
+        # A graph exported while upscaling would also accept 80x100 and skip the blur while downscaling.
+        model = kornia.geometry.transform.Resize(16, antialias=True)
+        dims = {2: torch.export.Dim("h", min=8, max=128), 3: torch.export.Dim("w", min=8, max=128)}
+        image = torch.zeros(1, 3, 10, 14, device=device, dtype=dtype)
+        with pytest.raises((ValueError, RuntimeError), match="antialias=True"):
+            torch.export.export(model, (image,), dynamic_shapes=(dims,), strict=strict)
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+    @pytest.mark.skipif(torch_version_ge(2, 8), reason="export follows each input from torch 2.8")
+    @pytest.mark.parametrize("side", ["short", "long"])
+    def test_integer_side_dynamic_export_fails_before_2_8(self, side, device, dtype):
+        # Export there takes the example's orientation from min/max or a plain comparison and checks nothing at run
+        # time, so it must fail rather than size the other orientation wrongly.
+        class IntSideResize(torch.nn.Module):
+            def forward(self, image: torch.Tensor) -> torch.Tensor:
+                return kornia.geometry.transform.resize(image, 16, side=side, interpolation="nearest")
+
+        dims = {2: torch.export.Dim("h", min=8, max=128), 3: torch.export.Dim("w", min=8, max=128)}
+        example = torch.rand(1, 1, 24, 40, device=device, dtype=dtype)
+        with pytest.raises(TypeError, match="SymBool"):
+            torch.export.export(IntSideResize(), (example,), dynamic_shapes={"image": dims}, strict=False)
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+    @pytest.mark.parametrize("side", ["short", "long", "vert", "horz"])
+    def test_integer_side_graph_capture_follows_each_input(self, side, device, dtype):
+        # Default torch.compile settings: the second shape makes height and width symbolic, the third returns to the
+        # first orientation. torch 2.5 reused the portrait graph for it. "compile" in the name would deselect the test.
+        def op(image):
+            return kornia.geometry.transform.resize(image, 16, side=side, interpolation="nearest")
+
+        torch._dynamo.reset()
+        captured = torch.compile(op, backend="eager")
+        for shape in [(24, 40), (40, 24), (30, 50), (21, 21)]:
+            image = torch.rand(1, 1, *shape, device=device, dtype=dtype)
+            self.assert_close(captured(image), op(image), atol=0, rtol=0)
+
+    @pytest.mark.skipif(not hasattr(torch.jit, "trace"), reason="this torch build has no TorchScript tracer")
+    @pytest.mark.parametrize("side", ["short", "long"])
+    def test_integer_side_trace_does_not_fix_the_orientation(self, side, device, dtype):
+        # torch.jit.trace would record the example's orientation and size the other one wrongly, so it must not succeed.
+        image = torch.rand(1, 1, 24, 40, device=device, dtype=dtype)
+        with pytest.raises(RuntimeError):
+            torch.jit.trace(lambda x: kornia.geometry.transform.resize(x, 16, side=side), (image,), check_trace=False)
+
     def test_smoke(self, device, dtype):
         inp = torch.rand(1, 3, 3, 4, device=device, dtype=dtype)
         out = kornia.geometry.transform.resize(inp, (3, 4), align_corners=False)
@@ -175,6 +257,27 @@ class TestResize(BaseTester):
         inp = torch.rand(1, 2, 3, 2, 1, 3, 5, 2, device=device, dtype=dtype)
         out = kornia.geometry.transform.resize(inp, (3, 1), align_corners=False)
         assert out.shape == (1, 2, 3, 2, 1, 3, 3, 1)
+
+    @pytest.mark.parametrize("shape", [(0, 4, 6), (2, 0, 4, 6), (2, 3, 0, 4, 6)])
+    def test_zero_channels(self, shape, device, dtype):
+        inp = torch.empty(shape, device=device, dtype=dtype, requires_grad=True)
+        out = kornia.geometry.transform.resize(inp, 2, antialias=True)
+        assert out.shape == (*shape[:-2], 2, 3)
+        assert out.device == inp.device
+        assert out.dtype == inp.dtype
+        (grad,) = torch.autograd.grad(out.sum(), inp)
+        assert grad.shape == inp.shape
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+    @pytest.mark.skipif(not torch_version_ge(2, 8), reason="dynamic integer resize needs torch >= 2.8")
+    def test_zero_channels_dynamic_export(self, device, dtype):
+        # A derived side can truncate to zero. An empty instance mask still needs the requested extent.
+        model = kornia.geometry.transform.Resize(4, side="long")
+        dims = {2: torch.export.Dim("h", min=8, max=128), 3: torch.export.Dim("w", min=8, max=128)}
+        example = torch.empty(1, 0, 24, 40, device=device, dtype=dtype)
+        exported = torch.export.export(model, (example,), dynamic_shapes=(dims,), strict=False).module()
+        for (h, w), expected in [((24, 40), (2, 4)), ((40, 24), (4, 2)), ((8, 40), (0, 4)), ((40, 8), (4, 0))]:
+            assert exported(example.new_empty((1, 0, h, w))).shape == (1, 0, *expected)
 
     def test_zero_output_size(self, device, dtype):
         # A zero output side gives an empty image, matching warp_affine,

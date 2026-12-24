@@ -608,6 +608,34 @@ class TestNormalizeLAF(BaseTester):
 
 
 class TestLAF2pts(BaseTester):
+    @pytest.mark.parametrize("layout", ["sliced", "transposed"])
+    def test_noncontiguous(self, device, dtype, layout):
+        # Keeping the first K detections of each image leaves gaps between batches.
+        centers = torch.tensor(
+            [[[10.0, 20.0], [30.0, 40.0], [50.0, 60.0]], [[70.0, 80.0], [90.0, 100.0], [110.0, 120.0]]],
+            device=device,
+            dtype=dtype,
+        )
+        shape = torch.tensor([[2.0, 0.0], [0.0, 3.0]], device=device, dtype=dtype)
+        laf = torch.cat([shape.expand(2, 3, 2, 2), centers[..., None]], dim=-1)
+        if layout == "sliced":
+            laf, centers = laf[:, :2], centers[:, :2]
+        else:
+            laf, centers = laf.transpose(0, 1), centers.transpose(0, 1)
+        assert not laf.is_contiguous()
+        # Origin followed by (sin(t), cos(t)) at t = 0, pi/2, pi, 3pi/2, 2pi,
+        # mapped by diag(2, 3): the center, then the four ellipse-axis tips and closure.
+        offsets = torch.tensor(
+            [[0.0, 0.0], [0.0, 3.0], [2.0, 0.0], [0.0, -3.0], [-2.0, 0.0], [0.0, 3.0]],
+            device=device,
+            dtype=dtype,
+        )
+        expected = centers[..., None, :] + offsets
+        actual = kornia.feature.laf_to_boundary_points(laf, n_pts=6)
+        self.assert_close(actual, expected)
+        assert actual.dtype == dtype
+        assert actual.device == device
+
     def test_shape(self, device):
         inp = torch.rand(5, 3, 2, 3, device=device)
         n_pts = 13

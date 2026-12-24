@@ -220,9 +220,10 @@ def _geometric_cases() -> list[AugCase]:
         _aug(K.RandomAffine, 15.0, translate=(0.1, 0.1), scale=(0.9, 1.1), shear=10.0, p=1.0, cases=GEOMETRIC_2D),
         _aug(K.RandomCrop, (16, 16), p=1.0, cases=GEOMETRIC_2D),
         _aug(K.RandomElasticTransform, p=1.0, cases=ALL_2D),
-        # A sequential call passes keypoints and boxes, which Fisheye and TPS refuse (#4420), so they run the
-        # forward cases only.
+        # A sequential call passes keypoints and boxes, which Fisheye, GridDistortion and TPS refuse (#4420), so they
+        # run the forward cases only.
         _aug(K.RandomFisheye, **fisheye, p=1.0, cases=FORWARD_P),
+        _aug(K.RandomGridDistortion, p=1.0, cases=FORWARD_P),
         _aug(K.RandomHorizontalFlip, p=1.0, cases=GEOMETRIC_2D),
         _aug(K.RandomPerspective, 0.5, p=1.0, cases=GEOMETRIC_2D),
         _aug(K.RandomResizedCrop, (16, 16), p=1.0, cases=GEOMETRIC_2D),
@@ -408,8 +409,8 @@ INHERENT_SITES: dict[str, str] = {
         "`inverse()` inverts the user-visible transformation matrix with `torch.linalg.inv`, which raises for a "
         "singular matrix (decision D1)"
     ),
-    "geometry/transform/imgwarp.py:warp_affine3d": (
-        "the public 3D warp inverts the caller's affine matrix with `torch.linalg.inv`, which raises for a singular "
+    "geometry/transform/imgwarp.py:_warp_affine3d_with_grid": (
+        "`warp_affine3d` inverts the caller's affine matrix with `torch.linalg.inv`, which raises for a singular "
         "matrix (decision D1)"
     ),
     "geometry/transform/imgwarp.py:_transform_warp_impl3d": (

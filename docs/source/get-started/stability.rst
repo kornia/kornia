@@ -174,6 +174,20 @@ functorch transform, such as ``torch.func.grad`` (the ``equalize`` range check
 still runs in the compiled call).
 Otherwise, validate the arguments before a scripted, traced or compiled call.
 
+**Scripted descriptor matchers on MPS lose nearby distances inside autocast.** The
+scripted functions :func:`~kornia.feature.match_nn`, :func:`~kornia.feature.match_mnn`,
+:func:`~kornia.feature.match_snn`, :func:`~kornia.feature.match_smnn` and
+:func:`~kornia.feature.match_fginn`, and a scripted :class:`~kornia.feature.DescriptorMatcher`,
+compute the distance matrix on MPS with a matrix product. TorchScript does not apply the
+region that turns MPS autocast off around it, so inside ``torch.autocast("mps")`` the
+product runs in float16 or bfloat16 and the distances between nearby descriptors cancel.
+The matchers then return zero or wrong distances and pick wrong matches: for 500 unit
+descriptors, each with two candidates about 0.025 and 0.03 away, a bfloat16 region gave 269
+nearest distances of exactly 0, and ``match_nn`` agreed with float64 on 242 of the 500
+queries. Eager and compiled calls are not affected, nor are scripted calls on the CPU, on
+CUDA or outside an autocast region. On MPS, call the matchers eagerly, or outside the
+autocast region.
+
 Versioning caveat
 -----------------
 

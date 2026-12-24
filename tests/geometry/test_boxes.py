@@ -29,6 +29,7 @@ import torch
 from kornia.core._compat import torch_version_lt
 from kornia.core.check import are_checks_enabled, disable_checks, enable_checks
 from kornia.geometry import boxes as boxes_module
+from kornia.geometry._coordinate import _pixel_centre_matrix_to_edge_frame
 from kornia.geometry.bbox import bbox_to_mask, bbox_to_mask3d, infer_bbox_shape, infer_bbox_shape3d
 from kornia.geometry.boxes import Boxes, Boxes3D, VideoBoxes
 from kornia.geometry.linalg import transform_points
@@ -2232,9 +2233,27 @@ class TestBoxes2D(BaseTester):
         with pytest.warns(DeprecationWarning, match=r"size=\(height, width\)"):
             self.assert_close(method, bbox_to_mask(inclusive, 5, 3), atol=0.0, rtol=0.0)
 
-    def test_wart_to_mask_rounds_the_exclusive_export_half_open_4015(self, device, dtype):
-        # Wart pin for kornia#4015: the fractional box [1.4, 3.6) x [1.4, 2.6) exports as xyxy
-        # [1.4, 1.4, 3.6, 2.6], rounds to [1, 1, 4, 3], and fills the half-open ranges: six pixels,
+    def test_convention_mask_large_integer_edges_4015(self, device, dtype):
+        # Subtracting 0.5 from 129 in bfloat16 rounds to 128. Column 128 must remain inside.
+        box = torch.tensor([[128, 0, 129, 1]], device=device, dtype=dtype)
+        expected = box.new_zeros(1, 1, 130)
+        expected[..., 128] = 1
+        self.assert_close(Boxes.from_tensor(box).to_mask(1, 130), expected)
+
+    def test_convention_mask_bounds_preserve_float32_integer_edges_4015(self, device):
+        # At 2**23, float32 still represents consecutive integer columns but no longer half steps.
+        bounds = torch.tensor([8388608.0, 8388609.0], device=device, dtype=torch.float32)
+        self.assert_close(boxes_module._mask_bounds(bounds), bounds, atol=0, rtol=0)
+
+    def test_convention_mask_half_pixel_ties_4015(self, device, dtype):
+        # Adjacent half-open intervals each contain exactly one centre, including the left endpoint.
+        edges = torch.tensor([[0.5, 0.5, 1.5, 1.5], [1.5, 0.5, 2.5, 1.5]], device=device, dtype=dtype)
+        expected = edges.new_tensor([[[1, 0, 0], [0, 0, 0]], [[0, 1, 0], [0, 0, 0]]])
+        self.assert_close(Boxes.from_tensor(edges).to_mask(2, 3), expected)
+
+    def test_convention_to_mask_includes_centres_in_half_open_bounds_4015(self, device, dtype):
+        # The fractional box [1.4, 3.6) x [1.4, 2.6) exports as xyxy
+        # [1.4, 1.4, 3.6, 2.6], has slice bounds [1, 1, 4, 3], and fills the half-open ranges: six pixels,
         # where bbox_to_mask, reading the same corners as inclusive, fills two (test_bbox.py). A box entirely
         # outside the image is clamped onto the border and fills nothing, and a box that requires grad is rejected.
         boxes = torch.tensor([[[1.4, 1.4], [3.6, 1.4], [3.6, 2.6], [1.4, 2.6]]], device=device, dtype=dtype)
@@ -2355,17 +2374,17 @@ class TestExclusiveStorage6710(BaseTester):
             to_centres = torch.eye(size, device=device, dtype=working)
             to_edges[:-1, -1] = 0.5
             to_centres[:-1, -1] = -0.5
-            converted = boxes_module._pixel_centre_matrix_to_edge_frame(matrix, dtype)
+            converted = _pixel_centre_matrix_to_edge_frame(matrix, dtype)
             assert converted.dtype == working
             self.assert_close(converted, to_edges @ matrix.to(working) @ to_centres)
-            self.assert_close(boxes_module._pixel_centre_matrix_to_edge_frame(matrix[0], dtype), converted[0])
+            self.assert_close(_pixel_centre_matrix_to_edge_frame(matrix[0], dtype), converted[0])
 
     def test_frame_conversion_keeps_a_translation_far_below_one_half(self, device):
         # The frame correction of an identity is zero, and it is formed before it meets the translation: subtracting
         # one half from 2**-27 first, then adding it back, rounded the translation away in float32.
         matrix = torch.eye(3, device=device)
         matrix[0, 2] = 2.0**-27
-        converted = boxes_module._pixel_centre_matrix_to_edge_frame(matrix, torch.float32)
+        converted = _pixel_centre_matrix_to_edge_frame(matrix, torch.float32)
         self.assert_close(converted, matrix, atol=0.0, rtol=0.0)
 
     def test_convention_perspective_moves_the_vertices_as_their_centre_frame_points(self, device, dtype):
@@ -2408,6 +2427,7 @@ class TestExclusiveStorage6710(BaseTester):
             expected_moved = [[2.0, 4.0, 6.0, 9.0, 9.0, 15.0]]
         state = dict(current.__dict__)
         del state["_inclusive"]
+        state.pop("_index_frame", None)
         legacy = type(current).__new__(type(current))
         legacy.__setstate__(state)
         assert legacy._inclusive
@@ -3310,9 +3330,16 @@ class TestBbox3D(BaseTester):
         with pytest.raises(RuntimeError, match="differentiable"):
             Boxes3D(cuboid.data.clone().requires_grad_()).to_mask(4, 5, 6)
 
-    def test_wart_to_mask_rounds_the_exclusive_export_half_open_4015(self, device, dtype):
-        # Wart pin for kornia#4015 (3D): the fractional cuboid, read as inclusive corners, exports as xyzxyz
-        # [1.6, 1.6, 1.6, 4.4, 3.4, 3.4], rounds to [2, 2, 2, 4, 3, 3], and fills the half-open
+    def test_convention_mask_half_voxel_ties_4015(self, device, dtype):
+        # The lower x, y and z faces include their voxel centres. The upper faces exclude theirs.
+        bounds = torch.tensor([[0.5, 0.5, 1.5, 1.5, 1.5, 2.5]], device=device, dtype=dtype)
+        expected = bounds.new_zeros(1, 3, 2, 2)
+        expected[0, 1, 0, 0] = 1
+        self.assert_close(Boxes3D.from_tensor(bounds).to_mask(3, 2, 2), expected)
+
+    def test_convention_to_mask_includes_centres_in_half_open_bounds_4015(self, device, dtype):
+        # The fractional cuboid, read as inclusive corners, exports as xyzxyz
+        # [1.6, 1.6, 1.6, 4.4, 3.4, 3.4], has slice bounds [2, 2, 2, 4, 3, 3], and fills the half-open
         # ranges: two voxels, where bbox_to_mask3d truncates and fills twelve (test_bbox.py).
         boxes = self._fractional_cuboid(device, dtype)
         inclusive = torch.cat([boxes.amin(dim=-2), boxes.amax(dim=-2)], dim=-1)

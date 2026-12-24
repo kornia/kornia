@@ -52,10 +52,20 @@ def mean_iou(pred: torch.Tensor, target: torch.Tensor, num_classes: int, eps: fl
         - :func:`~kornia.metrics.mean_iou_bbox`: the IoU of boxes, not label maps.
 
     Example:
-        >>> logits = torch.tensor([[0, 1, 0]])
-        >>> target = torch.tensor([[0, 1, 0]])
-        >>> mean_iou(logits, target, num_classes=3)
-        tensor([[1., 1., 1.]])
+        Convert class scores to labels along the class dimension. Here classes 0 and 1 each have one correct
+        pixel out of two in their union. Class 2 is absent from both maps.
+
+        >>> logits = torch.tensor([[[3., 2., 0.], [0., 1., 3.], [0., 0., 0.]]])
+        >>> pred = logits.argmax(dim=1)
+        >>> target = torch.tensor([[0, 1, 1]])
+        >>> mean_iou(pred, target, num_classes=3)
+        tensor([[0.5000, 0.5000, 1.0000]])
+
+        To average over classes present in either map, set ``eps=0`` and skip the resulting NaNs:
+
+        >>> iou = mean_iou(pred, target, num_classes=3, eps=0.0)
+        >>> iou.nanmean(dim=1)
+        tensor([0.5000])
 
     """
     # we first compute the confusion matrix, which validates the labels and the class count

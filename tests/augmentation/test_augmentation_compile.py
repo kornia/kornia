@@ -88,6 +88,23 @@ class TestAugmentationCompile(BaseTester):
         self.assert_close(out_input, input.flip(-1))
         self.assert_close(out_mask, mask.flip(-1) if keepdim else mask.flip(-1).unsqueeze(1))
 
+    def test_dynamo_sequential_fisheye_categorical_mask_4420(self, device, dtype, torch_optimizer):
+        center = torch.zeros(2, device=device, dtype=dtype)
+        aug = K.AugmentationSequential(
+            K.RandomFisheye(center, center, torch.ones_like(center), p=0.5), data_keys=["input", "mask"]
+        )
+        image = torch.rand(2, 3, 5, 7, device=device, dtype=dtype)
+        mask = torch.arange(2049, 2119, device=device).reshape(2, 1, 5, 7)
+        params = aug.forward_parameters(image.shape)
+        assert params[0].data is not None
+        params[0].data["batch_prob"] = torch.tensor([1.0, 0.0], device=device)
+        expected_image, expected_mask = aug(image, mask, params=params)
+        compiled = torch_optimizer(aug, fullgraph=True)
+        out_image, out_mask = compiled(image, mask, params=params)
+        self.assert_close(out_image, expected_image)
+        self.assert_close(out_mask, expected_mask, atol=0, rtol=0)
+        self.assert_close(out_mask[1], mask[1], atol=0, rtol=0)
+
     def test_dynamo_sequential_bbox(self, device, dtype, torch_optimizer):
         # The 'bbox' key imports through Boxes.from_tensor('vertices_plus'), whose finiteness check is
         # asynchronous, so the box path compiles with fullgraph=True (#4177).

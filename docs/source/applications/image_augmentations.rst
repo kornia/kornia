@@ -63,11 +63,11 @@ pipelines: it applies the same sampled transform to images, masks, bounding boxe
       K.ColorJiggle(0.1, 0.1, 0.1, 0.1, p=1.0),
       K.RandomAffine(360, [0.1, 0.1], [0.7, 1.2], [30., 50.], p=1.0),
       K.RandomPerspective(0.5, p=1.0),
-      data_keys=["input", "bbox", "keypoints", "mask"],  # declares the order of the inputs below
+      data_keys=["input", "bbox_index", "keypoints", "mask"],  # declares the order of the inputs below
       same_on_batch=False,
    )
    img_tensor = torch.rand(1, 3, 64, 64)
-   bbox = torch.tensor([[[10.0, 10.0], [40.0, 10.0], [40.0, 40.0], [10.0, 40.0]]])  # (B, 4, 2) corners
+   bbox = torch.tensor([[[[10., 10.], [40., 10.], [40., 40.], [10., 40.]]]])  # (B, N, 4, 2) corners
    keypoints = torch.tensor([[[16.0, 16.0], [48.0, 32.0]]])                          # (B, N, 2) in (x, y)
    mask = (torch.rand(1, 1, 64, 64) > 0.5).float()
 

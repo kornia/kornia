@@ -2630,6 +2630,25 @@ class TestRectangleRandomErasing(BaseTester):
         res = f(input)
         self.assert_close(res[0], res[1])
 
+    @pytest.mark.parametrize("p", [0.0, 0.5, 1.0])
+    def test_empty_shared_batch_4429(self, p, device, dtype):
+        image = torch.empty(0, 3, 16, 24, device=device, dtype=dtype, requires_grad=True)
+        mask = torch.empty(0, 1, 16, 24, device=device, dtype=torch.long)
+        erase = RandomErasing(same_on_batch=True, p=p)
+
+        erased = erase(image)
+        replayed = erase(image, params=erase._params)
+        sequence = kornia.augmentation.AugmentationSequential(erase, data_keys=["input", "mask"])
+        erased_image, erased_mask = sequence(image, mask)
+        replayed_image, replayed_mask = sequence(image, mask, params=sequence._params)
+
+        for result in (erased, replayed, erased_image, replayed_image):
+            self.assert_close(result, image)
+            (gradient,) = torch.autograd.grad(result.sum(), image)
+            self.assert_close(gradient, torch.zeros_like(image))
+        self.assert_close(erased_mask, mask)
+        self.assert_close(replayed_mask, mask)
+
     @pytest.mark.applies_to(
         devices=("cpu",), reason="This regression exercises the CPU sampler with half tensor parameters."
     )
@@ -3346,6 +3365,36 @@ class TestRandomCrop(BaseTester):
         expected = torch.diag_embed(torch.cat((scale, scale.new_ones(1))))
         expected[:2, 2] = (scale - 1) / 2 - params["src"][0, 0].to(scale)
         self.assert_close(transform[0], expected)
+
+    @pytest.mark.device_agnostic
+    @pytest.mark.parametrize("cropping_mode", ["slice", "resample"])
+    @pytest.mark.parametrize("padding", [None, 1])
+    def test_crop_matrices_are_built_where_the_parameters_are_4531(self, cropping_mode, padding):
+        """The crop matrices are built on the CPU when the parameters are there, and copied to the input's device once.
+
+        Each small operation on MPS is a kernel launch, which cost ``RandomCrop`` about 1 ms per call (#4531).
+        ``meta`` stands in for the accelerator, so this runs on CPU-only machines too.
+        """
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        class InputDeviceOps(TorchDispatchMode):
+            def __init__(self) -> None:
+                super().__init__()
+                self.ops: list = []
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if any(isinstance(arg, torch.Tensor) and arg.device.type == "meta" for arg in args):
+                    self.ops.append(func.overloadpacket.__name__)
+                return func(*args, **(kwargs or {}))
+
+        aug = RandomCrop((4, 5), padding=padding, cropping_mode=cropping_mode, p=1.0)
+        params = aug.forward_parameters((2, 3, 8, 9))
+        image = torch.empty(2, 3, 8, 9, device="meta")
+        with InputDeviceOps() as mode:
+            crop = aug._compute_crop_transformation(image, params, aug.flags)
+        assert crop.device.type == "cpu"
+        assert mode.ops == []
+        assert aug.compute_transformation(image, params, aug.flags).device.type == "meta"
 
     def test_fill_accepts_one_value_per_channel(self, device, dtype):
         image = torch.zeros(1, 3, 2, 2, device=device, dtype=dtype)
@@ -5100,10 +5149,10 @@ class TestRandomFisheye(BaseTester):
         expected = torch.tensor([0.5205761288578419, 0.03817829207170546], device=device, dtype=torch.float64)
         self.assert_close(torch.stack([out[1, 2], out[4, 5]]), expected, rtol=1e-12, atol=0.0)
 
-    @pytest.mark.parametrize("default_dtype", [torch.float32, torch.float64])
-    def test_grid_dtype_changes_only_for_a_float64_image(self, device, default_dtype, monkeypatch):
-        # Only a float64 image gets a float64 grid. A float32 image keeps the grid built in the default dtype, so its
-        # result under a float64 default is unchanged; a grid built in the image's dtype would change it.
+    @pytest.mark.parametrize("default_dtype", [torch.float16, torch.float32, torch.float64])
+    def test_sampling_grid_has_at_least_float32_precision(self, device, default_dtype, monkeypatch):
+        # Float64 images use a float64 grid. Float32 images retain the default grid dtype,
+        # except when the default would build a low-precision sampling grid.
         if device.type == "mps":
             pytest.skip("MPS does not support float64")
         from kornia.augmentation._2d.geometric import fisheye as fisheye_module
@@ -5125,7 +5174,8 @@ class TestRandomFisheye(BaseTester):
                 aug(torch.rand(1, 1, 4, 5, device=device, dtype=image_dtype))
         finally:
             torch.set_default_dtype(original_dtype)
-        assert grid_dtypes == [default_dtype, torch.float64]
+        expected = torch.float32 if default_dtype == torch.float16 else default_dtype
+        assert grid_dtypes == [expected, torch.float64]
 
 
 class TestRandomElasticTransform(BaseTester):

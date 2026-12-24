@@ -1,0 +1,1 @@
+`PinholeCamera.project` and `unproject` compute `float16` and `bfloat16` inputs in `float32` and round the result once. Points inside the image no longer become `inf` or `nan` because an intermediate product exceeds the `float16` range.
