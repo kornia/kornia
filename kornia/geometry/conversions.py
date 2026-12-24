@@ -1865,8 +1865,9 @@ def normalize_pixel_coordinates(
             offset = torch.stack([anchor * tx, anchor * ty])
         else:
             work_dtype = pixel_coordinates.dtype if pixel_coordinates.is_floating_point() else torch.get_default_dtype()
-            factor = torch.tensor([sx, sy], device=pixel_coordinates.device, dtype=work_dtype)
-            offset = torch.tensor([tx, ty], device=pixel_coordinates.device, dtype=work_dtype)
+            # No host-device copy: `torch.tensor` on CUDA waits for the queued GPU work.
+            factor = _constant_tensor([sx, sy], device=pixel_coordinates.device, dtype=work_dtype)
+            offset = _constant_tensor([tx, ty], device=pixel_coordinates.device, dtype=work_dtype)
     else:
         out_dtype = pixel_coordinates.dtype if pixel_coordinates.is_floating_point() else torch.get_default_dtype()
         # Low-precision floating types cannot represent every practical image size exactly

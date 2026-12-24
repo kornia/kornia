@@ -223,6 +223,7 @@ def _geometric_cases() -> list[AugCase]:
         # the forward cases only.
         _aug(K.RandomElasticTransform, p=1.0, cases=FORWARD_P),
         _aug(K.RandomFisheye, **fisheye, p=1.0, cases=FORWARD_P),
+        _aug(K.RandomGridDistortion, p=1.0, cases=FORWARD_P),
         _aug(K.RandomHorizontalFlip, p=1.0, cases=GEOMETRIC_2D),
         _aug(K.RandomPerspective, 0.5, p=1.0, cases=GEOMETRIC_2D),
         _aug(K.RandomResizedCrop, (16, 16), p=1.0, cases=GEOMETRIC_2D),
@@ -408,8 +409,8 @@ INHERENT_SITES: dict[str, str] = {
         "`inverse()` inverts the user-visible transformation matrix with `torch.linalg.inv`, which raises for a "
         "singular matrix (decision D1)"
     ),
-    "geometry/transform/imgwarp.py:warp_affine3d": (
-        "the public 3D warp inverts the caller's affine matrix with `torch.linalg.inv`, which raises for a singular "
+    "geometry/transform/imgwarp.py:_warp_affine3d_with_grid": (
+        "`warp_affine3d` inverts the caller's affine matrix with `torch.linalg.inv`, which raises for a singular "
         "matrix (decision D1)"
     ),
     "geometry/transform/imgwarp.py:_transform_warp_impl3d": (

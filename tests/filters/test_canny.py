@@ -34,17 +34,19 @@ from kornia.filters import Canny, canny, gaussian_blur2d, sobel, spatial_gradien
 
 from testing.base import BaseTester, dynamo_is_available, supports_reflect_padding, supports_replicate_padding
 
-# Run in a fresh interpreter, since a faulting read kills it. An eager canny call records the dtypes its hysteresis loop
-# hands _hysteresis_step; a 32 x 1 x 256 x 256 edge mask of that dtype then starts right after (start) or ends right
+# Run in a fresh interpreter, since a faulting read kills it. Record the dtypes the compiled branch of canny passes
+# to _hysteresis_step. A 32 x 1 x 256 x 256 edge mask of that dtype then starts right after (start) or ends right
 # before (end) a PROT_NONE page, and the compiled step must read neither page.
 _GUARDED_HYSTERESIS_STEP = """
 import ctypes, importlib, mmap, sys, warnings
+from unittest.mock import patch
 warnings.filterwarnings("ignore")
 import torch
 module = importlib.import_module("kornia.filters.canny")
 step, seen = module._hysteresis_step, set()
 module._hysteresis_step = lambda strong, low: seen.add((strong.dtype, low.dtype)) or step(strong, low)
-module.canny(torch.rand(1, 1, 16, 16, generator=torch.Generator().manual_seed(0)))
+with patch.object(module, "is_compiling", return_value=True):
+    module.canny(torch.rand(1, 1, 16, 16, generator=torch.Generator().manual_seed(0)))
 module._hysteresis_step = step
 ((dtype, low_dtype),) = seen
 shape, n, page = (32, 1, 256, 256), 32 * 256 * 256, mmap.PAGESIZE
@@ -402,7 +404,7 @@ class TestCanny(BaseTester):
         self.assert_close(actual_magnitude, expected_magnitude)
 
     def test_dynamo_hysteresis_adds_no_graph(self, device, dtype, torch_optimizer):
-        # The eager hysteresis loop stays inline in canny. Its condition breaks the graph, and a break inside a called
+        # The compiled loop stays inline in canny. Its condition breaks the graph, and a break inside a called
         # helper splits canny's frame once more: a fourth graph, ~15% slower compiled on a 256 x 256 CPU image.
         from torch._dynamo.testing import CompileCounter
 
@@ -599,6 +601,37 @@ class TestCanny(BaseTester):
         img[..., 7] = 0.6 * height
         img[..., 8:] = height[:, None]
         return img
+
+    def test_long_weak_chains_in_a_batch(self, device, dtype):
+        self._require_padding(device, dtype)
+        # A seed at either end keeps the entire ridge. Repeating the last (weak) row gives the same
+        # ridge without a seed, so the middle image must stay empty.
+        chain = self._long_weak_chain(dtype).to(device)
+        unseeded = chain[..., -1:, :].expand_as(chain)
+        batch = torch.cat([chain, unseeded, chain.flip((-2, -1))])
+        expected = torch.zeros_like(batch)
+        expected[0, 0, :, 7] = 1
+        expected[2, 0, :, 8] = 1
+        _, edges = canny(batch, 0.2, 1.0, kernel_size=1)
+        self.assert_close(edges, expected, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("dense", [False, True])
+    def test_hysteresis_connects_diagonals_without_wrapping(self, device, dense):
+        # The diagonals meet in the centre. Neither the next image's top row nor the opposite
+        # border of the last image is adjacent, even though their flattened indices touch.
+        low = torch.zeros(3, 1, 65, 65, device=device, dtype=torch.uint8)
+        diagonal = torch.eye(65, dtype=torch.uint8).to(device)
+        low[0, 0] = diagonal | diagonal.flip(1)
+        # A dense unseeded image exercises the longer local propagation budget.
+        low[1, 0, : (65 if dense else 1)] = 1
+        low[2, 0, :, 0] = low[2, 0, :, -1] = 1
+        seeds = torch.zeros_like(low)
+        seeds[0, 0, 0, 0] = seeds[2, 0, -1, 0] = 1
+        expected = torch.zeros_like(low)
+        expected[0] = low[0]
+        expected[2, 0, :, 0] = 1
+        module = importlib.import_module("kornia.filters.canny")
+        self.assert_close(module._hysteresis_components(seeds, low), expected)
 
     @pytest.mark.applies_to(dtypes=("float32",), reason="the exported graph is checked once, in float32")
     @pytest.mark.device_agnostic

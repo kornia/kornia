@@ -898,6 +898,12 @@ def resize(
     requested_size: Optional[Tuple[int, int]] = None
     if isinstance(size, int):
         size, requested_size = _integer_resize_sizes(size, h, w, side, antialias)
+    if len(original_shape) >= 3 and original_shape[-3] == 0 and h > 0 and w > 0:
+        # An instance mask with no objects (#7048) has no channels to interpolate.
+        # Expand before flattening to keep autograd and avoid a zero-axis reshape in legacy ONNX export.
+        # Use the requested extent even when export substitutes a positive interpolation size (#6993).
+        extent = size if requested_size is None else requested_size
+        return input[..., :1, :1].expand(*original_shape[:-2], extent[0], extent[1])
     if len(original_shape) == 2:
         # (H, W) -> (1, 1, H, W)
         input = input.unsqueeze(0).unsqueeze(0)
