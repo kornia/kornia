@@ -1525,7 +1525,7 @@ Quick self-review for generated code, most common first:
     ``degrees`` on ``RandomAffine`` turns the image clockwise, on
     ``RandomRotation`` counter-clockwise.
 16. Expecting ``RandomThinPlateSpline``, ``RandomFisheye`` or
-    ``RandomGridDistortion`` to move boxes and keypoints with the image — they
+    ``RandomGridDistortion`` to move boxes and keypoints with the image. They
     raise on those keys.
 17. Feeding mean/std-normalized or otherwise out-of-``[0, 1]`` tensors
     through a range-dependent intensity augmentation — input clamping discards
