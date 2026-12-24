@@ -5437,13 +5437,25 @@ class TestRandomElasticTransform(BaseTester):
         _, rotated = seq(image, xywh, params=seq_params)
         self.assert_close(rotated[0, 0], torch.zeros(4, device=device, dtype=dtype), rtol=0, atol=0)
         assert rotated[0, 1].abs().max() > 0
-        # The bare bbox_xyxy key stores inclusive corners: the box stays on the border and stays valid.
-        inclusive = AugmentationSequential(aug, data_keys=["input", "bbox_xyxy"])
-        inclusive_params = inclusive.forward_parameters(image.shape)
-        inclusive_params[0].data["noise"] = noise
+        # Under the bare bbox_xyxy key the box stays on the border, half a pixel before the first centre, and valid.
+        bare = AugmentationSequential(aug, data_keys=["input", "bbox_xyxy"])
+        bare_params = bare.forward_parameters(image.shape)
+        bare_params[0].data["noise"] = noise
         box = torch.tensor([[[1.0, 4.0, 4.0, 8.0]]], device=device, dtype=dtype)
-        _, kept = inclusive(image, box, params=inclusive_params)
-        self.assert_close(kept, torch.tensor([[[0.0, 4.0, 0.0, 8.0]]], device=device, dtype=dtype), rtol=0, atol=1e-4)
+        _, kept = bare(image, box, params=bare_params)
+        expected = torch.tensor([[[-0.5, 4.0, -0.5, 8.0]]], device=device, dtype=dtype)
+        self.assert_close(kept, expected, rtol=0, atol=1e-4)
+
+    @pytest.mark.parametrize("half", [torch.float16, torch.bfloat16])
+    def test_half_precision_boxes_follow_the_float32_solve_4420(self, half, device):
+        # A half pixel offset is lost above 128 in bfloat16: only the result may round.
+        torch.manual_seed(1)
+        aug = RandomElasticTransform(p=1.0)
+        params = aug.forward_parameters((1, 1, 256, 256))
+        xyxy = torch.tensor([[[33.0, 60.0, 190.0, 200.0], [129.0, 130.0, 221.0, 211.0]]], device=device)
+        expected = aug.transform_boxes(Boxes.from_tensor(xyxy), params, aug.flags)
+        actual = aug.transform_boxes(Boxes.from_tensor(xyxy.to(half)), params, aug.flags)
+        self.assert_close(actual.data, expected.data.to(half), rtol=0, atol=0)
 
     def test_float16_boxes_in_a_bfloat16_autocast_region_4420(self, device):
         skip_unsupported_autocast(device, "bfloat16")

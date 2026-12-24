@@ -83,10 +83,11 @@ class RandomElasticTransform(AugmentationBase2D):
         - a box moves 32 points on each edge with the same solver and becomes the axis-aligned box around them,
           clipped to the image, unlike in :class:`~kornia.augmentation.RandomAffine`, whose boxes can reach past the
           edge. With no inverse to restore the whole box, the clipped box is the visible part of the object. Over a
-          fold it bounds the moved edges, not every moved interior point. Under ``bbox_xywh``, and for a
-          :class:`~kornia.geometry.boxes.Boxes` object, a box moved wholly outside the image is removed and exports
-          as zeros, as in ``RandomMosaic``. The bare ``bbox`` and ``bbox_xyxy`` keys keep it on the border with zero
-          width or height. Some detectors reject such a box. Filter it out before training.
+          fold it bounds the moved edges, not every moved interior point. The clip is ``[0, W]`` in the edge frame
+          and ``[-1/2, W - 1/2]`` in the pixel-centre frame. Under ``bbox_xywh`` and the ``_edge`` and ``_index``
+          keys, and for a :class:`~kornia.geometry.boxes.Boxes` object, a box moved wholly outside the image is
+          removed and exports as zeros, as in ``RandomMosaic``. The bare ``bbox`` and ``bbox_xyxy`` keys keep it on
+          the border with zero width or height. Some detectors reject such a box. Filter it out before training.
         - ``.inverse()`` is not available, and a container's ``.inverse()`` leaves this warp applied to every key.
 
         Noise has shape ``(B, 2, H, W)`` with channels ``(x, y)``; ``alpha`` scales displacement in
@@ -198,7 +199,10 @@ class RandomElasticTransform(AugmentationBase2D):
     ) -> Keypoints:
         """Move keypoints to where the displacement field moves their content."""
         batched = input.data.ndim == 3
-        moved = self._move_points(input.data if batched else input.data[None], params, flags)
+        # The field maps pixel centres, half a pixel off the edge frame of ``keypoints_edge``.
+        offset = 0.5 if input._edge_frame else 0.0
+        points = input.data if batched else input.data[None]
+        moved = self._move_points(points - offset, params, flags) + offset
         output = input.clone()
         output._data = moved if batched else moved[0]
         return output
@@ -212,20 +216,28 @@ class RandomElasticTransform(AugmentationBase2D):
     ) -> Boxes:
         """Move points along each box edge and return the clipped axis-aligned box around them."""
         batched = input.data.ndim == 4
-        corners = input.data if batched else input.data[None]
+        # Half precision would round the half pixel offsets and the edge points.
+        corners = input.data.to(torch.promote_types(input.data.dtype, torch.float32))
+        corners = corners if batched else corners[None]
         batch, count = corners.shape[:2]
+        # Vertices can come in any order: sort them around their centre, so neighbours share an edge.
+        x, y = (corners - corners.mean(dim=-2, keepdim=True)).unbind(-1)
+        order = torch.atan2(y, x).argsort(dim=-1, stable=True)
+        corners = corners.gather(-2, order[..., None].expand_as(corners))
         steps = torch.arange(_BOX_EDGE_POINTS, device=corners.device, dtype=corners.dtype) / _BOX_EDGE_POINTS
         samples = corners[..., None, :] + steps[:, None] * (corners[..., [1, 2, 3, 0], :] - corners)[..., None, :]
-        # Exclusive vertices are pixel edges, half a pixel off the pixel centres the field maps.
-        offset = 0.0 if input._inclusive else 0.5
+        # Edge-frame vertices are half a pixel off the pixel centres the field maps.
+        offset = 0.0 if input._inclusive or input._index_frame else 0.5
         moved = self._move_points(samples.reshape(batch, -1, 2) - offset, params, flags) + offset
         moved = moved.reshape(batch, count, 4 * _BOX_EDGE_POINTS, 2)
         height, width = params["noise"].shape[-2:]
-        far = 1.0 if input._inclusive else 0.0
+        # The image reaches half a pixel past its outer centres; a pickled inclusive box ends on them.
+        margin = 0.0 if input._inclusive and not input._index_frame else 0.5
+        start, end = offset - margin, offset + margin - 1
         low, high = moved.amin(dim=-2), moved.amax(dim=-2)
-        x0, x1 = (t.clamp(0.0, width - far) for t in (low[..., 0], high[..., 0]))
-        y0, y1 = (t.clamp(0.0, height - far) for t in (low[..., 1], high[..., 1]))
-        boxes = _corners_to_polygons(x0, y0, x1, y1)
+        x0, x1 = (t.clamp(start, width + end) for t in (low[..., 0], high[..., 0]))
+        y0, y1 = (t.clamp(start, height + end) for t in (low[..., 1], high[..., 1]))
+        boxes = _corners_to_polygons(x0, y0, x1, y1).to(input.data.dtype)
         output = input.clone()
         output._rebind_data(boxes if batched else boxes[0])
         if not output._inclusive:
