@@ -365,9 +365,38 @@ class TestImageRegistrator(BaseTester):
                 )
             return img[None, None].to(dtype).to(device)
 
-        ir = ImageRegistrator("rotation", lr=0.1, num_iterations=60, pyramid_levels=1, tolerance=0.0).to(device, dtype)
+        ir = ImageRegistrator("rotation", lr=0.02, num_iterations=60, pyramid_levels=1, tolerance=0.0).to(device, dtype)
         ir.register(scene(0.0), scene(6.0))
         assert abs(ir.model.rot.item() + 6.0) < 0.05
+
+    @pytest.mark.parametrize("model_type", ["rotation", "similarity"])
+    def test_default_settings_register_rotation_7130(self, device, dtype, model_type):
+        # #7130: rot is an angle in degrees while scale and shift are of order 1. With one shared lr, Adam moved the
+        # angle by about 0.001 degrees per step and the default tolerance stopped the level after one step: a 6 degree
+        # rotation registered to ~0.005 degrees ("rotation") and ~0.04 degrees ("similarity"). rot now has its own
+        # parameter group with the lr scaled by 180 / pi, so the default settings register the angle.
+        height, width = 32, 48
+        sampled = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype  # the dtype register() samples
+        if not supports_bilinear_2d_grid_sample_backward(device, sampled):
+            pytest.skip(f"torch has no {sampled} bilinear grid_sample kernel with backward on {device.type}")
+
+        def scene(degrees: float) -> torch.Tensor:
+            ys, xs = torch.meshgrid(
+                torch.arange(height, dtype=torch.float64), torch.arange(width, dtype=torch.float64), indexing="ij"
+            )
+            cx, cy, a = (width - 1) / 2, (height - 1) / 2, math.radians(degrees)
+            xr = math.cos(a) * (xs - cx) - math.sin(a) * (ys - cy) + cx
+            yr = math.sin(a) * (xs - cx) + math.cos(a) * (ys - cy) + cy
+            img = torch.zeros(height, width, dtype=torch.float64)
+            for bx, by, s, amp in [(0.3, 0.3, 0.12, 1.0), (0.7, 0.35, 0.1, 0.8), (0.45, 0.72, 0.09, 0.9)]:
+                img = img + amp * torch.exp(
+                    -(((xr - bx * width) / (s * width)) ** 2 + ((yr - by * height) / (s * height)) ** 2) / 2
+                )
+            return img[None, None].to(dtype).to(device)
+
+        ir = ImageRegistrator(model_type).to(device, dtype)
+        ir.register(scene(0.0), scene(6.0))
+        assert abs(ir.model.rot.item() + 6.0) < 0.1
 
     def test_different_shapes_message_6454(self, device, dtype):
         # The message carried a run of spaces from its string literal.

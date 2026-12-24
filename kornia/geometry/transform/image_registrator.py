@@ -34,6 +34,7 @@ Which class to use:
   :class:`~kornia.geometry.ransac.RANSAC` or :func:`~kornia.geometry.homography.find_homography_dlt`.
 """
 
+import math
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Optional, Tuple, Type, Union
 
@@ -292,7 +293,9 @@ class ImageRegistrator(nn.Module):
         optimizer: optimizer class used for the optimization.
         loss_fn: torch loss function, called with ``reduction='none'``.
         pyramid_levels: number of scale pyramid levels.
-        lr: learning rate for optimization.
+        lr: learning rate for optimization. For the built-in :class:`Similarity` models the rotation parameter
+            (``rot``, in degrees) gets its own parameter group with ``lr`` scaled by 180 / pi, so its step is
+            comparable to the steps of ``scale`` and ``shift``.
         num_iterations: maximum number of iterations at each pyramid level, from coarse to fine.
         tolerance: stop a pyramid level when successive losses at that level differ by less than this value.
             The first iteration at each level always runs. Default 1e-4.
@@ -435,9 +438,23 @@ class ImageRegistrator(nn.Module):
     ) -> List[torch.Tensor]:
         """Run the coarse-to-fine optimization of :meth:`register` and return the model after each level, if asked."""
         # ToDo: better parameter passing to optimizer
-        _opt_args: Dict[str, Any] = {}
-        _opt_args["lr"] = self.lr
-        opt = self.optimizer(self.model.parameters(), **_opt_args)
+        _opt_args: Dict[str, Any] = {"lr": self.lr}
+        # ``Similarity.rot`` is an angle in degrees, while ``scale`` and ``shift`` are of order 1. With one shared lr,
+        # Adam moves the angle by about ``lr`` degrees, 57.3 times less than the other parameters, and the default
+        # tolerance stops a level before the angle has moved. Its own parameter group scales the step by 180 / pi
+        # so that all parameters move on a comparable scale (#7130).
+        if isinstance(self.model, Similarity):
+            named = list(self.model.named_parameters())
+            rot = [parameter for name, parameter in named if name == "rot"]
+            rest = [parameter for name, parameter in named if name != "rot"]
+            param_groups: List[Dict[str, Any]] = []
+            if rest:
+                param_groups.append({"params": rest})
+            if rot:
+                param_groups.append({"params": rot, "lr": self.lr * math.degrees(1.0)})
+            opt = self.optimizer(param_groups, **_opt_args)
+        else:
+            opt = self.optimizer(self.model.parameters(), **_opt_args)
 
         # compute the gaussian pyramids
         # [::-1] because we have to register from coarse to fine
