@@ -5514,8 +5514,19 @@ class TestResize:
         small = op(img)
         restored = op.inverse(small)
         expected = torch.nn.functional.interpolate(small, size=(5, 7), mode="bicubic", align_corners=align_corners)
-        tol = 1e-2 if dtype in (torch.float16, torch.bfloat16) else 1e-5
-        torch.testing.assert_close(restored, expected, rtol=tol, atol=tol)
+        torch.testing.assert_close(restored, expected, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("align_corners", [False, True])
+    def test_inverse_bicubic_large_smooth_matches_interpolate_7111(self, align_corners, device, dtype):
+        # Avoids matrix rounding in float16/bfloat16 (0.018 / 0.29 on main for 224->96->224).
+        y = torch.linspace(0, 1, 224, device=device, dtype=dtype)[:, None]
+        x = torch.linspace(0, 1, 224, device=device, dtype=dtype)[None, :]
+        img = (0.5 * (y + x))[None, None]
+        op = Resize((96, 96), resample="bicubic", align_corners=align_corners)
+        small = op(img)
+        restored = op.inverse(small)
+        expected = torch.nn.functional.interpolate(small, size=(224, 224), mode="bicubic", align_corners=align_corners)
+        torch.testing.assert_close(restored, expected, rtol=0, atol=0)
 
     @pytest.mark.parametrize(
         "src_size, dst_size, axis",

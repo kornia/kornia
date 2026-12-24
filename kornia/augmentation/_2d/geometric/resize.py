@@ -167,15 +167,8 @@ class Resize(GeometricAugmentationBase2D):
 
         if flags["resample"] == Resample.BICUBIC:
             # Bicubic's 4x4 kernel reaches past the image border for both ``align_corners``
-            # settings; border padding matches ``F.interpolate(..., mode="bicubic")`` (#7111).
-            out = crop_by_transform_mat(
-                input,
-                transform[:, :2, :],
-                size,
-                "bicubic",
-                "border",
-                flags["align_corners"],
-            )
+            # settings; call ``resize`` directly to avoid half-precision matrix rounding (#7111).
+            out = resize(input, size, interpolation="bicubic", align_corners=flags["align_corners"])
             if flags["align_corners"]:
                 # Preserve #6655: along a one-pixel output axis, restore pixel 0 and zero the rest.
                 if input.shape[-2] == 1 and size[0] > 1:
