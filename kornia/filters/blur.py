@@ -163,14 +163,16 @@ def box_blur(
     # the box kernel is built in the input's dtype, where an integer dtype truncates its 1 / k taps (#5155)
     input = _to_floating(input)
 
+    # check up front: the convolution path otherwise fails inside the kernel builder
+    ky, kx = _unpack_2d_ks(kernel_size)
+    KORNIA_CHECK(ky > 0 and kx > 0, lambda: f"Kernel dimensions must be positive. Got {kernel_size}")
+
     if _box_blur_pool_eligible(input, kernel_size, separable):
-        ky, kx = _unpack_2d_ks(kernel_size)
         num_terms = max(ky, kx) if separable else ky * kx
         if not _needs_convolution_for_extreme_cpu_values(input, num_terms):
             return _box_blur_pool(input, kernel_size, border_type, separable)
 
     if separable:
-        ky, kx = _unpack_2d_ks(kernel_size)
         kernel_y = get_box_kernel1d(ky, device=input.device, dtype=input.dtype)
         kernel_x = get_box_kernel1d(kx, device=input.device, dtype=input.dtype)
         out = filter2d_separable(input, kernel_x, kernel_y, border_type)
