@@ -131,9 +131,12 @@ class RandomThinPlateSpline(AugmentationBase2D):
         has zero width or height at the border with ``bbox`` and ``bbox_xyxy``, and is exported as an all-zero row
         with ``bbox_xywh``. Unlike ``RandomAffine``, TPS clips boxes because it provides no annotation inverse.
         Filter out these boxes before passing them to detectors that reject degenerate boxes.
+        Box corners are ordered cyclically around their centroid before edge sampling, so any accepted vertex
+        order follows the same four edges.
         On a singleton spatial axis, annotations keep their coordinate along that axis and follow the
         image sampling grid along the other axis.
-        A ``mask`` data key raises ``NotImplementedError``, even at ``p=0``.
+        A ``mask`` data key raises ``NotImplementedError`` whenever the selected draw includes this step,
+        even at ``p=0``.
         Half-precision images and coordinates use float32 for the spline and keep their original dtype.
         Its defaults and the ``align_corners`` split across classes
         (`#4412 <https://github.com/kornia/kornia/issues/4412>`_) are listed on
@@ -245,6 +248,12 @@ class RandomThinPlateSpline(AugmentationBase2D):
         points = (points.unsqueeze(0) if points.ndim == 3 else points) - edge_shift
         # Use the starting corner and seven interior points per edge. In a 480 x 640 comparison at the default scale,
         # the largest measured side difference versus 256 samples per edge was 0.43 px (1.7 px with four points).
+        # Corner tensors accept any vertex order; sort around the centroid so adjacent entries are always edges.
+        centroid = points.mean(dim=-2, keepdim=True)
+        delta = points - centroid
+        angles = torch.atan2(delta[..., 1], delta[..., 0])
+        order = angles.argsort(dim=-1)
+        points = points.gather(-2, order.unsqueeze(-1).expand_as(points))
         t = torch.arange(8, device=data.device, dtype=points.dtype).view(8, 1) / 8
         perimeter = torch.lerp(points.unsqueeze(-2), points.roll(-1, dims=-2).unsqueeze(-2), t)
         warped = _warp_annotations(perimeter.flatten(1, 3), params, flags["align_corners"], size)

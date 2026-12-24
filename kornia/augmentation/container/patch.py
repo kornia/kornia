@@ -35,7 +35,7 @@ from kornia.geometry.keypoints import Keypoints
 
 from .base import SequentialBase
 from .image import ImageSequential
-from .ops import InputSequentialOps
+from .ops import _TPS_IMAGE_OPTIONS, InputSequentialOps, _TPSFrameState, _TPSImageOptions
 from .params import ParamItem, PatchParamItem
 
 __all__ = ["PatchSequential"]
@@ -475,16 +475,22 @@ class PatchSequential(ImageSequential):
         """
         in_shape = input.shape
         input = input.reshape(-1, *in_shape[-3:])
+        tps_state = (
+            _TPSFrameState() if any(isinstance(child, K.RandomThinPlateSpline) for child in self.modules()) else None
+        )
+        extra_args = {} if tps_state is None else {_TPS_IMAGE_OPTIONS: _TPSImageOptions(state=tps_state)}
 
         for patch_param in params:
             # input, out_param = self.apply_by_param(input, params=patch_param)
             module = self.get_submodule(patch_param.param.name)
             indices = _patch_indices(patch_param.indices, input.device)
             _input = input[indices]
-            output = InputSequentialOps.transform(_input, module, patch_param.param, extra_args={})
+            output = InputSequentialOps.transform(_input, module, patch_param.param, extra_args=extra_args)
             # Mix operations may promote to their parameter dtype; the patch buffer retains the image dtype.
             input[indices] = output.to(input)
 
+        if tps_state is not None:
+            tps_state.publish()
         return input.reshape(in_shape)
 
     def transform_inputs(

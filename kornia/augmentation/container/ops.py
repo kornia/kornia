@@ -47,8 +47,37 @@ _TPS_IMAGE_OPTIONS = "_tps_image_options"
 _TPS_CONTROL_KEYS = ("align_corners", "src", "dst", "batch_prob")
 
 
+class _TPSFrameState:
+    """Call-local realized TPS canvases, published only after the enclosing call succeeds."""
+
+    def __init__(self) -> None:
+        self.frames: Dict[int, tuple[Dict[str, Any], torch.Tensor]] = {}
+        self.saved: Dict[int, tuple[Dict[str, Any], Dict[str, Any]]] = {}
+
+    def record(self, params: Dict[str, Any], frame: torch.Tensor) -> None:
+        self.frames[id(params)] = (params, frame)
+
+    def record_saved(self, params: Dict[str, Any], overrides: Dict[str, Any]) -> None:
+        if overrides:
+            self.saved[id(params)] = (params, overrides)
+
+    def frame(self, params: Dict[str, Any]) -> Optional[torch.Tensor]:
+        entry = self.frames.get(id(params))
+        return None if entry is None else entry[1]
+
+    def publish(self) -> None:
+        for params, frame in self.frames.values():
+            params["forward_input_shape"] = frame
+        for params, overrides in self.saved.values():
+            params.update(overrides)
+
+
 class _TPSImageOptions(dict[str, Any]):
     """Internal carrier for image-level controls forwarded to coordinate handlers."""
+
+    def __init__(self, *args: Any, state: Optional[_TPSFrameState] = None, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.state = state
 
 
 class _ImageDraw(ParamItem):
@@ -141,25 +170,80 @@ def _filter_child_options(module: nn.Module, extra_args: Optional[Dict[str, Any]
     carrier = extra_args.get(_TPS_IMAGE_OPTIONS)
     image_options = carrier if isinstance(carrier, _TPSImageOptions) else None
     filtered = {key: value for key, value in extra_args.items() if key != _TPS_IMAGE_OPTIONS and key in supported}
-    if image_options is not None:
-        if isinstance(module, K.RandomThinPlateSpline):
+    if isinstance(module, K.RandomThinPlateSpline):
+        if image_options is not None:
             # The image call is authoritative for TPS controls. Label-key copies must not create a second warp.
             for key in _TPS_CONTROL_KEYS:
                 filtered.pop(key, None)
-            filtered = {**filtered, **{key: value for key, value in image_options.items() if key in supported}}
-        else:
-            if (
-                isinstance(module, (K.RigidAffineAugmentationBase2D, K.RigidAffineAugmentationBase3D))
-                and not isinstance(module, K.IntensityAugmentationBase2D)
-                and "batch_prob" in image_options
-                and "batch_prob" in supported
-            ):
-                filtered["batch_prob"] = image_options["batch_prob"]
-            if isinstance(module, K.container.ImageSequentialBase) or any(
-                isinstance(child, K.RandomThinPlateSpline) for child in module.modules()
-            ):
-                filtered[_TPS_IMAGE_OPTIONS] = image_options
+            filtered = {
+                **filtered,
+                **{
+                    key: value
+                    for key, value in image_options.items()
+                    if key in supported and key != "forward_input_shape"
+                },
+            }
+        # The realized canvas has one owner: the image dispatch records it for this call.
+        filtered.pop("forward_input_shape", None)
+    elif image_options is not None:
+        if (
+            isinstance(module, (K.RigidAffineAugmentationBase2D, K.RigidAffineAugmentationBase3D))
+            and not isinstance(module, K.IntensityAugmentationBase2D)
+            and "batch_prob" in image_options
+            and "batch_prob" in supported
+        ):
+            filtered["batch_prob"] = image_options["batch_prob"]
+        if isinstance(module, K.container.ImageSequentialBase) or any(
+            isinstance(child, K.RandomThinPlateSpline) for child in module.modules()
+        ):
+            filtered[_TPS_IMAGE_OPTIONS] = image_options
+            filtered.pop("forward_input_shape", None)
+    elif "forward_input_shape" in filtered and any(
+        isinstance(child, K.RandomThinPlateSpline) for child in module.modules()
+    ):
+        # A realized TPS frame must not be replaced by a public option on any label path.
+        filtered.pop("forward_input_shape", None)
     return filtered
+
+
+def _resolve_transform_params(params: Dict[str, Any], extra_args: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Apply parameter overrides carried by ``extra_args`` without changing the caller's saved draw."""
+    if not extra_args:
+        return params
+    overrides = {key: value for key, value in extra_args.items() if key in params}
+    return params if not overrides else {**params, **overrides}
+
+
+def _staged_tps_frame(extra_args: Optional[Dict[str, Any]], params: Any) -> Optional[torch.Tensor]:
+    """Return this call's realized TPS canvas for a leaf parameter dict, when there is one."""
+    if not isinstance(extra_args, dict) or not isinstance(params, dict):
+        return None
+    carrier = extra_args.get(_TPS_IMAGE_OPTIONS)
+    state = carrier.state if isinstance(carrier, _TPSImageOptions) else None
+    return None if state is None else state.frame(params)
+
+
+def _tps_state_from_extra_args(extra_args: Optional[Dict[str, Any]]) -> Optional[_TPSFrameState]:
+    if not isinstance(extra_args, dict):
+        return None
+    carrier = extra_args.get(_TPS_IMAGE_OPTIONS)
+    return carrier.state if isinstance(carrier, _TPSImageOptions) else None
+
+
+def _with_tps_state(extra_args: Optional[Dict[str, Any]], state: _TPSFrameState) -> Dict[str, Any]:
+    options = {} if extra_args is None else extra_args
+    carrier = options.get(_TPS_IMAGE_OPTIONS)
+    if isinstance(carrier, _TPSImageOptions) and carrier.state is not None:
+        return options
+    image_options = carrier if isinstance(carrier, _TPSImageOptions) else {}
+    return {**options, _TPS_IMAGE_OPTIONS: _TPSImageOptions(image_options, state=state)}
+
+
+def _tps_params_with_frame(params: Dict[str, Any], frame: Optional[torch.Tensor]) -> Dict[str, Any]:
+    """Pass a call-local realized frame to a TPS annotation handler unchanged for replay."""
+    if frame is None:
+        return params
+    return {**params, "forward_input_shape": frame}
 
 
 class SequentialOpsInterface(Generic[T], metaclass=ABCMeta):
@@ -193,16 +277,18 @@ class SequentialOpsInterface(Generic[T], metaclass=ABCMeta):
             return param.matrix
         extra_args = _filter_child_options(module, extra_args, param)
         params = cls.get_instance_module_param(param)
+        effective_params = _resolve_transform_params(params, extra_args)
         # The image call records the params dict it was given, and its values and their versions, next to the matrix
         # it computed. The matrix is reused while the dict holds the same values unedited: the annotations of the same
         # draw share it, and a replay after a caller replaced or edited a value is recomputed from the values.
+        # A call-local parameter override, such as the effective image gate, changes the matrix and is recomputed.
         matches = getattr(module, "_matrix_matches_params", None)
-        if not is_exporting() and matches is not None and matches(params):
+        if effective_params is params and not is_exporting() and matches is not None and matches(params):
             transform = getattr(module, "transform_matrix", None)
             if transform is not None:
                 return transform
 
-        forward_input_shape = params.get("forward_input_shape")
+        forward_input_shape = effective_params.get("forward_input_shape")
         if forward_input_shape is None:
             raise ValueError("`forward_input_shape` is required to replay geometric annotations without an image.")
 
@@ -214,7 +300,7 @@ class SequentialOpsInterface(Generic[T], metaclass=ABCMeta):
         device = reference.device if reference is not None else forward_input_shape.device
         dtype = reference.dtype if reference is not None and torch.is_floating_point(reference) else torch.float32
         input_shape = tuple(forward_input_shape.tolist())
-        padding_size = params.get("padding_size")
+        padding_size = effective_params.get("padding_size")
         if (
             not is_exporting()
             and isinstance(padding_size, torch.Tensor)
@@ -228,7 +314,7 @@ class SequentialOpsInterface(Generic[T], metaclass=ABCMeta):
         # export the caller's tensors can be graph constants, and a child that copies one as-is into its matrix, as
         # ``RandomAffine`` does with ``center``, makes torch 2.9's dynamo ONNX exporter rename that constant and fail.
         flags = module.flags if extra_args is None else override_parameters(module.flags, extra_args, in_place=False)
-        return module.generate_transformation_matrix(matrix_input, deepcopy_dict(params), flags)
+        return module.generate_transformation_matrix(matrix_input, deepcopy_dict(effective_params), flags)
 
     @classmethod
     def get_sequential_module_param(cls, param: ParamItem) -> List[ParamItem]:
@@ -343,6 +429,7 @@ class AugmentationSequentialOps:
         param: ParamItem,
         extra_args: Dict[DataKey, Dict[str, Any]],
         data_keys: Optional[Union[List[str], List[int], List[DataKey]]] = None,
+        _tps_state: Optional[_TPSFrameState] = None,
     ) -> Union[DataType, SequenceDataType]:
         """Apply one module to all inputs according to their data keys.
 
@@ -407,14 +494,18 @@ class AugmentationSequentialOps:
             for key in _TPS_CONTROL_KEYS:
                 if key in input_options:
                     image_options[key] = input_options[key]
+        carrier = _TPSImageOptions(image_options, state=_tps_state) if has_tps or image_options else None
         outputs = list(arg)
         for index in order:
             inp, dcate = arg[index], _data_keys[index]
             op = self._get_op(dcate)
             extra_arg = extra_args.get(dcate, {})
-            if op in (BoxSequentialOps, KeypointSequentialOps) and (has_tps or image_options):
+            if carrier is not None and (
+                (op is InputSequentialOps and has_tps)
+                or (op in (BoxSequentialOps, KeypointSequentialOps) and (has_tps or image_options))
+            ):
                 # Carry image controls through nested containers without applying TPS src/dst to sibling transforms.
-                extra_arg = {**extra_arg, _TPS_IMAGE_OPTIONS: _TPSImageOptions(image_options)}
+                extra_arg = {**extra_arg, _TPS_IMAGE_OPTIONS: carrier}
             if dcate.name == "MASK" and isinstance(inp, list):
                 outputs[index] = MaskSequentialOps.transform_list(inp, module, param=param, extra_args=extra_arg)
             else:
@@ -445,10 +536,17 @@ class AugmentationSequentialOps:
             input, otherwise a list is returned.
         """
         _data_keys = self.preproc_datakeys(data_keys)
+        input_options = extra_args.get(DataKey.INPUT, {})
+        image_options: Dict[str, Any] = {}
+        if "batch_prob" in input_options:
+            image_options["batch_prob"] = input_options["batch_prob"]
+        carrier = _TPSImageOptions(image_options) if image_options else None
         outputs = []
         for inp, dcate in zip(arg, _data_keys):
             op = self._get_op(dcate)
             extra_arg = extra_args.get(dcate, {})
+            if carrier is not None and op in (BoxSequentialOps, KeypointSequentialOps):
+                extra_arg = {**extra_arg, _TPS_IMAGE_OPTIONS: carrier}
             if dcate.name == "MASK" and isinstance(inp, list):
                 # Mirror ``transform``: a list of masks is inverted element by element.
                 outputs.append(MaskSequentialOps.inverse_list(inp, module, param=param, extra_args=extra_arg))
@@ -507,17 +605,29 @@ class InputSequentialOps(SequentialOpsInterface[torch.Tensor]):
         Raises:
             AssertionError: A non-augmentation module receives non-empty params.
         """
+        carrier = extra_args.get(_TPS_IMAGE_OPTIONS) if isinstance(extra_args, dict) else None
+        state = carrier.state if isinstance(carrier, _TPSImageOptions) else None
         extra_args = _filter_child_options(module, extra_args, param)
         if isinstance(module, (_AugmentationBase, K.MixAugmentationBaseV2)):
             if isinstance(module, K.RandomThinPlateSpline):
-                frame = param.data.get("forward_input_shape")
+                params = cls.get_instance_module_param(param)
+                frame = params.get("forward_input_shape")
                 if isinstance(frame, torch.Tensor):
                     # A runtime size override upstream can change the realized canvas after parameter
-                    # generation. Record the leaf's effective frame before coordinates are processed.
-                    param.data["forward_input_shape"] = _constant_tensor(
-                        input.shape, device=frame.device, dtype=frame.dtype
-                    )
-            input = module(input, params=cls.get_instance_module_param(param), data_keys=[DataKey.INPUT], **extra_args)
+                    # generation. Stage the effective frame for this call; it is published on success.
+                    realized = _constant_tensor(input.shape, device=frame.device, dtype=frame.dtype)
+                    if state is not None:
+                        state.record(params, realized)
+                        if extra_args.get("save_kwargs", False):
+                            state.record_saved(
+                                params, {key: value for key, value in extra_args.items() if key in params}
+                            )
+                    params = {**params, "forward_input_shape": realized}
+                input = module(input, params=params, data_keys=[DataKey.INPUT], **extra_args)
+            else:
+                input = module(
+                    input, params=cls.get_instance_module_param(param), data_keys=[DataKey.INPUT], **extra_args
+                )
             if isinstance(param, _ImageDraw):
                 matrix = module.transform_matrix
                 if matrix is not None:
@@ -870,6 +980,7 @@ class BoxSequentialOps(SequentialOpsInterface[Boxes]):
             param: the corresponding parameters to the module.
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
         """
+        tps_frame = _staged_tps_frame(extra_args, param.data)
         extra_args = _filter_child_options(module, extra_args, param)
         _input = input.clone()
 
@@ -880,7 +991,7 @@ class BoxSequentialOps(SequentialOpsInterface[Boxes]):
                 _input,
                 cls.get_instance_module_param(param),
                 module.flags,
-                transform=cls.get_transform_matrix(module, param, _input),
+                transform=cls.get_transform_matrix(module, param, _input, extra_args=extra_args),
                 **extra_args,
             )
 
@@ -896,7 +1007,10 @@ class BoxSequentialOps(SequentialOpsInterface[Boxes]):
             _input = module.transform_boxes(_input, cls.get_instance_module_param(param), module.flags)
 
         elif isinstance(module, (K.IntensityAugmentationBase2D, K.RandomThinPlateSpline)):
-            _input = module.transform_boxes(_input, cls.get_instance_module_param(param), module.flags, **extra_args)
+            params = cls.get_instance_module_param(param)
+            if isinstance(module, K.RandomThinPlateSpline):
+                params = _tps_params_with_frame(params, tps_frame)
+            _input = module.transform_boxes(_input, params, module.flags, **extra_args)
 
         elif isinstance(module, K.container.ImageSequentialBase):
             _input = module.transform_boxes(
@@ -925,10 +1039,13 @@ class BoxSequentialOps(SequentialOpsInterface[Boxes]):
         _input = input.clone()
 
         if isinstance(module, (K.GeometricAugmentationBase2D,)):
-            transform = module.compute_inverse_transformation(cls.get_transform_matrix(module, param, _input))
+            transform = module.compute_inverse_transformation(
+                cls.get_transform_matrix(module, param, _input, extra_args=extra_args)
+            )
+            params = _resolve_transform_params(cls.get_instance_module_param(param), extra_args)
             _input = module.inverse_boxes(
                 _input,
-                param.data,
+                params,
                 module.flags,
                 transform=transform,
                 **extra_args,
@@ -966,6 +1083,7 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
             param: the corresponding parameters to the module.
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
         """
+        tps_frame = _staged_tps_frame(extra_args, param.data)
         extra_args = _filter_child_options(module, extra_args, param)
         _input = input.clone()
 
@@ -976,7 +1094,7 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
                 _input,
                 cls.get_instance_module_param(param),
                 module.flags,
-                transform=cls.get_transform_matrix(module, param, _input),
+                transform=cls.get_transform_matrix(module, param, _input, extra_args=extra_args),
                 **extra_args,
             )
 
@@ -997,9 +1115,10 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
             _input._edge_frame = input._edge_frame
 
         elif isinstance(module, (K.IntensityAugmentationBase2D, K.RandomThinPlateSpline)):
-            _input = module.transform_keypoints(
-                _input, cls.get_instance_module_param(param), module.flags, **extra_args
-            )
+            params = cls.get_instance_module_param(param)
+            if isinstance(module, K.RandomThinPlateSpline):
+                params = _tps_params_with_frame(params, tps_frame)
+            _input = module.transform_keypoints(_input, params, module.flags, **extra_args)
 
         elif isinstance(module, K.container.ImageSequentialBase):
             _input = module.transform_keypoints(
@@ -1032,14 +1151,13 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
         _input = input.clone()
 
         if isinstance(module, (K.GeometricAugmentationBase2D,)):
-            matrix = cls.get_transform_matrix(module, param, _input)
+            matrix = cls.get_transform_matrix(module, param, _input, extra_args=extra_args)
             if _input._edge_frame:
                 # The inverse helper returns the matrix dtype. Keep the inverse in working precision too.
                 matrix = matrix.to(torch.promote_types(matrix.dtype, _input.dtype))
             transform = module.compute_inverse_transformation(matrix)
-            _input = module.inverse_keypoints(
-                _input, cls.get_instance_module_param(param), module.flags, transform=transform, **extra_args
-            )
+            params = _resolve_transform_params(cls.get_instance_module_param(param), extra_args)
+            _input = module.inverse_keypoints(_input, params, module.flags, transform=transform, **extra_args)
 
         elif isinstance(module, (K.GeometricAugmentationBase3D,)):
             raise NotImplementedError(

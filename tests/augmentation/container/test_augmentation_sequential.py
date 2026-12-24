@@ -3276,6 +3276,22 @@ class TestConventionAugmentationSequential(BaseTester):
         with pytest.raises(NotImplementedError, match=r"RandomThinPlateSpline.*mask.*4420"):
             K.AugmentationSequential(K.RandomThinPlateSpline(p=p), data_keys=["input", "mask"])(image, mask)
 
+    def test_tps_mask_precheck_follows_selected_draw(self, device, dtype):
+        image = torch.zeros(1, 1, 6, 8, device=device, dtype=dtype)
+        mask = torch.zeros(1, 1, 6, 8, device=device, dtype=dtype)
+        mask[..., 0] = 1
+        tps = K.RandomThinPlateSpline(p=1)
+        flip = K.RandomHorizontalFlip(p=1)
+        nested = K.ImageSequential(tps, flip, random_apply=1, random_apply_weights=[1.0, 0.0])
+        seq = K.AugmentationSequential(nested, data_keys=["input", "mask"])
+        with pytest.raises(NotImplementedError, match=r"RandomThinPlateSpline.*mask.*4420"):
+            seq(image, mask)
+        # A supplied draw that selects only the flip must not be rejected by the configured TPS child.
+        flip_params = ParamItem("RandomHorizontalFlip_1", flip.forward_parameters(image.shape))
+        params = [ParamItem("ImageSequential_0", [flip_params])]
+        _, output_mask = seq(image, mask, params=params)
+        self.assert_close(output_mask, mask.flip(-1), atol=0, rtol=0)
+
     @pytest.mark.parametrize("method", ["apply_transform_mask", "apply_non_transform_mask"])
     def test_unsupported_non_rigid_mask_hooks_report_augmentation_4420(self, method, device, dtype):
         # The container calls the transform hook first even at p=0, so exercise the skipped-input hook directly.

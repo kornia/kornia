@@ -308,6 +308,95 @@ class TestDenseGeometricConventions(BaseTester):
         _, moved = seq(image, keypoints, params=params)
         self.assert_close(moved, image.new_tensor([[[2.0, 3.0]], [[7.0, 5.0]]]), atol=0, rtol=0)
 
+    def test_rigid_annotation_inverse_uses_effective_image_gate(self, device, dtype):
+        image = torch.zeros(2, 1, 6, 10, device=device, dtype=dtype)
+        keypoints = image.new_tensor([[[2.0, 3.0]], [[2.0, 5.0]]])
+        boxes = image.new_tensor([[[1.0, 2.0, 3.0, 4.0]], [[1.0, 3.0, 3.0, 5.0]]])
+        saved_gate = torch.zeros(2, device=device)
+        override = torch.ones(2, device=device)
+        seq = K.AugmentationSequential(
+            K.RandomHorizontalFlip(p=0.5),
+            data_keys=["input", "keypoints", "bbox_xyxy_index"],
+            extra_args={DataKey.INPUT: {"batch_prob": override}},
+        )
+        params = seq.forward_parameters(image.shape)
+        params[0].data["batch_prob"] = saved_gate.clone()
+        _, moved, moved_boxes = seq(image, keypoints, boxes, params=params)
+        self.assert_close(moved, image.new_tensor([[[7.0, 3.0]], [[7.0, 5.0]]]), atol=0, rtol=0)
+        self.assert_close(seq.inverse(moved, params=params, data_keys=["keypoints"]), keypoints, atol=0, rtol=0)
+        self.assert_close(seq.inverse(moved_boxes, params=params, data_keys=["bbox_xyxy_index"]), boxes, atol=0, rtol=0)
+        assert torch.equal(params[0].data["batch_prob"], saved_gate)
+
+    def test_rigid_annotation_replay_matrix_uses_effective_image_gate(self, device, dtype):
+        image = torch.zeros(2, 1, 6, 10, device=device, dtype=dtype)
+        keypoints = image.new_tensor([[[2.0, 3.0]], [[2.0, 5.0]]])
+        boxes = image.new_tensor([[[1.0, 2.0, 3.0, 4.0]], [[1.0, 3.0, 3.0, 5.0]]])
+        saved_gate = torch.zeros(2, device=device)
+        override = torch.ones(2, device=device)
+        flip = K.RandomHorizontalFlip(p=0.5)
+        seq = K.AugmentationSequential(
+            flip,
+            data_keys=["input", "keypoints", "bbox_xyxy_index"],
+            extra_args={DataKey.INPUT: {"batch_prob": override}},
+        )
+        params = seq.forward_parameters(image.shape)
+        params[0].data["batch_prob"] = saved_gate.clone()
+        moved = seq(keypoints, params=params, data_keys=["keypoints"])
+        moved_boxes = seq(boxes, params=params, data_keys=["bbox_xyxy_index"])
+        self.assert_close(moved, image.new_tensor([[[7.0, 3.0]], [[7.0, 5.0]]]), atol=0, rtol=0)
+        self.assert_close(
+            moved_boxes, image.new_tensor([[[6.0, 2.0, 8.0, 4.0]], [[6.0, 3.0, 8.0, 5.0]]]), atol=0, rtol=0
+        )
+        self.assert_close(seq.inverse(moved, params=params, data_keys=["keypoints"]), keypoints, atol=0, rtol=0)
+        assert torch.equal(params[0].data["batch_prob"], saved_gate)
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_tps_label_key_forward_input_shape_cannot_replace_realized_canvas(self, device, dtype, nested):
+        image = torch.zeros(1, 1, 10, 14, device=device, dtype=dtype)
+        image[0, 0, 5, 7] = 1
+        keypoints = image.new_tensor([[[7.0, 5.0]]])
+        tps = K.RandomThinPlateSpline(scale=0, p=1)
+        control = tps.forward_parameters(image.shape)["src"]
+        seq = K.AugmentationSequential(
+            K.ImageSequential(tps) if nested else tps,
+            data_keys=["input", "keypoints"],
+            extra_args={
+                DataKey.INPUT: {"dst": control + control.new_tensor([6 / 14, -4 / 10])},
+                DataKey.KEYPOINTS: {
+                    "forward_input_shape": image.new_tensor([1, 1, 64, 64]),
+                    "save_kwargs": True,
+                },
+            },
+        )
+        output, moved = seq(image, keypoints)
+        peak = (output[0, 0] == output.max()).nonzero()[0]
+        tolerance = {torch.float16: 0.05, torch.bfloat16: 0.3}.get(dtype, 2e-3)
+        self.assert_close(moved, image.new_tensor([[[10.0, 3.0]]]), atol=tolerance, rtol=0)
+        self.assert_close(moved[0, 0], image.new_tensor([peak[1], peak[0]], dtype=dtype), atol=1.0, rtol=0)
+        leaf = seq._params[0].data[0].data if nested else seq._params[0].data
+        assert leaf["forward_input_shape"].tolist() == [1, 1, 10, 14]
+
+    def test_tps_failed_reuse_keeps_completed_draw_canvas(self, device, dtype):
+        class _RaiseAfterTPS(torch.nn.Module):
+            def forward(self, input):
+                raise RuntimeError("forced failure")
+
+        image = torch.zeros(1, 1, 8, 10, device=device, dtype=dtype)
+        larger = torch.zeros(1, 1, 12, 16, device=device, dtype=dtype)
+        keypoints = larger.new_tensor([[[2.0, 3.0]]])
+        seq = K.AugmentationSequential(
+            K.RandomThinPlateSpline(scale=0, p=1), _RaiseAfterTPS(), data_keys=["input", "keypoints"]
+        )
+        params = seq.forward_parameters(image.shape)
+        before = params[0].data["forward_input_shape"].clone()
+        with pytest.raises(RuntimeError, match="forced failure"):
+            seq(larger, keypoints, params=params)
+        assert torch.equal(params[0].data["forward_input_shape"], before)
+        ok = K.AugmentationSequential(K.RandomThinPlateSpline(scale=0, p=1), data_keys=["input", "keypoints"])
+        ok_params = ok.forward_parameters(image.shape)
+        ok(larger, keypoints, params=ok_params)
+        assert ok_params[0].data["forward_input_shape"].tolist() == [1, 1, 12, 16]
+
     @pytest.mark.parametrize("nested", [False, True])
     def test_tps_uses_runtime_canvas_after_padto_size_override(self, device, dtype, nested):
         image = torch.zeros(1, 1, 10, 14, device=device, dtype=dtype)
@@ -346,6 +435,21 @@ class TestDenseGeometricConventions(BaseTester):
         with pytest.raises(NotImplementedError, match=r"RandomThinPlateSpline does not support mask inputs"):
             seq(image, keypoints, mask, params=params)
         assert torch.equal(params[0].data["src"], before)
+
+    def test_tps_box_edges_use_cyclic_order_for_any_vertex_order(self, device, dtype):
+        image = torch.zeros(1, 1, 33, 41, device=device, dtype=dtype)
+        seq = K.AugmentationSequential(K.RandomThinPlateSpline(p=1), data_keys=["input", "bbox"])
+        params = seq.forward_parameters(image.shape)
+        child_params = params[0].data
+        child_params["dst"] = child_params["src"].clone()
+        child_params["dst"][:, 4, 1] = 0.35
+        corners = image.new_tensor([[[6, 10], [34, 10], [34, 21], [6, 21]]])
+        shuffled = corners[..., [0, 2, 1, 3], :]
+        canonical = Boxes.from_tensor(corners, mode="vertices_plus")
+        noncyc = Boxes.from_tensor(shuffled, mode="vertices_plus")
+        _, canonical_out = seq(image, canonical, params=params)
+        _, shuffled_out = seq(image, noncyc, params=params)
+        self.assert_close(canonical_out.data, shuffled_out.data, atol=0, rtol=0)
 
     @pytest.mark.parametrize("num_boxes", [0, 1])
     def test_tps_boxes_with_shared_controls(self, device, dtype, num_boxes):

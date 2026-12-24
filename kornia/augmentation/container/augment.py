@@ -50,9 +50,12 @@ from .ops import (
     InputSequentialOps,
     _filter_child_options,
     _remember_repeated_draws,
+    _tps_state_from_extra_args,
+    _TPSFrameState,
     _validate_extra_args,
+    _with_tps_state,
 )
-from .params import ParamItem
+from .params import ParamItem, PatchParamItem
 from .patch import PatchSequential
 from .video import VideoSequential
 
@@ -274,7 +277,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         ``random_apply`` does not draw the warp. A ``mask`` key follows the image through
         :class:`~kornia.augmentation.RandomElasticTransform`, :class:`~kornia.augmentation.RandomGridDistortion`
         and :class:`~kornia.augmentation.RandomFisheye`. The last always samples masks with nearest neighbours.
-        :class:`~kornia.augmentation.RandomThinPlateSpline` raises on masks
+        A selected :class:`~kornia.augmentation.RandomThinPlateSpline` step raises on masks, including at ``p=0``;
+        a ``random_apply`` draw that does not select it keeps its mask path
         (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
 
     .. note::
@@ -585,12 +589,20 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             Transformed tensor.
         """
         extra_args = _validate_extra_args(self, extra_args, params)
+        tps_state = _tps_state_from_extra_args(extra_args)
+        publish_tps = False
+        if tps_state is None and any(isinstance(child, RandomThinPlateSpline) for child in self.modules()):
+            tps_state = _TPSFrameState()
+            extra_args = _with_tps_state(extra_args, tps_state)
+            publish_tps = True
         self.clear_state()
         input_dtype = input.dtype
         for param in params:
             module = self.get_submodule(param.name)
             input = InputSequentialOps.transform(input, module=module, param=param, extra_args=extra_args)
             self._update_image_sequence_matrix(module, param, input, extra_args=extra_args)
+        if publish_tps:
+            tps_state.publish()
         if not is_exporting():
             self._params = self._record_fisheye_replay_dtypes(self, params, [input_dtype])
         return input
@@ -642,7 +654,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     "or passing valid params into this function."
                 )
 
-            present = set(self.transform_op.data_keys)
+            # INPUT options also gate annotation-only and mask-only inverse calls, mirroring forward.
+            present = {*self.transform_op.data_keys, DataKey.INPUT}
             extra_args = {
                 key: _validate_extra_args(self, value, params)
                 for key, value in self.extra_args.items()
@@ -700,10 +713,37 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                         "See https://github.com/kornia/kornia/issues/4420."
                     )
 
-    def _reject_masks_through_tps(self, data_keys: List[DataKey]) -> None:
+    @staticmethod
+    def _params_select_tps(module: nn.Module, params: List[Any]) -> bool:
+        for param in params:
+            item = param.param if isinstance(param, PatchParamItem) else param
+            child = module.get_submodule(item.name)
+            if isinstance(child, RandomThinPlateSpline):
+                return True
+            if isinstance(item.data, list) and AugmentationSequential._params_select_tps(child, item.data):
+                return True
+        return False
+
+    def _has_random_selection(self) -> bool:
+        for module in self.modules():
+            if getattr(module, "random_apply", False):
+                return True
+        return False
+
+    def _reject_masks_through_tps(self, data_keys: List[DataKey], params: Optional[List[ParamItem]] = None) -> None:
         # Reject before any child runs so an INPUT override using save_kwargs cannot mutate the
         # caller's replay parameters before the unsupported mask handler raises.
         if DataKey.MASK not in data_keys:
+            return
+        if params is not None:
+            if self._params_select_tps(self, params):
+                raise NotImplementedError(
+                    f"{RandomThinPlateSpline.__name__} does not support mask inputs. "
+                    "See https://github.com/kornia/kornia/issues/4420."
+                )
+            return
+        # Without a draw, only a pipeline without random selection has a known set of selected children.
+        if self._has_random_selection():
             return
         for module in self.modules():
             if isinstance(module, RandomThinPlateSpline):
@@ -711,6 +751,23 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     f"{type(module).__name__} does not support mask inputs. "
                     "See https://github.com/kornia/kornia/issues/4420."
                 )
+
+    def _recheck_masks_after_params(self, data_keys: List[DataKey], params: List[ParamItem], generated: bool) -> None:
+        if generated:
+            self._reject_masks_through_tps(data_keys, params)
+
+    def _tps_frame_state(self, data_keys: List[DataKey]) -> Optional[_TPSFrameState]:
+        if DataKey.INPUT not in data_keys:
+            return None
+        for child in self.modules():
+            if isinstance(child, RandomThinPlateSpline):
+                return _TPSFrameState()
+        return None
+
+    @staticmethod
+    def _publish_tps_state(state: Optional[_TPSFrameState]) -> None:
+        if state is not None:
+            state.publish()
 
     def _validate_args_datakeys(
         self, *args: DataType, data_keys: List[DataKey], params: Optional[List[ParamItem]] = None
@@ -1013,7 +1070,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         try:
             self._validate_args_datakeys(*args, data_keys=original_data_keys, params=params)
             self._reject_coordinates_through_non_rigid_warps(original_data_keys)
-            self._reject_masks_through_tps(original_data_keys)
+            self._reject_masks_through_tps(original_data_keys, params)
 
             in_args, replay_dtypes = self._arguments_preproc(*args, data_keys=original_data_keys, params=params)
 
@@ -1034,6 +1091,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     # A 4D tensor is ambiguous next to 3D augmentations: (C, D, H, W) or a 2D batch.
                     _raise_input_rank_error(inp.shape, _VOLUME_BATCH_SHAPES)
 
+            params_generated = params is None
             if params is None:
                 # image data must exist if params is not provided.
                 if DataKey.INPUT in original_data_keys:
@@ -1048,6 +1106,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     params = self.forward_parameters(out_shape)
                 else:
                     raise ValueError("`params` must be provided whilst INPUT is not in data_keys.")
+            self._recheck_masks_after_params(original_data_keys, params, params_generated)
 
             # Validate only the options of data keys in this call; INPUT options also reach the matrix collection.
             present = {*original_data_keys, DataKey.INPUT}
@@ -1056,6 +1115,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 for key, value in self.extra_args.items()
                 if key in present
             }
+            tps_state = self._tps_frame_state(original_data_keys)
             outputs: Union[torch.Tensor, List[DataType]] = in_args
             for param in params:
                 module = self.get_submodule(param.name)
@@ -1069,7 +1129,9 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     )
                 ):
                     param = _remember_repeated_draws(module, param, set())
-                outputs = self.transform_op.transform(*outputs, module=module, param=param, extra_args=extra_args)
+                outputs = self.transform_op.transform(
+                    *outputs, module=module, param=param, extra_args=extra_args, _tps_state=tps_state
+                )
                 if len(self.transform_op.data_keys) == 1 or not isinstance(outputs, (list, tuple)):
                     # One data key can itself hold a mask list; keep it as one argument for the next child.
                     outputs = [outputs]
@@ -1087,6 +1149,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 self.transform_op.data_keys = original_data_keys
 
             outputs = self._arguments_postproc(args, outputs, data_keys=original_data_keys)
+            self._publish_tps_state(tps_state)
         finally:
             self.transform_op.data_keys = self.data_keys
         if not is_exporting():
