@@ -349,10 +349,12 @@ class AugmentationSequentialOps:
                 input_args = _filter_child_options(module, extra_args.get(DataKey.INPUT), param)
                 # Keep the volume on the normal module call path so child hooks and input overrides run.
                 image = InputSequentialOps.transform(volume, module=module, param=param, extra_args=input_args)
-                # Read the params committed by the child so a with_kwargs=True pre-hook replacement also gates
-                # the mask; fall back to raw_params under torch.export where _commit_state skips writing _params.
-                used_params = raw_params if is_exporting() else module._params
-                effective_params = override_parameters(used_params, input_args, in_place=False)
+                # Eagerly, transform_inputs commits the child's effective params (after input overrides and any
+                # with_kwargs=True pre-hook replacement) to module._params. Fall back to raw_params + input_args
+                # under torch.export, where _commit_state skips writing module._params.
+                effective_params = (
+                    override_parameters(raw_params, input_args, in_place=False) if is_exporting() else module._params
+                )
                 labels = module._apply_paired_mask(mask, effective_params)
                 return [image, labels]
 

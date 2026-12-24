@@ -665,6 +665,29 @@ class TestAugmentationSequential:
         assert_close(h_vol[1], volume[1].flip(-1), rtol=0, atol=0)
         assert_close(h_mask[1], mask[1].flip(-1), rtol=0, atol=0)
 
+        # Combined case: input override sets [1, 0], while a with_kwargs=True pre-hook replaces batch_prob with [0, 1].
+        flip_combined = K.RandomHorizontalFlip3D(p=0.5)
+
+        def _replace_batch_prob(_mod, args, kwargs):
+            return args, {**kwargs, "batch_prob": replacement_gate}
+
+        combined_handle = flip_combined.register_forward_pre_hook(_replace_batch_prob, with_kwargs=True)
+        try:
+            aug_combined = K.AugmentationSequential(
+                flip_combined,
+                data_keys=["input", "mask"],
+                extra_args={DataKey.INPUT: {"batch_prob": torch.tensor([1.0, 0.0], device=device)}},
+            )
+            params = aug_combined.forward_parameters(volume.shape)
+            c_vol, c_mask = aug_combined(volume, mask, params=params)
+        finally:
+            combined_handle.remove()
+
+        assert_close(c_vol[0], volume[0], rtol=0, atol=0)
+        assert_close(c_mask[0], mask[0], rtol=0, atol=0)
+        assert_close(c_vol[1], volume[1].flip(-1), rtol=0, atol=0)
+        assert_close(c_mask[1], mask[1].flip(-1), rtol=0, atol=0)
+
     @pytest.mark.parametrize("p", [0.0, 1.0], ids=["all_skipped", "all_flipped"])
     def test_random_horizontal_flip_3d_paired_mask_all_or_none_7113(self, p, device, dtype):
         mask = torch.zeros(2, 1, 4, 16, 16, device=device, dtype=torch.long)
