@@ -318,8 +318,8 @@ class TestTransformPoints(BaseTester):
         when=lambda p: not (p["device_name"] == "mps" and torch.float64 in (p["trans_dtype"], p["points_dtype"])),
         reason="MPS does not support float64",
     )
-    @pytest.mark.parametrize("trans_dtype", [torch.float16, torch.float32, torch.float64])
-    @pytest.mark.parametrize("points_dtype", [torch.float16, torch.float32, torch.float64])
+    @pytest.mark.parametrize("trans_dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
+    @pytest.mark.parametrize("points_dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
     def test_mixed_dtypes(self, device, trans_dtype, points_dtype):
         # Regression test for https://github.com/kornia/kornia/issues/3705
         points_src = torch.rand(2, 3, 2, device=device, dtype=points_dtype)
@@ -327,6 +327,99 @@ class TestTransformPoints(BaseTester):
         out = kgl.transform_points(trans, points_src)
         assert out.dtype == points_dtype
         self.assert_close(out.to(torch.float32), points_src.to(torch.float32), atol=1e-2, rtol=1e-2)
+
+    @pytest.mark.applies_to(
+        when=lambda p: not (p["device_name"] == "mps" and torch.float64 in (p["trans_dtype"], p["points_dtype"])),
+        reason="MPS does not support float64",
+    )
+    @pytest.mark.parametrize(
+        "trans_dtype,points_dtype,expected_xy",
+        [
+            # Computing in trans_01.dtype rounded half intermediates before the projective divide (up to 2 px off
+            # in bfloat16) and narrowed float32/float64 points to half or float32 (up to 1.03 px off in bfloat16
+            # and 1.4e-5 px in float32). Literals were generated in Python float64 from the dtype-rounded inputs:
+            #   h = torch.tensor([[[0.9, -0.4, 50.0], [0.4, 0.9, 20.0], [1e-3, 2e-3, 1.0]]]).to(td).double()[0]
+            #   x, y = torch.tensor([1376.735, 1100.011], dtype=pd).double().tolist()
+            #   w = h[2, 0] * x + h[2, 1] * y + h[2, 2]
+            #   expected = ((h[0, 0] * x + h[0, 1] * y + h[0, 2]) / w, (h[1, 0] * x + h[1, 1] * y + h[1, 2]) / w)
+            (torch.float16, torch.float16, (185.5, 340.75)),
+            (torch.bfloat16, torch.bfloat16, (184.0, 342.0)),
+            (torch.float16, torch.bfloat16, (185.0, 342.0)),
+            (torch.bfloat16, torch.float16, (185.125, 341.0)),
+            (torch.float16, torch.float32, (185.45050048828125, 340.845947265625)),
+            (torch.bfloat16, torch.float32, (185.03053283691406, 340.8948059082031)),
+            (torch.float16, torch.float64, (185.4504971478746, 340.8459457636549)),
+            (torch.bfloat16, torch.float64, (185.03053634993162, 340.8948083234528)),
+            (torch.float32, torch.float64, (185.51499000339055, 341.0064864809644)),
+            # Control: wider matrix already computed in float64 before #6615.
+            (torch.float64, torch.float16, (185.5, 341.0)),
+        ],
+    )
+    def test_promoted_compute_dtype_6615(self, device, trans_dtype, points_dtype, expected_xy):
+        trans = torch.tensor(
+            [[[0.9, -0.4, 50.0], [0.4, 0.9, 20.0], [1e-3, 2e-3, 1.0]]], device=device, dtype=torch.float32
+        ).to(trans_dtype)
+        points = torch.tensor([[[1376.735, 1100.011]]], device=device, dtype=points_dtype)
+        expected = torch.tensor([[list(expected_xy)]], device=device, dtype=points_dtype)
+
+        actual = kgl.transform_points(trans, points)
+
+        assert actual.dtype == points_dtype
+        if points_dtype == torch.float64:
+            self.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
+        elif points_dtype == torch.float32:
+            self.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+        else:
+            self.assert_close(actual, expected, rtol=0.0, atol=0.0)
+
+    def test_half_intermediate_overflow_stays_finite_6615(self, device):
+        # Projecting a 3D point given in millimetres with a float16 matrix overflows the homogeneous numerator
+        # (740_000, 410_000) past 65504 when multiplied in float16, even though the projected pixel (740, 410) fits;
+        # the backward pass overflowed to non-finite gradients for the same reason.
+        trans = torch.tensor(
+            [[1000, 0, 640, 0], [0, 1000, 360, 0], [0, 0, 0, 1], [0, 0, 1, 0]],
+            device=device,
+            dtype=torch.float16,
+            requires_grad=True,
+        )
+        points = torch.tensor([[[100, 50, 1000]]], device=device, dtype=torch.float16, requires_grad=True)
+        expected = torch.tensor([[[740.0, 410.0, 1e-3]]], device=device, dtype=torch.float16)
+        # Analytic gradient of (1000*x/z + 640) + (1000*y/z + 360) + 1/z at (100, 50, 1000): (1, 1, -0.150001).
+        expected_points_grad = torch.tensor([[[1.0, 1.0, -0.150001]]], device=device, dtype=torch.float16)
+
+        actual = kgl.transform_points(trans, points)
+
+        assert actual.dtype == torch.float16
+        assert torch.isfinite(actual).all()
+        self.assert_close(actual, expected, rtol=0.0, atol=0.0)
+        actual.sum().backward()
+        assert torch.isfinite(trans.grad).all()
+        assert torch.isfinite(points.grad).all()
+        self.assert_close(points.grad, expected_points_grad, rtol=1e-3, atol=1e-3)
+
+    def test_half_matrix_integer_points_do_not_narrow_before_transform_6615(self, device):
+        # In float16, 2049 rounds to 2048 before subtracting 2048; promoting before the product preserves 1.0.
+        trans = torch.tensor(
+            [[1.0, 0.0, -2048.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], device=device, dtype=torch.float16
+        )
+        points = torch.tensor([[[2049, 100]]], device=device, dtype=torch.int64)
+        expected = torch.tensor([[[1.0, 100.0]]], device=device, dtype=torch.float16)
+
+        actual = kgl.transform_points(trans, points)
+
+        assert actual.dtype == torch.float16
+        self.assert_close(actual, expected, rtol=0.0, atol=0.0)
+
+    def test_integer_matrix_half_points_do_not_narrow_before_transform_6615(self, device):
+        # Casting an int64 matrix to the float16 output dtype before promotion rounded -2049 to -2048.
+        trans = torch.tensor([[1, 0, -2049], [0, 1, 0], [0, 0, 1]], device=device, dtype=torch.int64)
+        points = torch.tensor([[[2048.0, 100.0]]], device=device, dtype=torch.float16)
+        expected = torch.tensor([[[-1.0, 100.0]]], device=device, dtype=torch.float16)
+
+        actual = kgl.transform_points(trans, points)
+
+        assert actual.dtype == torch.float16
+        self.assert_close(actual, expected, rtol=0.0, atol=0.0)
 
 
 class TestTransformPointsAutocast(BaseTester):
@@ -389,8 +482,8 @@ class TestTransformPointsAutocast(BaseTester):
     def test_mixed_dtypes_match_the_call_outside_the_region_6601(
         self, matrix_dtype, points_dtype, autocast_dtype, device
     ):
-        # The ``to`` before the product already gives both operands the matrix's dtype, so the guard needs no
-        # reconciliation, unlike the warps of #6573: a mix that autocast ran still runs.
+        # The ``to`` before the product already gives both operands one promoted dtype (at least float32), so the
+        # guard needs no reconciliation, unlike the warps of #6573: a mix that autocast ran still runs.
         skip_unsupported_autocast(device, autocast_dtype)
         half = getattr(torch, autocast_dtype)
         homography, points = self._inputs(device)
@@ -400,12 +493,9 @@ class TestTransformPointsAutocast(BaseTester):
         with torch.autocast(device.type, dtype=half):
             actual = kgl.transform_points(homography, points)
         assert actual.dtype == points.dtype
-        # CUDA and MPS autocast run the perspective divide in float32 for half operands, so a half matrix differs in and
-        # out of the region there, as it did before the guard: up to 0.96 px, 5.6e-3 relative, in bfloat16 on both.
-        if device.type in ("cuda", "mps") and matrix_dtype == "half":
-            self.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
-        else:
-            self.assert_close(actual, expected, rtol=0, atol=0)
+        # Both the product and the perspective divide now run in at least float32, so a half matrix agrees in and out
+        # of an autocast region on every backend.
+        self.assert_close(actual, expected, rtol=0, atol=0)
 
     def test_region_does_not_change_the_gradient_6601(self, device):
         skip_unsupported_autocast(device, "bfloat16")

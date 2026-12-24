@@ -159,8 +159,8 @@ def undistort_points(
     # Zero tilt is the identity but has nonzero angle derivatives. Branch on the model's
     # coefficient count, not its values, so calibration can learn tilt from a zero initialization.
     if has_tilt:
-        # transform_points computes in the matrix dtype and returns the points' dtype, so promote both before the
-        # tilt step instead of rounding a wider input to either operand's narrower dtype.
+        # transform_points returns the points' dtype, so promote both before the tilt step instead of rounding a
+        # wider tilt matrix's result back to narrower coordinates.
         tilt_dtype = torch.promote_types(x.dtype, dist.dtype)
         tilt_params = dist[..., 12:].to(dtype=tilt_dtype)
         inv_tilt = tilt_projection(tilt_params[..., :1], tilt_params[..., 1:], True)
