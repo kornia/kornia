@@ -1296,7 +1296,7 @@ class TestRandomTransplantation(BaseTester):
         mask_additional = torch.randint(0, 2, (4, *spatial_dimensions), device=device, dtype=dtype)
 
         selection = torch.zeros(*spatial_dimensions, device=device, dtype=torch.bool)
-        selection[[slice(0, 5)] * n_spatial] = True
+        selection[tuple([slice(0, 5)] * n_spatial)] = True
         assert selection.sum() == 5**n_spatial
 
         # Transplant rectangle from the (i - 1)-th to the i-th image
