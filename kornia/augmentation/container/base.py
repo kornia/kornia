@@ -80,9 +80,19 @@ class BasicSequentialBase(_GeneratorMixin, nn.Sequential):
 
     def add_module(self, name: str, module: Optional[nn.Module]) -> None:
         """Register a child and inherit the container's persistent generator when one is set."""
-        super().add_module(name, module)
-        if self._generator is not None and isinstance(module, _GeneratorMixin):
-            module.set_generator(self._generator)
+        previous = self._modules.get(name)
+        had_previous = name in self._modules
+        try:
+            super().add_module(name, module)
+            if self._generator is not None and isinstance(module, _GeneratorMixin):
+                module.set_generator(self._generator)
+        except Exception:
+            # A rejected stream binding must not leave the child registered or replace an existing one.
+            if had_previous:
+                self._modules[name] = previous
+            else:
+                self._modules.pop(name, None)
+            raise
 
     def __getstate__(self) -> Dict[str, Any]:
         # With a learnable range, ``_params`` and the matrix state recorded by the last call are part of its graph;

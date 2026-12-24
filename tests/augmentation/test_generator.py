@@ -189,7 +189,7 @@ class TestExplicitGenerator(BaseTester):
         seq.set_generator(None)
         assert all(m._generator is None for m in seq.modules() if hasattr(m, "_generator"))
 
-    def test_child_added_after_set_generator_inherits_container_stream(self):
+    def test_child_added_after_set_generator_inherits_container_stream(self, device, dtype):
         """A child registered later joins the container's persistent stream without a new set_generator call."""
         stream = torch.Generator().manual_seed(23)
         seq = K.ImageSequential(K.RandomHorizontalFlip(p=0.5)).set_generator(stream)
@@ -199,14 +199,34 @@ class TestExplicitGenerator(BaseTester):
         assert late[0]._generator is stream
         assert late[0]._param_generator._generator is stream
 
-        image = torch.linspace(0, 1, 384).reshape(2, 3, 8, 8)
+        image = torch.linspace(0, 1, 384, device=device, dtype=dtype).reshape(2, 3, 8, 8)
         before = torch.random.get_rng_state().clone()
         actual = seq(image)
         assert torch.equal(before, torch.random.get_rng_state())
 
         expected_seq = K.ImageSequential(K.RandomHorizontalFlip(p=0.5)).set_generator(torch.Generator().manual_seed(23))
         expected_seq.append(K.ImageSequential(K.RandomAffine(90.0, p=0.5)))
-        assert torch.equal(actual, expected_seq(image))
+        self.assert_close(actual, expected_seq(image), rtol=0, atol=0)
+
+    def test_rejected_late_child_does_not_change_container_membership(self):
+        """A child rejected by stream binding is removed, and a rejected replacement is rolled back."""
+
+        class OptedOut(K.RandomAffine):
+            _supports_explicit_generator = False
+
+        original = K.RandomHorizontalFlip(p=1.0)
+        seq = K.ImageSequential(original).set_generator(torch.Generator().manual_seed(3))
+        with pytest.raises(NotImplementedError, match="OptedOut"):
+            seq.append(OptedOut(45.0))
+        assert len(seq) == 1
+        assert seq[0] is original
+
+        rejected = OptedOut(45.0)
+        with pytest.raises(NotImplementedError, match="OptedOut"):
+            seq.add_module("0", rejected)
+        assert len(seq) == 1
+        assert seq[0] is original
+        assert rejected._generator is None
 
     @pytest.mark.parametrize("serialization", ["deepcopy", "pickle", "torch"])
     @pytest.mark.parametrize("nested", [False, True])
