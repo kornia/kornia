@@ -78,6 +78,12 @@ class BasicSequentialBase(_GeneratorMixin, nn.Sequential):
         super().__init__(_args)
         self._params: Optional[List[ParamItem]] = None
 
+    def add_module(self, name: str, module: Optional[nn.Module]) -> None:
+        """Register a child and inherit the container's persistent generator when one is set."""
+        super().add_module(name, module)
+        if self._generator is not None and isinstance(module, _GeneratorMixin):
+            module.set_generator(self._generator)
+
     def __getstate__(self) -> Dict[str, Any]:
         # With a learnable range, ``_params`` and the matrix state recorded by the last call are part of its graph;
         # a copy keeps their values, detached.

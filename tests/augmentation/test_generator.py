@@ -189,6 +189,25 @@ class TestExplicitGenerator(BaseTester):
         seq.set_generator(None)
         assert all(m._generator is None for m in seq.modules() if hasattr(m, "_generator"))
 
+    def test_child_added_after_set_generator_inherits_container_stream(self):
+        """A child registered later joins the container's persistent stream without a new set_generator call."""
+        stream = torch.Generator().manual_seed(23)
+        seq = K.ImageSequential(K.RandomHorizontalFlip(p=0.5)).set_generator(stream)
+        late = K.ImageSequential(K.RandomAffine(90.0, p=0.5))
+        seq.append(late)
+        assert late._generator is stream
+        assert late[0]._generator is stream
+        assert late[0]._param_generator._generator is stream
+
+        image = torch.linspace(0, 1, 384).reshape(2, 3, 8, 8)
+        before = torch.random.get_rng_state().clone()
+        actual = seq(image)
+        assert torch.equal(before, torch.random.get_rng_state())
+
+        expected_seq = K.ImageSequential(K.RandomHorizontalFlip(p=0.5)).set_generator(torch.Generator().manual_seed(23))
+        expected_seq.append(K.ImageSequential(K.RandomAffine(90.0, p=0.5)))
+        assert torch.equal(actual, expected_seq(image))
+
     @pytest.mark.parametrize("serialization", ["deepcopy", "pickle", "torch"])
     @pytest.mark.parametrize("nested", [False, True])
     def test_copy_with_learnable_range(self, serialization, nested, device, dtype):

@@ -709,9 +709,10 @@ Randomness in augmentations
   parameter-sampling call supplies ``generator=g``. The explicit stream is passed to random draws without
   swapping or reseeding global state. The default ``None`` path retains its seeded draw order. Sampling is
   normally on CPU whatever the image device; the generator must match the sampling device. Constructors
-  retain their existing signatures. Unknown keyword overrides emit ``FutureWarning`` and are ignored
-  (`#4427 <https://github.com/kornia/kornia/issues/4427>`_). See :doc:`/augmentation.base` for the supported
-  surfaces and explicit-stream limitations. Under a
+  retain their existing signatures. For standard augmentations, unknown keyword overrides emit ``FutureWarning``
+  and are ignored; mix augmentations such as ``RandomMixUpV2`` forward their arguments directly and raise
+  ``TypeError`` for unknown names (`#4427 <https://github.com/kornia/kornia/issues/4427>`_). See
+  :doc:`/augmentation.base` for the supported surfaces and explicit-stream limitations. Under a
   :class:`torch.utils.data.DataLoader`, a ``worker_init_fn`` that reseeds
   every worker to the same value duplicates the augmentations across workers
   (see `Randomness in multi-process data loading
