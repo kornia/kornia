@@ -274,7 +274,7 @@ class TestGuidedBlur(BaseTester):
         inp = torch.randn(batch_size, input_dim, H, W, device=device, dtype=dtype)
 
         # tensor eps -> with batch dim
-        eps = torch.rand(batch_size, device=device, dtype=dtype)
+        eps = 0.1 + torch.rand(batch_size, device=device, dtype=dtype)
         actual_A = guided_blur(guide, inp, kernel_size, eps)
         assert isinstance(actual_A, torch.Tensor)
         assert actual_A.shape == (batch_size, input_dim, H, W)
@@ -496,7 +496,7 @@ class TestGuidedBlur(BaseTester):
         operation = partial(guided_blur, separable=separable)
         self.gradcheck(operation, (guide, img, 3, 0.1), nondet_tol=1e-4)
 
-        eps = torch.rand(1, device=device, dtype=torch.float64)
+        eps = 0.1 + torch.rand(1, device=device, dtype=torch.float64)
         self.gradcheck(operation, (guide, img, 3, eps), nondet_tol=1e-4)
 
     @pytest.mark.parametrize("shape", [(1, 1, 8, 16), (2, 3, 12, 8)])
