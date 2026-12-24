@@ -25,6 +25,7 @@ from torch import nn
 from kornia.augmentation._2d.base import RigidAffineAugmentationBase2D, _InputMetadata
 from kornia.augmentation._2d.geometric.elastic_transform import RandomElasticTransform
 from kornia.augmentation._2d.geometric.fisheye import RandomFisheye
+from kornia.augmentation._2d.geometric.thin_plate_spline import RandomThinPlateSpline
 from kornia.augmentation._3d.base import AugmentationBase3D, RigidAffineAugmentationBase3D
 from kornia.augmentation.base import _AugmentationBase
 from kornia.augmentation.utils.box_frames import _BOX_KEYS, _KEYPOINT_KEYS, _box_key, _warn_about_frames
@@ -153,8 +154,10 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     merging into it, so an override that omits a key drops that key's default. An empty dict
                     is falsy and restores the default. ``DataKey.IMAGE`` honours both entries.
                     :class:`~kornia.augmentation.RandomThinPlateSpline` uses the image's ``align_corners``,
-                    ``src``, ``dst`` and ``batch_prob`` overrides for its boxes and keypoints. For ``DataKey.MASK`` on a
-                    2D geometric augmentation that uses the base mask path, ``resample`` is honoured in both
+                    ``src``, ``dst`` and ``batch_prob`` overrides for its boxes and keypoints; pass those controls on
+                    ``DataKey.INPUT`` so the image and annotations share one warp. TPS controls on a box or keypoint
+                    key are ignored. For ``DataKey.MASK`` on a 2D geometric augmentation that uses the base mask path,
+                    ``resample`` is honoured in both
                     directions; without it, masks use nearest neighbour. ``align_corners`` is handler-dependent:
                     some warps honor it, but resize mask paths replace it.
                     :class:`~kornia.augmentation.RandomResizedCrop` in the default ``cropping_mode='slice'``
@@ -685,6 +688,18 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                         "See https://github.com/kornia/kornia/issues/4420."
                     )
 
+    def _reject_masks_through_tps(self, data_keys: List[DataKey]) -> None:
+        # Reject before any child runs so an INPUT override using save_kwargs cannot mutate the
+        # caller's replay parameters before the unsupported mask handler raises.
+        if DataKey.MASK not in data_keys:
+            return
+        for module in self.modules():
+            if isinstance(module, RandomThinPlateSpline):
+                raise NotImplementedError(
+                    f"{type(module).__name__} does not support mask inputs. "
+                    "See https://github.com/kornia/kornia/issues/4420."
+                )
+
     def _validate_args_datakeys(
         self, *args: DataType, data_keys: List[DataKey], params: Optional[List[ParamItem]] = None
     ) -> None:
@@ -899,6 +914,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         try:
             self._validate_args_datakeys(*args, data_keys=original_data_keys, params=params)
             self._reject_coordinates_through_non_rigid_warps(original_data_keys)
+            self._reject_masks_through_tps(original_data_keys)
 
             in_args = self._arguments_preproc(*args, data_keys=original_data_keys, params=params)
 

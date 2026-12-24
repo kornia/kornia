@@ -257,6 +257,98 @@ class TestDenseGeometricConventions(BaseTester):
         self.assert_close(sampled["src"], control, atol=0, rtol=0)
         self.assert_close(sampled["dst"], control, atol=0, rtol=0)
 
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_tps_public_private_carrier_is_ignored(self, device, dtype, nested):
+        image = torch.zeros(1, 1, 17, 21, device=device, dtype=dtype)
+        keypoints = image.new_tensor([[[10.0, 8.0]]])
+        child = K.RandomThinPlateSpline(scale=0, p=1)
+        control = child.forward_parameters(image.shape)["src"]
+        shift = control.new_tensor([6 / 21, -4 / 17])
+        seq = K.AugmentationSequential(
+            K.ImageSequential(child) if nested else child,
+            data_keys=["input", "keypoints"],
+            extra_args={
+                DataKey.KEYPOINTS: {"_tps_image_options": {"src": control - shift, "dst": control + shift}}
+            },
+        )
+        with pytest.warns(FutureWarning, match="_tps_image_options"):
+            output, moved = seq(image, keypoints)
+        self.assert_close(output, image)
+        self.assert_close(moved, keypoints)
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_tps_label_key_controls_do_not_override_the_image_warp(self, device, dtype, nested):
+        image = torch.zeros(1, 1, 17, 21, device=device, dtype=dtype)
+        keypoints = image.new_tensor([[[10.0, 8.0]]])
+        child = K.RandomThinPlateSpline(scale=0, p=1)
+        control = child.forward_parameters(image.shape)["src"]
+        shift = control.new_tensor([6 / 21, -4 / 17])
+        seq = K.AugmentationSequential(
+            K.ImageSequential(child) if nested else child,
+            data_keys=["input", "keypoints"],
+            extra_args={DataKey.KEYPOINTS: {"src": control - shift, "dst": control + shift}},
+        )
+        output, moved = seq(image, keypoints)
+        self.assert_close(output, image)
+        self.assert_close(moved, keypoints)
+
+    def test_tps_image_gate_override_reaches_rigid_sibling_annotations(self, device, dtype):
+        image = torch.zeros(2, 1, 8, 10, device=device, dtype=dtype)
+        keypoints = image.new_tensor([[[2.0, 3.0]], [[2.0, 5.0]]])
+        saved_gate = torch.tensor([1.0, 0.0], device=device)
+        override = torch.tensor([0.0, 1.0], device=device)
+        tps = K.RandomThinPlateSpline(scale=0, p=0.5)
+        flip = K.RandomHorizontalFlip(p=0.5)
+        seq = K.AugmentationSequential(
+            K.ImageSequential(tps, flip),
+            data_keys=["input", "keypoints"],
+            extra_args={DataKey.INPUT: {"batch_prob": override}},
+        )
+        params = seq.forward_parameters(image.shape)
+        for child_param in params[0].data:
+            child_param.data["batch_prob"] = saved_gate
+        _, moved = seq(image, keypoints, params=params)
+        self.assert_close(moved, image.new_tensor([[[2.0, 3.0]], [[7.0, 5.0]]]), atol=0, rtol=0)
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_tps_uses_runtime_canvas_after_padto_size_override(self, device, dtype, nested):
+        image = torch.zeros(1, 1, 10, 14, device=device, dtype=dtype)
+        image[0, 0, 5, 7] = 1
+        keypoints = image.new_tensor([[[7.0, 5.0]]])
+        tps = K.RandomThinPlateSpline(scale=0, p=1)
+        pad = K.PadTo((12, 16))
+        children = (K.ImageSequential(pad, tps),) if nested else (pad, tps)
+        seq = K.AugmentationSequential(
+            *children,
+            data_keys=["input", "keypoints"],
+            extra_args={DataKey.INPUT: {"size": (20, 24)}},
+        )
+        params = seq.forward_parameters(image.shape)
+        tps_params = params[0].data[1].data if nested else params[1].data
+        control = tps_params["src"]
+        tps_params["dst"] = control + control.new_tensor([6 / 24, -4 / 20])
+        output, moved = seq(image, keypoints, params=params)
+        peak = (output[0, 0] == output.max()).nonzero()[0]
+        self.assert_close(moved[0, 0], image.new_tensor([peak[1], peak[0]], dtype=dtype), atol=1.0, rtol=0)
+        self.assert_close(tps_params["forward_input_shape"], image.new_tensor([1, 1, 20, 24], dtype=torch.long))
+
+    def test_tps_mask_rejection_does_not_mutate_replay_params(self, device, dtype):
+        image = torch.zeros(2, 1, 17, 21, device=device, dtype=dtype)
+        keypoints = image.new_tensor([[[10.0, 8.0]], [[10.0, 8.0]]])
+        mask = torch.zeros(2, 1, 17, 21, device=device, dtype=dtype)
+        tps = K.RandomThinPlateSpline(scale=0.2, p=1)
+        control = tps.forward_parameters(image.shape)["src"]
+        seq = K.AugmentationSequential(
+            tps,
+            data_keys=["input", "keypoints", "mask"],
+            extra_args={DataKey.INPUT: {"save_kwargs": True, "src": control + 0.1}},
+        )
+        params = seq.forward_parameters(image.shape)
+        before = params[0].data["src"].clone()
+        with pytest.raises(NotImplementedError, match=r"RandomThinPlateSpline does not support mask inputs"):
+            seq(image, keypoints, mask, params=params)
+        assert torch.equal(params[0].data["src"], before)
+
     @pytest.mark.parametrize("num_boxes", [0, 1])
     def test_tps_boxes_with_shared_controls(self, device, dtype, num_boxes):
         image = torch.arange(162, device=device, dtype=dtype).reshape(2, 1, 9, 9) / 162
@@ -304,18 +396,6 @@ class TestDenseGeometricConventions(BaseTester):
         self.assert_close(moved, keypoints + shift, atol=2e-3, rtol=0)
         self.assert_close(enclosed[..., :2], boxes[..., :2] + shift, atol=2e-3, rtol=0)
         self.assert_close(enclosed[..., 2:], boxes[..., 2:], atol=2e-3, rtol=0)
-
-    @pytest.mark.applies_to(dtypes=("float16", "bfloat16"), reason="compares the half-precision image with float32")
-    def test_tps_half_image_follows_the_sampled_controls(self, device, dtype):
-        # A spline fitted to controls rounded to half precision samples up to a pixel away on a 256 px bfloat16 image,
-        # which on noise is a mean error of 0.07 (0.009 in float16). Rounding the values alone gives under 0.001.
-        torch.manual_seed(0)
-        image = torch.rand(4, 1, 256, 256, device=device)
-        aug = K.RandomThinPlateSpline(p=1)
-        params = aug.forward_parameters(image.shape)
-        half = aug(image.to(dtype), params=params)
-        assert half.dtype == dtype
-        assert (half.float() - aug(image, params=params)).abs().mean() < 2e-3
 
     @pytest.mark.parametrize("align_corners", [False, True])
     def test_tps_keypoints_invert_sampled_warps(self, device, dtype, align_corners):
@@ -476,3 +556,17 @@ class TestDenseGeometricConventions(BaseTester):
             assert torch.isfinite(output).all()
         assert not hasattr(aug, "transform_matrix")
         assert not hasattr(aug, "inverse")
+
+
+class TestThinPlateSplineHalfPrecision(BaseTester):
+    @pytest.mark.applies_to(dtypes=("float16", "bfloat16"), reason="compares the half-precision image with float32")
+    def test_tps_half_image_follows_the_sampled_controls(self, device, dtype):
+        # TPS promotes the half image to float32 before sampling, so this regression runs even where
+        # native half-precision bilinear grid sampling is unavailable (for example CPU torch 2.5.1).
+        torch.manual_seed(0)
+        image = torch.rand(4, 1, 256, 256, device=device)
+        aug = K.RandomThinPlateSpline(p=1)
+        params = aug.forward_parameters(image.shape)
+        half = aug(image.to(dtype), params=params)
+        assert half.dtype == dtype
+        assert (half.float() - aug(image, params=params)).abs().mean() < 2e-3

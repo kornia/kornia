@@ -27,6 +27,7 @@ from kornia.augmentation.base import _AugmentationBase, _BasicAugmentationBase
 from kornia.augmentation.utils.box_frames import _BOX_KEYS, _KEYPOINT_KEYS
 from kornia.augmentation.utils.helpers import deepcopy_dict, override_parameters
 from kornia.constants import DataKey
+from kornia.core.ops import _constant_tensor
 from kornia.core.utils import is_exporting
 from kornia.geometry.boxes import Boxes
 from kornia.geometry.keypoints import Keypoints
@@ -43,6 +44,11 @@ T = TypeVar("T")
 
 _ALWAYS_SUPPORTED_OPTIONS = frozenset({"resample", "align_corners", "antialias"})
 _TPS_IMAGE_OPTIONS = "_tps_image_options"
+_TPS_CONTROL_KEYS = ("align_corners", "src", "dst", "batch_prob")
+
+
+class _TPSImageOptions(dict[str, Any]):
+    """Internal carrier for image-level controls forwarded to coordinate handlers."""
 
 
 class _ImageDraw(ParamItem):
@@ -93,8 +99,6 @@ def _supported_options(
         # Rebind with ``|``: Dynamo on torch 2.5 cannot trace set.update() or set.add() with a module's flag keys.
         if isinstance(child, _BasicAugmentationBase):
             keys = keys | set(child.flags)
-            if isinstance(child, K.RandomThinPlateSpline):
-                keys = keys | {_TPS_IMAGE_OPTIONS}
     return keys
 
 
@@ -108,7 +112,13 @@ def _validate_extra_args(
     if extra_args.keys() <= _ALWAYS_SUPPORTED_OPTIONS:
         return dict(extra_args)
     supported = _supported_options(module, params) | _ALWAYS_SUPPORTED_OPTIONS
+    # Only the container creates this carrier, after public validation. A plain public dict under
+    # the same key is an unknown option and is filtered out with the normal warning.
+    carrier = extra_args.get(_TPS_IMAGE_OPTIONS)
+    internal_carrier = carrier if isinstance(carrier, _TPSImageOptions) else None
     for key in extra_args:
+        if key == _TPS_IMAGE_OPTIONS and internal_carrier is not None:
+            continue
         if key not in supported:
             warnings.warn(
                 f"{type(module).__name__} got an unknown extra_args option '{key}'; it is ignored. "
@@ -116,7 +126,10 @@ def _validate_extra_args(
                 FutureWarning,
                 stacklevel=3,
             )
-    return {key: value for key, value in extra_args.items() if key in supported}
+    validated = {key: value for key, value in extra_args.items() if key in supported}
+    if internal_carrier is not None:
+        validated[_TPS_IMAGE_OPTIONS] = internal_carrier
+    return validated
 
 
 def _filter_child_options(module: nn.Module, extra_args: Optional[Dict[str, Any]], param: ParamItem) -> Dict[str, Any]:
@@ -125,11 +138,27 @@ def _filter_child_options(module: nn.Module, extra_args: Optional[Dict[str, Any]
     if not extra_args:
         return {}
     supported = _supported_options(module, param.data)
-    filtered = {key: value for key, value in extra_args.items() if key in supported}
-    if isinstance(module, K.RandomThinPlateSpline):
-        # Unpack only at the TPS child. Other children may also use a parameter named src or dst.
-        image_options = filtered.pop(_TPS_IMAGE_OPTIONS, {})
-        filtered = {**filtered, **image_options}
+    carrier = extra_args.get(_TPS_IMAGE_OPTIONS)
+    image_options = carrier if isinstance(carrier, _TPSImageOptions) else None
+    filtered = {
+        key: value for key, value in extra_args.items() if key != _TPS_IMAGE_OPTIONS and key in supported
+    }
+    if image_options is not None:
+        if isinstance(module, K.RandomThinPlateSpline):
+            # The image call is authoritative for TPS controls. Label-key copies must not create a second warp.
+            for key in _TPS_CONTROL_KEYS:
+                filtered.pop(key, None)
+            filtered = {**filtered, **{key: value for key, value in image_options.items() if key in supported}}
+        else:
+            if isinstance(module, (K.RigidAffineAugmentationBase2D, K.RigidAffineAugmentationBase3D)) and not isinstance(
+                module, K.IntensityAugmentationBase2D
+            ):
+                if "batch_prob" in image_options and "batch_prob" in supported:
+                    filtered["batch_prob"] = image_options["batch_prob"]
+            if isinstance(module, K.container.ImageSequentialBase) or any(
+                isinstance(child, K.RandomThinPlateSpline) for child in module.modules()
+            ):
+                filtered[_TPS_IMAGE_OPTIONS] = image_options
     return filtered
 
 
@@ -358,19 +387,22 @@ class AugmentationSequentialOps:
             order.insert(0, order.pop(image_index))
 
         input_options = extra_args.get(DataKey.INPUT, {})
-        tps_options = {
-            key: input_options[key] for key in ("align_corners", "src", "dst", "batch_prob") if key in input_options
-        }
-        if tps_options and not any(isinstance(child, K.RandomThinPlateSpline) for child in module.modules()):
-            tps_options = {}
+        has_tps = any(isinstance(child, K.RandomThinPlateSpline) for child in module.modules())
+        image_options: Dict[str, Any] = {}
+        if "batch_prob" in input_options:
+            image_options["batch_prob"] = input_options["batch_prob"]
+        if has_tps:
+            for key in _TPS_CONTROL_KEYS:
+                if key in input_options:
+                    image_options[key] = input_options[key]
         outputs = list(arg)
         for index in order:
             inp, dcate = arg[index], _data_keys[index]
             op = self._get_op(dcate)
             extra_arg = extra_args.get(dcate, {})
-            if tps_options and op in (BoxSequentialOps, KeypointSequentialOps):
-                # Carry the image options through nested containers without applying them to sibling transforms.
-                extra_arg = {**extra_arg, _TPS_IMAGE_OPTIONS: tps_options}
+            if op in (BoxSequentialOps, KeypointSequentialOps) and (has_tps or image_options):
+                # Carry image controls through nested containers without applying TPS src/dst to sibling transforms.
+                extra_arg = {**extra_arg, _TPS_IMAGE_OPTIONS: _TPSImageOptions(image_options)}
             if dcate.name == "MASK" and isinstance(inp, list):
                 outputs[index] = MaskSequentialOps.transform_list(inp, module, param=param, extra_args=extra_arg)
             else:
@@ -465,6 +497,14 @@ class InputSequentialOps(SequentialOpsInterface[torch.Tensor]):
         """
         extra_args = _filter_child_options(module, extra_args, param)
         if isinstance(module, (_AugmentationBase, K.MixAugmentationBaseV2)):
+            if isinstance(module, K.RandomThinPlateSpline):
+                frame = param.data.get("forward_input_shape")
+                if isinstance(frame, torch.Tensor):
+                    # A runtime size override upstream can change the realized canvas after parameter
+                    # generation. Record the leaf's effective frame before coordinates are processed.
+                    param.data["forward_input_shape"] = _constant_tensor(
+                        input.shape, device=frame.device, dtype=frame.dtype
+                    )
             input = module(input, params=cls.get_instance_module_param(param), data_keys=[DataKey.INPUT], **extra_args)
             if isinstance(param, _ImageDraw):
                 matrix = module.transform_matrix
