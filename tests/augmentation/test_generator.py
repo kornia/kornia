@@ -121,6 +121,33 @@ class TestExplicitGenerator(BaseTester):
         assert not torch.equal(a, b)
         self.assert_close(a, aug(x, generator=torch.Generator().manual_seed(1)))
 
+    @pytest.mark.parametrize("same_on_batch", [False, True])
+    @pytest.mark.parametrize("override", [False, True])
+    def test_grid_distortion_forward_generator_and_replay(self, device, dtype, same_on_batch, override):
+        """Both ordinary and overridden grid draws use the same explicit stream without touching global RNG."""
+        image = torch.linspace(0, 1, 256, device=device, dtype=dtype).reshape(4, 1, 8, 8)
+        aug = K.RandomGridDistortion(p=1.0, same_on_batch=same_on_batch)
+        kwargs = {"num_steps": 3, "distort_limit": (-0.2, 0.4)} if override else {}
+        torch.manual_seed(123)
+        expected = aug(image, **kwargs)
+        expected_params = aug._params
+        torch.manual_seed(789)
+        before = torch.random.get_rng_state().clone()
+        actual = aug(image, generator=torch.Generator().manual_seed(123), **kwargs)
+        self.assert_close(actual, expected, rtol=0, atol=0)
+        _equal_params(aug._params, expected_params)
+        assert aug._generator is None
+        assert torch.equal(before, torch.random.get_rng_state())
+
+        aug.set_generator(torch.Generator().manual_seed(123))
+        self.assert_close(aug(image, **kwargs), expected, rtol=0, atol=0)
+        _equal_params(aug._params, expected_params)
+        replay = torch.Generator().manual_seed(42)
+        replay_state = replay.get_state().clone()
+        self.assert_close(aug(image, params=expected_params, generator=replay, **kwargs), expected, rtol=0, atol=0)
+        assert torch.equal(replay.get_state(), replay_state)
+        assert torch.equal(before, torch.random.get_rng_state())
+
     @pytest.mark.parametrize("sampling_device", ["cpu", "cuda"])
     @pytest.mark.applies_to(
         when=lambda p: p["sampling_device"] == "cpu" or p["device_name"] == "cuda",
