@@ -267,9 +267,7 @@ class TestDenseGeometricConventions(BaseTester):
         seq = K.AugmentationSequential(
             K.ImageSequential(child) if nested else child,
             data_keys=["input", "keypoints"],
-            extra_args={
-                DataKey.KEYPOINTS: {"_tps_image_options": {"src": control - shift, "dst": control + shift}}
-            },
+            extra_args={DataKey.KEYPOINTS: {"_tps_image_options": {"src": control - shift, "dst": control + shift}}},
         )
         with pytest.warns(FutureWarning, match="_tps_image_options"):
             output, moved = seq(image, keypoints)
@@ -540,13 +538,14 @@ class TestDenseGeometricConventions(BaseTester):
         self.assert_close(output, image)
         self.assert_close(moved, box)
 
-    @pytest.mark.parametrize("kind", ["elastic", "fisheye", "tps"])
+    @pytest.mark.parametrize("kind", ["elastic", "fisheye", "grid_distortion", "tps"])
     def test_convention_dense_shape_and_matrix_interface(self, device, dtype, kind):
         aug = {
             "elastic": lambda: K.RandomElasticTransform(kernel_size=(3, 3), p=1),
             "fisheye": lambda: K.RandomFisheye(
                 torch.tensor([0.0, 0.0]), torch.tensor([0.0, 0.0]), torch.tensor([1.0, 1.0]), p=1
             ),
+            "grid_distortion": lambda: K.RandomGridDistortion(p=1),
             "tps": lambda: K.RandomThinPlateSpline(scale=0, p=1),
         }[kind]()
         image = torch.ones(2, 1, 5, 7, device=device, dtype=dtype)

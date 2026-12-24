@@ -140,9 +140,7 @@ def _filter_child_options(module: nn.Module, extra_args: Optional[Dict[str, Any]
     supported = _supported_options(module, param.data)
     carrier = extra_args.get(_TPS_IMAGE_OPTIONS)
     image_options = carrier if isinstance(carrier, _TPSImageOptions) else None
-    filtered = {
-        key: value for key, value in extra_args.items() if key != _TPS_IMAGE_OPTIONS and key in supported
-    }
+    filtered = {key: value for key, value in extra_args.items() if key != _TPS_IMAGE_OPTIONS and key in supported}
     if image_options is not None:
         if isinstance(module, K.RandomThinPlateSpline):
             # The image call is authoritative for TPS controls. Label-key copies must not create a second warp.
@@ -150,11 +148,13 @@ def _filter_child_options(module: nn.Module, extra_args: Optional[Dict[str, Any]
                 filtered.pop(key, None)
             filtered = {**filtered, **{key: value for key, value in image_options.items() if key in supported}}
         else:
-            if isinstance(module, (K.RigidAffineAugmentationBase2D, K.RigidAffineAugmentationBase3D)) and not isinstance(
-                module, K.IntensityAugmentationBase2D
+            if (
+                isinstance(module, (K.RigidAffineAugmentationBase2D, K.RigidAffineAugmentationBase3D))
+                and not isinstance(module, K.IntensityAugmentationBase2D)
+                and "batch_prob" in image_options
+                and "batch_prob" in supported
             ):
-                if "batch_prob" in image_options and "batch_prob" in supported:
-                    filtered["batch_prob"] = image_options["batch_prob"]
+                filtered["batch_prob"] = image_options["batch_prob"]
             if isinstance(module, K.container.ImageSequentialBase) or any(
                 isinstance(child, K.RandomThinPlateSpline) for child in module.modules()
             ):
@@ -359,6 +359,18 @@ class AugmentationSequentialOps:
         """
         _data_keys = self.preproc_datakeys(data_keys)
 
+        if type(module) is K.RandomAffine3D and _data_keys == [DataKey.INPUT, DataKey.MASK]:
+            volume, mask = arg
+            if isinstance(volume, torch.Tensor) and isinstance(mask, torch.Tensor):
+                image, labels = module._transform_pair(
+                    volume,
+                    mask,
+                    InputSequentialOps.get_instance_module_param(param),
+                    _filter_child_options(module, extra_args.get(DataKey.INPUT), param),
+                    _filter_child_options(module, extra_args.get(DataKey.MASK), param),
+                )
+                return [image, labels]
+
         if isinstance(module, K.RandomTransplantation):
             # This child reads the mask while drawing params, before the list-mask handler can reject it.
             for inp, dcate in zip(arg, _data_keys):
@@ -511,10 +523,12 @@ class InputSequentialOps(SequentialOpsInterface[torch.Tensor]):
                 if matrix is not None:
                     param.matrix = matrix.clone()
         elif isinstance(module, (K.container.ImageSequentialBase,)):
+            input_dtype = input.dtype
             input = module.transform_inputs(input, params=cls.get_sequential_module_param(param), extra_args=extra_args)
             if isinstance(param, _ImageDraw) and isinstance(module, K.AugmentationSequential):
-                # Only the original parameters belong in replay state.
-                module._params = param.original.data
+                # Strip temporary matrix snapshots but retain this invocation's replay precision.
+                original = cls.get_sequential_module_param(param.original)
+                module._params = module._record_fisheye_replay_dtypes(module, original, [input_dtype])
         elif isinstance(module, (K.auto.operations.OperationBase,)):
             input = module(input, params=cls.get_instance_module_param(param))
         else:

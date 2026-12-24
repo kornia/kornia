@@ -96,6 +96,9 @@ def mean_average_precision(
         f"gt_boxes {len(gt_boxes)}, gt_labels {len(gt_labels)}",
     )
 
+    if len(pred_boxes) == 0:
+        return torch.tensor(-1.0), dict.fromkeys(range(1, n_classes), -1.0)
+
     # Store all (true) objects in a single continuous torch.Tensor while keeping track of the image it is from.
     # The counts are checked per image: totals that agree can still pair the rows of one image with another's.
     gt_images = []
