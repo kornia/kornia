@@ -682,6 +682,7 @@ class TestCanny(BaseTester):
 
     @pytest.mark.applies_to(dtypes=("float32",), reason="the traced graph is checked once, in float32")
     @pytest.mark.device_agnostic
+    @pytest.mark.skipif(not hasattr(torch.jit, "trace"), reason="PyTorch removed torch.jit.trace in 2.16")
     def test_jit_trace_iterates_hysteresis_per_input(self, dtype):
         model = Canny(0.2, 1.0, kernel_size=1).eval()
         chain = self._long_weak_chain(dtype)
@@ -704,6 +705,31 @@ class TestCanny(BaseTester):
         buffer.seek(0)
         assert int(torch.jit.load(buffer)(chain)[1].sum()) == 64
 
+    @pytest.mark.device_agnostic
+    def test_hysteresis_rejects_disabled_torchscript(self, monkeypatch):
+        module = importlib.import_module("kornia.filters.canny")
+        # PYTORCH_JIT=0 makes script return its input. Bypass the cached result of earlier traces.
+        monkeypatch.setattr(torch.jit, "script", lambda fn: fn, raising=False)
+        with pytest.raises(RuntimeError, match="TorchScript is disabled"):
+            module._scripted_hysteresis_loop.__wrapped__()
+
+    @pytest.mark.applies_to(dtypes=("float32",), reason="the exported graph is checked once, in float32")
+    @pytest.mark.device_agnostic
+    def test_onnx_export_legacy_rejects_unscriptable_hysteresis(self, dtype, monkeypatch):
+        pytest.importorskip("onnx")
+        module = importlib.import_module("kornia.filters.canny")
+
+        def cannot_script():
+            raise RuntimeError("no TorchScript here")
+
+        monkeypatch.setattr(module, "_scripted_hysteresis_loop", cannot_script)
+        model = Canny(0.2, 1.0, kernel_size=1).eval()
+        example = torch.rand(1, 1, 64, 16, dtype=dtype, generator=torch.Generator().manual_seed(0))
+        buffer = io.BytesIO()
+        with pytest.raises(RuntimeError, match=r"hysteresis.*dynamo=True"):
+            torch.onnx.export(model, (example,), buffer, dynamo=False, opset_version=17)
+        assert not buffer.getvalue()
+
     @pytest.mark.applies_to(dtypes=("float32",), reason="the exported graph is checked once, in float32")
     @pytest.mark.device_agnostic
     def test_onnx_export_legacy_iterates_hysteresis_per_input(self, dtype):
@@ -718,6 +744,10 @@ class TestCanny(BaseTester):
         buffer = io.BytesIO()
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
+            if not hasattr(torch.jit, "script"):
+                with pytest.raises(RuntimeError, match=r"hysteresis.*dynamo=True"):
+                    torch.onnx.export(model, (traced_on,), buffer, **export_kwargs)
+                return
             torch.onnx.export(model, (traced_on,), buffer, **export_kwargs)
         session = ort.InferenceSession(buffer.getvalue(), providers=["CPUExecutionProvider"])
         for img in (chain, traced_on):
@@ -731,6 +761,7 @@ class TestCanny(BaseTester):
 
     @pytest.mark.applies_to(dtypes=("float32",), reason="the traced graph is checked once, in float32")
     @pytest.mark.device_agnostic
+    @pytest.mark.skipif(not hasattr(torch.jit, "trace"), reason="PyTorch removed torch.jit.trace in 2.16")
     def test_jit_trace_warns_when_the_loop_cannot_be_scripted(self, dtype, monkeypatch):
         canny_module = importlib.import_module("kornia.filters.canny")  # kornia.filters.canny is the function
 
