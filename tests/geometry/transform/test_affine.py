@@ -258,6 +258,27 @@ class TestResize(BaseTester):
         out = kornia.geometry.transform.resize(inp, (3, 1), align_corners=False)
         assert out.shape == (1, 2, 3, 2, 1, 3, 3, 1)
 
+    @pytest.mark.parametrize("shape", [(0, 4, 6), (2, 0, 4, 6), (2, 3, 0, 4, 6)])
+    def test_zero_channels(self, shape, device, dtype):
+        inp = torch.empty(shape, device=device, dtype=dtype, requires_grad=True)
+        out = kornia.geometry.transform.resize(inp, 2, antialias=True)
+        assert out.shape == (*shape[:-2], 2, 3)
+        assert out.device == inp.device
+        assert out.dtype == inp.dtype
+        (grad,) = torch.autograd.grad(out.sum(), inp)
+        assert grad.shape == inp.shape
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+    @pytest.mark.skipif(not torch_version_ge(2, 8), reason="dynamic integer resize needs torch >= 2.8")
+    def test_zero_channels_dynamic_export(self, device, dtype):
+        # A derived side can truncate to zero. An empty instance mask still needs the requested extent.
+        model = kornia.geometry.transform.Resize(4, side="long")
+        dims = {2: torch.export.Dim("h", min=8, max=128), 3: torch.export.Dim("w", min=8, max=128)}
+        example = torch.empty(1, 0, 24, 40, device=device, dtype=dtype)
+        exported = torch.export.export(model, (example,), dynamic_shapes=(dims,), strict=False).module()
+        for (h, w), expected in [((24, 40), (2, 4)), ((40, 24), (4, 2)), ((8, 40), (0, 4)), ((40, 8), (4, 0))]:
+            assert exported(example.new_empty((1, 0, h, w))).shape == (1, 0, *expected)
+
     def test_zero_output_size(self, device, dtype):
         # A zero output side gives an empty image, matching warp_affine,
         # warp_perspective and center_crop on the same argument.

@@ -504,6 +504,22 @@ class TestLazyOutputCache(BaseTester):
         assert module._output_image is cached
 
     @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+    def test_keyword_argument_traces_without_importing_numpy(self, device, dtype, monkeypatch):
+        # As in a fresh process: kornia has not loaded NumPy yet, and Dynamo cannot trace the import.
+        from kornia.core.external import numpy as lazy_numpy
+
+        class Scale(ImageModule):
+            def forward(self, x, scale=1.0):
+                return x * scale
+
+        torch._dynamo.reset()
+        monkeypatch.setattr(lazy_numpy, "module", None)
+        x = torch.rand(3, 4, 6, device=device, dtype=dtype)
+        fn = torch.compile(Scale(), backend="eager", fullgraph=True)
+        self.assert_close(fn(x, scale=0.5), x * 0.5)
+        assert lazy_numpy.module is None
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
     def test_export_preserves_cache_4957(self, device, dtype):
         class CacheModule(torch.nn.Module, ImageModuleMixIn):
             def forward(self, x):

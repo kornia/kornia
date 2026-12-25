@@ -1,0 +1,1 @@
+`DETRPostProcessor.forward` now clamps `topk` to `min(num_top_queries, Q * K)` so inputs with fewer than `num_top_queries` flattened class-query scores no longer raise `RuntimeError: selected index k out of range`.

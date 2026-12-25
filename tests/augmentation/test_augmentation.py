@@ -5147,10 +5147,10 @@ class TestRandomFisheye(BaseTester):
         expected = torch.tensor([0.5205761288578419, 0.03817829207170546], device=device, dtype=torch.float64)
         self.assert_close(torch.stack([out[1, 2], out[4, 5]]), expected, rtol=1e-12, atol=0.0)
 
-    @pytest.mark.parametrize("default_dtype", [torch.float32, torch.float64])
-    def test_grid_dtype_changes_only_for_a_float64_image(self, device, default_dtype, monkeypatch):
-        # Only a float64 image gets a float64 grid. A float32 image keeps the grid built in the default dtype, so its
-        # result under a float64 default is unchanged; a grid built in the image's dtype would change it.
+    @pytest.mark.parametrize("default_dtype", [torch.float16, torch.float32, torch.float64])
+    def test_sampling_grid_has_at_least_float32_precision(self, device, default_dtype, monkeypatch):
+        # Float64 images use a float64 grid. Float32 images retain the default grid dtype,
+        # except when the default would build a low-precision sampling grid.
         if device.type == "mps":
             pytest.skip("MPS does not support float64")
         from kornia.augmentation._2d.geometric import fisheye as fisheye_module
@@ -5172,7 +5172,8 @@ class TestRandomFisheye(BaseTester):
                 aug(torch.rand(1, 1, 4, 5, device=device, dtype=image_dtype))
         finally:
             torch.set_default_dtype(original_dtype)
-        assert grid_dtypes == [default_dtype, torch.float64]
+        expected = torch.float32 if default_dtype == torch.float16 else default_dtype
+        assert grid_dtypes == [expected, torch.float64]
 
 
 class TestRandomElasticTransform(BaseTester):
@@ -5495,6 +5496,30 @@ class TestResize:
         expected = torch.tensor([[[sx, 0.0, (sx - 1) / 2], [0.0, sy, (sy - 1) / 2], [0.0, 0.0, 1.0]]])
         torch.testing.assert_close(aug.transform_matrix, expected.to(device, dtype))
         assert torch.isfinite(aug.inverse(out)).all()
+
+    def test_inverse_bilinear_align_corners_false_preserves_constant_image(self, device, dtype):
+        input = torch.ones(1, 1, 4, 4, device=device, dtype=dtype)
+
+        op = Resize((2, 2), align_corners=False)
+        resized = op(input)
+        restored = op.inverse(resized)
+
+        torch.testing.assert_close(restored, torch.ones_like(input))
+
+    def test_inverse_bilinear_align_corners_false_matches_interpolate(self, device, dtype):
+        input = torch.arange(35, device=device, dtype=dtype).reshape(1, 1, 5, 7)
+
+        op = Resize((3, 4), align_corners=False)
+        resized = op(input)
+        restored = op.inverse(resized)
+
+        expected = torch.nn.functional.interpolate(
+            resized,
+            size=(5, 7),
+            mode="bilinear",
+            align_corners=False,
+        )
+        torch.testing.assert_close(restored, expected)
 
     @pytest.mark.parametrize("align_corners", [False, True])
     @pytest.mark.parametrize(

@@ -179,12 +179,14 @@ class Resize(GeometricAugmentationBase2D):
                     out = torch.where(cols, out, torch.zeros((), device=out.device, dtype=out.dtype))
             return out
 
+        padding_mode = "border" if flags["resample"] == Resample.BILINEAR and not flags["align_corners"] else "zeros"
+
         return crop_by_transform_mat(
             input,
             transform[:, :2, :],
             size,
             flags["resample"].name.lower(),
-            "zeros",
+            padding_mode,
             flags["align_corners"],
         )
 
