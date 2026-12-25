@@ -23,7 +23,7 @@ import torch
 import torch.nn.functional as F
 from torch._dynamo.testing import CompileCounter
 
-from kornia.core._compat import torch_version_le
+from kornia.core._compat import torch_version_ge, torch_version_le
 from kornia.core.exceptions import BaseError
 from kornia.filters import (
     convolve2d,
@@ -2285,8 +2285,14 @@ class TestConventionsKernels(BaseTester):
 
     @pytest.mark.parametrize("build", [get_gaussian_kernel1d, get_gaussian_discrete_kernel1d])
     def test_gaussian_of_a_complex_sigma_tensor_is_not_cast_to_real(self, build):
-        # only an integer sigma is promoted to floating point; a complex one must not lose its imaginary part
-        with pytest.raises(RuntimeError, match="not implemented for 'ComplexFloat'"):
+        # only an integer sigma is promoted to floating point; a complex one must not lose its imaginary part.
+        # torch 2.16 implements a complex arange, so the continuous kernel now reaches min(), which raises TypeError;
+        # the discrete kernel still fails earlier, in a comparison (#7139).
+        if build is get_gaussian_kernel1d and torch_version_ge(2, 16):
+            error, message = TypeError, r"min\(\): does not support complex input"
+        else:
+            error, message = RuntimeError, "not implemented for 'ComplexFloat'"
+        with pytest.raises(error, match=message):
             build(5, torch.tensor([[1.0 + 1.0j]]))
 
     @pytest.mark.parametrize(
