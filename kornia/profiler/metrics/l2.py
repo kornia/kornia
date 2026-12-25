@@ -20,6 +20,8 @@ from typing import Dict
 import torch
 from torch import Tensor
 
+from kornia.core.utils import _at_least_float32
+
 
 def l2_normalized(
     f1: Dict[str, Tensor],
@@ -48,11 +50,11 @@ def l2_normalized(
     results: Dict[str, float] = {}
 
     for layer, x in f1.items():
-        x = x.reshape(x.size(0), -1)
-        y = f2[layer].reshape(f2[layer].size(0), -1)
+        x = _at_least_float32(x).reshape(x.size(0), -1)
+        y = _at_least_float32(f2[layer]).reshape(f2[layer].size(0), -1)
 
-        l2 = torch.norm(x - y, p=2, dim=1)
-        norm = torch.norm(x, p=2, dim=1)
+        l2 = torch.linalg.vector_norm(x - y, dim=1)
+        norm = torch.linalg.vector_norm(x, dim=1)
 
         normalized = l2 / (norm + 1e-8)
         results[layer] = normalized.mean().item()
