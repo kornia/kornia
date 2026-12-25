@@ -1765,6 +1765,22 @@ class TestConventionAugmentationSequential(BaseTester):
         for actual, n in zip(out, (1, 3)):
             self.assert_close(actual, torch.full((1, n, 6, 8), n, device=device, dtype=torch.uint8))
 
+    @pytest.mark.parametrize("label_dtype", [None, torch.uint8])
+    def test_mask_list_through_intensity_children_is_a_copy(self, label_dtype, device, dtype):
+        # These children leave masks alone, so no step makes a new tensor. Writing to an output must still not reach
+        # the caller's mask, also when the mask already has the image's dtype.
+        label_dtype = label_dtype or dtype
+        image = torch.rand(2, 3, 4, 6, device=device, dtype=dtype)
+        masks = [torch.full((1, n, 4, 6), n, device=device, dtype=label_dtype) for n in (1, 3)]
+        normalize = K.Normalize(mean=torch.zeros(3), std=torch.ones(3)).to(device, dtype)
+        seq = K.AugmentationSequential(K.RandomBrightness((0.5, 1.5), p=0.5), normalize, data_keys=["input", "mask"])
+        _, out = seq(image, masks)
+        for actual, mask, n in zip(out, masks, (1, 3)):
+            expected = torch.full((1, n, 4, 6), n, device=device, dtype=label_dtype)
+            self.assert_close(actual, expected)
+            actual.zero_()
+            self.assert_close(mask, expected)
+
     def test_per_sample_mask_lists_follow_mixed_gates_4477(self, device, dtype):
         image = torch.arange(24, device=device, dtype=dtype).reshape(2, 1, 3, 4)
         masks = [image[:1].clone(), image[1:].expand(-1, 2, -1, -1).clone()]
