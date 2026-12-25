@@ -240,6 +240,11 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           matrix, such as an elastic warp, or whose own ``transformation_matrix_mode`` is ``skip``, records none and
           is skipped. ``rigid`` mode rejects them. After a replay with no image (``params=`` given, no
           ``INPUT`` key), the matrix leaves the policies out, although the annotations are still moved by them.
+        - For policies, use the sampled gates when mapping coordinates with the matrix. A manually supplied
+          fractional ``batch_prob`` blends two images, which a single matrix cannot represent. The recorded matrix
+          describes the wrapped operation. For example, a quarter-weight flip can record a full flip while the
+          keypoint stays in place. Overriding the gate of an always-applied flip with zero can leave its matrix
+          and keypoints flipped while the pixels stay unchanged.
 
     .. note::
         :class:`~kornia.augmentation.RandomElasticTransform`, :class:`~kornia.augmentation.RandomThinPlateSpline`
