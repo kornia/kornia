@@ -22,7 +22,7 @@ import torch
 from torch import nn
 
 from kornia.core.check import KORNIA_CHECK_SHAPE
-from kornia.core.download import load_state_dict_from_url
+from kornia.core.download import hf_url, load_state_dict_from_url
 from kornia.core.utils import _l2_normalize
 from kornia.filters import GaussianBlur2d, SpatialGradient
 from kornia.geometry.conversions import cart2pol
@@ -35,10 +35,7 @@ COEFFS_N2_K8: List[float] = [0.14343168, 0.268285, 0.21979234]
 COEFFS_N3_K8: List[float] = [0.14343168, 0.268285, 0.21979234, 0.15838885]
 COEFFS: Dict[str, List[float]] = {"xy": COEFFS_N1_K1, "rhophi": COEFFS_N2_K8, "theta": COEFFS_N3_K8}
 
-urls: Dict[str, str] = {
-    k: f"https://github.com/manyids2/mkd_pytorch/raw/master/mkd_pytorch/mkd-{k}-64.pth"
-    for k in ["cart", "polar", "concat"]
-}
+urls: Dict[str, str] = {k: hf_url("mkd", f"mkd-{k}-64-zip.pth") for k in ["cart", "polar", "concat"]}
 
 
 def get_grid_dict(patch_size: int = 32) -> Dict[str, torch.Tensor]:

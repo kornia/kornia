@@ -21,18 +21,18 @@ import torch
 from torch import nn
 
 from kornia.core.check import KORNIA_CHECK_SHAPE
-from kornia.core.download import hf_url, load_state_dict_from_url
+from kornia.core.download import _with_legacy_fallback, hf_url, load_state_dict_from_url
 from kornia.feature._normalization import _DescriptorSequential
 
 urls: Dict[str, str | list[str]] = {}
-urls["lib"] = [
-    hf_url("sosnet", "sosnet_32x32_liberty.pth"),
+urls["lib"] = _with_legacy_fallback(
+    hf_url("sosnet", "sosnet_32x32_liberty-zip.pth"),
     "https://github.com/yuruntian/SOSNet/raw/master/sosnet-weights/sosnet_32x32_liberty.pth",
-]
-urls["hp_a"] = [
-    hf_url("sosnet", "sosnet_32x32_hpatches_a.pth"),
+)
+urls["hp_a"] = _with_legacy_fallback(
+    hf_url("sosnet", "sosnet_32x32_hpatches_a-zip.pth"),
     "https://github.com/yuruntian/SOSNet/raw/master/sosnet-weights/sosnet_32x32_hpatches_a.pth",
-]
+)
 
 
 class SOSNet(nn.Module):

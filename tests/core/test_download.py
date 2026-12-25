@@ -1254,6 +1254,24 @@ class TestWeightsOnly(BaseTester):
 
         assert isinstance(excinfo.value.__cause__, pickle.UnpicklingError)
 
+    def test_hardnet_uses_a_new_cache_slot_for_the_zip_checkpoint(self, local_server, tmp_path) -> None:
+        """An existing pre-1.6 entry must survive a model load after upgrading (#7127)."""
+        from kornia.core._compat import torch_version_ge
+        from kornia.feature.hardnet import urls
+
+        files, url, hits = local_server
+        legacy = tmp_path / "checkpoint_liberty_with_aug.pth"
+        legacy.write_bytes(b"old checkpoint")
+        sources = urls["liberty_aug"]
+        assert isinstance(sources, list)
+        assert len(sources) == (1 if torch_version_ge(2, 16) else 2)
+        paths = ["/" + source.rsplit("/", 1)[-1] for source in sources]
+        files["/checkpoint_liberty_with_aug-zip.pth"] = _checkpoint_bytes({"epoch": 7})
+        for _ in range(2):
+            assert load_state_dict_from_url([url(path) for path in paths], model_dir=str(tmp_path)) == {"epoch": 7}
+        assert hits == {"/checkpoint_liberty_with_aug-zip.pth": 1}
+        assert legacy.read_bytes() == b"old checkpoint"
+
     def test_a_poisoned_cache_entry_is_refused_and_refetched(self, local_server, tmp_path, dtype) -> None:
         """A cached file is loaded under the same rule as a downloaded one, and a refused entry is refetched."""
         files, url, hits = local_server

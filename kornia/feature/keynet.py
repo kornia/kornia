@@ -21,7 +21,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from kornia.core.download import hf_url, load_state_dict_from_url
+from kornia.core.download import _with_legacy_fallback, hf_url, load_state_dict_from_url
 from kornia.filters import SpatialGradient
 from kornia.geometry.transform import pyrdown
 
@@ -53,10 +53,10 @@ keynet_default_config: KeyNet_conf = {
     "Detector_conf": get_default_detector_config(),
 }
 
-KeyNet_URL = [
-    hf_url("keynet", "keynet_pytorch.pth"),
+KeyNet_URL = _with_legacy_fallback(
+    hf_url("keynet", "keynet_pytorch-zip.pth"),
     "https://github.com/axelBarroso/Key.Net-Pytorch/raw/main/model/weights/keynet_pytorch.pth",
-]
+)
 
 
 class _FeatureExtractor(nn.Module):

@@ -21,9 +21,9 @@ import torch
 from torch import nn
 
 from kornia.color.ycbcr import RgbToYcbcr, YcbcrToRgb
-from kornia.core.download import load_state_dict_from_url
+from kornia.core.download import hf_url, load_state_dict_from_url
 
-url = "https://s3.amazonaws.com/pytorch/test_data/export/superres_epoch100-44c6958e.pth"
+url = hf_url("small_sr", "superres_epoch100-44c6958e-zip.pth")
 
 
 class SmallSRNet(nn.Module):

@@ -21,22 +21,22 @@ import torch
 from torch import nn
 
 from kornia.core.check import KORNIA_CHECK_SHAPE
-from kornia.core.download import hf_url, load_state_dict_from_url
+from kornia.core.download import _with_legacy_fallback, hf_url, load_state_dict_from_url
 from kornia.feature._layout import _mark_patch_convolutions, _patch_conv_layout
 
 urls: Dict[str, str | list[str]] = {}
-urls["liberty"] = [
-    hf_url("tfeat", "tfeat-liberty.params"),
+urls["liberty"] = _with_legacy_fallback(
+    hf_url("tfeat", "tfeat-liberty-zip.pth"),
     "https://github.com/vbalnt/tfeat/raw/master/pretrained-models/tfeat-liberty.params",
-]  # pylint: disable
-urls["notredame"] = [
-    hf_url("tfeat", "tfeat-notredame.params"),
+)  # pylint: disable
+urls["notredame"] = _with_legacy_fallback(
+    hf_url("tfeat", "tfeat-notredame-zip.pth"),
     "https://github.com/vbalnt/tfeat/raw/master/pretrained-models/tfeat-notredame.params",
-]  # pylint: disable
-urls["yosemite"] = [
-    hf_url("tfeat", "tfeat-yosemite.params"),
+)  # pylint: disable
+urls["yosemite"] = _with_legacy_fallback(
+    hf_url("tfeat", "tfeat-yosemite-zip.pth"),
     "https://github.com/vbalnt/tfeat/raw/master/pretrained-models/tfeat-yosemite.params",
-]  # pylint: disable
+)  # pylint: disable
 
 
 class TFeat(nn.Module):

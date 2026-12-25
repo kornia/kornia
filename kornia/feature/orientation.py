@@ -23,7 +23,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from kornia.core.check import KORNIA_CHECK_LAF, KORNIA_CHECK_SHAPE
-from kornia.core.download import hf_url, load_state_dict_from_url
+from kornia.core.download import _with_legacy_fallback, hf_url, load_state_dict_from_url
 from kornia.core.utils import _autocast_disabled
 from kornia.filters import get_gaussian_discrete_kernel1d, get_gaussian_kernel2d
 from kornia.geometry import rad2deg
@@ -33,10 +33,10 @@ from .laf import extract_patches_from_pyramid, get_laf_orientation, set_laf_orie
 from .siftdesc import _exact_first_order_gradient, _gradient_magnitude_orientation
 
 urls: Dict[str, str | list[str]] = {}
-urls["orinet"] = [
-    hf_url("orinet", "OriNet.pth"),
+urls["orinet"] = _with_legacy_fallback(
+    hf_url("orinet", "OriNet-zip.pth"),
     "https://github.com/ducha-aiki/affnet/raw/master/pretrained/OriNet.pth",
-]
+)
 
 
 class PassLAF(nn.Module):

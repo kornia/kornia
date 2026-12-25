@@ -45,7 +45,7 @@ import os
 import torch
 
 from kornia.core import check_safetensors, download_file_from_url
-from kornia.core.download import load_state_dict_from_url
+from kornia.core.download import _with_legacy_fallback, load_state_dict_from_url
 
 logger = logging.getLogger(__name__)
 
@@ -84,54 +84,54 @@ MODELS: dict[str, "str | list[str]"] = {
     # -- detectors, descriptors and orientation estimators -------------------
     # AffNet + OriNet: LAFAffNetShapeEstimator / LAFOrienter, and every composite
     # built on them (GFTTAffNetHardNet, KeyNetHardNet, KeyNetAffNetHardNet).
-    "AffNet.pth": [
-        "https://huggingface.co/kornia/affnet/resolve/main/AffNet.pth",
+    "AffNet-zip.pth": _with_legacy_fallback(
+        "https://huggingface.co/kornia/affnet/resolve/main/AffNet-zip.pth",
         "https://github.com/ducha-aiki/affnet/raw/master/pretrained/AffNet.pth",
-    ],
-    "OriNet.pth": [
-        "https://huggingface.co/kornia/orinet/resolve/main/OriNet.pth",
+    ),
+    "OriNet-zip.pth": _with_legacy_fallback(
+        "https://huggingface.co/kornia/orinet/resolve/main/OriNet-zip.pth",
         "https://github.com/ducha-aiki/affnet/raw/master/pretrained/OriNet.pth",
-    ],
+    ),
     # KeyNet detector: KeyNetDetector(True), used by KeyNetHardNet.
-    "keynet_pytorch.pth": [
-        "https://huggingface.co/kornia/keynet/resolve/main/keynet_pytorch.pth",
+    "keynet_pytorch-zip.pth": _with_legacy_fallback(
+        "https://huggingface.co/kornia/keynet/resolve/main/keynet_pytorch-zip.pth",
         "https://github.com/axelBarroso/Key.Net-Pytorch/raw/main/model/weights/keynet_pytorch.pth",
-    ],
+    ),
     # HardNet: the default descriptor of LAFDescriptor, so nearly every composite.
-    "checkpoint_liberty_with_aug.pth": [
-        "https://huggingface.co/kornia/hardnet/resolve/main/checkpoint_liberty_with_aug.pth",
+    "checkpoint_liberty_with_aug-zip.pth": _with_legacy_fallback(
+        "https://huggingface.co/kornia/hardnet/resolve/main/checkpoint_liberty_with_aug-zip.pth",
         (
             "https://github.com/DagnyT/hardnet/raw/master/pretrained/train_liberty_with_aug/"
             "checkpoint_liberty_with_aug.pth"
         ),
-    ],
+    ),
     # HardNet8: HardNet8() loads these by default, as test_pretrained_mode.py does.
     "hardnet8v2.pt": [
         "https://huggingface.co/kornia/hardnet/resolve/main/hardnet8v2.pt",
         "https://cmp.felk.cvut.cz/~mishkdmy/hardnet8v2.pt",
     ],
     # Patch descriptors with pretrained smoke/jit tests.
-    "HyNet_LIB.pth": [
-        "https://huggingface.co/kornia/hynet/resolve/main/HyNet_LIB.pth",
+    "HyNet_LIB-zip.pth": _with_legacy_fallback(
+        "https://huggingface.co/kornia/hynet/resolve/main/HyNet_LIB-zip.pth",
         "https://github.com/ducha-aiki/Key.Net-Pytorch/raw/main/model/HyNet/weights/HyNet_LIB.pth",
-    ],
-    "sosnet_32x32_liberty.pth": [
-        "https://huggingface.co/kornia/sosnet/resolve/main/sosnet_32x32_liberty.pth",
+    ),
+    "sosnet_32x32_liberty-zip.pth": _with_legacy_fallback(
+        "https://huggingface.co/kornia/sosnet/resolve/main/sosnet_32x32_liberty-zip.pth",
         "https://github.com/yuruntian/SOSNet/raw/master/sosnet-weights/sosnet_32x32_liberty.pth",
-    ],
-    "tfeat-liberty.params": [
-        "https://huggingface.co/kornia/tfeat/resolve/main/tfeat-liberty.params",
+    ),
+    "tfeat-liberty-zip.pth": _with_legacy_fallback(
+        "https://huggingface.co/kornia/tfeat/resolve/main/tfeat-liberty-zip.pth",
         "https://github.com/vbalnt/tfeat/raw/master/pretrained-models/tfeat-liberty.params",
-    ],
+    ),
     # MKD whitening models: TestMKDDescriptor parametrizes over all three kernels.
-    "mkd-concat-64.pth": "https://github.com/manyids2/mkd_pytorch/raw/master/mkd_pytorch/mkd-concat-64.pth",
-    "mkd-polar-64.pth": "https://github.com/manyids2/mkd_pytorch/raw/master/mkd_pytorch/mkd-polar-64.pth",
-    "mkd-cart-64.pth": "https://github.com/manyids2/mkd_pytorch/raw/master/mkd_pytorch/mkd-cart-64.pth",
+    "mkd-concat-64-zip.pth": "https://huggingface.co/kornia/mkd/resolve/main/mkd-concat-64-zip.pth",
+    "mkd-polar-64-zip.pth": "https://huggingface.co/kornia/mkd/resolve/main/mkd-polar-64-zip.pth",
+    "mkd-cart-64-zip.pth": "https://huggingface.co/kornia/mkd/resolve/main/mkd-cart-64-zip.pth",
     # DISK - feature extraction (DISK.from_pretrained doctest and tests)
-    "depth-save.pth": [
-        "https://huggingface.co/kornia/disk/resolve/main/depth-save.pth",
+    "depth-save-zip.pth": _with_legacy_fallback(
+        "https://huggingface.co/kornia/disk/resolve/main/depth-save-zip.pth",
         "https://raw.githubusercontent.com/cvlab-epfl/disk/master/depth-save.pth",
-    ],
+    ),
     # -- matchers ------------------------------------------------------------
     # LoFTR: tests instantiate both the outdoor and indoor weights.
     "loftr_outdoor.ckpt": [
@@ -172,10 +172,10 @@ MODELS: dict[str, "str | list[str]"] = {
         "https://github.com/Parskatt/DeDoDe/releases/download/dedode_pretrained_models/dedode_descriptor_B.pth",
     ],
     # -- line, edge and object models ---------------------------------------
-    "sold2_wireframe.pth": [
-        "https://huggingface.co/kornia/sold2/resolve/main/sold2_wireframe.pth",
+    "sold2_wireframe-zip.pth": _with_legacy_fallback(
+        "https://huggingface.co/kornia/sold2/resolve/main/sold2_wireframe-zip.pth",
         "https://cmp.felk.cvut.cz/~mishkdmy/models/sold2_wireframe.pth",
-    ],
+    ),
     "DexiNed_BIPED_10.pth": [
         "https://huggingface.co/kornia/dexined/resolve/main/DexiNed_BIPED_10.pth",
         "https://cmp.felk.cvut.cz/~mishkdmy/models/DexiNed_BIPED_10.pth",
@@ -206,11 +206,11 @@ MODELS: dict[str, "str | list[str]"] = {
     "clidd_L64.pth": "https://github.com/HITCSC/CLIDD/releases/download/v1.0/L64.pth",
     # -- deblurring ----------------------------------------------------------
     # DeFMO(True): smoke and jit tests instantiate both halves.
-    "encoder_best.pt": "https://huggingface.co/kornia/defmo/resolve/main/encoder_best.pt",
-    "rendering_best.pt": "https://huggingface.co/kornia/defmo/resolve/main/rendering_best.pt",
+    "encoder_best-zip.pth": "https://huggingface.co/kornia/defmo/resolve/main/encoder_best-zip.pth",
+    "rendering_best-zip.pth": "https://huggingface.co/kornia/defmo/resolve/main/rendering_best-zip.pth",
     # -- super-resolution ----------------------------------------------------
     # SmallSRNet(pretrained=True): about 240 KB; its two slow tests skip unless it is cached.
-    "superres_epoch100-44c6958e.pth": "https://s3.amazonaws.com/pytorch/test_data/export/superres_epoch100-44c6958e.pth",
+    "superres_epoch100-44c6958e-zip.pth": "https://huggingface.co/kornia/small_sr/resolve/main/superres_epoch100-44c6958e-zip.pth",
 }
 
 

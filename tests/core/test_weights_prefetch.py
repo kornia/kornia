@@ -220,15 +220,15 @@ _DOWNLOAD_CALL_ALLOWLIST = {
 # leave a checkpoint being fetched live on every documentation build.
 NOT_PREFETCHED: dict[str, str] = {
     # Alternative training sets -- tests only ever build the liberty variants.
-    "HardNetPP.pth": "HardNet++ weights; no test or doctest requests them",
-    "HyNet_ND.pth": "notredame variant; tests use the liberty default",
-    "HyNet_YOS.pth": "yosemite variant; tests use the liberty default",
-    "sosnet_32x32_hpatches_a.pth": "hpatches variant; tests use the liberty default",
-    "tfeat-notredame.params": "notredame variant; tests use the liberty default",
-    "tfeat-yosemite.params": "yosemite variant; tests use the liberty default",
+    "HardNetPP-zip.pth": "HardNet++ weights; no test or doctest requests them",
+    "HyNet_ND-zip.pth": "notredame variant; tests use the liberty default",
+    "HyNet_YOS-zip.pth": "yosemite variant; tests use the liberty default",
+    "sosnet_32x32_hpatches_a-zip.pth": "hpatches variant; tests use the liberty default",
+    "tfeat-notredame-zip.pth": "notredame variant; tests use the liberty default",
+    "tfeat-yosemite-zip.pth": "yosemite variant; tests use the liberty default",
     # Model variants no test selects.
     "loftr_indoor_ds_new.ckpt": "tests instantiate LoFTR('indoor') and LoFTR('outdoor') only",
-    "epipolar-save.pth": "tests call DISK.from_pretrained(checkpoint='depth')",
+    "epipolar-save-zip.pth": "tests call DISK.from_pretrained(checkpoint='depth')",
     # LightGlue heads: tests build the disk and doghardnet matchers, and the
     # suite also reaches the superpoint head. The rest are unused.
     "aliked_lightglue_v0-1_arxiv-pth": "no test selects the aliked LightGlue head",

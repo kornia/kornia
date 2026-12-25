@@ -22,7 +22,7 @@ import torch
 from torch import nn
 
 from kornia.core.check import KORNIA_CHECK_SHAPE
-from kornia.core.download import hf_url, load_state_dict_from_url
+from kornia.core.download import _with_legacy_fallback, hf_url, load_state_dict_from_url
 from kornia.core.ops import _copied_literal
 from kornia.core.utils import dataclass_to_dict, dict_to_dataclass
 from kornia.feature.sold2.structures import DetectorCfg, HeatMapRefineCfg, JunctionRefineCfg, LineDetectorCfg
@@ -31,10 +31,10 @@ from kornia.geometry.bbox import nms
 from .backbones import SOLD2Net
 
 urls: Dict[str, List[str]] = {}
-urls["wireframe"] = [
-    hf_url("sold2", "sold2_wireframe.pth"),
+urls["wireframe"] = _with_legacy_fallback(
+    hf_url("sold2", "sold2_wireframe-zip.pth"),
     "https://cmp.felk.cvut.cz/~mishkdmy/models/sold2_wireframe.pth",
-]
+)
 
 
 class SOLD2_detector(nn.Module):

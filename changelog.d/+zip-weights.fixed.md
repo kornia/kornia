@@ -1,0 +1,1 @@
+Pretrained models including HardNet, DISK, MKD, DeFMO, the SOLD2 detector and SmallSRNet now load on PyTorch 2.16 with `weights_only=True`. The converted checkpoints download once under new filenames, leaving existing cache entries in place.

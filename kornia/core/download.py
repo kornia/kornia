@@ -41,9 +41,20 @@ from urllib.request import Request, urlopen
 
 import torch
 
+from kornia.core._compat import torch_version_ge
+
 _HF_BASE = "https://huggingface.co"
 
 _HF_KORNIA_ORG = "kornia"
+
+
+def _with_legacy_fallback(zip_url: str, original_url: str) -> list[str]:
+    """Only try pre-1.6 weights where restricted loading still accepts them (#7127).
+
+    Keep the new basename first even on older torch. If an older installation cached the
+    fallback there, a later one must retry the zip source when the cache fails to load.
+    """
+    return [zip_url] if torch_version_ge(2, 16) else [zip_url, original_url]
 
 
 def _hf_repo_id(repo: str) -> str:

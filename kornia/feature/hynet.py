@@ -21,23 +21,23 @@ import torch
 from torch import nn
 
 from kornia.core.check import KORNIA_CHECK_SHAPE
-from kornia.core.download import hf_url, load_state_dict_from_url
+from kornia.core.download import _with_legacy_fallback, hf_url, load_state_dict_from_url
 from kornia.feature._layout import _patch_conv_layout
 from kornia.feature._normalization import _DescriptorSequential
 
 urls: Dict[str, str | list[str]] = {}
-urls["liberty"] = [
-    hf_url("hynet", "HyNet_LIB.pth"),
+urls["liberty"] = _with_legacy_fallback(
+    hf_url("hynet", "HyNet_LIB-zip.pth"),
     "https://github.com/ducha-aiki/Key.Net-Pytorch/raw/main/model/HyNet/weights/HyNet_LIB.pth",
-]  # pylint: disable
-urls["notredame"] = [
-    hf_url("hynet", "HyNet_ND.pth"),
+)  # pylint: disable
+urls["notredame"] = _with_legacy_fallback(
+    hf_url("hynet", "HyNet_ND-zip.pth"),
     "https://github.com/ducha-aiki/Key.Net-Pytorch/raw/main/model/HyNet/weights/HyNet_ND.pth",
-]  # pylint: disable
-urls["yosemite"] = [
-    hf_url("hynet", "HyNet_YOS.pth"),
+)  # pylint: disable
+urls["yosemite"] = _with_legacy_fallback(
+    hf_url("hynet", "HyNet_YOS-zip.pth"),
     "https://github.com/ducha-aiki/Key.Net-Pytorch/raw/main/model/HyNet/weights/HyNet_YOS.pth",
-]  # pylint: disable
+)  # pylint: disable
 
 
 class FilterResponseNorm2d(nn.Module):

@@ -21,7 +21,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from kornia.core.download import hf_url, load_state_dict_from_url
+from kornia.core.download import _with_legacy_fallback, hf_url, load_state_dict_from_url
 
 from ._unets import Unet
 from .detector import heatmap_to_keypoints
@@ -30,14 +30,14 @@ from .structs import DISKFeatures
 # Module level, like every other weight registry in kornia, so the CI weights
 # cache can enumerate it -- see tests/core/test_weights_prefetch.py.
 urls: dict[str, list[str]] = {
-    "depth": [
-        hf_url("disk", "depth-save.pth"),
+    "depth": _with_legacy_fallback(
+        hf_url("disk", "depth-save-zip.pth"),
         "https://raw.githubusercontent.com/cvlab-epfl/disk/master/depth-save.pth",
-    ],
-    "epipolar": [
-        hf_url("disk", "epipolar-save.pth"),
+    ),
+    "epipolar": _with_legacy_fallback(
+        hf_url("disk", "epipolar-save-zip.pth"),
         "https://raw.githubusercontent.com/cvlab-epfl/disk/master/epipolar-save.pth",
-    ],
+    ),
 }
 
 
