@@ -1724,6 +1724,47 @@ class TestConventionAugmentationSequential(BaseTester):
         for actual, expected in zip(seq(masks, params=params, data_keys=["mask"]), out):
             self.assert_close(actual, expected)
 
+    @pytest.mark.parametrize("same_on_batch", [False, True])
+    @pytest.mark.parametrize("random_apply", [False, 2])
+    @pytest.mark.parametrize("refusing", ["warp", "patches"])
+    def test_mask_list_refusal_stops_before_later_children(self, refusing, random_apply, same_on_batch, device, dtype):
+        # The caller can catch the refusal and go on, so a later child must not have counted the refused batch.
+        image = torch.rand(2, 1, 6, 8, device=device, dtype=dtype)
+        masks = [torch.zeros(1, n, 6, 8, device=device, dtype=torch.uint8) for n in (1, 3)]
+        if refusing == "warp":
+            child, message = K.RandomThinPlateSpline(p=1.0), "RandomThinPlateSpline does not support mask inputs"
+        else:
+            flip = K.RandomHorizontalFlip(p=1.0)
+            child = K.PatchSequential(flip, grid_size=(2, 2), patchwise_apply=False)
+            message = "PatchSequential"
+        norm = torch.nn.BatchNorm2d(1).to(device, dtype)
+        seq = K.AugmentationSequential(
+            child, norm, data_keys=["input", "mask"], random_apply=random_apply, same_on_batch=same_on_batch
+        )
+        # ``random_apply`` also shuffles. Keep a draw that puts the refusing child first.
+        order = [name for name, _ in seq.named_children()]
+        draws = (seq.forward_parameters(image.shape) for _ in range(100))
+        params = next(draw for draw in draws if [item.name for item in draw] == order)
+        with pytest.raises(NotImplementedError, match=message):
+            seq(image, masks, params=params)
+        assert norm.num_batches_tracked.item() == 0
+
+    def test_mask_list_passes_when_the_refusing_child_is_not_drawn(self, device, dtype):
+        image = torch.rand(2, 1, 6, 8, device=device, dtype=dtype)
+        masks = [torch.full((1, n, 6, 8), n, device=device, dtype=torch.uint8) for n in (1, 3)]
+        norm = torch.nn.BatchNorm2d(1).to(device, dtype)
+        seq = K.AugmentationSequential(
+            K.RandomThinPlateSpline(p=1.0),
+            norm,
+            data_keys=["input", "mask"],
+            random_apply=1,
+            random_apply_weights=[0.0, 1.0],
+        )
+        _, out = seq(image, masks)
+        assert norm.num_batches_tracked.item() == 1
+        for actual, n in zip(out, (1, 3)):
+            self.assert_close(actual, torch.full((1, n, 6, 8), n, device=device, dtype=torch.uint8))
+
     def test_per_sample_mask_lists_follow_mixed_gates_4477(self, device, dtype):
         image = torch.arange(24, device=device, dtype=dtype).reshape(2, 1, 3, 4)
         masks = [image[:1].clone(), image[1:].expand(-1, 2, -1, -1).clone()]

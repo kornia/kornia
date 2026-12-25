@@ -35,21 +35,33 @@ from .params import ParamItem, PatchParamItem
 
 
 class _MaskList:
-    """Record a list's transforms as each image runs, then process one sample at a time.
+    """Run the first sample's masks with the images and every other sample's afterwards, one at a time.
 
     A batch of uint8 instance masks can fill the device if the input and output lists
     are both held in float32. Capture the matrix with the image draw, then keep only
     one sample's working copies across the chain. Casting back after each child would
     quantize interpolated masks before the next operation.
+
+    The first sample does not wait: a child that refuses masks raises before a later child
+    runs on the images, and the device has work queued while Python prepares the next child.
     """
 
     def __init__(self, masks: List[tuple[torch.Tensor, torch.dtype]]) -> None:
         self.entries = masks
         self.steps: List[Callable[[int, torch.Tensor], torch.Tensor]] = []
+        self.first = masks[0][0].to(masks[0][1]) if masks else None
+
+    def add(self, step: Callable[[int, torch.Tensor], torch.Tensor]) -> None:
+        if self.first is not None:
+            self.first = step(0, self.first)
+        self.steps.append(step)
 
     def finish(self, original: List[torch.Tensor]) -> List[torch.Tensor]:
         result = []
-        for i, (mask, dtype) in enumerate(self.entries):
+        if self.first is not None:
+            result.append(self.first.to(original[0].dtype))
+            self.first = None
+        for i, (mask, dtype) in enumerate(self.entries[1:], start=1):
             value = mask.to(dtype)
             for step in self.steps:
                 value = step(i, value)
@@ -596,7 +608,7 @@ def _map_masks(
     masks: Union[List[torch.Tensor], _MaskList], step: Callable[[int, torch.Tensor], torch.Tensor]
 ) -> Union[List[torch.Tensor], _MaskList]:
     if isinstance(masks, _MaskList):
-        masks.steps.append(step)
+        masks.add(step)
         return masks
     return [step(i, mask) for i, mask in enumerate(masks)]
 
@@ -718,8 +730,8 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
                 transform=transform[i : i + 1] if transform is not None else None,
                 **extra_args,
             )
-            if i == last:
-                # Each mask call records a slice. Keep the batch draw for replay.
+            if i in (0, last):
+                # Each mask call records a slice. Keep the batch draw for the next child and for replay.
                 module._commit_state(params=params)
             return out
 
