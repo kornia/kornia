@@ -2739,6 +2739,47 @@ class TestBbox3D(BaseTester):
             import_boxes(invalid)
         assert torch.isnan(traced(invalid)).any()
 
+    @pytest.mark.parametrize("mode", ["xyzxyz", "xyzxyz_plus", "xyzwhd"])
+    def test_from_tensor_validation_single_host_transfer(self, mode, device, dtype):
+        # All five validation checks are read in one batched host transfer, so valid and empty inputs trigger zero
+        # per-check scalar reads (`aten::_local_scalar_dense`), matching 2D Boxes._validate_box_values.
+        valid = torch.tensor(
+            [[[1.0, 2.0, 1.0, 5.0, 7.0, 4.0], [0.0, 0.0, 0.0, 3.0, 4.0, 2.0]]], device=device, dtype=dtype
+        )
+        # Warm up so profiler counts reflect steady-state execution.
+        Boxes3D.from_tensor(valid, mode=mode, validate_boxes=True)
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+            Boxes3D.from_tensor(valid, mode=mode, validate_boxes=True)
+        scalar_reads = sum(e.count for e in profile.key_averages() if e.key == "aten::_local_scalar_dense")
+        assert scalar_reads == 0
+
+        empty = torch.empty((0, 6), device=device, dtype=dtype)
+        assert Boxes3D.from_tensor(empty, mode=mode, validate_boxes=True).data.shape == (0, 8, 3)
+
+    def test_from_tensor_validation_error_precedence(self, device, dtype):
+        # Batched validation keeps the exact error order: non-finite > width > height > depth > rounded-to-zero extent.
+        both_non_finite_and_bad_width = torch.tensor(
+            [[float("nan"), 0.0, 0.0, -1.0, 2.0, 2.0]], device=device, dtype=dtype
+        )
+        with pytest.raises(ValueError, match="non-finite coordinates"):
+            Boxes3D.from_tensor(both_non_finite_and_bad_width, mode="xyzxyz")
+
+        bad_width_and_height = torch.tensor([[2.0, 3.0, 0.0, 1.0, 1.0, 2.0]], device=device, dtype=dtype)
+        with pytest.raises(ValueError, match="negative widths or 0"):
+            Boxes3D.from_tensor(bad_width_and_height, mode="xyzxyz")
+
+        bad_height_and_depth = torch.tensor([[0.0, 3.0, 4.0, 2.0, 1.0, 1.0]], device=device, dtype=dtype)
+        with pytest.raises(ValueError, match="negative heights or 0"):
+            Boxes3D.from_tensor(bad_height_and_depth, mode="xyzxyz")
+
+        bad_depth = torch.tensor([[0.0, 0.0, 4.0, 2.0, 2.0, 1.0]], device=device, dtype=dtype)
+        with pytest.raises(ValueError, match="negative depths or 0"):
+            Boxes3D.from_tensor(bad_depth, mode="xyzxyz")
+
+        collapsed = torch.tensor([[256.0, 0.0, 0.0, 1.0, 2.0, 2.0]], device=device, dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="rounds to 0"):
+            Boxes3D.from_tensor(collapsed, mode="xyzwhd")
+
     def test_smoke(self, device, dtype):
         def _create_tensor_box():
             # Sample two points of the 3d rect
