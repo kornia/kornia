@@ -17,7 +17,7 @@
 
 """Camera intrinsics and projection matrices: compose, decompose and build them for two-view geometry."""
 
-from typing import Optional, Tuple, Union
+from typing import Tuple, Union
 
 import torch
 from torch.linalg import qr as linalg_qr
@@ -30,9 +30,7 @@ from kornia.core.utils import (
     _autocast_disabled,
     _caller_autocast_on,
     _reconcile_under_autocast,
-    _right_singular_vector,
-    _svd_work_dtype,
-    _torch_svd_in_work_dtype,
+    _torch_svd_cast,
 )
 
 from .numeric import cross_product_matrix
@@ -344,24 +342,22 @@ def _depth_from_point(R: torch.Tensor, t: torch.Tensor, X: torch.Tensor) -> torc
 # adapted from:
 # https://github.com/opencv/opencv_contrib/blob/master/modules/sfm/src/fundamental.cpp#L61
 # https://github.com/mapillary/OpenSfM/blob/master/opensfm/multiview.py#L14
-def _nullspace(A: torch.Tensor, work_dtype: Optional[torch.dtype] = None) -> Tuple[torch.Tensor, torch.Tensor]:
+def _nullspace(A: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute the null space of A.
 
-    Return the smallest singular value and the corresponding right singular vector.
-    The vector's gradient comes from :func:`~kornia.core.utils._right_singular_vector`, which stays finite when
-    the other singular values are equal (for example, on an essential matrix).
+    Return the smallest singular value and the corresponding vector.
     """
-    _, s, v = _torch_svd_in_work_dtype(A.detach(), work_dtype=work_dtype)
-    return s[..., -1].to(A.dtype), _right_singular_vector(A, s, v, -1).to(A.dtype)
+    _, s, v = _torch_svd_cast(A)
+    return s[..., -1], v[..., -1]
 
 
-def _projections_from_fundamental(F_mat: torch.Tensor, svd_work_dtype: torch.dtype) -> torch.Tensor:
+def _projections_from_fundamental(F_mat: torch.Tensor) -> torch.Tensor:
     R1 = eye_like(3, F_mat)  # Bx3x3
     t1 = vec_like(3, F_mat)  # Bx3
 
     Ft_mat = F_mat.transpose(-2, -1)
 
-    _, e2 = _nullspace(Ft_mat, work_dtype=svd_work_dtype)
+    _, e2 = _nullspace(Ft_mat)
 
     R2 = cross_product_matrix(e2) @ F_mat  # Bx3x3
     t2 = e2[..., :, None]  # Bx3x1
@@ -388,8 +384,6 @@ def projections_from_fundamental(F_mat: torch.Tensor) -> torch.Tensor:
         - ``F_mat`` must have exactly one batch dimension. A float16 or bfloat16 ``F_mat`` is decomposed and
           multiplied in float32 and the pair is returned in its dtype.
         - A caller's autocast region does not change the result, outside TorchScript.
-        - The derivative of ``e2`` stays finite when the two nonzero singular values of ``F_mat`` are equal,
-          such as for an essential matrix.
 
     Args:
        F_mat: the fundamental matrix with the shape ``(B, 3, 3)``.
@@ -407,13 +401,12 @@ def projections_from_fundamental(F_mat: torch.Tensor) -> torch.Tensor:
 
     dtype = F_mat.dtype
     F_work = _at_least_float32(F_mat)
-    svd_work_dtype = _svd_work_dtype(F_mat)
     # A caller's autocast region would run cross_product_matrix(e2) @ F_mat in half precision (and CPU autocast
     # can reject torch.stack for a different half dtype). Half-precision inputs also multiply in float32 and round
     # once on return, matching KRt_from_projection.
     if torch.jit.is_scripting():
-        out = _projections_from_fundamental(F_work, svd_work_dtype)
+        out = _projections_from_fundamental(F_work)
     else:
         with _autocast_disabled(F_mat.device.type):
-            out = _projections_from_fundamental(F_work, svd_work_dtype)
+            out = _projections_from_fundamental(F_work)
     return out.to(dtype)

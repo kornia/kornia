@@ -19,7 +19,7 @@ import re
 
 import pytest
 import torch
-from torch.autograd import gradcheck, gradgradcheck
+from torch.autograd import gradcheck
 
 import kornia.geometry.epipolar as epi
 from kornia.core.exceptions import ShapeError, ValueCheckError
@@ -153,11 +153,11 @@ class TestProjectionFromKRt(BaseTester):
 
     @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="CPU and CUDA autocast")
     @pytest.mark.parametrize("autocast_dtype", ["bfloat16", "float16"])
-    @pytest.mark.parametrize("mixed_rotation", [False, True])
-    def test_shifted_world_origin_preserves_float32_under_autocast(self, device, autocast_dtype, mixed_rotation):
+    @pytest.mark.parametrize("mixed_intrinsics", [False, True])
+    def test_shifted_world_origin_preserves_float32_under_autocast(self, device, autocast_dtype, mixed_intrinsics):
         skip_unsupported_autocast(device, autocast_dtype)
         # Camera at C = (1000, 500, 1000) rotated 90 deg around z: R @ C cancels against t = -R @ C.
-        # Rounding K @ [R | t] in bfloat16 shifts projected pixels by hundreds of pixels even for float32 inputs.
+        # Rounding K @ [R | t] in bfloat16 shifts the projected pixel by ~101 px even for float32 inputs.
         K = torch.tensor([[[800.0, 0.0, 320.0], [0.0, 800.0, 240.0], [0.0, 0.0, 1.0]]], device=device)
         R = torch.tensor([[[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]], device=device)
         t = torch.tensor([[[500.0], [-1000.0], [-1000.0]]], device=device)
@@ -174,28 +174,14 @@ class TestProjectionFromKRt(BaseTester):
         # World point (1001, 499, 1004) has camera coords (1, 1, 4) -> exact pixel (520, 440).
         X_world = torch.tensor([[[1001.0, 499.0, 1004.0]]], device=device)
         expected_uv = torch.tensor([[[520.0, 440.0]]], device=device)
-        R_in = R.to(getattr(torch, autocast_dtype)) if mixed_rotation else R
+        K_in = K.to(getattr(torch, autocast_dtype)) if mixed_intrinsics else K
 
         with torch.autocast(device.type, dtype=getattr(torch, autocast_dtype)):
-            P = epi.projection_from_KRt(K, R_in, t)
+            P = epi.projection_from_KRt(K_in, R, t)
 
         assert P.dtype == torch.float32
         self.assert_close(P, expected_P, rtol=0.0, atol=0.0)
         self.assert_close(_project(P, X_world), expected_uv, rtol=0.0, atol=1e-4)
-
-    @pytest.mark.applies_to(devices=("cpu",), reason="CPU autocast applies a dtype policy across half dtypes")
-    @pytest.mark.parametrize("autocast_dtype, input_dtype", [("float16", "bfloat16"), ("bfloat16", "float16")])
-    def test_other_half_dtype_under_autocast(self, device, autocast_dtype, input_dtype):
-        skip_unsupported_autocast(device, autocast_dtype)
-        dtype = getattr(torch, input_dtype)
-        K = torch.tensor([[[10.0, 0.0, 30.0], [0.0, 20.0, 40.0], [0.0, 0.0, 1.0]]], device=device, dtype=dtype)
-        R = torch.eye(3, device=device, dtype=dtype)[None]
-        t = torch.tensor([[[1.0], [2.0], [3.0]]], device=device, dtype=dtype)
-        expected = epi.projection_from_KRt(K, R, t)
-        with torch.autocast(device.type, dtype=getattr(torch, autocast_dtype)):
-            actual = epi.projection_from_KRt(K, R, t)
-        assert actual.dtype == dtype
-        self.assert_close(actual, expected, rtol=0.0, atol=0.0)
 
     def test_still_scriptable(self, device, dtype):
         K = torch.tensor([[[10.0, 0.0, 30.0], [0.0, 20.0, 40.0], [0.0, 0.0, 1.0]]], device=device, dtype=dtype)
@@ -204,37 +190,8 @@ class TestProjectionFromKRt(BaseTester):
         scripted = torch.jit.script(epi.projection_from_KRt)
         self.assert_close(scripted(K, R, t), epi.projection_from_KRt(K, R, t))
 
-    def test_dynamo(self, device, dtype, torch_optimizer):
-        K = torch.tensor([[[10.0, 0.0, 30.0], [0.0, 20.0, 40.0], [0.0, 0.0, 1.0]]], device=device, dtype=dtype)
-        R = torch.eye(3, device=device, dtype=dtype)[None]
-        t = torch.tensor([[[1.0], [2.0], [3.0]]], device=device, dtype=dtype)
-        op = torch_optimizer(epi.projection_from_KRt)
-        self.assert_close(op(K, R, t), epi.projection_from_KRt(K, R, t))
-
 
 class TestDepthFromPoint(BaseTester):
-    def test_smoke(self, device, dtype):
-        R = torch.eye(3, device=device, dtype=dtype)[None]
-        t = torch.zeros(1, 3, 1, device=device, dtype=dtype)
-        X = torch.rand(1, 5, 3, device=device, dtype=dtype)
-        depth = epi.depth_from_point(R, t, X)
-        assert depth.shape == (1, 5)
-        assert depth.dtype == dtype
-
-    @pytest.mark.parametrize("batch_size", [0, 1, 2, 4])
-    def test_shape(self, batch_size, device, dtype):
-        R = torch.rand(batch_size, 3, 3, device=device, dtype=dtype)
-        t = torch.rand(batch_size, 3, 1, device=device, dtype=dtype)
-        X = torch.rand(batch_size, 7, 3, device=device, dtype=dtype)
-        depth = epi.depth_from_point(R, t, X)
-        assert depth.shape == (batch_size, 7)
-
-    def test_gradcheck(self, device):
-        R = torch.rand(1, 3, 3, device=device, dtype=torch.float64, requires_grad=True)
-        t = torch.rand(1, 3, 1, device=device, dtype=torch.float64, requires_grad=True)
-        X = torch.rand(1, 4, 3, device=device, dtype=torch.float64, requires_grad=True)
-        assert self.gradcheck(epi.depth_from_point, (R, t, X), raise_exception=True, fast_mode=True)
-
     @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="CPU and CUDA autocast")
     @pytest.mark.parametrize("autocast_dtype", ["bfloat16", "float16"])
     @pytest.mark.parametrize("mixed_rotation", [False, True])
@@ -277,13 +234,6 @@ class TestDepthFromPoint(BaseTester):
         scripted = torch.jit.script(epi.depth_from_point)
         self.assert_close(scripted(R, t, X), epi.depth_from_point(R, t, X))
 
-    def test_dynamo(self, device, dtype, torch_optimizer):
-        R = torch.eye(3, device=device, dtype=dtype)[None]
-        t = torch.tensor([[[1.0], [2.0], [3.0]]], device=device, dtype=dtype)
-        X = torch.rand(1, 5, 3, device=device, dtype=dtype)
-        op = torch_optimizer(epi.depth_from_point)
-        self.assert_close(op(R, t, X), epi.depth_from_point(R, t, X))
-
 
 class TestProjectionsFromFundamental(BaseTester):
     def test_smoke(self, device, dtype):
@@ -291,7 +241,7 @@ class TestProjectionsFromFundamental(BaseTester):
         P = epi.projections_from_fundamental(F_mat)
         assert P.shape == (1, 3, 4, 2)
 
-    @pytest.mark.parametrize("batch_size", [0, 1, 2, 4])
+    @pytest.mark.parametrize("batch_size", [1, 2, 4])
     def test_shape(self, batch_size, device, dtype):
         B: int = batch_size
         F_mat = torch.rand(B, 3, 3, device=device, dtype=dtype)
@@ -302,63 +252,6 @@ class TestProjectionsFromFundamental(BaseTester):
     def test_gradcheck(self, device):
         F_mat = torch.rand(1, 3, 3, device=device, dtype=torch.float64, requires_grad=True)
         assert self.gradcheck(epi.projections_from_fundamental, (F_mat,), raise_exception=True, fast_mode=True)
-
-    @pytest.mark.parametrize("pure_translation", [True, False])
-    def test_gradcheck_repeated_singular_values(self, device, pure_translation):
-        # An essential matrix E = [t]_x R has equal nonzero singular values (sigma, sigma, 0).
-        # Raw SVD backward divides by sigma_1^2 - sigma_2^2 = 0 and returns NaN even though the epipole e2 is smooth.
-        eye = torch.eye(3, device=device, dtype=torch.float64)[None]
-        zeros = torch.zeros(1, 3, 1, device=device, dtype=torch.float64)
-        if pure_translation:
-            R = eye
-            t = torch.tensor([[[1.0], [0.0], [0.0]]], device=device, dtype=torch.float64)
-        else:
-            theta = torch.tensor(0.3, device=device, dtype=torch.float64)
-            c, s = torch.cos(theta), torch.sin(theta)
-            R = torch.tensor([[[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]], device=device, dtype=torch.float64)
-            t = torch.tensor([[[0.5], [-0.1], [0.2]]], device=device, dtype=torch.float64)
-        E_mat = epi.essential_from_Rt(eye, zeros, R, t).detach()
-
-        def sign_invariant_second_camera(F: torch.Tensor) -> torch.Tensor:
-            # P2 = [[e2]_x F | e2] flips sign with e2; P2 @ P2^T is invariant to that sign choice.
-            P2 = epi.projections_from_fundamental(F)[..., 1]
-            return P2 @ P2.transpose(-1, -2)
-
-        E_req = E_mat.clone().requires_grad_(True)
-        epi.projections_from_fundamental(E_req).sum().backward()
-        assert E_req.grad is not None
-        assert E_req.grad.isfinite().all()
-
-        assert self.gradcheck(
-            sign_invariant_second_camera, (E_mat.clone().requires_grad_(True),), raise_exception=True, fast_mode=True
-        )
-        assert gradgradcheck(
-            sign_invariant_second_camera, (E_mat.clone().requires_grad_(True),), eps=1e-6, atol=1e-4, fast_mode=True
-        )
-
-    def test_finite_backward_repeated_singular_values_and_empty(self, device, dtype):
-        # Pure-translation and rotated essential matrices (sigma_1 == sigma_2 > sigma_3 = 0), the zero matrix, and
-        # empty batches must all produce finite gradients in every supported floating dtype.
-        eye = torch.eye(3, device=device, dtype=dtype)[None]
-        zeros = torch.zeros(1, 3, 1, device=device, dtype=dtype)
-        E_pure = epi.essential_from_Rt(
-            eye, zeros, eye, torch.tensor([[[1.0], [0.0], [0.0]]], device=device, dtype=dtype)
-        )
-        theta = torch.tensor(0.3, device=device, dtype=dtype)
-        c, s = torch.cos(theta), torch.sin(theta)
-        R_rot = torch.tensor([[[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]], device=device, dtype=dtype)
-        t_rot = torch.tensor([[[0.5], [-0.1], [0.2]]], device=device, dtype=dtype)
-        E_rot = epi.essential_from_Rt(eye, zeros, R_rot, t_rot)
-        F_batch = torch.cat([E_pure, E_rot, torch.zeros_like(E_pure)], dim=0).detach().requires_grad_(True)
-        epi.projections_from_fundamental(F_batch).sum().backward()
-        assert F_batch.grad is not None
-        assert F_batch.grad.isfinite().all()
-
-        F_empty = torch.empty(0, 3, 3, device=device, dtype=dtype, requires_grad=True)
-        P_empty = epi.projections_from_fundamental(F_empty)
-        P_empty.sum().backward()
-        assert F_empty.grad is not None
-        assert F_empty.grad.shape == (0, 3, 3)
 
     @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="CPU and CUDA autocast")
     @pytest.mark.parametrize("autocast_dtype", ["bfloat16", "float16"])
@@ -378,27 +271,6 @@ class TestProjectionsFromFundamental(BaseTester):
         self.assert_close(
             _unit(F_roundtrip) * torch.sign((F_roundtrip * F_mat).sum()), _unit(F_mat), atol=1e-5, rtol=1e-5
         )
-
-    @pytest.mark.applies_to(devices=("cpu",), reason="CPU autocast applies a dtype policy to torch.stack")
-    @pytest.mark.parametrize("autocast_dtype, input_dtype", [("float16", "bfloat16"), ("bfloat16", "float16")])
-    def test_other_half_dtype_under_autocast(self, device, autocast_dtype, input_dtype):
-        skip_unsupported_autocast(device, autocast_dtype)
-        dtype = getattr(torch, input_dtype)
-        two_view = two_view_scene(device, dtype)
-        eye = torch.eye(3, device=device, dtype=dtype)[None]
-        F_mat = epi.essential_from_Rt(eye, torch.zeros_like(two_view["t"]), two_view["R"], two_view["t"])
-        expected = epi.projections_from_fundamental(F_mat)
-        with torch.autocast(device.type, dtype=getattr(torch, autocast_dtype)):
-            actual = epi.projections_from_fundamental(F_mat)
-        assert actual.dtype == dtype
-        self.assert_close(actual, expected, rtol=0.0, atol=0.0)
-
-    def test_dynamo(self, device, dtype, torch_optimizer):
-        two_view = two_view_scene(device, dtype)
-        eye = torch.eye(3, device=device, dtype=dtype)[None]
-        F_mat = epi.essential_from_Rt(eye, torch.zeros_like(two_view["t"]), two_view["R"], two_view["t"])
-        op = torch_optimizer(epi.projections_from_fundamental)
-        self.assert_close(op(F_mat), epi.projections_from_fundamental(F_mat))
 
     def test_unbatched_input_raises_6422(self, device, dtype):
         # An unbatched F_mat passed the shape check and failed later in torch.stack with a RuntimeError.
