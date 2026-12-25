@@ -125,7 +125,11 @@ def _scripted_hysteresis_loop() -> Callable[[torch.Tensor, torch.Tensor], torch.
         # and torch.jit.trace already warns for them, so this would be noise.
         warnings.simplefilter("ignore", DeprecationWarning)
         warnings.simplefilter("ignore", FutureWarning)
-        return torch.jit.script(_hysteresis_loop)
+        scripted = torch.jit.script(_hysteresis_loop)
+    # With PYTORCH_JIT=0, script is a no-op. Tracing that Python function would unroll the example again.
+    if scripted is _hysteresis_loop:
+        raise RuntimeError("TorchScript is disabled")
+    return scripted
 
 
 def _hysteresis_loop_traced(strong: torch.Tensor, low: torch.Tensor) -> torch.Tensor:

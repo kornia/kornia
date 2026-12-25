@@ -705,6 +705,14 @@ class TestCanny(BaseTester):
         buffer.seek(0)
         assert int(torch.jit.load(buffer)(chain)[1].sum()) == 64
 
+    @pytest.mark.device_agnostic
+    def test_hysteresis_rejects_disabled_torchscript(self, monkeypatch):
+        module = importlib.import_module("kornia.filters.canny")
+        # PYTORCH_JIT=0 makes script return its input. Bypass the cached result of earlier traces.
+        monkeypatch.setattr(torch.jit, "script", lambda fn: fn, raising=False)
+        with pytest.raises(RuntimeError, match="TorchScript is disabled"):
+            module._scripted_hysteresis_loop.__wrapped__()
+
     @pytest.mark.applies_to(dtypes=("float32",), reason="the exported graph is checked once, in float32")
     @pytest.mark.device_agnostic
     def test_onnx_export_legacy_rejects_unscriptable_hysteresis(self, dtype, monkeypatch):
