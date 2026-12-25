@@ -175,7 +175,21 @@ class TestAugmentationCompile(BaseTester):
             self.assert_close(actual, expected)
             weights = torch.rand_like(actual)
             actual_grad = torch.autograd.grad(actual, input, weights)[0]
-            if device.type == "cuda" and resample == "nearest":
+            if (
+                device.type == "mps"
+                and torch_version_lt(2, 15, 0)
+                and size == (1, 1)
+                and (resample == "nearest" or (resample == "bilinear" and align_corners))
+            ):
+                # On MPS before torch 2.15, eager interpolate backward can drop the aligned bilinear
+                # gradient or send nearest-exact's to a neighbour. A single output samples exactly
+                # the top-left (aligned bilinear) or centre (nearest-exact) pixel of each crop.
+                expected_grad = torch.zeros_like(input)
+                for i, (x, y, w, h) in enumerate(batch_boxes):
+                    if resample == "nearest":
+                        x, y = x + w // 2, y + h // 2
+                    expected_grad[i, :, y, x] = weights[i, :, 0, 0]
+            elif device.type == "cuda" and resample == "nearest":
                 # CUDA's nearest-exact interpolate backward, which the eager slice crop uses, can send a pixel's
                 # gradient to its neighbour: a crop axis of 12 pixels resized to one reads pixel 6 and sends the
                 # gradient to pixel 5. The gather of the compiled crop routes it to the pixel it read, so compare with
