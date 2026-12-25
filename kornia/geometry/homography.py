@@ -813,14 +813,15 @@ def _homography_from_dlt_system(
         H = _svd_null_vector(A).view(-1, 3, 3)
     elif solver == "lu":
         if not minimal_lu:
-            # Two steps of inverse iteration towards the eigenvector of the smallest eigenvalue, the homography,
-            # with one differentiable factorization. Start from h33: the points are normalized around their
-            # weighted centroid, so h33 is the weighted mean of their projective depths, which is not zero while
-            # they lie on one side of the horizon. The sum of the entries (an all-ones seed) is zero for a
-            # similarity rotated by 120 degrees, among others (#7041).
-            seed = torch.eye(A.shape[-1], device=device, dtype=dtype)[:, -1:].expand(A.shape[0], -1, -1)
-            first, lu, pivots, valid = _safe_lu_solve(seed, A)
-            first = first.to(lu.dtype)
+            # A fixed seed can be orthogonal to the homography: ones near a 120 degree rotation, or h33
+            # when the points straddle the horizon (#7041). Solve for all nine coordinate directions together.
+            # The column with the largest response has strong overlap with the smallest eigenvector when
+            # it is well separated. Refine just that column, reusing the same differentiable LU factors.
+            # For 2048 eight-point float32 fits this cost ~7 ms vs ~5 ms with one seed on CPU, ~2.3 ms on CUDA.
+            seeds = torch.eye(A.shape[-1], device=device, dtype=dtype).expand(A.shape[0], -1, -1)
+            columns, lu, pivots, valid = _safe_lu_solve(seeds, A)
+            index = columns.detach().abs().amax(dim=-2).argmax(dim=-1)
+            first = columns.gather(-1, index[:, None, None].expand(-1, A.shape[-1], 1)).to(lu.dtype)
             scale = first.abs().amax(dim=-2, keepdim=True)
             rhs = first / torch.where(scale > 0, scale, torch.ones_like(scale))
             sol = torch.linalg.lu_solve(lu, pivots, rhs).to(dtype)

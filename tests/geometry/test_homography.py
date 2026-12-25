@@ -15,7 +15,6 @@
 # limitations under the License.
 #
 
-import math
 import re
 
 import pytest
@@ -874,10 +873,25 @@ class TestFindHomographyDLT(BaseTester):
     def test_lu_noisy_similarity_at_cancelled_seed_7041(self, points_7041, device, dtype):
         # At this angle the fitted, not the true, homography has entries that sum to zero: two steps of inverse
         # iteration from an all-ones seed were 1300 px off, and the iterated fit was NaN.
-        angle = math.radians(119.98196293975388)
-        c, s = 1.7 * math.cos(angle), 1.7 * math.sin(angle)
-        H = torch.tensor([[[c, -s, 120.0], [s, c, -80.0], [0.0, 0.0, 1.0]]], device=device, dtype=dtype)
-        clean = kornia.geometry.transform_points(H, points_7041)
+        # a = radians(119.98196293975388)
+        # c, s = 1.7 * cos(a), 1.7 * sin(a)
+        # [(c*x - s*y + 120, s*x + c*y - 80) for x, y in points_7041]
+        clean = torch.tensor(
+            [
+                [
+                    [67.49916383482862, -80.84982466299448],
+                    [-9.525381573561447, 35.64837019268069],
+                    [-117.47092259631106, -171.86365397292252],
+                    [-325.71905802312824, -89.85704392681714],
+                    [-31.556329440574586, 9.199602053484682],
+                    [-354.26273472041066, -173.0543306650337],
+                    [-149.13264029147905, 294.6404034934531],
+                    [-369.49940792683765, 145.91509387217891],
+                ]
+            ],
+            device=device,
+            dtype=dtype,
+        )
         perturbation = torch.tensor(
             [[-1, 1], [1, 0], [0, -1], [0, 1], [-1, 0], [1, -1], [0, 1], [-1, -1]], device=device, dtype=dtype
         )
@@ -888,6 +902,39 @@ class TestFindHomographyDLT(BaseTester):
             find_homography_dlt_iterated(points_7041, points2, weights),
         ):
             self.assert_close(kornia.geometry.transform_points(homography, points_7041), clean, rtol=0.0, atol=0.15)
+
+    @pytest.mark.applies_to(dtypes=("float32", "float64"), reason="The perturbation needs subpixel precision.")
+    def test_lu_noisy_points_across_horizon_7041(self, device, dtype):
+        # The projective depths have both signs and mean zero. A fixed h33 seed misses the fitted direction.
+        p = torch.tensor(
+            [[[-2, -1], [-2, 1], [2, -1], [2, 1], [-1, -2], [-1, 2], [1, -2], [1, 2]]], device=device, dtype=dtype
+        )
+        x, y = p.unbind(-1)
+        q = torch.stack([1 / x + 0.001 * x, y / x + 0.001 * x * y], -1)
+        # Independent NumPy reference. Both centroids are zero. Scale p, q to mean radius sqrt(2), giving
+        # a, b and target scale t. With A = np.c_[a, np.ones(8)], solve the design matrix directly:
+        # M = np.r_[np.c_[A, A*0, -b[:, :1]*A], np.c_[A*0, A, -b[:, 1:]*A]]
+        # z = A @ np.linalg.svd(M)[2][-1].reshape(3,3).T
+        # expected = z[:, :2] / z[:, 2:] / t
+        expected = torch.tensor(
+            [
+                [
+                    [-0.501250470729, 0.500800470307],
+                    [-0.501250470729, -0.500800470307],
+                    [0.501250470729, -0.500800470307],
+                    [0.501250470729, 0.500800470307],
+                    [-1.002500941459, 2.003201881227],
+                    [-1.002500941459, -2.003201881227],
+                    [1.002500941459, -2.003201881227],
+                    [1.002500941459, 2.003201881227],
+                ]
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        for h in (find_homography_dlt(p, q), find_homography_dlt_iterated(p, q, torch.ones_like(x))):
+            # Allow for two inverse iterations and the change of weights in the iterated fit.
+            self.assert_close(kornia.geometry.transform_points(h, p), expected, atol=1e-5, rtol=0.0)
 
     def test_collinear_points_lu_give_nan(self, device, dtype):
         # Roundoff can leave the normal matrix of collinear points with tiny non-zero leading pivots and a
