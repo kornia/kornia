@@ -183,10 +183,8 @@ class TestFindEssential(BaseTester):
 
     @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="MPS does not support float64")
     def test_true_e_is_recovered_on_random_motions(self, device):
-        # 2000 exact minimal samples of random scenes, rotations and translation directions. Before #7091 the solver
-        # missed E by more than 1e-3 on none of them (worst about 1e-4, depending on the BLAS); the X/W rotation that
-        # fixes rectified pairs misses one by about 1.6e-3 (16 in 20000 against 7 before), so the worst-case bound is
-        # 2e-3. With the LU null-space basis in place of the Householder one it missed seven.
+        # 2000 exact minimal samples of random scenes, rotations and translation directions. Always rotating the
+        # Householder basis for #7091 lost the true E by more than 1e-3 on some of these general motions.
         generator = torch.Generator().manual_seed(0)
         f64 = torch.float64
         X = torch.randn(2000, 5, 3, generator=generator, dtype=f64) * torch.tensor([1.0, 1.0, 0.5], dtype=f64)
@@ -206,17 +204,16 @@ class TestFindEssential(BaseTester):
             (candidates - E[:, None]).flatten(2).norm(dim=-1), (candidates + E[:, None]).flatten(2).norm(dim=-1)
         )
         best = distance.nan_to_num(10.0).amin(1)
-        assert best.max() < 2e-3
+        assert best.max() < 1e-3
         assert torch.quantile(best, 0.99) < 1e-6
 
     @pytest.mark.parametrize("roll", [0.0, 90.0, 180.0, 270.0, 237.5961921912281, 346.7639633757899])
     @pytest.mark.parametrize("disparity_noise", [0.0, 1e-3])
     @pytest.mark.applies_to(dtypes=("float32", "float64"), reason=_NO_HALF_FIND_ESSENTIAL)
     def test_true_e_is_recovered_on_rectified_pairs(self, device, dtype, roll, disparity_noise):
-        # #7091: with every matched pair on the same row (sideways motion, y1 == y2) the true E has no component
-        # along the last Householder null vector, which the solver's E = x X + y Y + z Z + W cannot represent. A roll
-        # about the optical axis keeps that structure; the two odd rolls are where a random dense 4x4 mixing basis
-        # loses it again. Disparity-only noise keeps the rows equal.
+        # #7091: for a sideways translation and roll a, y2 = sin(a) x1 + cos(a) y1 even with noise in x2.
+        # The true E has no component along the last Householder null vector. The two non-cardinal rolls are
+        # where a fixed dense orthogonal mixing matrix tried on the issue loses that component too.
         generator = torch.Generator().manual_seed(7091)
         f64 = torch.float64
         X = torch.rand(200, 5, 3, generator=generator, dtype=f64) * torch.tensor([4.0, 3.0, 6.0], dtype=f64)
@@ -238,8 +235,31 @@ class TestFindEssential(BaseTester):
         distance = torch.minimum((candidates - E).flatten(-2).norm(dim=-1), (candidates + E).flatten(-2).norm(dim=-1))
         best = distance.nan_to_num(10.0).amin(-1)
         tolerance = 1e-6 if dtype == torch.float64 else 1e-3
-        # The solver on main recovers none of these; with the X/W rotation at most a few rounding misses remain.
+        # Allow occasional rounding misses on ill-conditioned samples.
         assert (best < tolerance).sum() >= 190
+
+    @pytest.mark.applies_to(dtypes=("float32", "float64"), reason=_NO_HALF_FIND_ESSENTIAL)
+    def test_rectified_pair_does_not_change_other_samples_7091(self, device, dtype):
+        scene = calibrated_two_view_scene(5, 0.0, 8)
+        # A horizontal baseline shifts x by a different disparity at each depth. Its unit E is [(-1, 0, 0)]_x / sqrt(2).
+        rectified = scene["x1"].clone()
+        rectified[:, 0] -= torch.tensor([0.03, 0.06, 0.05, 0.09, 0.04], dtype=rectified.dtype)
+        expected = torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]], dtype=torch.float64) / 2**0.5
+        points1 = scene["x1"].expand(2, -1, -1).to(device, dtype)
+        points2 = torch.stack([scene["x2"], rectified]).to(device, dtype)
+        mixed = epi.find_essential(points1, points2)
+        assert self._true_e_error(mixed[1], expected) < 1e-3
+        alone = epi.find_essential(points1[:1], points2[:1])
+        self.assert_close(mixed[:1].nan_to_num(7.0), alone.nan_to_num(7.0), atol=1e-6, rtol=0)
+
+    def test_gradcheck_rectified_pair_7091(self, device):
+        # The same basis must also recover the solution for small perturbations away from exact rectification.
+        x1 = torch.tensor(
+            [[[0.4, 0.1], [-0.3, 0.2], [0.2, 0.3], [0.1, -0.2], [-0.2, -0.1]]], dtype=torch.float64, device=device
+        )
+        x2 = x1.clone()
+        x2[..., 0] -= x1.new_tensor([0.03, 0.06, 0.05, 0.09, 0.04])
+        self.gradcheck(lambda p, q: epi.find_essential(p, q).nan_to_num(), (x1, x2))
 
     @pytest.mark.applies_to(dtypes=("float32", "float64"), reason=_NO_HALF_FIND_ESSENTIAL)
     def test_degenerate_sample_does_not_affect_the_batch(self, device, dtype):
