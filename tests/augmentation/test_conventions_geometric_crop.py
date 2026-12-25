@@ -108,6 +108,45 @@ class TestGeometricCropConventions(BaseTester):
         torch.testing.assert_close(cached, matrix, rtol=0, atol=0)
         torch.testing.assert_close(recomputed, matrix, rtol=0, atol=0)
 
+    @pytest.mark.parametrize("flip_dim", [-1, -2])
+    @pytest.mark.parametrize("autocast", [False, True])
+    def test_flip_after_size_change_keeps_exact_matrix(self, flip_dim, autocast, device, dtype):
+        # A size change before the flip can push the canvas over the exact-offset limit even when the input
+        # itself is below it. The flip must decide on the canvas it receives, cached and recomputed alike.
+        canvas = 2058 if dtype == torch.float16 else 258
+        width = canvas - 34
+        start = canvas // 2
+        image = torch.zeros((1, 1, 8, width), device=device, dtype=dtype)
+        image[..., start] = 1
+        expected = torch.zeros((1, 1, 8, 8), device=device, dtype=dtype)
+        flip_cls = K.RandomHorizontalFlip if flip_dim == -1 else K.RandomVerticalFlip
+        if flip_dim == -1:
+            pad_size = (8, canvas)
+            expected[..., 3] = 1
+        else:
+            image = image.transpose(-1, -2)
+            pad_size = (canvas, 8)
+            expected[..., 3, :] = 1
+        seq = K.AugmentationSequential(
+            K.PadTo(pad_size),
+            flip_cls(p=1.0),
+            K.CenterCrop((8, 8), cropping_mode="resample", resample="nearest"),
+        )
+        autocast_dtype = torch.bfloat16 if device.type == "cpu" else torch.float16
+        with torch.autocast(device.type, dtype=autocast_dtype, enabled=autocast):
+            out = seq(image)
+            cached = seq.transform_matrix
+            recomputed = seq.get_transformation_matrix(image, params=seq._params, recompute=True)
+
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        matrix_dtype = torch.promote_types(dtype, torch.float32)
+        matrix = torch.eye(3, device=device, dtype=matrix_dtype).unsqueeze(0)
+        axis = 0 if flip_dim == -1 else 1
+        matrix[0, axis, axis] = -1
+        matrix[0, axis, 2] = canvas - 1 - (canvas - 8) // 2
+        torch.testing.assert_close(cached, matrix, rtol=0, atol=0)
+        torch.testing.assert_close(recomputed, matrix, rtol=0, atol=0)
+
     def test_random_crop_of_a_wide_half_image_starts_at_its_offset(self, device, dtype):
         image, _, _ = self._wide_image_and_its_center(device, dtype)
         crop = K.RandomCrop((3, 3), cropping_mode="resample", resample="nearest")

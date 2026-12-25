@@ -88,7 +88,7 @@ class RandomVerticalFlip(GeometricAugmentationBase2D):
         self, input: torch.Tensor, params: Dict[str, torch.Tensor], flags: Dict[str, Any]
     ) -> torch.Tensor:
         height = params["forward_input_shape"][-2]
-        coord_dtype = _flip_matrix_dtype(input, -2)
+        coord_dtype = _flip_matrix_dtype(input, height)
         flip_mat: torch.Tensor = _device_literal(
             [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]], device=input.device, dtype=coord_dtype
         )
