@@ -27,6 +27,7 @@ from typing import Any, Callable, List, Literal, Optional, Tuple, Union
 import torch
 
 from kornia.core.external import PILImage as Image
+from kornia.core.external import _require_numpy
 from kornia.core.external import numpy as np
 from kornia.core.utils import is_exporting
 
@@ -111,8 +112,9 @@ class ImageModuleMixIn:
     ``wrapped = obj.convert_input_output(output_type="numpy")(func)`` returns a function that converts the arguments of
     ``func`` with :meth:`to_tensor`, calls it, and converts its output with :meth:`to_numpy` (``"numpy"``) or
     :meth:`to_pil` (``"pil"``), or returns it as is (``"pt"``). :class:`ImageModule` and :class:`ImageSequential` apply
-    the same conversions in their call and keep the last output for :meth:`show` and :meth:`save`. PIL images,
-    :meth:`to_pil` and :meth:`show` need Pillow, the ``kornia[image]`` extra.
+    the same conversions in their call and keep the last output for :meth:`show` and :meth:`save`. File paths,
+    :meth:`save` and :meth:`to_numpy` need NumPy (``kornia[io]``). PIL images, :meth:`to_pil` and :meth:`show`
+    need both NumPy and Pillow (``kornia[image]``).
 
     Convention:
         - Non-tensor inputs convert as :meth:`to_tensor` describes; a tensor passes through unchanged.
@@ -322,7 +324,7 @@ class ImageModuleMixIn:
             image = _image_to_float(image)
         elif isinstance(x, torch.Tensor):
             return x
-        elif isinstance(x, np.ndarray):
+        elif _is_numpy_array(x):
             image = _array_to_float_image(x)
         elif _is_pil_image(x):
             if x.mode in ("P", "PA"):  # palette indices are not intensities
@@ -377,6 +379,7 @@ class ImageModuleMixIn:
 
         """
         if isinstance(x, torch.Tensor):
+            _require_numpy()
             x = x.detach().cpu()
             if x.dtype == torch.bfloat16:
                 x = x.float()
@@ -385,7 +388,7 @@ class ImageModuleMixIn:
             elif x.dim() == 4:
                 x = x.permute(0, 2, 3, 1)
             return x.contiguous().numpy()
-        if isinstance(x, np.ndarray):
+        if _is_numpy_array(x):
             return x
         if _is_pil_image(x):
             return np.array(x)
@@ -413,7 +416,7 @@ class ImageModuleMixIn:
             raise NotImplementedError(
                 f"to_pil converts a (C, H, W) or (B, C, H, W) tensor, got a tensor of shape {tuple(x.shape)}."
             )
-        if isinstance(x, np.ndarray):
+        if _is_numpy_array(x):
             raise NotImplementedError("to_pil does not convert NumPy arrays; convert them with to_tensor first.")
         if _is_pil_image(x):
             return x
@@ -427,9 +430,11 @@ class ImageModuleMixIn:
                 "to_pil converts a float or uint8 image, or a one-channel bool, int8, int16, int32, uint16 or uint32 "
                 f"image; got a {image.shape[0]}-channel {image.dtype} tensor."
             )
-        if image.shape[0] == 1:
-            return Image.fromarray(image[0].numpy())
-        return Image.fromarray(image.permute(1, 2, 0).numpy())
+        # Check Pillow first so a bare install gets the extra that provides both dependencies.
+        fromarray = Image.fromarray
+        _require_numpy()
+        pixels = image[0] if image.shape[0] == 1 else image.permute(1, 2, 0)
+        return fromarray(pixels.numpy())
 
     def _detach_tensor(
         self, output_image: Union[torch.Tensor, List[Any], Tuple[Any, ...]]

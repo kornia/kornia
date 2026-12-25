@@ -244,8 +244,14 @@ class LazyLoader:
 # NOTE: kornia's Sphinx build (docs/source/conf.py sets a ``__sphinx_build__`` builtin) leaves the loaders created
 #       with ``dev_dependency=False`` empty instead of importing their modules, so the documentation environment does
 #       not need those packages.
-numpy = LazyLoader("numpy", dev_dependency=True)
+numpy = LazyLoader("numpy", dev_dependency=True, extra="io")
 PILImage = LazyLoader("PIL.Image", dev_dependency=True, extra="image")
 onnx = LazyLoader("onnx", dev_dependency=True, extra="onnx")
 diffusers = LazyLoader("diffusers", extra="sd")
 onnxruntime = LazyLoader("onnxruntime", extra="onnx")
+
+
+def _require_numpy() -> None:
+    """Check NumPy before a native call that needs it but does not access the lazy loader."""
+    if sys.modules.get("numpy") is None:
+        numpy._load()

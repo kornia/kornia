@@ -6,9 +6,13 @@ Installation
 
 *Kornia* is distributed as pure-Python wheels on `PyPI <https://pypi.org/project/kornia/>`_ and on
 `conda-forge <https://anaconda.org/conda-forge/kornia>`_. It requires
-`PyTorch <https://pytorch.org/get-started/locally/>`_ 2.5.1 or newer; the only other dependencies are
-``numpy`` and `kornia-rs <https://github.com/kornia/kornia-rs>`_ (the Rust image I/O
+`PyTorch <https://pytorch.org/get-started/locally/>`_ 2.5.1 or newer and
+`kornia-rs <https://github.com/kornia/kornia-rs>`_ (the Rust image I/O
 backend used by :mod:`kornia.io`). Install PyTorch first if you need a specific CUDA build.
+
+Tensor operations work without NumPy. To read or write images, convert between tensors and arrays, or work
+with binary PLY files, run ``pip install "kornia[io]"``. If NumPy is missing, PyTorch may warn when
+imported. Restart Python after installing NumPy so PyTorch can initialize its NumPy support.
 
 Use Python 3.11 or newer to install the current Kornia release. On earlier Python versions,
 ``pip install kornia`` can select an older release that supports your interpreter. Check the
@@ -72,8 +76,11 @@ notebook, whose kernel's stdin is not a terminal (use ``"auto"`` there). The def
    * - Extra
      - What it enables
      - Install command
+   * - ``io``
+     - NumPy conversion, image files (including sample images), and binary PLY support
+     - ``pip install "kornia[io]"``
    * - ``image``
-     - Pillow-backed PIL input/output and display helpers
+     - Everything in ``io`` plus Pillow-backed PIL input/output and display helpers
      - ``pip install "kornia[image]"``
    * - ``onnx``
      - :doc:`kornia.onnx </onnx>`, ONNX export of Kornia modules, and :class:`~kornia.feature.OnnxLightGlue`

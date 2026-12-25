@@ -144,6 +144,67 @@ def pretend_terminal(monkeypatch):
     return to_give, prompts
 
 
+def test_tensor_workflows_without_numpy(tmp_path):
+    """Start before torch initializes its NumPy bridge, as in a minimal installation."""
+    code = textwrap.dedent(
+        """
+        import sys
+        from pathlib import Path
+
+        sys.modules["numpy"] = None
+        import pytest
+        import torch
+        import kornia
+        from kornia.feature.efficient_loftr.backbone.repvgg import RepVGGBlock
+        from kornia.models.processors import ResizePostProcessor
+
+        torch.set_num_threads(1)
+        torch.manual_seed(0)
+        x = torch.rand(1, 4, 8, 8)
+        block = RepVGGBlock(4, 4, 3, padding=1, groups=2).eval()
+        expected = block(x)
+        block.switch_to_deploy()
+        torch.testing.assert_close(block(x), expected)
+        resized = ResizePostProcessor()(x, torch.tensor([[5, 6]]))
+        assert resized[0].shape == (1, 4, 5, 6)
+        blur = kornia.filters.GaussianBlur2d((3, 3), (1.0, 1.0))
+        assert blur(x).shape == x.shape
+
+        target = Path(sys.argv[1]) / "points.ply"
+        target.write_bytes(b"existing data")
+        image = target.with_suffix(".png")
+        image.touch()
+        mixin = kornia.core.ImageModuleMixIn()
+        for operation in (
+            lambda: kornia.image.tensor_to_image(x),
+            lambda: mixin.to_numpy(x),
+            lambda: kornia.io.write_image(image, x[0].byte()),
+            lambda: kornia.io.load_image(image),
+            lambda: kornia.geometry.save_pointcloud_ply_binary(target, torch.zeros(1, 3)),
+        ):
+            with pytest.raises(ImportError) as error:
+                operation()
+            assert 'pip install "kornia[io]"' in str(error.value)
+        assert target.read_bytes() == b"existing data"
+
+        sys.modules["PIL"] = None
+        with pytest.raises(ImportError) as error:
+            mixin.to_pil(x[0])
+        assert 'pip install "kornia[image]"' in str(error.value)
+        """
+    )
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code, str(tmp_path)],
+        cwd=REPO_ROOT,
+        env={**os.environ, ENV_VAR: "raise"},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 class TestLazyLoaderExtra:
     """Check that a missing optional dependency points at the extra that installs it."""
 
@@ -170,6 +231,7 @@ class TestLazyLoaderExtra:
     @pytest.mark.parametrize(
         ("name", "extra"),
         [
+            ("numpy", "io"),
             ("PILImage", "image"),
             ("onnx", "onnx"),
             ("onnxruntime", "onnx"),
