@@ -15,8 +15,10 @@
 # limitations under the License.
 #
 
+import pytest
 import torch
 
+from kornia.core.exceptions import ShapeError
 from kornia.geometry.camera import project_points_orthographic, unproject_points_orthographic
 from kornia.geometry.vector import Vector2, Vector3
 from kornia.sensors.camera.projection_model import OrthographicProjection, Z1Projection
@@ -152,6 +154,16 @@ class TestProjection(BaseTester):
         if dtype in (torch.float32, torch.float64):
             unproj = projection.unproject(Vector2(batched_points), per_cam_depth)
             self.assert_close(projection.project(unproj).data, batched_points)
+
+    def test_unproject_rejects_extra_depth_axes(self, device, dtype):
+        points = Vector2(torch.ones(3, 2, device=device, dtype=dtype))
+        # Multiplying (3,) by (2, 3, 1) would silently create a (2, 3, 3) grid of depths.
+        with pytest.raises(ShapeError, match="depth"):
+            Z1Projection().unproject(points, torch.ones(2, 3, 1, device=device, dtype=dtype))
+
+        single = Vector2(torch.tensor([1.0, 2.0], device=device, dtype=dtype))
+        expected = torch.tensor([[3.0, 6.0, 3.0]], device=device, dtype=dtype)
+        self.assert_close(Z1Projection().unproject(single, 3.0).data, expected)
 
     def test_unproject_broadcast_depth_gradcheck(self, device):
         projection = Z1Projection()

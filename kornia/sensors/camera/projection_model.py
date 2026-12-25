@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import torch
 
+from kornia.core.exceptions import ShapeError
 from kornia.geometry.camera.projection_orthographic import (
     project_points_orthographic,
     unproject_points_orthographic,
@@ -103,6 +104,9 @@ class Z1Projection:
         elif points.data.ndim >= 2 and depth.ndim == points.data.ndim and depth.shape[-1] == 1:
             # A (..., N, 1) depth would broadcast against the (..., N) coordinates to (..., N, N).
             depth = depth.squeeze(-1)
+        # A scalar for one point is represented by (1,). Otherwise depth must fit the leading axes.
+        if depth.ndim > max(points.data.ndim - 1, 1):
+            raise ShapeError("depth has more dimensions than the point coordinates", actual_shape=depth.shape)
         x = points.x * depth
         y = points.y * depth
         # Expand depth to the broadcast coordinate shape so scalar and broadcast depths stack cleanly.
