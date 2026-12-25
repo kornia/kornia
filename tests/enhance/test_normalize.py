@@ -140,6 +140,35 @@ class TestNormalizeOnnx(BaseTester):
         with pytest.raises(ValueError, match=f"{wrong} length and number of channels do not match"):
             torch.onnx.export(module, (data,), buffer, dynamo=False, opset_version=17)
 
+    @pytest.mark.device_agnostic
+    def test_equal_batch_and_channel_rank3_statistics_onnx(self):
+        """Export (1, C, 1) statistics with B == C and verify per-channel values in onnxruntime."""
+        onnx = pytest.importorskip("onnx")
+        ort = pytest.importorskip("onnxruntime")
+        mean = torch.arange(3, dtype=torch.float32).view(1, 3, 1)
+        std = torch.ones(1, 3, 1, dtype=torch.float32)
+        module = kornia.enhance.Normalize(mean, std)
+        image = torch.zeros(3, 3, 7, 9, dtype=torch.float32)
+        buffer = io.BytesIO()
+        torch.onnx.export(
+            module,
+            (image,),
+            buffer,
+            dynamo=False,
+            opset_version=17,
+            input_names=["image"],
+            output_names=["output"],
+            dynamic_axes={name: {0: "batch", 2: "height", 3: "width"} for name in ("image", "output")},
+        )
+        onnx.checker.check_model(buffer.getvalue())
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 1
+        session = ort.InferenceSession(buffer.getvalue(), options, providers=["CPUExecutionProvider"])
+        for data in (image, torch.zeros(1, 3, 4, 7, dtype=torch.float32)):
+            actual = torch.from_numpy(session.run(None, {"image": data.numpy()})[0])
+            expected = torch.tensor([0.0, -1.0, -2.0], dtype=torch.float32).view(1, 3, 1, 1).expand_as(data)
+            self.assert_close(actual, expected)
+
 
 class TestNormalize(BaseTester):
     @pytest.mark.parametrize("shape", [(2, 3, 4, 5), (2, 3, 2, 4, 5)])
@@ -794,6 +823,31 @@ class TestNormalizeStatisticsBroadcastAndValidation(BaseTester):
         if len(data_shape) == 4:
             self.assert_close(kornia.augmentation.Normalize(mean, std, p=1.0)(data), expected_norm)
             self.assert_close(kornia.augmentation.Denormalize(mean, std, p=1.0)(data), expected_denorm)
+
+    def test_equal_batch_and_channel_rank3_statistics_apply_per_channel(self, device, dtype):
+        """With B == C, a ``(1, C, 1)`` statistic aligns to channels rather than batch (#7103)."""
+        data = torch.zeros(3, 3, 7, 9, device=device, dtype=dtype)
+        mean = torch.arange(3, device=device, dtype=dtype).view(1, 3, 1)
+        std = torch.ones(1, device=device, dtype=dtype)
+
+        expected = torch.tensor([0.0, -1.0, -2.0], device=device, dtype=dtype).view(1, 3, 1, 1).expand_as(data)
+
+        norm = kornia.enhance.normalize(data, mean, 1.0)
+        assert norm.shape == data.shape
+        self.assert_close(norm, expected)
+        self.assert_close(kornia.enhance.normalize(data, mean, std), expected)
+        self.assert_close(kornia.enhance.Normalize(mean, 1.0)(data), expected)
+        self.assert_close(kornia.augmentation.Normalize(mean, 1.0, p=1.0)(data), expected)
+        self.assert_close(kornia.enhance.denormalize(norm, mean, 1.0), data)
+
+        # Callers wanting per-sample offsets use an explicit (B, C) tensor with constant rows.
+        per_sample_mean = torch.arange(3, device=device, dtype=dtype).view(3, 1).expand(3, 3).contiguous()
+        expected_per_sample = (
+            torch.tensor([0.0, -1.0, -2.0], device=device, dtype=dtype).view(3, 1, 1, 1).expand_as(data)
+        )
+        per_sample_norm = kornia.enhance.normalize(data, per_sample_mean, 1.0)
+        self.assert_close(per_sample_norm, expected_per_sample)
+        self.assert_close(kornia.enhance.denormalize(per_sample_norm, per_sample_mean, 1.0), data)
 
     def test_higher_rank_statistics_gradcheck(self, device):
         data = torch.rand(2, 3, 4, 5, device=device, dtype=torch.float64).transpose(-1, -2)
