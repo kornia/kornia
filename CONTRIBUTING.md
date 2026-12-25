@@ -96,6 +96,10 @@ branch under [the benchmark methodology](benchmarks/README.md).
 
 ## Contributing to Documentation
 
+Building the docs from `uv.lock` requires Python 3.11.5 or later because the theme
+uses Soup Sieve for CSS selectors. The default Pixi environment provides a compatible
+Python version. This minimum applies only to the locked docs build.
+
 Edit `docs/`, build with `pixi run -e default build-docs`, and preview
 `docs/build/html/index.html`. Read the Docs treats Sphinx warnings as failures and uses
 the locked docs dependencies. Public classes/functions must appear in the corresponding
