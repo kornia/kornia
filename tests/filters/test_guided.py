@@ -462,29 +462,37 @@ class TestGuidedBlur(BaseTester):
             guided_blur(torch.rand(1, 1, 5, 5), torch.rand(2, 1, 5, 5), 3, 0.1)
         assert "same batch size and spatial dimensions" in str(errinfo.value)
 
-    @pytest.mark.parametrize("eps", [0, 0.0, -1.0, float("nan"), False, True])
+    @pytest.mark.parametrize("eps", [-1.0, float("nan"), False, True])
     def test_invalid_scalar_eps_raises(self, eps):
         from kornia.core.exceptions import BaseError
 
         inp = torch.full((1, 1, 5, 5), 0.5)
-        with pytest.raises(BaseError, match="eps must be positive"):
+        with pytest.raises(BaseError, match="eps must be non-negative"):
             guided_blur(inp, inp, 3, eps)
 
     @pytest.mark.cuda_device_assert
     @pytest.mark.parametrize(
         "eps_value",
-        [0.0, -0.5, [0.1, 0.0], float("nan")],
-        ids=["zero", "negative", "mixed", "nan"],
+        [-0.5, [0.1, -0.5], float("nan")],
+        ids=["negative", "mixed", "nan"],
     )
     def test_invalid_tensor_eps_raises(self, eps_value, device, dtype, capfd):
         inp = torch.full((2, 1, 5, 5), 0.5, device=device, dtype=dtype)
         eps = torch.tensor(eps_value, device=device, dtype=dtype)
         mps_async = device.type == "mps" and torch_version_ge(2, 13)
         expected = RuntimeError if mps_async else AsyncCheckError
-        with raises_value_check(device, "eps must be positive", capfd, expected_exception=expected):
+        with raises_value_check(device, "eps must be non-negative", capfd, expected_exception=expected):
             guided_blur(inp, inp, 3, eps)
             if mps_async:
                 torch.mps.synchronize()
+
+    @pytest.mark.parametrize("tensor_eps", [False, True], ids=["scalar", "tensor"])
+    def test_zero_eps_positive_variance_7128(self, tensor_eps, device, dtype):
+        # Self-guided grayscale linear fit is well defined at eps=0 when every window has positive variance.
+        ramp = torch.linspace(0, 1, 64, device=device, dtype=dtype).reshape(1, 1, 8, 8)
+        eps = torch.tensor([0.0], device=device, dtype=dtype) if tensor_eps else 0.0
+        actual = guided_blur(ramp, ramp, 3, eps)
+        self.assert_close(actual, ramp)
 
     def test_noncontiguous(self, device, dtype):
         batch_size = 3
