@@ -28,6 +28,7 @@ from testing.base import (
     dynamo_is_available,
     requires_torchscript,
     skip_unsupported_autocast,
+    torchscript_is_available,
 )
 from testing.geometry.linalg import euler_angles_to_rotation_matrix
 
@@ -119,19 +120,19 @@ class TestZeroTiltGradients(BaseTester):
         self.assert_close(actual, expected)
         self.assert_close(torch.autograd.grad(actual.sum(), dist)[0], torch.autograd.grad(expected.sum(), dist)[0])
 
-    @requires_torchscript
     def test_jit(self, op, device, dtype):
         points = torch.tensor([[[0.3, 0.2]]], device=device, dtype=dtype)
         K = torch.eye(3, device=device, dtype=dtype)[None]
         dist = torch.zeros(1, 14, device=device, dtype=dtype, requires_grad=True)
-        scripted = torch.jit.script(op)
         eager_gradient = torch.autograd.grad(op(points, K, dist).sum(), dist)[0]
-        scripted_gradient = torch.autograd.grad(scripted(points, K, dist).sum(), dist)[0]
         expected = torch.tensor([[0.1, -0.15]], device=device, dtype=dtype)
         if op is undistort_points:
             expected = -expected
         self.assert_close(eager_gradient[..., 12:], expected)
-        self.assert_close(scripted_gradient, eager_gradient)
+        if torchscript_is_available():
+            scripted = torch.jit.script(op)
+            scripted_gradient = torch.autograd.grad(scripted(points, K, dist).sum(), dist)[0]
+            self.assert_close(scripted_gradient, eager_gradient)
 
     def test_dynamo(self, op, device, dtype, torch_optimizer):
         points = torch.tensor([[[0.3, 0.2]]], device=device, dtype=dtype)

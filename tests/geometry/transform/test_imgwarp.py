@@ -659,7 +659,6 @@ class TestWarpAffine(BaseTester):
             actual = session.run(None, {"image": batch_image.numpy(), "matrix": batch_matrix.numpy()})[0]
             self.assert_close(torch.from_numpy(actual), model(batch_image, batch_matrix))
 
-    @requires_torchscript
     @pytest.mark.parametrize("src_batch,transform_batch", [(0, 1), (1, 0), (0, 0), (1, 1), (4, 1), (4, 4), (1, 4)])
     def test_trace_preserves_batch_semantics(self, src_batch, transform_batch, device, dtype):
         if device.type == "mps" and 0 in (src_batch, transform_batch) and torch_version_lt(2, 14, 0):
@@ -670,17 +669,19 @@ class TestWarpAffine(BaseTester):
 
         image = torch.rand(1, 2, 5, 7, device=device, dtype=dtype)
         matrix = torch.eye(2, 3, device=device, dtype=dtype)[None]
-        traced = torch.jit.trace(warp, (image, matrix), check_trace=False)
+        traced = torch.jit.trace(warp, (image, matrix), check_trace=False) if torchscript_is_available() else None
         image = image.expand(src_batch, -1, -1, -1)
         matrix = matrix.expand(transform_batch, -1, -1)
         if src_batch == transform_batch or (src_batch > 0 and transform_batch == 1):
             expected = warp(image, matrix)
-            self.assert_close(traced(image, matrix), expected)
+            if traced is not None:
+                self.assert_close(traced(image, matrix), expected)
         else:
             with pytest.raises(RuntimeError):
                 warp(image, matrix)
-            with pytest.raises(RuntimeError):
-                traced(image, matrix)
+            if traced is not None:
+                with pytest.raises(RuntimeError):
+                    traced(image, matrix)
 
     def test_smoke(self, device, dtype):
         batch_size, channels, height, width = 1, 2, 3, 4
