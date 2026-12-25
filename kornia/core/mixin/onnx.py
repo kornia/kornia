@@ -221,6 +221,7 @@ _PER_CALL_STATE = (
     "_lazy_matrix_args",
     "_transform_matrix_params",
     "_transform_matrix_params_snapshot",
+    "_transform_matrix_gate_override",
     "_transform_matrices",
     "input_dtype",
     "mask_dtype",
