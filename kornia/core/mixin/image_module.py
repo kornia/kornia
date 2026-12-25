@@ -31,6 +31,13 @@ from kornia.core.external import numpy as np
 from kornia.core.utils import is_exporting
 
 
+def _is_numpy_array(arg: Any) -> bool:
+    # Look NumPy up instead of importing it through the lazy loader: an array can exist only once NumPy is
+    # imported, and an import inside a compiled ``forward`` is a graph break (``importlib.import_module``).
+    numpy_module = sys.modules.get("numpy")
+    return numpy_module is not None and isinstance(arg, numpy_module.ndarray)
+
+
 def _is_pil_image(arg: Any) -> bool:
     # A PIL image exists only once PIL is imported: look the module up instead of importing it through the lazy
     # loader, which on an install without the "image" extra raises, asks or installs Pillow for an input that cannot
@@ -270,7 +277,7 @@ class ImageModuleMixIn:
             return True
         if isinstance(arg, torch.Tensor):
             return True
-        if isinstance(arg, np.ndarray):
+        if _is_numpy_array(arg):
             return True
         return _is_pil_image(arg)
 
