@@ -22,7 +22,7 @@ import kornia
 from kornia.core._compat import torch_version_lt
 from kornia.core.exceptions import ShapeError
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 class TestImageHistogram2d(BaseTester):
@@ -80,6 +80,7 @@ class TestImageHistogram2d(BaseTester):
         centers = torch.linspace(0, 255, 8, device=device, dtype=torch.float64)
         self.gradcheck(TestImageHistogram2d.fcn, (sample, 0.0, 255.0, 8, None, centers, True, kernel))
 
+    @requires_torchscript
     @pytest.mark.parametrize("kernel", ["triangular", "gaussian", "uniform", "epanechnikov"])
     def test_jit(self, device, dtype, kernel):
         sample = torch.linspace(0, 255, 10, device=device, dtype=dtype)
@@ -528,6 +529,7 @@ class TestHistogram2d(BaseTester):
         bandwidth = torch.tensor(0.9, device=device, dtype=torch.float64)
         self.gradcheck(TestHistogram2d.fcn, (inp1, inp2, bins, bandwidth))
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         sample1 = torch.linspace(0, 255, 10, device=device, dtype=dtype).unsqueeze(0)
         sample2 = torch.linspace(0, 255, 10, device=device, dtype=dtype).unsqueeze(0)
@@ -608,6 +610,7 @@ class TestHistogram(BaseTester):
         bandwidth = torch.tensor(0.9, device=device, dtype=torch.float64)
         self.gradcheck(TestHistogram.fcn, (inp, bins, bandwidth))
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         input1 = torch.linspace(0, 255, 10, device=device, dtype=dtype).unsqueeze(0)
         bins = torch.linspace(0, 255, 10, device=device, dtype=dtype)

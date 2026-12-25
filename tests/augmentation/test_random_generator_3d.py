@@ -32,7 +32,7 @@ from kornia.augmentation.random_generator import (
 from kornia.geometry.bbox import infer_bbox_shape3d
 
 from testing.augmentation.utils import float32_literal_tolerance
-from testing.base import assert_close
+from testing.base import assert_close, requires_torchscript
 
 
 class RandomGeneratorBaseTests:
@@ -207,6 +207,7 @@ class TestRandomPerspectiveGen3D(RandomGeneratorBaseTests):
         assert_close(res["start_points"], expected["start_points"], **tol)
         assert_close(res["end_points"], expected["end_points"], **tol)
 
+    @requires_torchscript
     @pytest.mark.parametrize("depth,height,width", [(1, 4, 4), (4, 1, 4), (4, 4, 1), (1, 1, 1), (2, 3, 5)])
     @pytest.mark.device_agnostic
     def test_traced_singleton_axis_5110(self, depth, height, width):

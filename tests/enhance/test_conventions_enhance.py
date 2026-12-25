@@ -24,7 +24,7 @@ import kornia
 from kornia.core.check import disable_checks, enable_checks
 from kornia.core.exceptions import BaseError, ShapeError, TypeCheckError
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 class TestEnhanceConventions(BaseTester):
@@ -450,6 +450,7 @@ class TestEnhanceConventions(BaseTester):
         ),
     }
 
+    @requires_torchscript
     @pytest.mark.parametrize("op", sorted(_SCRIPTABLE_FLOAT_ONLY_OPS))
     def test_convention_integer_image_check_keeps_torchscript_5981(self, op, device, dtype):
         # The ops that scripted before the check still script, match eager on a float image and reject an integer one.

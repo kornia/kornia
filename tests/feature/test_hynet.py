@@ -23,7 +23,13 @@ import torch
 from kornia.core.check import ShapeError
 from kornia.feature import TLU, FilterResponseNorm2d, HyNet
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, supports_conv2d
+from testing.base import (
+    DYNAMO_UNAVAILABLE_REASON,
+    BaseTester,
+    dynamo_is_available,
+    requires_torchscript,
+    supports_conv2d,
+)
 
 
 class TestHyNet(BaseTester):
@@ -110,6 +116,7 @@ class TestHyNet(BaseTester):
         compiled = torch.compile(model, fullgraph=True)
         self.assert_close(compiled(patches), expected)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         B, C, H, W = 2, 1, 32, 32
         patches = torch.rand(B, C, H, W, device=device, dtype=dtype)

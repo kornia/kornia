@@ -24,7 +24,7 @@ from torch.fx.experimental.proxy_tensor import make_fx
 import kornia
 from kornia.core.exceptions import BaseError, TypeCheckError
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available
+from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, requires_torchscript
 
 
 class TestConvDistanceTransform(BaseTester):
@@ -41,6 +41,7 @@ class TestConvDistanceTransform(BaseTester):
         actual = kornia.contrib.distance_transform(sample)
         self.assert_close(actual, expected, rtol=0, atol=0)
 
+    @requires_torchscript
     @pytest.mark.parametrize("ndim", [2, 3])
     def test_trace_keeps_propagating_on_new_data(self, ndim, device, dtype):
         dense = torch.ones((1, 1) + (17,) * ndim, device=device, dtype=dtype)

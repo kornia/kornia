@@ -28,7 +28,7 @@ from kornia.geometry import create_meshgrid
 from kornia.image import draw_convex_polygon, draw_rectangle
 from kornia.image.draw import draw_line, draw_point2d
 
-from testing.base import BaseTester, dynamo_is_available
+from testing.base import BaseTester, dynamo_is_available, requires_torchscript
 
 
 class TestDrawPoint(BaseTester):
@@ -230,6 +230,7 @@ class TestDrawPoint(BaseTester):
         assert img[0].nonzero().tolist() == [[0, 3], [3, 1]]  # (row, col): x 1.4 -> 1, y 2.6 -> 3
         assert img[:, 3, 1].tolist() == [1.0, 0.5, 0.25]
 
+    @requires_torchscript
     def test_jit_script_matches_eager(self, device, dtype):
         img = torch.zeros(3, 4, 5, device=device, dtype=dtype)
         points = torch.tensor([[1, 2], [3, 0]], device=device)
@@ -683,6 +684,7 @@ class TestDrawRectangle(BaseTester):
         expected[:, :, 1:5, 1:5] = 1
         self.assert_close(image, expected)
 
+    @requires_torchscript
     def test_outline_width_torchscript(self, dtype, device):
         image = torch.zeros(1, 1, 5, 5, dtype=dtype, device=device)
         rectangle = torch.tensor([[[0, 0, 4, 4]]], device=device)
@@ -939,6 +941,7 @@ class TestDrawRectangle(BaseTester):
         out = draw_rectangle(black_image, points, color=torch.tensor([1.0]))
         assert out.sum() == batch * 3 * (2 * height + 2 * width - 4)
 
+    @requires_torchscript
     @pytest.mark.parametrize("fill", [False, True])
     def test_jit_script_matches_eager(self, device, dtype, fill):
         # draw_rectangle compiles under torch.jit.script and matches eager; H != W, the second box has reversed corners

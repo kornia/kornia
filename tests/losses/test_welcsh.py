@@ -21,7 +21,7 @@ import torch
 import kornia
 from kornia.core.exceptions import BaseError
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 class TestWelschLoss(BaseTester):
@@ -33,6 +33,7 @@ class TestWelschLoss(BaseTester):
         self.assert_close(kornia.losses.welsch_loss(img1, img2, None), expected)
         self.assert_close(kornia.losses.WelschLoss(reduction=None)(img1, img2), expected)
 
+    @requires_torchscript
     @pytest.mark.parametrize("reduction", ["none", "mean", "sum", None])
     def test_jit(self, device, dtype, reduction):
         img1 = torch.rand(2, 3, 3, 3, device=device, dtype=dtype)

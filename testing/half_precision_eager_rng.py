@@ -172,7 +172,7 @@ AUDITED_EAGER_RNG_CALLS = tuple(
                     (f"tests/core/test_check.py::TestCheckShape::{test_name}",),
                     "value-independent",
                 )
-                for test_name, lines in (("test_valid", range(84, 88)), ("test_invalid", range(96, 100)))
+                for test_name, lines in (("test_valid", range(85, 89)), ("test_invalid", range(97, 101)))
                 for line in lines
             ),
             *(
@@ -199,7 +199,7 @@ AUDITED_EAGER_RNG_CALLS = tuple(
             ),
             *_audited(
                 "tests/image/test_draw.py",
-                463,
+                464,
                 "torch.rand",
                 4,
                 ("tests/image/test_draw.py::TestDrawLine::test_point_size",),

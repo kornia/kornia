@@ -30,7 +30,13 @@ from kornia.feature.sold2.sold2 import WunschLineMatcher, keypoints_to_grid
 from kornia.feature.sold2.sold2_detector import LineSegmentDetectionModule, line_map_to_segments, prob_to_junctions
 from kornia.feature.sold2.structures import DetectorCfg, LineDetectorCfg
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, skip_unsupported_autocast
+from testing.base import (
+    DYNAMO_UNAVAILABLE_REASON,
+    BaseTester,
+    dynamo_is_available,
+    skip_unsupported_autocast,
+    torchscript_is_available,
+)
 
 
 class TestLocalHeatmapRefinement(BaseTester):
@@ -892,11 +898,12 @@ class TestFloat16HourglassBatchNorm(BaseTester):
             self.assert_close(actual[key], expected[key], rtol=0.0, atol=0.0)
         block = model.model.backbone_net.net.fc[0]
         features = torch.rand(1, 256, 8, 8, device=device)
-        self.assert_close(torch.jit.script(block)(features), block(features), rtol=0.0, atol=0.0)
         fused = torch.ao.quantization.fuse_modules(block, [["0", "1", "2"]], inplace=False)
-        self.assert_close(torch.jit.script(fused)(features), fused(features), rtol=0.0, atol=0.0)
         block16 = copy.deepcopy(block).half()
-        self.assert_close(torch.jit.script(block16)(features.half()), block16(features.half()), rtol=0.0, atol=0.0)
+        if torchscript_is_available():
+            self.assert_close(torch.jit.script(block)(features), block(features), rtol=0.0, atol=0.0)
+            self.assert_close(torch.jit.script(fused)(features), fused(features), rtol=0.0, atol=0.0)
+            self.assert_close(torch.jit.script(block16)(features.half()), block16(features.half()), rtol=0.0, atol=0.0)
         model16 = copy.deepcopy(model).half()
         traced16 = torch.fx.symbolic_trace(model16.model)
         expected, actual = model16.model(x.half()), traced16(x.half())

@@ -29,7 +29,7 @@ from kornia.geometry.liegroup.so3 import _so3_small_angle_coefficients
 from kornia.geometry.quaternion import Quaternion
 from kornia.geometry.vector import Vector3
 
-from testing.base import BaseTester, assert_deepcopy_copies_state_as_leaves
+from testing.base import BaseTester, assert_deepcopy_copies_state_as_leaves, requires_torchscript
 
 
 class TestSo3(BaseTester):
@@ -321,6 +321,7 @@ class TestSo3(BaseTester):
             value = torch.autograd.grad(value, z, create_graph=True)[0]
         self.assert_close(value, z.new_tensor(expected))
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         # Scripting is not part of the contract, so the graph is traced. It is evaluated on another input, with an
         # identity row, so a branch taken while tracing would show up as a mismatch against eager.

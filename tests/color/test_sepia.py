@@ -20,7 +20,7 @@ import torch
 
 import kornia
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 class TestSepia(BaseTester):
@@ -87,6 +87,7 @@ class TestSepia(BaseTester):
         input_tensor = torch.rand(batch_shape, device=device, dtype=torch.float64)
         self.gradcheck(kornia.color.sepia, (input_tensor,))
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         op = kornia.color.sepia
         op_script = torch.jit.script(op)

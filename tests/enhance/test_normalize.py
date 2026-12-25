@@ -22,7 +22,7 @@ import torch
 
 import kornia
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 class TestNormalizeOnnx(BaseTester):
@@ -695,7 +695,7 @@ class TestNormalizeMinMax(BaseTester):
         self.assert_close(actual, torch.full(image.shape, -2.0, device=device))
 
     @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS does not support float64")
-    @pytest.mark.parametrize("scripted", [False, True])
+    @pytest.mark.parametrize("scripted", [False, pytest.param(True, marks=requires_torchscript)])
     def test_integer_follows_default_dtype(self, device, scripted):
         """The integer promotion follows normalize/denormalize and torch's default floating dtype."""
         image = torch.tensor([-128, 0, 127], device=device, dtype=torch.int8).reshape(1, 3)
@@ -710,6 +710,7 @@ class TestNormalizeMinMax(BaseTester):
         finally:
             torch.set_default_dtype(previous)
 
+    @requires_torchscript
     @pytest.mark.parametrize("input_dtype", [torch.int8, torch.bool])
     def test_integer_jit(self, device, input_dtype):
         """Scripted min-max normalization uses the same integer promotion as eager execution."""
@@ -824,6 +825,7 @@ class TestNormalizeMinMax(BaseTester):
         actual = kornia.enhance.normalize_min_max(x, min_val=-1.0, max_val=1.0)
         self.assert_close(actual, expected, low_tolerance=True)
 
+    @requires_torchscript
     @pytest.mark.parametrize(
         "shape", [(1, 1, 1, 1), (6, 8), (3, 6, 8), (2, 3, 6, 8), (2, 2, 3, 6, 8), (0, 3, 6, 8), (2, 0, 3, 6, 8)]
     )
