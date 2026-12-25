@@ -110,6 +110,30 @@ class TestRgbToBgr(BaseTester):
         self.assert_close(ops(img), fcn(img))
 
 
+class TestBgrToRgba(BaseTester):
+    def test_exception(self, device, dtype):
+        with pytest.raises(TypeError, match=r"not a torch\.Tensor"):
+            kornia.color.bgr_to_rgba([0.0], 0.0)
+
+        img = torch.ones(1, 1, 1, device=device, dtype=dtype)
+        with pytest.raises(ValueError, match="Input size"):
+            kornia.color.bgr_to_rgba(img, 0.0)
+
+        img = torch.ones(3, 1, 1, device=device, dtype=dtype)
+        with pytest.raises(TypeError, match="alpha_val type"):
+            kornia.color.bgr_to_rgba(img, 1)
+
+
+class TestRgbaToBgr(BaseTester):
+    def test_exception(self, device, dtype):
+        with pytest.raises(TypeError, match=r"not a torch\.Tensor"):
+            kornia.color.rgba_to_bgr([0.0])
+
+        img = torch.ones(3, 1, 1, device=device, dtype=dtype)
+        with pytest.raises(ValueError, match="Input size"):
+            kornia.color.rgba_to_bgr(img)
+
+
 class TestRgbToRgba(BaseTester):
     @pytest.mark.parametrize("shape", [(1, 3, 4, 4), (2, 3, 2, 4), (3, 3, 4, 1), (3, 2, 1)])
     def test_cardinality(self, device, dtype, shape):
