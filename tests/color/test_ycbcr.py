@@ -21,7 +21,7 @@ from torch.autograd import gradcheck
 
 import kornia
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 class TestRgbToYcbcr(BaseTester):
@@ -118,6 +118,7 @@ class TestRgbToYcbcr(BaseTester):
         img = torch.rand(B, C, H, W, device=device, dtype=torch.float64, requires_grad=True)
         assert gradcheck(kornia.color.rgb_to_ycbcr, (img,), raise_exception=True, fast_mode=True)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         B, C, H, W = 2, 3, 4, 4
         img = torch.rand(B, C, H, W, device=device, dtype=dtype)
@@ -230,6 +231,7 @@ class TestYcbcrToRgb(BaseTester):
         img = torch.rand(B, C, H, W, device=device, dtype=torch.float64, requires_grad=True)
         assert gradcheck(kornia.color.ycbcr_to_rgb, (img,), raise_exception=True, fast_mode=True)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         B, C, H, W = 2, 3, 4, 4
         img = torch.rand(B, C, H, W, device=device, dtype=dtype)

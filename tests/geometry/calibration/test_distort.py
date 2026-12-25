@@ -22,7 +22,13 @@ from kornia.geometry.calibration.distort import distort_points, tilt_projection
 from kornia.geometry.calibration.undistort import undistort_points
 from kornia.geometry.camera.distortion_affine import distort_points_affine
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, skip_unsupported_autocast
+from testing.base import (
+    DYNAMO_UNAVAILABLE_REASON,
+    BaseTester,
+    dynamo_is_available,
+    requires_torchscript,
+    skip_unsupported_autocast,
+)
 from testing.geometry.linalg import euler_angles_to_rotation_matrix
 
 
@@ -113,6 +119,7 @@ class TestZeroTiltGradients(BaseTester):
         self.assert_close(actual, expected)
         self.assert_close(torch.autograd.grad(actual.sum(), dist)[0], torch.autograd.grad(expected.sum(), dist)[0])
 
+    @requires_torchscript
     def test_jit(self, op, device, dtype):
         points = torch.tensor([[[0.3, 0.2]]], device=device, dtype=dtype)
         K = torch.eye(3, device=device, dtype=dtype)[None]
@@ -446,6 +453,7 @@ class TestDistortPoints(BaseTester):
         wrong = (p_z @ r.transpose(-1, -2)) @ inverse
         assert (wrong - identity).abs().max().item() > 0.1
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         # A random K has fx, fy < 1, and with random coefficients the distortion polynomial
         # overflows float16 on some draws, so eager and scripted both return nan and cannot be

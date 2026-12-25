@@ -30,6 +30,8 @@ from testing.base import (
     BaseTester,
     dynamic_export_is_available,
     dynamo_is_available,
+    requires_torchscript,
+    torchscript_is_available,
 )
 
 
@@ -484,6 +486,7 @@ class TestGetPerspectiveTransform(BaseTester):
         assert expected.isfinite().all()
         self.assert_close(op_optimized(points_src, points_dst), expected)
 
+    @requires_torchscript
     def test_zero_bottom_right_entry_jit_6435(self, device, dtype):
         points_src = torch.tensor(self._zero_h22_src, device=device, dtype=dtype)
         points_dst = torch.tensor(self._zero_h22_dst, device=device, dtype=dtype)
@@ -656,6 +659,7 @@ class TestWarpAffine(BaseTester):
             actual = session.run(None, {"image": batch_image.numpy(), "matrix": batch_matrix.numpy()})[0]
             self.assert_close(torch.from_numpy(actual), model(batch_image, batch_matrix))
 
+    @requires_torchscript
     @pytest.mark.parametrize("src_batch,transform_batch", [(0, 1), (1, 0), (0, 0), (1, 1), (4, 1), (4, 4), (1, 4)])
     def test_trace_preserves_batch_semantics(self, src_batch, transform_batch, device, dtype):
         if device.type == "mps" and 0 in (src_batch, transform_batch) and torch_version_lt(2, 14, 0):
@@ -702,6 +706,7 @@ class TestWarpAffine(BaseTester):
         self.assert_close(actual, expected)
         self.assert_close(actual, literal)
 
+    @requires_torchscript
     @pytest.mark.parametrize("dsize", [(1, 4), (3, 1)])
     def test_singleton_identity_survives_tracing(self, dsize, device, dtype):
         src = torch.arange(12.0, device=device, dtype=dtype).reshape(1, 1, 3, 4)
@@ -852,6 +857,7 @@ class TestWarpAffine(BaseTester):
 
         self.assert_close(img_a[:, :, :1, :1].squeeze(), fill_value.squeeze())
 
+    @requires_torchscript
     @pytest.mark.parametrize("align_corners", [True, False])
     @pytest.mark.parametrize("padding_mode", ["zeros", "fill"])
     def test_jit_script(self, device, dtype, align_corners, padding_mode):
@@ -894,6 +900,7 @@ class TestWarpPerspective(BaseTester):
         # H and s*H describe the same projective map: dL/d(s*H) = (dL/dH)/s.
         self.assert_close(actual_grad * scale, reference_grad)
 
+    @requires_torchscript
     @pytest.mark.applies_to(
         dtypes=("float32", "float64"), reason="these scales test the float32/float64 arithmetic range"
     )
@@ -1712,6 +1719,7 @@ class TestGetPerspectiveTransformAutocast(BaseTester):
         mapped = kornia.geometry.linalg.transform_points(actual, src)
         self.assert_close(mapped, dst, atol=1e-3, rtol=0)
 
+    @requires_torchscript
     def test_still_scriptable_6168(self, device, dtype):
         # TorchScript has no context managers, so a scripted call skips the autocast guard; it must keep scripting.
         src = torch.tensor([[[0.0, 0.0], [10.0, 0.0], [10.0, 8.0], [0.0, 8.0]]], device=device, dtype=dtype)
@@ -1802,6 +1810,7 @@ class TestWarpAutocast(BaseTester):
         actual = torch.autograd.grad(out.sum(), matrix)[0]
         self.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
 
+    @requires_torchscript
     @pytest.mark.parametrize("op_name", ["warp_affine", "warp_perspective"])
     def test_trace_in_a_region_6573(self, op_name, device):
         # Tracing takes the other grid path, F.affine_grid or transform_points, both matrix products. A trace taken in
@@ -1814,6 +1823,7 @@ class TestWarpAutocast(BaseTester):
         # A compiled or traced graph differs from eager by up to 4.1e-05, over the float32 default.
         self.assert_close(traced(image, matrix), expected, rtol=1e-3, atol=1e-3)
 
+    @requires_torchscript
     @pytest.mark.parametrize("op_name", ["warp_affine", "warp_perspective"])
     def test_still_scriptable_6573(self, op_name, device, dtype):
         # TorchScript has no context managers, so a scripted call skips the autocast guard; it must keep scripting.
@@ -2209,6 +2219,7 @@ class TestWarpOnePixelSourceAxis6433(BaseTester):
             warper.precompute_warp_grid(homography)
         self.assert_close(warper(row) if cached else warper(row, homography), row)
 
+    @requires_torchscript
     @pytest.mark.parametrize("op_name", ["warp_affine", "warp_perspective"])
     @pytest.mark.parametrize("padding_mode", ["zeros", "border", "reflection", "fill"])
     @pytest.mark.parametrize("shape", [(1, 2, 0, 4), (1, 2, 4, 0), (1, 2, 0, 0), (1, 2, 0, 1), (1, 2, 1, 0)])
@@ -2258,8 +2269,9 @@ class TestWarpOnePixelSourceAxis6433(BaseTester):
             def forward(self, image, transform):
                 return warp(image, transform, (3, 4), padding_mode=padding_mode)
 
-        traced = torch.jit.trace(Warp(), (torch.rand(2, 2, 5, 6, device=device), matrix), check_trace=False)
-        assert traced(source, matrix).shape == (2, 0, 3, 4)
+        if torchscript_is_available():
+            traced = torch.jit.trace(Warp(), (torch.rand(2, 2, 5, 6, device=device), matrix), check_trace=False)
+            assert traced(source, matrix).shape == (2, 0, 3, 4)
         if dynamic_export_is_available():
             dim = torch.export.Dim
             dims = {1: dim("C", min=0, max=8), 2: dim("H", min=1, max=64), 3: dim("W", min=1, max=64)}
@@ -2321,6 +2333,7 @@ class TestWarpOnePixelSourceAxis6433(BaseTester):
         matrix = torch.eye(4 if volume else 3, device=device, dtype=dtype)[None][:, :rows]
         warp(src, matrix, (1, 1, 1) if volume else (1, 4), align_corners=False)
 
+    @requires_torchscript
     @pytest.mark.parametrize("op_name", ["warp_affine", "warp_perspective"])
     @pytest.mark.parametrize("padding_mode", ["zeros", "border", "reflection", "fill"])
     def test_script(self, op_name, padding_mode, device):
@@ -2331,6 +2344,7 @@ class TestWarpOnePixelSourceAxis6433(BaseTester):
         out = scripted(row, matrix, (1, 4), padding_mode=padding_mode)
         self.assert_close(out, warp(row, matrix, (1, 4), padding_mode=padding_mode), atol=0.0, rtol=0.0)
 
+    @requires_torchscript
     @pytest.mark.parametrize("op_name", ["warp_affine", "warp_perspective"])
     @pytest.mark.parametrize("padding_mode", ["zeros", "border", "reflection", "fill"])
     @pytest.mark.parametrize(

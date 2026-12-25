@@ -25,7 +25,14 @@ import kornia.geometry.transform as proj
 from kornia.core.exceptions import ShapeError
 from kornia.core.utils import _torch_grid_sample, _torch_inverse_cast
 
-from testing.base import DYNAMIC_EXPORT_UNAVAILABLE_REASON, BaseTester, assert_close, dynamic_export_is_available
+from testing.base import (
+    DYNAMIC_EXPORT_UNAVAILABLE_REASON,
+    BaseTester,
+    assert_close,
+    dynamic_export_is_available,
+    requires_torchscript,
+    torchscript_is_available,
+)
 
 
 class TestWarpAffine3dEmptyBatch(BaseTester):
@@ -611,22 +618,28 @@ class TestHomographyWarp3dVoxelCoordinates(BaseTester):
         src_homo_dst = torch.eye(4, device=device, dtype=torch.float32).repeat(2, 1, 1)
         src_homo_dst[1, 0, 3] = -1.0
         expected = self._warp(volume, src_homo_dst, (1, 2, width), align_corners=align_corners)
-        scripted = torch.jit.script(proj.homography_warp3d)
 
         with torch.autocast(device.type, dtype=torch.bfloat16):
             actual = self._warp(volume, src_homo_dst, (1, 2, width), align_corners=align_corners)
+
+        assert actual.dtype == torch.float32
+        self.assert_close(actual, expected, rtol=0, atol=0)
+        self.assert_close(expected[0, ..., 1:-1], volume[0, ..., 1:-1])
+        if not torchscript_is_available():
+            return
+
+        scripted = torch.jit.script(proj.homography_warp3d)
+        with torch.autocast(device.type, dtype=torch.bfloat16):
             actual_scripted = scripted(
                 volume, src_homo_dst, (1, 2, width), align_corners=align_corners, normalized_coordinates=False
             )
-
-        assert actual.dtype == actual_scripted.dtype == torch.float32
-        self.assert_close(actual, expected, rtol=0, atol=0)
+        assert actual_scripted.dtype == torch.float32
         # From its second call on CUDA, TorchScript's fuser may contract the voxel normalization into
         # FMAs, a few float32 ulps from eager; a bfloat16 matrix product would be whole voxels off.
         tol = 0.0 if device.type == "cpu" else 1e-3
         self.assert_close(actual_scripted, expected, rtol=0, atol=tol)
-        self.assert_close(expected[0, ..., 1:-1], volume[0, ..., 1:-1])
 
+    @requires_torchscript
     @pytest.mark.parametrize("align_corners", [True, False])
     def test_torchscript(self, align_corners, device, dtype):
         # A scripted call computes the eager voxel grid, bit for bit on the CPU. On CUDA, torch.jit.script returns the
@@ -1018,6 +1031,7 @@ class TestWarp3dAutocast(BaseTester):
         actual = torch.autograd.grad(out.sum(), matrix)[0]
         self.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
 
+    @requires_torchscript
     def test_warp_perspective3d_still_scriptable_6573(self, device, dtype):
         # TorchScript has no context managers, so a scripted call skips the autocast guard; it must keep scripting.
         volume = torch.rand(1, 2, 4, 5, 6, device=device, dtype=dtype)
@@ -1413,6 +1427,7 @@ class TestWarp3dOneVoxelSourceAxis6433(BaseTester):
         matrix = matrix.clone().requires_grad_()
         self.gradcheck(proj.warp_affine3d, (volume.detach(), matrix[:, :3], (1, 2, 3)))
 
+    @requires_torchscript
     @pytest.mark.parametrize("op_name", ["warp_affine3d", "warp_perspective3d"])
     @pytest.mark.parametrize("padding_mode", ["zeros", "border", "reflection"])
     @pytest.mark.parametrize(
@@ -1431,6 +1446,7 @@ class TestWarp3dOneVoxelSourceAxis6433(BaseTester):
         traced = torch.jit.trace(Warp(), (example, matrix), check_trace=False)
         self.assert_close(traced(runtime, matrix), Warp()(runtime, matrix), low_tolerance=True)
 
+    @requires_torchscript
     def test_script_warp_perspective3d(self, device):
         volume = self._volume((1, 2, 3), device, torch.float32)
         matrix = self._shift(0.0, 0.0, 0.5, device, torch.float32)

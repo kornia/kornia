@@ -24,7 +24,7 @@ import kornia.augmentation.utils.helpers as augmentation_helpers
 from kornia.core import ops as core_ops
 from kornia.core.utils import _to_device_nonblocking, _torch_inverse_cast
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available
+from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, requires_torchscript
 
 requires_cuda = pytest.mark.applies_to(devices=("cuda",), reason="needs a CUDA device")
 
@@ -83,6 +83,7 @@ class TestToDeviceNonblocking(BaseTester):
         (_to_device_nonblocking(leaf, device, torch.float32) * weights).sum().backward()
         self.assert_close(leaf.grad, torch.tensor([2.0, 3.0, 4.0], dtype=torch.float64))
 
+    @requires_torchscript
     def test_scriptable(self, device, dtype) -> None:
         scripted = torch.jit.script(_to_device_nonblocking)
         src = torch.rand(3, dtype=torch.float64)

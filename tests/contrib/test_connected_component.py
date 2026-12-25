@@ -20,7 +20,7 @@ import torch
 
 import kornia
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 class TestConnectedComponents(BaseTester):
@@ -189,6 +189,7 @@ class TestConnectedComponents(BaseTester):
         assert out.shape == shape
         assert out.dtype == torch.int64
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         B, C, H, W = 2, 1, 4, 4
         img = torch.ones(B, C, H, W, device=device, dtype=dtype)

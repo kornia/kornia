@@ -24,7 +24,7 @@ from kornia.core.exceptions import BaseError
 from kornia.geometry.conversions import convert_points_to_homogeneous
 from kornia.geometry.epipolar.essential import _refine_essential_lm
 
-from testing.base import BaseTester, skip_unsupported_autocast
+from testing.base import BaseTester, requires_torchscript, skip_unsupported_autocast
 from testing.geometry.create import generate_two_view_random_scene
 from testing.two_view import (
     ONE_ROUNDING_EPS,
@@ -1649,6 +1649,7 @@ class TestEssentialDecompositionAutocast(BaseTester):
             assert out.dtype == ref.dtype
             self.assert_close(out, ref, atol=0, rtol=0)
 
+    @requires_torchscript
     @pytest.mark.parametrize(
         "fn",
         [

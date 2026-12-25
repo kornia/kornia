@@ -21,7 +21,7 @@ from numpy.testing import assert_almost_equal
 
 from kornia.contrib.object_detection import BoxFiltering
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 class TestBoxFiltering:
@@ -172,6 +172,7 @@ class TestBoxFilteringDevice(BaseTester):
         assert expected[0, 0, 1] == boxes[0, 0, 1]
         self.assert_close(BoxFiltering(0.3, filter_as_zero=True).half()(boxes), expected, rtol=0, atol=0)
 
+    @requires_torchscript
     @pytest.mark.parametrize("kwargs", [{}, {"confidence_threshold": 0.5, "classes_to_keep": [0, 1, 2]}])
     def test_jit_6180(self, device, dtype, kwargs):
         module = BoxFiltering(filter_as_zero=True, **kwargs).to(device)

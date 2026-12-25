@@ -20,7 +20,7 @@ import torch
 
 from kornia.feature import TFeat
 
-from testing.base import BaseTester, supports_conv2d
+from testing.base import BaseTester, requires_torchscript, supports_conv2d
 
 
 class TestTFeat(BaseTester):
@@ -46,6 +46,7 @@ class TestTFeat(BaseTester):
         tfeat = TFeat(pretrained=False).to(patches.device, patches.dtype).eval()
         self.gradcheck(tfeat, (patches,), eps=1e-2, atol=1e-2)
 
+    @requires_torchscript
     @pytest.mark.slow
     def test_jit(self, device, dtype):
         B, C, H, W = 2, 1, 32, 32

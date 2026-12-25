@@ -49,6 +49,7 @@ from testing.base import (
     DYNAMIC_EXPORT_UNAVAILABLE_REASON,
     BaseTester,
     dynamic_export_is_available,
+    requires_torchscript,
     supports_reflect_padding,
     supports_replicate_padding,
     supports_replicate_padding_3d,
@@ -82,6 +83,7 @@ class TestSpatialPadding(BaseTester):
         expected = image.expand(1, 1, 6, 10)
         self.assert_close(_pad(image, [4, 5, 2, 3], border_type), expected, rtol=0, atol=0)
 
+    @requires_torchscript
     @pytest.mark.parametrize("border_type", ["reflect", "circular"])
     def test_scripted_extension_matches_eager(self, device, dtype, border_type):
         """Preserve scripted padding while extending a singleton axis."""
@@ -169,6 +171,7 @@ class TestThinFilterBorders(BaseTester):
         expected = torch.tensor([0.49293855510271617, 0.5070614448972839], device=device, dtype=dtype)
         self.assert_close(gaussian_blur2d(image, 7, (1.0, 1.0))[0, 0, :, 1000], expected)
 
+    @requires_torchscript
     @pytest.mark.parametrize("border_type", ["reflect", "circular"])
     def test_trace_from_a_singleton_axis_keeps_other_sizes(self, device, dtype, border_type):
         """Preserve eager filter values when a singleton trace receives another image size."""
@@ -182,6 +185,7 @@ class TestThinFilterBorders(BaseTester):
             image = torch.arange(height * width, device=device, dtype=dtype).reshape(1, 1, height, width) / 256
             self.assert_close(traced(image), filter2d(image, kernel, border_type))
 
+    @requires_torchscript
     def test_trace_of_the_extension_accepts_a_singleton_axis(self, device, dtype):
         """Retain a nonzero reflection period when a short-axis trace receives a singleton."""
         kernel = torch.ones((1, 5, 5), device=device, dtype=dtype) / 25

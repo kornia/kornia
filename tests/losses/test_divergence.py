@@ -23,7 +23,7 @@ import torch
 import kornia
 from kornia.core.exceptions import BaseError, ShapeError
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 class TestDivergenceLoss(BaseTester):
@@ -66,6 +66,7 @@ class TestDivergenceLoss(BaseTester):
         assert actual.dtype == input_dtype
         assert torch.equal(actual, expected)
 
+    @requires_torchscript
     @pytest.mark.parametrize("loss", [kornia.losses.kl_div_loss_2d, kornia.losses.js_div_loss_2d])
     def test_jit(self, loss, device, dtype):
         """Keep both public divergence losses scriptable, including their empty-cell handling."""

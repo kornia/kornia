@@ -34,6 +34,7 @@ from testing.base import (
     BaseTester,
     assert_deepcopy_copies_state_as_leaves,
     dynamo_is_available,
+    requires_torchscript,
 )
 
 
@@ -160,6 +161,7 @@ class TestSe3(BaseTester):
         self.assert_close(jac[:3, 4:], torch.eye(3, device=device, dtype=dtype))
         self.assert_close(jac[:3, 1:4], So3.hat(qt[0, 4:]))
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         # Scripting is not part of the contract, so the graph is traced. It is evaluated on another input, with an
         # identity row, so a branch taken while tracing would show up as a mismatch against eager.

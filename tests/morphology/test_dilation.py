@@ -24,7 +24,13 @@ from kornia.morphology import bottom_hat, closing, dilation, erosion, gradient, 
 from kornia.morphology import morphology as morphology_module
 from kornia.morphology.morphology import _records_grad, _resolve_engine
 
-from testing.base import BaseTester, assert_close, supports_reflect_padding, supports_replicate_padding
+from testing.base import (
+    BaseTester,
+    assert_close,
+    requires_torchscript,
+    supports_reflect_padding,
+    supports_replicate_padding,
+)
 from testing.parametrized_tester import parametrized_test
 
 
@@ -190,6 +196,7 @@ class TestDilate(BaseTester):
 
         assert torch.equal(actual, expected)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         op = dilation
         op_script = torch.jit.script(op)
@@ -510,6 +517,7 @@ class TestDilate(BaseTester):
 
         assert torch.equal(actual, expected)
 
+    @requires_torchscript
     def test_shift_engine_jit_save(self):
         import io
 
@@ -564,6 +572,7 @@ class TestDilate(BaseTester):
 
         assert calls == [True, False, True]
 
+    @requires_torchscript
     def test_shift_engine_jit(self, device, dtype):
         op_script = torch.jit.script(dilation)
         tensor = torch.rand(1, 2, 7, 7, device=device, dtype=dtype)

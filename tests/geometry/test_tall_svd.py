@@ -21,7 +21,12 @@ import torch
 from kornia.core.exceptions import ValueCheckError
 from kornia.geometry import find_essential, fit_plane, solve_pnp_dlt
 
-from testing.base import DYNAMIC_EXPORT_UNAVAILABLE_REASON, BaseTester, dynamic_export_is_available
+from testing.base import (
+    DYNAMIC_EXPORT_UNAVAILABLE_REASON,
+    BaseTester,
+    dynamic_export_is_available,
+    requires_torchscript,
+)
 
 
 class TestTallCudaSvd(BaseTester):
@@ -32,6 +37,7 @@ class TestTallCudaSvd(BaseTester):
         for rows, cols, expected in ((33, 3, on_cuda), (33, 32, on_cuda), (32, 3, False), (33, 33, False)):
             assert _reduce_tall_cuda_svd(torch.zeros(1, rows, cols, device=device)) is expected
 
+    @requires_torchscript
     @pytest.mark.applies_to(devices=("cuda",), reason="R-only QR is used only on CUDA")
     def test_traced_find_essential_keeps_backward_6559(self, device):
         # Inputs to a replayed trace may need gradients even when the trace inputs did not.

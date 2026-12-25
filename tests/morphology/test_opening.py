@@ -20,7 +20,7 @@ import torch
 
 from kornia.morphology import opening
 
-from testing.base import BaseTester, assert_close, supports_replicate_padding
+from testing.base import BaseTester, assert_close, requires_torchscript, supports_replicate_padding
 from testing.parametrized_tester import parametrized_test
 
 
@@ -109,6 +109,7 @@ class TestOpening(BaseTester):
         with pytest.raises(ValueError):
             assert opening(tensor, test)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         op = opening
         op_script = torch.jit.script(op)

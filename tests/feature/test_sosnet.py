@@ -20,7 +20,7 @@ import torch
 
 from kornia.feature import SOSNet
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available
+from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, requires_torchscript
 
 
 class TestSOSNet(BaseTester):
@@ -76,6 +76,7 @@ class TestSOSNet(BaseTester):
         compiled = torch.compile(model, fullgraph=True)
         self.assert_close(compiled(patches), expected)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         B, C, H, W = 2, 1, 32, 32
         # `torch.ones` drives a randomly initialised SOSNet to exactly zero (a ReLU collapse), which made

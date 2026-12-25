@@ -30,7 +30,7 @@ from kornia.feature.dedode.transformer.layers.attention import Attention
 from kornia.feature.dedode.transformer.layers.patch_embed import PatchEmbed
 from kornia.feature.dedode.utils import dedode_denormalize_pixel_coordinates
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 # Eager runs in half precision, but the compiled outputs differ from it by more than the tolerances of the compiled
 # tests (torch 2.14 CPU: descriptors by 4e-4 in float16 and 3e-3 in bfloat16; the last bfloat16 keypoints of the top
@@ -96,6 +96,7 @@ class TestMemEffAttention(BaseTester):
 
 
 class TestPatchEmbed(BaseTester):
+    @requires_torchscript
     def test_jit_script(self, device, dtype):
         # TorchScript compiles the patch-size checks, whose messages format the input shape rather than a lambda
         embed = PatchEmbed(img_size=32, patch_size=4, in_chans=3, embed_dim=8).to(device, dtype)

@@ -30,7 +30,7 @@ from kornia.feature import HardNet, HardNet8, HyNet, LAFAffNetShapeEstimator, Or
 from kornia.feature._layout import _patch_conv_layout
 from kornia.feature.laf import laf_from_center_scale_ori
 
-from testing.base import BaseTester
+from testing.base import BaseTester, torchscript_is_available
 
 NETWORKS = {
     "HardNet": HardNet,
@@ -181,7 +181,8 @@ class TestPatchConvLayout(BaseTester):
         # another Conv2d had been scripted, and convolved in a different layout from eager. Scripting a Conv2d first
         # sets up that state. Eager must find a loop's convolutions by type, so that one without the mark still gets the
         # layout. Counting the calls discriminates on every CPU, also where ``_patch_conv_layout`` keeps the layout.
-        torch.jit.script(nn.Conv2d(3, 5, 7))
+        if torchscript_is_available():
+            torch.jit.script(nn.Conv2d(3, 5, 7))
         net = NETWORKS[name](pretrained=False).eval()
         convs = [layer for layer in _change(name, net, change) if isinstance(layer, nn.Conv2d)] if name in LOOPS else []
         calls = []
@@ -203,7 +204,8 @@ class TestPatchConvLayout(BaseTester):
                 hook.remove()
         assert len(inputs) == len(convs)
         assert all(any(x is call for call in calls) for x in inputs)
-        assert len(_call_sites(torch.jit.script(net))) == len(calls)
+        if torchscript_is_available():
+            assert len(_call_sites(torch.jit.script(net))) == len(calls)
 
     @pytest.mark.parametrize("change", [None, *CHANGES])
     @pytest.mark.parametrize("name", LOOPS)
@@ -211,7 +213,8 @@ class TestPatchConvLayout(BaseTester):
         # The layouts the convolutions run in, eager and scripted, after another Conv2d was scripted first. Where
         # ``_patch_conv_layout`` keeps the layout (CPU without oneDNN, float64, CUDA float32) every layout is the
         # default, so they cannot tell a skipped call; test_scripted_network_sets_the_layout_where_eager_does can.
-        torch.jit.script(nn.Conv2d(3, 5, 7))
+        if torchscript_is_available():
+            torch.jit.script(nn.Conv2d(3, 5, 7))
         torch.manual_seed(0)
         net = NETWORKS[name](pretrained=False).eval()
         _change(name, net, change)
@@ -219,14 +222,17 @@ class TestPatchConvLayout(BaseTester):
         probe = torch.empty(1, 2, 3, 3, device=device, dtype=dtype)
         expected = "c" if _patch_conv_layout(probe) is not probe else "n"
         x = torch.rand(3, 1, 32, 32, device=device, dtype=dtype)
+        with torch.no_grad(), _ConvolutionLayouts() as eager:
+            expected_out = net(x)
+        assert {layout for layout in eager.layouts if layout != "b"} == {expected}
+        if not torchscript_is_available():
+            return
+
         with torch.no_grad():
-            with _ConvolutionLayouts() as eager:
-                expected_out = net(x)
             scripted = torch.jit.script(net)
             scripted(x)
             with _ConvolutionLayouts() as script:
                 actual = scripted(x)
-        assert {layout for layout in eager.layouts if layout != "b"} == {expected}
         assert script.layouts == eager.layouts
         self.assert_close(actual, expected_out)
 

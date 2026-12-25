@@ -43,7 +43,7 @@ from kornia.core._compat import deprecated, scaled_dot_product_attention
 from kornia.feature.dedode.transformer.layers.attention import Attention as DeDoDeAttention
 from kornia.models.qwen25.vision import Qwen25VisionAttention
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 _HEAD = "Since kornia 0.8.3 the `old` is deprecated in favor of `new`."
 
@@ -952,6 +952,7 @@ class TestScaledDotProductAttention(BaseTester):
         param = inspect.signature(fresh.scaled_dot_product_attention).parameters["kernel_is_faulty"]
         assert param.default is expected_flag
 
+    @requires_torchscript
     @pytest.mark.parametrize(
         "make_module",
         [
@@ -964,6 +965,7 @@ class TestScaledDotProductAttention(BaseTester):
         # TorchScript cannot read a Python global, whatever its value: the helper takes the flag as a default argument.
         torch.jit.script(make_module().eval())
 
+    @requires_torchscript
     @pytest.mark.parametrize("faulty_platform", [False, True])
     def test_scripted_matches_eager(self, faulty_platform):
         # Pass the flag: TorchScript keeps the first compile of a function, so patching the default would not reach it.

@@ -24,7 +24,13 @@ from torch import nn
 import kornia
 import kornia.geometry.linalg as kgl
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, skip_unsupported_autocast
+from testing.base import (
+    DYNAMO_UNAVAILABLE_REASON,
+    BaseTester,
+    dynamo_is_available,
+    requires_torchscript,
+    skip_unsupported_autocast,
+)
 from testing.geometry.create import create_random_homography
 from testing.geometry.linalg import euler_angles_to_rotation_matrix, identity_matrix
 
@@ -421,6 +427,7 @@ class TestTransformPointsAutocast(BaseTester):
         for actual, expected in zip(gradients(True), gradients(False)):
             self.assert_close(actual, expected, rtol=0, atol=0)
 
+    @requires_torchscript
     def test_trace_in_a_region_with_a_parameter_6601(self, device):
         # A trace taken in the region recorded the half-precision casts, which stayed in the graph after the region.
         skip_unsupported_autocast(device, "bfloat16")
@@ -445,6 +452,7 @@ class TestTransformPointsAutocast(BaseTester):
             module.homography[0, 0, 2] += 1.0
         self.assert_close(traced(points), module(points), rtol=1e-3, atol=1e-3)
 
+    @requires_torchscript
     def test_still_scriptable_6601(self, device, dtype):
         # TorchScript has no context managers, so a scripted call skips the autocast guard; it must keep scripting.
         homography, points = self._inputs(device, dtype)

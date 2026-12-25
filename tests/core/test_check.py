@@ -57,7 +57,7 @@ from kornia.core.exceptions import (
     ValueCheckError,
 )
 
-from testing.base import BaseTester, dynamo_is_available
+from testing.base import BaseTester, dynamo_is_available, requires_torchscript
 
 
 class TestCheck:
@@ -71,6 +71,7 @@ class TestCheck:
     def test_invalid_raises_false(self):
         assert KORNIA_CHECK(False, "This should not raise", raises=False) is False
 
+    @requires_torchscript
     def test_jit(self):
         op_jit = torch.jit.script(KORNIA_CHECK)
         assert op_jit is not None
@@ -106,6 +107,7 @@ class TestCheckShape:
     def test_invalid_raises_false(self):
         assert KORNIA_CHECK_SHAPE(torch.rand(2, 3), ["1", "H", "W"], raises=False) is False
 
+    @requires_torchscript
     def test_jit(self):
         op_jit = torch.jit.script(KORNIA_CHECK_SHAPE)
         assert op_jit is not None
@@ -139,6 +141,7 @@ class TestCheckShape:
         assert exc.value.expected_shape == pattern
         assert KORNIA_CHECK_SHAPE(x, pattern, raises=False) is False
 
+    @requires_torchscript
     def test_jit_edge_patterns_5187(self, device, dtype):
         op = torch.jit.script(KORNIA_CHECK_SHAPE)
         scalar = torch.zeros((), device=device, dtype=dtype)
@@ -156,6 +159,7 @@ class TestCheckSameShape:
         assert KORNIA_CHECK_SAME_SHAPE(torch.rand(1, 2, 3), torch.rand(1, 2, 3)) is True
         assert KORNIA_CHECK_SAME_SHAPE(torch.rand(2, 3, 3), torch.rand(2, 3, 3)) is True
 
+    @requires_torchscript
     def test_jit(self):
         op_jit = torch.jit.script(KORNIA_CHECK_SAME_SHAPE)
         assert op_jit is not None
@@ -329,6 +333,7 @@ class TestCheckIsColor:
         with pytest.raises(ImageError, match=r"Not a color tensor\. Got shape \[2, 4, 5\]\."):
             KORNIA_CHECK_IS_COLOR(torch.zeros(2, 4, 5))
 
+    @requires_torchscript
     def test_jit_raises_image_error(self):
         op_jit = torch.jit.script(KORNIA_CHECK_IS_COLOR)
         with pytest.raises(torch.jit.Error, match=r"ImageError: Not a color tensor\. Got shape \[2, 4, 5\]\."):
@@ -358,6 +363,7 @@ class TestCheckIsGray:
         with pytest.raises(ImageError, match=r"Not a gray tensor\. Got shape \[2, 4, 5\]\."):
             KORNIA_CHECK_IS_GRAY(torch.zeros(2, 4, 5))
 
+    @requires_torchscript
     def test_jit_raises_image_error(self):
         op_jit = torch.jit.script(KORNIA_CHECK_IS_GRAY)
         with pytest.raises(torch.jit.Error, match=r"ImageError: Not a gray tensor\. Got shape \[2, 4, 5\]\."):
@@ -386,6 +392,7 @@ class TestCheckIsColorOrGray:
         with pytest.raises(ImageError, match=r"Not a color or gray tensor\. Got shape \[2, 4, 5\]\."):
             KORNIA_CHECK_IS_COLOR_OR_GRAY(torch.zeros(2, 4, 5))
 
+    @requires_torchscript
     def test_jit_raises_image_error(self):
         op_jit = torch.jit.script(KORNIA_CHECK_IS_COLOR_OR_GRAY)
         with pytest.raises(torch.jit.Error, match=r"ImageError: Not a color or gray tensor\. Got shape \[2, 4, 5\]\."):
@@ -623,6 +630,7 @@ class TestCheckSameSize:
     def test_invalid_raises_false(self):
         assert KORNIA_CHECK_SAME_SIZE(torch.rand(3, 2), torch.rand(4, 2), raises=False) is False
 
+    @requires_torchscript
     def test_jit(self):
         op_jit = torch.jit.script(KORNIA_CHECK_SAME_SIZE)
         assert op_jit(torch.rand(1, 2), torch.rand(4, 2), 0, True) is True
@@ -691,6 +699,7 @@ class TestCheckSizes:
     def test_invalid_raises_false(self):
         assert KORNIA_CHECK_SIZES(torch.rand(4), [5], raises=False) is False
 
+    @requires_torchscript
     def test_jit(self):
         op_jit = torch.jit.script(KORNIA_CHECK_SIZES)
         assert op_jit(torch.rand(2, 3), [None, 3]) is True
@@ -841,6 +850,7 @@ class TestDeferredMessage:
             KORNIA_CHECK_IMAGE_LAYOUT(torch.rand(3, 4, 6), layout, msg)
         assert msg.calls == 1
 
+    @requires_torchscript
     def test_jit_still_takes_a_string_message(self):
         def op(x: torch.Tensor) -> torch.Tensor:
             KORNIA_CHECK(x.shape[0] == 2, "a scripted message")
@@ -999,6 +1009,7 @@ class TestCheckAsync(BaseTester):
         gradient = torch_optimizer(torch.func.grad(op), fullgraph=True)
         self.assert_close(gradient(x[0]), torch.full_like(x[0], 2.0))
 
+    @requires_torchscript
     @pytest.mark.applies_to(
         when=lambda p: p["device_name"] != "cuda",
         reason="TorchScript drops torch._assert_async, so a scripted CUDA call is not checked",
