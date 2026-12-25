@@ -31,13 +31,12 @@ pins names such as ``superpoint_lightglue_v0-1_arxiv-pth`` -- and a key that
 disagrees stores the file where nothing looks for it, leaving the cache
 silently useless. Values mirror the URL list in kornia, so the fallback source
 and the retry/backoff of :func:`kornia.core.download.load_state_dict_from_url`
-apply to the prefetch too. For converted checkpoints CI only uses the zip
+apply to the prefetch too. For converted checkpoints CI only uses the safetensors
 source, even when the producer itself can load a legacy fallback.
 
 A ``.safetensors`` key is fetched with :func:`kornia.core.download_file_from_url`
-and checked with :func:`kornia.core.check_safetensors`. Converted checkpoints
-are checked for zip format and restricted loading. Other checkpoints go
-through ``load_state_dict_from_url``.
+and checked with :func:`kornia.core.check_safetensors`. PyTorch checkpoints
+are checked for zip format and restricted loading.
 """
 
 import argparse
@@ -47,7 +46,7 @@ import os
 import torch
 
 from kornia.core import check_safetensors, download_file_from_url
-from kornia.core.download import _with_legacy_fallback, load_state_dict_from_url
+from kornia.core.download import _checkpoint_urls
 
 logger = logging.getLogger(__name__)
 
@@ -86,22 +85,26 @@ MODELS: dict[str, "str | list[str]"] = {
     # -- detectors, descriptors and orientation estimators -------------------
     # AffNet + OriNet: LAFAffNetShapeEstimator / LAFOrienter, and every composite
     # built on them (GFTTAffNetHardNet, KeyNetHardNet, KeyNetAffNetHardNet).
-    "AffNet-zip.pth": _with_legacy_fallback(
-        "https://huggingface.co/kornia/affnet/resolve/main/AffNet-zip.pth",
+    "AffNet.safetensors": _checkpoint_urls(
+        "affnet",
+        "AffNet.pth",
         "https://github.com/ducha-aiki/affnet/raw/master/pretrained/AffNet.pth",
     ),
-    "OriNet-zip.pth": _with_legacy_fallback(
-        "https://huggingface.co/kornia/orinet/resolve/main/OriNet-zip.pth",
+    "OriNet.safetensors": _checkpoint_urls(
+        "orinet",
+        "OriNet.pth",
         "https://github.com/ducha-aiki/affnet/raw/master/pretrained/OriNet.pth",
     ),
     # KeyNet detector: KeyNetDetector(True), used by KeyNetHardNet.
-    "keynet_pytorch-zip.pth": _with_legacy_fallback(
-        "https://huggingface.co/kornia/keynet/resolve/main/keynet_pytorch-zip.pth",
+    "keynet_pytorch.safetensors": _checkpoint_urls(
+        "keynet",
+        "keynet_pytorch.pth",
         "https://github.com/axelBarroso/Key.Net-Pytorch/raw/main/model/weights/keynet_pytorch.pth",
     ),
     # HardNet: the default descriptor of LAFDescriptor, so nearly every composite.
-    "checkpoint_liberty_with_aug-zip.pth": _with_legacy_fallback(
-        "https://huggingface.co/kornia/hardnet/resolve/main/checkpoint_liberty_with_aug-zip.pth",
+    "checkpoint_liberty_with_aug.safetensors": _checkpoint_urls(
+        "hardnet",
+        "checkpoint_liberty_with_aug.pth",
         (
             "https://github.com/DagnyT/hardnet/raw/master/pretrained/train_liberty_with_aug/"
             "checkpoint_liberty_with_aug.pth"
@@ -113,25 +116,35 @@ MODELS: dict[str, "str | list[str]"] = {
         "https://cmp.felk.cvut.cz/~mishkdmy/hardnet8v2.pt",
     ],
     # Patch descriptors with pretrained smoke/jit tests.
-    "HyNet_LIB-zip.pth": _with_legacy_fallback(
-        "https://huggingface.co/kornia/hynet/resolve/main/HyNet_LIB-zip.pth",
+    "HyNet_LIB.safetensors": _checkpoint_urls(
+        "hynet",
+        "HyNet_LIB.pth",
         "https://github.com/ducha-aiki/Key.Net-Pytorch/raw/main/model/HyNet/weights/HyNet_LIB.pth",
     ),
-    "sosnet_32x32_liberty-zip.pth": _with_legacy_fallback(
-        "https://huggingface.co/kornia/sosnet/resolve/main/sosnet_32x32_liberty-zip.pth",
+    "sosnet_32x32_liberty.safetensors": _checkpoint_urls(
+        "sosnet",
+        "sosnet_32x32_liberty.pth",
         "https://github.com/yuruntian/SOSNet/raw/master/sosnet-weights/sosnet_32x32_liberty.pth",
     ),
-    "tfeat-liberty-zip.pth": _with_legacy_fallback(
-        "https://huggingface.co/kornia/tfeat/resolve/main/tfeat-liberty-zip.pth",
+    "tfeat-liberty.safetensors": _checkpoint_urls(
+        "tfeat",
+        "tfeat-liberty.params",
         "https://github.com/vbalnt/tfeat/raw/master/pretrained-models/tfeat-liberty.params",
     ),
     # MKD whitening models: TestMKDDescriptor parametrizes over all three kernels.
-    "mkd-concat-64-zip.pth": "https://huggingface.co/kornia/mkd/resolve/main/mkd-concat-64-zip.pth",
-    "mkd-polar-64-zip.pth": "https://huggingface.co/kornia/mkd/resolve/main/mkd-polar-64-zip.pth",
-    "mkd-cart-64-zip.pth": "https://huggingface.co/kornia/mkd/resolve/main/mkd-cart-64-zip.pth",
+    "mkd-concat-64.safetensors": _checkpoint_urls(
+        "mkd", "mkd-concat-64.pth", "https://github.com/manyids2/mkd_pytorch/raw/master/mkd_pytorch/mkd-concat-64.pth"
+    ),
+    "mkd-polar-64.safetensors": _checkpoint_urls(
+        "mkd", "mkd-polar-64.pth", "https://github.com/manyids2/mkd_pytorch/raw/master/mkd_pytorch/mkd-polar-64.pth"
+    ),
+    "mkd-cart-64.safetensors": _checkpoint_urls(
+        "mkd", "mkd-cart-64.pth", "https://github.com/manyids2/mkd_pytorch/raw/master/mkd_pytorch/mkd-cart-64.pth"
+    ),
     # DISK - feature extraction (DISK.from_pretrained doctest and tests)
-    "depth-save-zip.pth": _with_legacy_fallback(
-        "https://huggingface.co/kornia/disk/resolve/main/depth-save-zip.pth",
+    "depth-save.safetensors": _checkpoint_urls(
+        "disk",
+        "depth-save.pth",
         "https://raw.githubusercontent.com/cvlab-epfl/disk/master/depth-save.pth",
     ),
     # -- matchers ------------------------------------------------------------
@@ -174,8 +187,9 @@ MODELS: dict[str, "str | list[str]"] = {
         "https://github.com/Parskatt/DeDoDe/releases/download/dedode_pretrained_models/dedode_descriptor_B.pth",
     ],
     # -- line, edge and object models ---------------------------------------
-    "sold2_wireframe-zip.pth": _with_legacy_fallback(
-        "https://huggingface.co/kornia/sold2/resolve/main/sold2_wireframe-zip.pth",
+    "sold2_wireframe.safetensors": _checkpoint_urls(
+        "sold2",
+        "sold2_wireframe.pth",
         "https://cmp.felk.cvut.cz/~mishkdmy/models/sold2_wireframe.pth",
     ),
     "DexiNed_BIPED_10.pth": [
@@ -208,11 +222,15 @@ MODELS: dict[str, "str | list[str]"] = {
     "clidd_L64.pth": "https://github.com/HITCSC/CLIDD/releases/download/v1.0/L64.pth",
     # -- deblurring ----------------------------------------------------------
     # DeFMO(True): smoke and jit tests instantiate both halves.
-    "encoder_best-zip.pth": "https://huggingface.co/kornia/defmo/resolve/main/encoder_best-zip.pth",
-    "rendering_best-zip.pth": "https://huggingface.co/kornia/defmo/resolve/main/rendering_best-zip.pth",
+    "encoder_best.safetensors": _checkpoint_urls("defmo", "encoder_best.pt"),
+    "rendering_best.safetensors": _checkpoint_urls("defmo", "rendering_best.pt"),
     # -- super-resolution ----------------------------------------------------
     # SmallSRNet(pretrained=True): about 240 KB; its two slow tests skip unless it is cached.
-    "superres_epoch100-44c6958e-zip.pth": "https://huggingface.co/kornia/small_sr/resolve/main/superres_epoch100-44c6958e-zip.pth",
+    "superres_epoch100-44c6958e.safetensors": _checkpoint_urls(
+        "small_sr",
+        "superres_epoch100-44c6958e.pth",
+        "https://s3.amazonaws.com/pytorch/test_data/export/superres_epoch100-44c6958e.pth",
+    ),
 }
 
 
@@ -230,12 +248,10 @@ def _prefetch(file_name: str, url: str | list[str]) -> None:
     # This ensures files go to {hub_dir}/checkpoints/ matching test behavior.
     # file_name is pinned so the entry lands where kornia will look for it.
     if file_name.endswith(".safetensors"):
-        download_file_from_url(url, file_name=file_name, validate=check_safetensors)
-    elif file_name.endswith("-zip.pth"):
         primary = url if isinstance(url, str) else url[0]
-        download_file_from_url(primary, file_name=file_name, validate=_check_zip_checkpoint)
+        download_file_from_url(primary, file_name=file_name, validate=check_safetensors)
     else:
-        load_state_dict_from_url(url, map_location=torch.device("cpu"), file_name=file_name)
+        download_file_from_url(url, file_name=file_name, validate=_check_zip_checkpoint)
 
 
 if __name__ == "__main__":

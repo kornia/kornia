@@ -21,7 +21,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from kornia.core.download import _with_legacy_fallback, hf_url, load_state_dict_from_url
+from kornia.core.download import _checkpoint_urls, load_state_dict_from_url
 from kornia.filters import SpatialGradient
 from kornia.geometry.transform import pyrdown
 
@@ -53,8 +53,9 @@ keynet_default_config: KeyNet_conf = {
     "Detector_conf": get_default_detector_config(),
 }
 
-KeyNet_URL = _with_legacy_fallback(
-    hf_url("keynet", "keynet_pytorch-zip.pth"),
+KeyNet_URL = _checkpoint_urls(
+    "keynet",
+    "keynet_pytorch.pth",
     "https://github.com/axelBarroso/Key.Net-Pytorch/raw/main/model/weights/keynet_pytorch.pth",
 )
 
@@ -201,7 +202,7 @@ class KeyNet(nn.Module):
         # use torch.hub to load pretrained model
         if pretrained:
             pretrained_dict = load_state_dict_from_url(KeyNet_URL, map_location=torch.device("cpu"))
-            self.load_state_dict(pretrained_dict["state_dict"], strict=True)
+            self.load_state_dict(pretrained_dict.get("state_dict", pretrained_dict), strict=True)
             self.eval()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

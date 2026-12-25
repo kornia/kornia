@@ -21,21 +21,24 @@ import torch
 from torch import nn
 
 from kornia.core.check import KORNIA_CHECK_SHAPE
-from kornia.core.download import _with_legacy_fallback, hf_url, load_state_dict_from_url
+from kornia.core.download import _checkpoint_urls, load_state_dict_from_url
 from kornia.feature._layout import _patch_conv_layout
 from kornia.feature._normalization import _DescriptorSequential
 
 urls: Dict[str, str | list[str]] = {}
-urls["liberty"] = _with_legacy_fallback(
-    hf_url("hynet", "HyNet_LIB-zip.pth"),
+urls["liberty"] = _checkpoint_urls(
+    "hynet",
+    "HyNet_LIB.pth",
     "https://github.com/ducha-aiki/Key.Net-Pytorch/raw/main/model/HyNet/weights/HyNet_LIB.pth",
 )  # pylint: disable
-urls["notredame"] = _with_legacy_fallback(
-    hf_url("hynet", "HyNet_ND-zip.pth"),
+urls["notredame"] = _checkpoint_urls(
+    "hynet",
+    "HyNet_ND.pth",
     "https://github.com/ducha-aiki/Key.Net-Pytorch/raw/main/model/HyNet/weights/HyNet_ND.pth",
 )  # pylint: disable
-urls["yosemite"] = _with_legacy_fallback(
-    hf_url("hynet", "HyNet_YOS-zip.pth"),
+urls["yosemite"] = _checkpoint_urls(
+    "hynet",
+    "HyNet_YOS.pth",
     "https://github.com/ducha-aiki/Key.Net-Pytorch/raw/main/model/HyNet/weights/HyNet_YOS.pth",
 )  # pylint: disable
 

@@ -109,7 +109,7 @@ class SOLD2(nn.Module):
         self.model = SOLD2Net(dataclass_to_dict(self.config))
         if pretrained:
             pretrained_dict = load_state_dict_from_url(urls["wireframe"], map_location=torch.device("cpu"))
-            state_dict = self.adapt_state_dict(pretrained_dict["model_state_dict"])
+            state_dict = self.adapt_state_dict(pretrained_dict.get("model_state_dict", pretrained_dict))
             self.model.load_state_dict(state_dict)
 
         # Initialize the line detector

@@ -42,19 +42,24 @@ from urllib.request import Request, urlopen
 import torch
 
 from kornia.core._compat import torch_version_ge
+from kornia.core.safetensors import load_safetensors
 
 _HF_BASE = "https://huggingface.co"
 
 _HF_KORNIA_ORG = "kornia"
 
 
-def _with_legacy_fallback(zip_url: str, original_url: str) -> list[str]:
-    """Only try pre-1.6 weights where restricted loading still accepts them (#7127).
-
-    Keep the new basename first even on older torch. If an older installation cached the
-    fallback there, a later one must retry the zip source when the cache fails to load.
-    """
-    return [zip_url] if torch_version_ge(2, 16) else [zip_url, original_url]
+def _checkpoint_urls(repo: str, original: str, upstream: str | None = None) -> list[str]:
+    """Prefer inference weights, then the zip checkpoint. Keep the exact old cache key where readable (#7127)."""
+    stem = Path(original).stem
+    sources = [hf_url(repo, stem + ".safetensors"), hf_url(repo, stem + "-zip.pth")]
+    if not torch_version_ge(2, 16):
+        # The HardNet++ upstream basename differs from the original mirror's cache key.
+        if upstream is None or Path(urlparse(upstream).path).name != original:
+            sources.append(hf_url(repo, original))
+        if upstream is not None:
+            sources.append(upstream)
+    return sources
 
 
 def _hf_repo_id(repo: str) -> str:
@@ -1014,9 +1019,9 @@ def load_state_dict_from_url(url: str | list[str], *, timeout: float | None = No
 
     ``state_dict = load_state_dict_from_url(url)`` takes a URL or a list of URLs tried in order, downloads the first
     that works into ``<torch.hub.get_dir()>/checkpoints`` (or ``model_dir``) unless the file is already there, and
-    returns what :func:`torch.load` reads from it with ``weights_only=True``. Without ``map_location`` each tensor loads
-    on the device it was saved from. For a file :func:`torch.load` cannot read, such as a ``.safetensors`` checkpoint,
-    use :func:`download_file_from_url` and :func:`load_safetensors`.
+    reads URL paths ending in ``.safetensors`` with :func:`load_safetensors` and other checkpoints with
+    :func:`torch.load` and ``weights_only=True``. Safetensors load on CPU by default and accept a device or
+    device string as ``map_location``. PyTorch tensors default to their saved devices.
 
     Convention:
         - ``weights_only`` defaults to ``True``, where the torch function defaults to ``False`` on every torch version
@@ -1029,24 +1034,28 @@ def load_state_dict_from_url(url: str | list[str], *, timeout: float | None = No
           or from corrupting memory before torch 2.10
           (`GHSA-63cw-57p8-fm3p <https://github.com/pytorch/pytorch/security/advisories/GHSA-63cw-57p8-fm3p>`__).
           Load a checkpoint from a source you do not trust only on torch 2.10 or later.
-        - With several URLs and no ``file_name``, every source caches under the first URL's file name, so a later call
+        - A list mixing safetensors and PyTorch checkpoints uses each URL's own basename. Cached files are
+          tried in list order before any download. Omit ``file_name`` for such lists. Only list trusted PyTorch
+          fallbacks. A safetensors URL alone never invokes the PyTorch unpickler.
+        - For one format with no ``file_name``, all sources cache under the first URL's name, so a later call
           finds the file whichever source served it, and ``check_hash=True`` checks the hash in that one name.
         - A source is tried up to 3 times. A ``URLError``, a ``ConnectionError``, a stalled or truncated transfer,
           HTTP 408, 425, 429, 500, 502, 503 or 504, and a 403 with ``Retry-After`` or ``X-RateLimit-Remaining: 0``
           are retried after a doubling wait from 1 s, or after the delay the server names in ``Retry-After`` or
           ``X-RateLimit-Reset``; the waits of one call add up to at most 60 s. A warning names each retry and each
           source given up for the next.
-        - A cached file that fails to load is moved aside and the remaining sources are fetched into its path. When
+        - Cache repair runs separately for each format after checking for usable cached alternatives.
+          A file that fails to load is moved aside and the remaining mirrors are fetched into its path. When
           none of them transfers a file, the source that failed is fetched once more. If nothing loads, the file is
           put back. A file this call downloaded and could not load is deleted when another source remains,
           and left in place after the last one. A cache path is refetched this way at most once per process.
         - The ``Downloading: "<url>" to <path>`` line goes to stderr; the torch function writes it to stdout.
 
     Args:
-        url: a URL string, or a list of URL strings tried left-to-right. A
+        url: a URL string, or a list of sources in preference order. A
             ``file://`` URL is cached by its base name like any other URL, so a
             cache entry of that name is returned instead of the local file; load
-            a local file with :func:`torch.load`.
+            a local file with :func:`torch.load` or :func:`load_safetensors`.
         timeout: seconds a connection attempt or a single read may stall before the
             attempt fails; it bounds each wait, not the whole transfer. ``None``
             uses the ``KORNIA_DOWNLOAD_TIMEOUT`` environment variable, read at
@@ -1062,14 +1071,14 @@ def load_state_dict_from_url(url: str | list[str], *, timeout: float | None = No
 
     Raises:
         TypeError: if ``url`` is not a URL string or a list of them, ``timeout``
-            is not a number, or a keyword is not one the torch function takes. The arguments are checked before the
-            cache is read or a request is made.
+            is not a number, a keyword is not one the torch function takes, or a safetensors source is given
+            a map location other than a device or device string. These checks precede any cache or network access.
         ValueError: if ``url`` is empty or has no scheme (a local path is not a
             URL); if ``timeout`` is not greater than 0 and
             at most ``threading.TIMEOUT_MAX``, or it is omitted and
             ``KORNIA_DOWNLOAD_TIMEOUT`` holds such a value or no number (the message
             names which); if ``file_name`` is not a bare file name, or it is omitted
-            and the first URL does not end in one.
+            and a URL naming a cache entry does not end in one, or it is given for mixed formats.
         RuntimeError: if every URL fails. The message names the last error, the source it came from and the cache
             path to delete if the file there is corrupt, and the error is chained. When a cached file was moved aside
             and fetching it again failed too, the load failure is the one reported and chained.
@@ -1101,6 +1110,49 @@ def load_state_dict_from_url(url: str | list[str], *, timeout: float | None = No
     if kwargs.get("weights_only") is None:
         kwargs["weights_only"] = True
 
+    budget = _SleepBudget(_MAX_CALL_SLEEP_SECONDS)
+    safe = [urlparse(u).path.endswith(".safetensors") for u in urls]
+    location = kwargs.get("map_location")
+    if any(safe) and location is not None and not isinstance(location, (str, torch.device)):
+        raise TypeError("Safetensors map_location must be a device or device string.")
+    if all(safe) or not any(safe):
+        return _load_checkpoint_sources(urls, kwargs, safe[0], budget, timeout)
+
+    # Mixed formats must never share a cache path. In particular, keep working offline with an old
+    # .pt, .pth or .params file without guessing aliases for arbitrary user-supplied filenames.
+    if file_name is not None:
+        raise ValueError("Omit file_name when mixing safetensors and PyTorch checkpoints.")
+    for u in urls:
+        _check_cache_file_name([u], None)
+    # A broken entry must not trigger a network repair while another format is available offline.
+    for u, is_safe in zip(urls, safe):
+        if os.path.isfile(_cached_file_path(u, kwargs)):
+            try:
+                return _read_checkpoint(u, kwargs, is_safe)
+            except Exception as error:  # noqa: BLE001 - try other cached formats before repairing this entry
+                _warn(f"Failed to load cached weights from {u!r}: {error}. Trying other sources.")
+
+    for i, (u, is_safe) in enumerate(zip(urls, safe)):
+        try:
+            return _load_checkpoint_sources([u], kwargs, is_safe, budget, timeout)
+        except RuntimeError as error:
+            if i == len(urls) - 1:
+                raise
+            _warn(f"Failed to load weights from {u!r}: {error}. Trying next source.")
+    raise AssertionError("Expected at least one checkpoint URL.")
+
+
+def _read_checkpoint(url: str, kwargs: dict[str, Any], safetensors: bool) -> dict[str, Any]:
+    """Read an existing hub entry with the format specified by its source."""
+    if safetensors:
+        return load_safetensors(_cached_file_path(url, kwargs), device=kwargs.get("map_location") or "cpu")
+    return torch.hub.load_state_dict_from_url(url, **kwargs)
+
+
+def _load_checkpoint_sources(
+    urls: list[str], kwargs: dict[str, Any], safetensors: bool, budget: _SleepBudget, timeout: float
+) -> dict[str, Any]:
+    """Try compatible mirrors sharing one cache entry and one quarantine."""
     # Pin the cache filename to the primary URL's basename so that all
     # attempts share one cache slot and hash validation stays consistent.
     # ``is None`` rather than ``not in``: an explicit ``file_name=None`` means
@@ -1112,7 +1164,6 @@ def load_state_dict_from_url(url: str | list[str], *, timeout: float | None = No
 
     # Every URL resolves to this one path, so a single quarantine covers the call.
     cache_path = _cached_file_path(urls[0], kwargs)
-    budget = _SleepBudget(_MAX_CALL_SLEEP_SECONDS)
     quarantine: str | None = None
     discarded_url: str | None = None
     discard_exc: Exception | None = None
@@ -1130,7 +1181,7 @@ def load_state_dict_from_url(url: str | list[str], *, timeout: float | None = No
                     # Populate the cache ourselves so torch's stdout line is never reached.
                     fetched = _prefetch_with_retry(u, kwargs, budget, timeout)
                     downloaded |= fetched
-                    state_dict = torch.hub.load_state_dict_from_url(u, **kwargs)
+                    state_dict = _read_checkpoint(u, kwargs, safetensors)
                 except Exception as e:  # noqa: BLE001
                     last_exc, last_url = e, u
                     if fetched:
