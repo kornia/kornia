@@ -15,7 +15,6 @@
 # limitations under the License.
 #
 
-import sys
 import warnings
 from typing import Any, Dict, Iterator, List, Literal, Optional, Sequence, Tuple, Union, cast
 
@@ -35,7 +34,7 @@ from kornia.constants import DataKey, Resample
 from kornia.core.check import _check_async
 from kornia.core.external import PILImage as Image
 from kornia.core.external import numpy as np
-from kornia.core.mixin.image_module import _is_pil_image, _rebuild_container
+from kornia.core.mixin.image_module import _is_numpy_array, _is_pil_image, _rebuild_container
 from kornia.core.ops import eye_like
 from kornia.core.utils import _normalize_to_float32_or_float64, is_autocast_enabled, is_exporting
 from kornia.geometry.boxes import Boxes, VideoBoxes
@@ -71,13 +70,6 @@ _NON_RIGID_WARPS = (RandomElasticTransform, RandomFisheye, RandomGridDistortion,
 _FISHEYE_REPLAY_DTYPE_PREFIX = "_fisheye_replay_dtype_"
 
 MaskDataType = Union[torch.Tensor, List[torch.Tensor]]
-
-
-def _is_numpy_array(arg: Any) -> bool:
-    # Look NumPy up instead of importing it through the lazy loader: an array can exist only once NumPy is
-    # imported, and an import inside a compiled ``forward`` is a graph break (``importlib.import_module``).
-    numpy_module = sys.modules.get("numpy")
-    return numpy_module is not None and isinstance(arg, numpy_module.ndarray)
 
 
 # The inputs AugmentationSequential accepts next to a 3D child; a 4D tensor is ambiguous there.

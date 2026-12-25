@@ -526,6 +526,25 @@ class TestContainerCompile(BaseTester):
         assert counter.frame_count == 1
 
     @pytest.mark.skipif(not dynamo_is_available(), reason="no Dynamo on this torch/python pair")
+    @pytest.mark.parametrize("container", [K.ImageSequential, K.AugmentationSequential])
+    def test_eager_backend_traces_replay_without_importing_numpy(self, device, dtype, container, monkeypatch):
+        # As in a fresh process: kornia has not loaded NumPy yet, and Dynamo cannot trace the import. ``params`` is
+        # not a tensor, so the container checks whether it is an array.
+        from kornia.core.external import numpy as lazy_numpy
+
+        torch._dynamo.reset()
+        input = torch.rand(2, 3, 4, 6, device=device, dtype=dtype) / 2
+        aug = container(K.RandomBrightness((1.0, 1.0), p=1.0))
+        params = aug.forward_parameters(input.shape)
+        params[0].data["brightness_factor"][:] = 1.25  # its own draws leave the image as it is
+        monkeypatch.setattr(lazy_numpy, "module", None)
+        counter = CompileCounter()
+        fn = torch.compile(aug, backend=counter, fullgraph=True)
+        self.assert_close(fn(input, params=params), input + 0.25)
+        assert counter.frame_count == 1
+        assert lazy_numpy.module is None
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason="no Dynamo on this torch/python pair")
     def test_eager_replay_after_a_traced_image_call_follows_edited_params(self, device, dtype):
         # A traced image call cannot snapshot its params, so an eager replay recomputes from the edited dict.
         torch._dynamo.reset()
