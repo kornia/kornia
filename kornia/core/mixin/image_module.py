@@ -35,8 +35,9 @@ from kornia.core.utils import is_exporting
 def _is_numpy_array(arg: Any) -> bool:
     # Look NumPy up instead of importing it through the lazy loader: an array can exist only once NumPy is
     # imported, and an import inside a compiled ``forward`` is a graph break (``importlib.import_module``).
-    numpy_module = sys.modules.get("numpy")
-    return numpy_module is not None and isinstance(arg, numpy_module.ndarray)
+    # A concurrent import may have registered the module without defining ndarray yet.
+    ndarray = getattr(sys.modules.get("numpy"), "ndarray", None)
+    return ndarray is not None and isinstance(arg, ndarray)
 
 
 def _is_pil_image(arg: Any) -> bool:

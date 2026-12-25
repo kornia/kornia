@@ -19,6 +19,7 @@ import io
 import struct
 import sys
 import zlib
+from types import ModuleType
 from typing import NamedTuple
 from unittest.mock import MagicMock
 
@@ -57,6 +58,13 @@ class TestImageModuleMixIn:
     def sample_numpy(self):
         # Create a sample numpy array for testing
         return torch.rand(100, 100, 3).numpy()
+
+    def test_dispatch_during_numpy_import(self, img_module, sample_image, monkeypatch):
+        # A concurrent import registers NumPy in sys.modules before defining ndarray.
+        monkeypatch.setitem(sys.modules, "numpy", ModuleType("numpy"))
+        assert img_module.to_pil(sample_image) is sample_image
+        with pytest.raises(TypeError, match="Input type not supported"):
+            img_module.to_tensor(object())
 
     def test_to_tensor_numpy(self, img_module, sample_numpy):
         tensor = img_module.to_tensor(sample_numpy)

@@ -253,5 +253,5 @@ onnxruntime = LazyLoader("onnxruntime", extra="onnx")
 
 def _require_numpy() -> None:
     """Check NumPy before a native call that needs it but does not access the lazy loader."""
-    if sys.modules.get("numpy") is None:
+    if not hasattr(sys.modules.get("numpy"), "ndarray"):
         numpy._load()
