@@ -813,9 +813,12 @@ def _homography_from_dlt_system(
         H = _svd_null_vector(A).view(-1, 3, 3)
     elif solver == "lu":
         if not minimal_lu:
-            # A second inverse-iteration step suppresses the other eigendirections again when the
-            # all-ones seed has little overlap with the homography. Reuse the differentiable LU factors.
-            seed = torch.ones(A.shape[0], A.shape[-1], 1, device=device, dtype=dtype)
+            # Two steps of inverse iteration towards the eigenvector of the smallest eigenvalue, the homography,
+            # with one differentiable factorization. Start from h33: the points are normalized around their
+            # weighted centroid, so h33 is the weighted mean of their projective depths, which is not zero while
+            # they lie on one side of the horizon. The sum of the entries (an all-ones seed) is zero for a
+            # similarity rotated by 120 degrees, among others (#7041).
+            seed = torch.eye(A.shape[-1], device=device, dtype=dtype)[:, -1:].expand(A.shape[0], -1, -1)
             first, lu, pivots, valid = _safe_lu_solve(seed, A)
             first = first.to(lu.dtype)
             scale = first.abs().amax(dim=-2, keepdim=True)

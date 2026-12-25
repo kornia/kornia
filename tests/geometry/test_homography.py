@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import math
 import re
 
 import pytest
@@ -784,14 +785,12 @@ class TestFindHomographyDLT(BaseTester):
         points2 = clean + noise * perturbation
         weights = torch.tensor([1, 0.1, 0.8, 0.5, 2, 1.4, 0.6, 1], device=device, dtype=dtype).expand(2, -1)
         atol = 3 * noise or (5e-4 if dtype == torch.float32 else 1e-8)
-        # Uneven float32 weights round the normal equations differently near the cancelled seed.
-        weighted_atol = max(atol, 5e-3) if dtype == torch.float32 else atol
-        for homography, tolerance in (
-            (find_homography_dlt(points1, points2), atol),
-            (find_homography_dlt(points1, points2, weights), weighted_atol),
-            (find_homography_dlt_iterated(points1, points2, weights), atol),
+        for homography in (
+            find_homography_dlt(points1, points2),
+            find_homography_dlt(points1, points2, weights),
+            find_homography_dlt_iterated(points1, points2, weights),
         ):
-            self.assert_close(kornia.geometry.transform_points(homography, points1), clean, rtol=0.0, atol=tolerance)
+            self.assert_close(kornia.geometry.transform_points(homography, points1), clean, rtol=0.0, atol=atol)
 
     @pytest.mark.applies_to(
         dtypes=("float32", "float64"),
@@ -870,6 +869,25 @@ class TestFindHomographyDLT(BaseTester):
         atol = 5e-4 if dtype == torch.float32 else 2e-6
         self.assert_close(svd_points, expected, rtol=0.0, atol=atol)
         self.assert_close(lu_points, svd_points, rtol=0.0, atol=atol)
+
+    @pytest.mark.applies_to(dtypes=("float64",), reason="The seed cancels to float64 roundoff at this angle only.")
+    def test_lu_noisy_similarity_at_cancelled_seed_7041(self, points_7041, device, dtype):
+        # At this angle the fitted, not the true, homography has entries that sum to zero: two steps of inverse
+        # iteration from an all-ones seed were 1300 px off, and the iterated fit was NaN.
+        angle = math.radians(119.98196293975388)
+        c, s = 1.7 * math.cos(angle), 1.7 * math.sin(angle)
+        H = torch.tensor([[[c, -s, 120.0], [s, c, -80.0], [0.0, 0.0, 1.0]]], device=device, dtype=dtype)
+        clean = kornia.geometry.transform_points(H, points_7041)
+        perturbation = torch.tensor(
+            [[-1, 1], [1, 0], [0, -1], [0, 1], [-1, 0], [1, -1], [0, 1], [-1, -1]], device=device, dtype=dtype
+        )
+        points2 = clean + 0.1 * perturbation
+        weights = torch.ones(1, 8, device=device, dtype=dtype)
+        for homography in (
+            find_homography_dlt(points_7041, points2),
+            find_homography_dlt_iterated(points_7041, points2, weights),
+        ):
+            self.assert_close(kornia.geometry.transform_points(homography, points_7041), clean, rtol=0.0, atol=0.15)
 
     def test_collinear_points_lu_give_nan(self, device, dtype):
         # Roundoff can leave the normal matrix of collinear points with tiny non-zero leading pivots and a
