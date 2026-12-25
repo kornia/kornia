@@ -97,10 +97,10 @@ CI checks it, is stated on the :ref:`support page <export-support-promise>`.
 TorchScript
 -----------
 
-PyTorch deprecated TorchScript, warned on ``torch.jit.script`` and ``torch.jit.trace``
-in 2.15 and removed both in 2.16. Use ``torch.compile`` or ``torch.export`` for new
-code. Kornia maintains existing TorchScript support on versions that provide
-these APIs.
+PyTorch deprecated TorchScript. By 2.14, calling ``torch.jit.script`` or
+``torch.jit.trace`` emitted a ``FutureWarning``. PyTorch 2.16 removed both APIs.
+Use ``torch.compile`` or ``torch.export`` for new code. Kornia maintains existing
+TorchScript support on versions that provide these APIs.
 
 - A function that compiles with ``torch.jit.script`` today keeps compiling, and
   kornia's tests script many of them.
