@@ -858,3 +858,80 @@ class TestEmptyPatchSequential(BaseTester):
         assert actual.shape == (0, 3, *output_size)
         assert actual.dtype == dtype
         assert actual.device == device
+
+
+class TestPatchSequentialAnnotations7154(BaseTester):
+    """`padding="valid"` crops the image, so masks, boxes and keypoints must follow that crop (#7154).
+
+    A 10 x 11 image on a (4, 4) grid becomes 8 x 8: one row is cropped at the top and one at the bottom, one column at
+    the left and two at the right. The different sides expose a swapped axis or a crop taken from the wrong side.
+    """
+
+    KEYS = ("input", "mask", "keypoints", "bbox_xyxy")
+
+    @staticmethod
+    def _patch(padding="valid", grid_size=(4, 4), **kwargs):
+        # A brightness factor of 1 leaves the pixels unchanged, so only the crop is visible.
+        return K.PatchSequential(
+            K.RandomBrightness((1.0, 1.0), p=1.0),
+            grid_size=grid_size,
+            padding=padding,
+            patchwise_apply=False,
+            **kwargs,
+        )
+
+    @staticmethod
+    def _data(device, dtype, batch=1, height=10, width=11):
+        count = batch * height * width
+        image = (torch.arange(count, device=device) % 101).to(dtype).reshape(batch, 1, height, width) / 128
+        keypoints = torch.tensor([[[5.0, 6.0], [0.0, 0.0]]], device=device, dtype=dtype).repeat(batch, 1, 1)
+        boxes = torch.tensor([[[2.0, 3.0, 6.0, 7.0]]], device=device, dtype=dtype).repeat(batch, 1, 1)
+        return image, image.clone(), keypoints, boxes
+
+    def _assert_cropped(self, output, image):
+        out_image, out_mask, out_keypoints, out_boxes = output
+        expected = image[..., 1:9, 1:9]
+        self.assert_close(out_image, expected)
+        self.assert_close(out_mask, expected)
+        # Coordinates outside the crop are kept, as CenterCrop keeps them.
+        keypoints = torch.tensor([[[4.0, 5.0], [-1.0, -1.0]]], device=image.device, dtype=image.dtype)
+        boxes = torch.tensor([[[1.0, 2.0, 5.0, 6.0]]], device=image.device, dtype=image.dtype)
+        self.assert_close(out_keypoints, keypoints.expand_as(out_keypoints))
+        self.assert_close(out_boxes, boxes.expand_as(out_boxes))
+
+    @pytest.mark.parametrize("batch", [1, 3])
+    def test_annotations_follow_the_crop(self, batch, device, dtype):
+        data = self._data(device, dtype, batch)
+        self._assert_cropped(K.AugmentationSequential(self._patch(), data_keys=self.KEYS)(*data), data[0])
+
+    @pytest.mark.parametrize("container", [K.ImageSequential, K.AugmentationSequential])
+    def test_nested_container(self, container, device, dtype):
+        data = self._data(device, dtype, 2)
+        seq = K.AugmentationSequential(container(self._patch()), data_keys=self.KEYS)
+        self._assert_cropped(seq(*data), data[0])
+
+    def test_video(self, device, dtype):
+        image, mask, keypoints, _ = self._data(device, dtype, 6)
+        seq = K.AugmentationSequential(
+            K.VideoSequential(self._patch(), same_on_frame=False), data_keys=["input", "mask", "keypoints"]
+        )
+        out_image, out_mask, out_keypoints = seq(*(x.unflatten(0, (2, 3)) for x in (image, mask, keypoints)))
+        self.assert_close(out_image.flatten(0, 1), image[..., 1:9, 1:9])
+        self.assert_close(out_mask.flatten(0, 1), image[..., 1:9, 1:9])
+        expected = torch.tensor([[4.0, 5.0], [-1.0, -1.0]], device=device, dtype=dtype)
+        self.assert_close(out_keypoints, expected.expand_as(out_keypoints))
+
+    def test_mask_list(self, device, dtype):
+        image = self._data(device, dtype, 2)[0]
+        masks = [image[0], image[1].repeat(3, 1, 1)]
+        _, out = K.AugmentationSequential(self._patch(), data_keys=["input", "mask"])(image, masks)
+        self.assert_close(out[0].reshape(1, 8, 8), image[0, :, 1:9, 1:9])
+        self.assert_close(out[1].reshape(3, 8, 8), image[1, :, 1:9, 1:9].repeat(3, 1, 1))
+
+    def test_next_operation_uses_the_cropped_frame(self, device, dtype):
+        data = self._data(device, dtype)
+        seq = K.AugmentationSequential(self._patch(), K.RandomHorizontalFlip(p=1.0), data_keys=self.KEYS)
+        image, mask, keypoints, _ = seq(*data)
+        self.assert_close(mask, image)
+        # x = 5 becomes 4 in the 8 px wide crop and 7 - 4 = 3 after the flip.
+        self.assert_close(keypoints[0, 0], torch.tensor([3.0, 5.0], device=device, dtype=dtype))

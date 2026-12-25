@@ -22,7 +22,7 @@ Which class to use:
 - ``PatchParamItem`` adds the patch indices for a patch-level operation.
 """
 
-from typing import Dict, List, NamedTuple, Optional, Union
+from typing import Dict, List, NamedTuple, Optional, Tuple, Union
 
 import torch
 
@@ -59,6 +59,8 @@ class PatchParamItem(NamedTuple):
         indices: The list of patch indices where the augmentation is applied.
         param: The specific :class:`~kornia.augmentation.container.params.ParamItem` containing the operation
         parameters.
+        image_size: The ``(height, width)`` of the image before ``padding="valid"`` cropped it, which masks, boxes and
+        keypoints need to follow or undo that crop. ``None`` when nothing is cropped or only patch shapes were given.
 
     See Also:
         - :class:`~kornia.augmentation.container.PatchSequential`: creates these patch-specific records.
@@ -67,3 +69,4 @@ class PatchParamItem(NamedTuple):
 
     indices: List[int]
     param: ParamItem
+    image_size: Optional[Tuple[int, int]] = None
