@@ -762,7 +762,9 @@ def match_smnn_batched(
     # Flat nonzero preserves batch-major order. Revisit when MPS and Inductor agree on 2-D nonzero strides
     # (still different in torch 2.17 nightly). With both changes, M1 Pro eager times stayed within 2% at 2048 rows.
     flat = keep.flatten().nonzero().squeeze(1)
-    batch_index, index1 = flat // n, flat % n
+    batch_index = flat // n
+    # The dynamo ONNX exporter cannot lower flat % n when the descriptor count n is symbolic.
+    index1 = flat - batch_index * n
     indices = torch.stack((batch_index, index1, nearest2[batch_index, index1]), dim=1)
     ratios = torch.maximum(ratios1, reverse_ratio)[batch_index, index1].unsqueeze(1).to(desc1.dtype)
     return ratios, indices

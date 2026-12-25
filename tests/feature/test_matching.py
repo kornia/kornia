@@ -22,6 +22,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from kornia.core._compat import torch_version_lt
 from kornia.feature import matching
 from kornia.feature.adalam import AdalamFilter, get_adalam_default_config
 from kornia.feature.integrated import LightGlueMatcher, LocalFeatureMatcher
@@ -1603,6 +1604,31 @@ class TestMatchSMNNBatched(BaseTester):
         expected = torch.stack((batch, first, 63 - first), dim=-1).reshape(-1, 3)
         self.assert_close(indices, expected)
         self.assert_close(ratios, a.new_zeros((expected.size(0), 1)))
+
+    @pytest.mark.skipif(torch_version_lt(2, 6, 0), reason="torch 2.5 cannot export new_zeros with symbolic sizes")
+    def test_onnx_dynamic_descriptor_counts(self):
+        pytest.importorskip("onnxscript")
+        ort = pytest.importorskip("onnxruntime")
+
+        class Matcher(torch.nn.Module):
+            def forward(self, a, b):
+                return matching.match_smnn_batched(a, b, 0.9)
+
+        example = (torch.randn(2, 12, 1), torch.randn(2, 15, 1))
+        shapes = ({1: torch.export.Dim.AUTO}, {1: torch.export.Dim.AUTO})
+        program = torch.onnx.export(
+            Matcher().eval(), example, dynamo=True, dynamic_shapes=shapes, input_names=["a", "b"]
+        )
+        session = ort.InferenceSession(program.model_proto.SerializeToString(), providers=["CPUExecutionProvider"])
+
+        # Change both counts. In the second batch, recovering a row from its flat index must use the new width.
+        a = torch.tensor([[0.0, 4.0, 8.0], [8.0, 4.0, 0.0]]).unsqueeze(-1)
+        b = torch.tensor([[9.0, 1.0, 5.0, 50.0]]).expand(2, -1).unsqueeze(-1)
+        ratios, indices = session.run(None, {"a": a.numpy(), "b": b.numpy()})
+        expected = torch.tensor([[0, 0, 1], [0, 1, 2], [0, 2, 0], [1, 0, 0], [1, 1, 2], [1, 2, 1]])
+        self.assert_close(torch.from_numpy(indices), expected)
+        # Each nearest distance is 1 and the smaller of the two second-nearest distances is 3.
+        self.assert_close(torch.from_numpy(ratios), torch.full((6, 1), 1 / 3))
 
     @pytest.mark.parametrize("masked", [False, True])
     @pytest.mark.parametrize("rows", [20, 30])
