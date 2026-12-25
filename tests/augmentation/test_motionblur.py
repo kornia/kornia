@@ -19,6 +19,7 @@ import pytest
 import torch
 
 from kornia.augmentation import RandomMotionBlur, RandomMotionBlur3D
+from kornia.constants import BorderType, Resample
 from kornia.core.exceptions import BaseError
 from kornia.filters import motion_blur, motion_blur3d
 
@@ -267,6 +268,29 @@ class TestRandomMotionBlur3D(BaseTester):
 
         actual = RandomMotionBlur3D(3, (0.0, 0.0, 0.0), 0.0, p=1.0)(volume)
         self.assert_close(actual, row.expand(1, 1, 5, 6, 7))
+
+    @pytest.mark.parametrize(
+        "override",
+        [
+            {"border_type": "replicate"},
+            {"border_type": BorderType.REPLICATE},
+            {"resample": "bilinear"},
+            {"resample": Resample.BILINEAR},
+        ],
+    )
+    def test_per_call_flag_override_is_honoured(self, override, device, dtype):
+        torch.manual_seed(0)
+        volume = torch.rand(2, 1, 5, 6, 7, device=device, dtype=dtype)
+        aug = RandomMotionBlur3D(3, 35.0, 0.5, border_type="constant", resample="nearest", p=1.0)
+        actual = aug(volume, **override)
+
+        params = aug._params
+        border_type = "replicate" if "border_type" in override else "constant"
+        resample = "bilinear" if "resample" in override else "nearest"
+        expected = motion_blur3d(volume, 3, params["angle_factor"], params["direction_factor"], border_type, resample)
+        self.assert_close(actual, expected)
+        # The override is local to its call.
+        assert not torch.allclose(aug(volume, params=params), expected)
 
     @pytest.mark.slow
     def test_gradcheck(self, device):

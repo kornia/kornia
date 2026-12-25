@@ -1,0 +1,1 @@
+`RandomGaussianBlur` and `RandomMotionBlur3D` now apply flags passed to the call, or through a container's `extra_args`, such as `blur(image, kernel_size=(9, 9))`. They blurred with the constructor's `kernel_size`, `border_type`, `separable` and `resample` instead, without a warning.
