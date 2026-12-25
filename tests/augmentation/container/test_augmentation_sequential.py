@@ -2815,6 +2815,243 @@ class TestConventionAugmentationSequential(BaseTester):
         with pytest.raises(RuntimeError, match="under `rigid` computation mode"):
             outer(torch.rand(1, 1, 6, 8, device=device, dtype=dtype))
 
+    def _assert_matrix_moves_points_7088(self, outer, points, output_points):
+        homogeneous = torch.cat((points, torch.ones_like(points[..., :1])), dim=-1)
+        matrix_points = (homogeneous @ outer.transform_matrix.transpose(-2, -1))[..., :2]
+        # The keypoints and the matrix round differently, by a few eps of the largest coordinate (40 px): up to
+        # 1.1e-5 px in float32 over 200 seeds of these setups, and 1.3 eps in float16 and bfloat16 over 30 seeds.
+        # The default float32 tolerance is 1e-5 for a coordinate near zero, where the gap reached 8.6e-6 px.
+        if points.dtype in (torch.float16, torch.bfloat16):
+            tol = {"atol": 4 * torch.finfo(points.dtype).eps * 40, "rtol": 0.0}
+        else:
+            tol = {"atol": 1e-4, "rtol": 1e-4}
+        self.assert_close(matrix_points, output_points, **tol)
+
+    @pytest.mark.parametrize(
+        "make_policy",
+        [K.auto.AutoAugment, partial(K.auto.RandAugment, 2, 10), K.auto.TrivialAugment],
+        ids=["AutoAugment", "RandAugment", "TrivialAugment"],
+    )
+    @pytest.mark.parametrize("wrap", [False, True])
+    def test_policy_matrix_matches_keypoints_7088(self, make_policy, wrap, device, dtype):
+        # The default policies record the matrix of the operations they ran. The chained matrix has to move the
+        # keypoints as the pipeline does, both for a direct policy child and for one inside a plain ImageSequential.
+        policy = make_policy()
+        child = K.ImageSequential(policy) if wrap else policy
+        outer = K.AugmentationSequential(child, K.RandomHorizontalFlip(p=1.0), data_keys=["input", "keypoints"])
+        torch.manual_seed(0)
+        image = torch.rand(4, 3, 32, 40, device=device, dtype=dtype)
+        points = torch.rand(4, 10, 2, device=device, dtype=dtype) * image.new_tensor([39.0, 31.0])
+        for _ in range(8):
+            _, output_points = outer(image, points)
+            self._assert_matrix_moves_points_7088(outer, points, output_points)
+
+    def test_repeated_policy_matrix_7088(self, device, dtype):
+        # ``random_apply`` can run the same policy instance several times in one call. Each run replaces the policy's
+        # matrix, so the container has to keep the matrix of every run, not read the last one for all of them.
+        policy = K.auto.AutoAugment(policy=[[("rotate", 1.0, 9)]])
+        nested = K.ImageSequential(policy, random_apply=(3, 3))
+        outer = K.AugmentationSequential(nested, data_keys=["input", "keypoints"])
+        image = torch.rand(2, 1, 32, 40, device=device, dtype=dtype)
+        points = torch.tensor([[[5.0, 6.0], [20.0, 16.0], [35.0, 28.0]]], device=device, dtype=dtype).repeat(2, 1, 1)
+        torch.manual_seed(0)
+        for _ in range(4):
+            _, output_points = outer(image, points)
+            self._assert_matrix_moves_points_7088(outer, points, output_points)
+
+    def test_convention_policy_child_in_rigid_mode_7088(self, device, dtype):
+        # A policy can run a step without a matrix, such as an elastic warp, so ``rigid`` mode keeps rejecting a
+        # policy child; only ``silent`` mode reads the matrix it records.
+        outer = K.AugmentationSequential(
+            K.auto.AutoAugment(policy=[[("rotate", 1.0, 9)]]),
+            K.RandomHorizontalFlip(p=1.0),
+            transformation_matrix_mode="rigid",
+        )
+        with pytest.raises(RuntimeError, match="under `rigid` computation mode"):
+            outer(torch.rand(1, 1, 32, 40, device=device, dtype=dtype))
+
+    @pytest.mark.parametrize("elastic_p", [0.0, 1.0])
+    @pytest.mark.parametrize("elastic_first", [False, True])
+    @pytest.mark.parametrize("wrap", [False, True])
+    def test_policy_step_without_a_matrix_7088(self, elastic_p, elastic_first, wrap, device, dtype):
+        # An elastic warp has no matrix, so a policy with such a step has none either. The container reads the
+        # policy's matrix on every image call: it has to come back as ``None`` and be skipped, as a direct non-rigid
+        # child is. With the elastic step last, chaining its ``None`` raised; with it first, the flip alone was
+        # reported. The rule does not look at the gate, which is a traced value under ``torch.compile``: the policy
+        # has no matrix also when the elastic step did not run.
+        steps = [K.RandomHorizontalFlip(p=1.0), K.RandomElasticTransform(p=elastic_p)]
+        if elastic_first:
+            steps.reverse()
+        policy = K.auto.operations.PolicySequential(*(K.auto.operations.OperationBase(step) for step in steps))
+        outer = K.AugmentationSequential(K.ImageSequential(policy) if wrap else policy)
+        image = torch.rand(1, 1, 8, 10, device=device, dtype=dtype)
+        assert outer(image).shape == image.shape
+        assert policy.transform_matrix is None
+        assert outer.transform_matrix is None
+
+    @pytest.mark.parametrize("other_batch", [2, 3])
+    @pytest.mark.parametrize(
+        "layout",
+        [
+            "direct",
+            "sequence",
+            "nested",
+            "nested_sequence",
+            "sequence_nested",
+            "nested_pair",
+            "nested_twice",
+            "subclass",
+        ],
+    )
+    def test_policy_left_out_of_annotation_replay_7088(self, layout, other_batch, device, dtype):
+        # A replay with no image runs no image through a policy, so the matrix the policy holds then is the one of
+        # its last image call: another draw, possibly of another batch size. Chained with the flip rebuilt from the
+        # saved parameters, it raised for a different batch size and reported the other draw's rotation for an equal
+        # one. The replay leaves the policy out at any depth, as it did before policies became matrix sources.
+        class CustomSequential(K.AugmentationSequential):
+            pass
+
+        def nest(*children, cls=K.AugmentationSequential):
+            return cls(*children, data_keys=["input"])
+
+        policy = K.auto.AutoAugment(policy=[[("rotate", 1.0, 9)]])
+        flip = K.RandomHorizontalFlip(p=1.0)
+        children = {
+            "direct": lambda: (policy, flip),
+            "sequence": lambda: (K.ImageSequential(policy, flip),),
+            "nested": lambda: (nest(policy), K.ImageSequential(flip)),
+            "nested_sequence": lambda: (nest(K.ImageSequential(policy)), K.ImageSequential(flip)),
+            "sequence_nested": lambda: (K.ImageSequential(nest(policy), flip),),
+            "nested_pair": lambda: (nest(policy, flip),),
+            "nested_twice": lambda: (nest(nest(K.ImageSequential(policy), flip)),),
+            "subclass": lambda: (K.ImageSequential(nest(policy, cls=CustomSequential), flip),),
+        }[layout]()
+        outer = K.AugmentationSequential(*children, data_keys=["input", "keypoints"])
+        points = torch.tensor([[[4.0, 6.0], [21.0, 24.0]]], device=device, dtype=dtype).repeat(2, 1, 1)
+        torch.manual_seed(0)
+        _, moved = outer(torch.rand(2, 3, 32, 40, device=device, dtype=dtype), points)
+        saved = outer._params
+        outer(torch.rand(other_batch, 3, 32, 40, device=device, dtype=dtype), points[:1].repeat(other_batch, 1, 1))
+
+        # The points still move as in the call that drew the parameters, the policy included.
+        self.assert_close(outer(points, params=saved, data_keys=["keypoints"]), moved)
+        matrix = outer.transform_matrix
+        flip_matrix = torch.tensor([[-1.0, 0.0, 39.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], device=device, dtype=dtype)
+        self.assert_close(matrix, flip_matrix.expand_as(matrix))
+        if layout not in ("direct", "nested_pair", "nested_twice"):
+            # Inside an image sequence the flip is rebuilt from the saved parameters, so for their batch. A direct
+            # child is read as its last image call left it, which this change does not touch.
+            assert matrix.shape[0] == 2
+
+    @pytest.mark.parametrize("mode", ["silent", "rigid"])
+    @pytest.mark.parametrize("layout", ["pair", "sequence", "sequence_subclass", "repeated"])
+    def test_annotation_replay_keeps_the_rest_of_a_nested_container_7088(self, layout, mode, device, dtype):
+        # A replay with no image drops only the policy from a nested container's matrix. What else the container
+        # recorded in its last image call stays, in order, also for a copy of the pipeline.
+        from copy import deepcopy
+
+        class CustomSequential(K.AugmentationSequential):
+            pass
+
+        def nest(*children, cls=K.AugmentationSequential):
+            return cls(*children, data_keys=["input"])
+
+        affine = K.RandomAffine(20.0, translate=(0.1, 0.1), p=1.0)
+        policy = K.auto.AutoAugment(policy=[[("rotate", 1.0, 9)]])
+        flip = K.RandomHorizontalFlip(p=1.0)
+        inner = {
+            "pair": lambda: nest(affine, policy, flip),
+            "sequence": lambda: nest(affine, K.ImageSequential(policy, flip)),
+            "sequence_subclass": lambda: nest(K.ImageSequential(nest(affine, policy, cls=CustomSequential)), flip),
+            "repeated": lambda: nest(affine, policy, policy, flip),
+        }[layout]()
+        crop = K.CenterCrop((24, 30), p=1.0)
+        outer = K.AugmentationSequential(inner, crop, data_keys=["input", "keypoints"], transformation_matrix_mode=mode)
+        points = torch.tensor([[[4.0, 6.0], [21.0, 24.0]]], device=device, dtype=dtype).repeat(2, 1, 1)
+        torch.manual_seed(0)
+        outer(torch.rand(2, 3, 32, 40, device=device, dtype=dtype), points)
+        image_matrix = outer.transform_matrix
+        without_policy = crop.transform_matrix @ flip.transform_matrix @ affine.transform_matrix
+        assert (image_matrix - without_policy).abs().max() > 1e-2
+
+        for pipeline in (outer, deepcopy(outer)):
+            pipeline(points, params=outer._params, data_keys=["keypoints"])
+            self.assert_close(pipeline.transform_matrix, without_policy, rtol=1e-4, atol=1e-4)
+
+    def test_annotation_replay_of_a_nested_policy_alone_7088(self, device, dtype):
+        # Nothing is left of the nested container without its policy, so the replay reports no matrix, while the
+        # points are still moved by the policy as they were in the image call.
+        inner = K.AugmentationSequential(K.auto.AutoAugment(policy=[[("rotate", 1.0, 9)]]), data_keys=["input"])
+        outer = K.AugmentationSequential(inner, data_keys=["input", "keypoints"])
+        points = torch.tensor([[[4.0, 6.0], [21.0, 24.0]]], device=device, dtype=dtype).repeat(2, 1, 1)
+        torch.manual_seed(0)
+        _, moved = outer(torch.rand(2, 3, 32, 40, device=device, dtype=dtype), points)
+        assert outer.transform_matrix is not None
+
+        replayed = outer(points, params=outer._params, data_keys=["keypoints"])
+        assert outer.transform_matrix is None
+        self.assert_close(replayed, moved)
+
+    def test_annotation_replay_reads_the_last_image_call_of_a_nested_container_7088(self, device, dtype):
+        # ``random_apply`` runs either the policy or the flip here. A call that ran the policy leaves nothing behind
+        # for a replay after a call that ran the flip.
+        policy = K.auto.AutoAugment(policy=[[("rotate", 1.0, 9)]])
+        flip = K.RandomHorizontalFlip(p=1.0)
+        inner = K.AugmentationSequential(policy, flip, data_keys=["input"], random_apply=1)
+        outer = K.AugmentationSequential(inner, data_keys=["input", "keypoints"])
+        points = torch.tensor([[[4.0, 6.0], [21.0, 24.0]]], device=device, dtype=dtype).repeat(2, 1, 1)
+        torch.manual_seed(0)
+        for name in ("AutoAugment_0", "RandomHorizontalFlip_1"):
+            for _ in range(50):
+                outer(torch.rand(2, 3, 32, 40, device=device, dtype=dtype), points)
+                if inner._params[0].name == name:
+                    break
+            assert inner._params[0].name == name
+
+        image_matrix = outer.transform_matrix
+        outer(points, params=outer._params, data_keys=["keypoints"])
+        self.assert_close(outer.transform_matrix, image_matrix)
+
+    def test_annotation_replay_reads_a_snapshot_of_a_nested_container_7088(self, device, dtype):
+        # An image sequence copies the matrices of a nested container, the one without the policies too, so a later
+        # change to a child's own matrix does not reach a replay.
+        flip = K.RandomHorizontalFlip(p=1.0)
+        policy = K.auto.AutoAugment(policy=[[("rotate", 1.0, 9)]])
+        nested = K.AugmentationSequential(
+            policy, K.AugmentationSequential(flip, data_keys=["input"]), data_keys=["input"]
+        )
+        inner = K.AugmentationSequential(K.ImageSequential(nested), data_keys=["input"])
+        outer = K.AugmentationSequential(inner, data_keys=["input", "keypoints"])
+        points = torch.tensor([[[4.0, 6.0], [21.0, 24.0]]], device=device, dtype=dtype).repeat(2, 1, 1)
+        torch.manual_seed(0)
+        outer(torch.rand(2, 3, 32, 40, device=device, dtype=dtype), points)
+        flip_matrix = flip.transform_matrix.clone()
+        flip.transform_matrix.zero_()
+
+        outer(points, params=outer._params, data_keys=["keypoints"])
+        self.assert_close(outer.transform_matrix, flip_matrix)
+
+    def test_annotation_replay_of_a_container_from_an_earlier_version_7088(self, device, dtype):
+        # A pipeline pickled before containers kept a second record has no attribute for it.
+        inner = K.AugmentationSequential(K.RandomHorizontalFlip(p=1.0), data_keys=["input"])
+        outer = K.AugmentationSequential(inner, data_keys=["input", "keypoints"])
+        points = torch.tensor([[[4.0, 6.0], [21.0, 24.0]]], device=device, dtype=dtype).repeat(2, 1, 1)
+        outer(torch.rand(2, 3, 32, 40, device=device, dtype=dtype), points)
+        image_matrix = outer.transform_matrix
+        for container in (inner, outer):
+            del container._replay_matrices
+
+        outer(points, params=outer._params, data_keys=["keypoints"])
+        self.assert_close(outer.transform_matrix, image_matrix)
+
+    def test_annotation_replay_records_nothing_in_skip_mode_7088(self, device, dtype):
+        inner = K.AugmentationSequential(K.RandomHorizontalFlip(p=1.0), data_keys=["input"])
+        outer = K.AugmentationSequential(inner, data_keys=["input", "keypoints"], transformation_matrix_mode="skip")
+        points = torch.tensor([[[4.0, 6.0], [21.0, 24.0]]], device=device, dtype=dtype).repeat(2, 1, 1)
+        outer(torch.rand(2, 3, 32, 40, device=device, dtype=dtype), points)
+        outer(points, params=outer._params, data_keys=["keypoints"])
+        assert outer.transform_matrix is None
+
     @pytest.mark.parametrize("crop_cls", [K.CenterCrop, K.RandomCrop, K.RandomResizedCrop])
     def test_convention_slice_crop_inverse_restores_the_canvas(self, crop_cls, device, dtype):
         # Slice-mode crops invert like resample-mode ones: the output is warped back onto the input canvas.
