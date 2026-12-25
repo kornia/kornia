@@ -31,11 +31,13 @@ pins names such as ``superpoint_lightglue_v0-1_arxiv-pth`` -- and a key that
 disagrees stores the file where nothing looks for it, leaving the cache
 silently useless. Values mirror the URL list in kornia, so the fallback source
 and the retry/backoff of :func:`kornia.core.download.load_state_dict_from_url`
-apply to the prefetch too.
+apply to the prefetch too. For converted checkpoints CI only uses the zip
+source, even when the producer itself can load a legacy fallback.
 
 A ``.safetensors`` key is fetched with :func:`kornia.core.download_file_from_url`
-and checked with :func:`kornia.core.check_safetensors`, as kornia reads it; every
-other key is a pickle, loaded with ``load_state_dict_from_url``.
+and checked with :func:`kornia.core.check_safetensors`. Converted checkpoints
+are checked for zip format and restricted loading. Other checkpoints go
+through ``load_state_dict_from_url``.
 """
 
 import argparse
@@ -214,6 +216,28 @@ MODELS: dict[str, "str | list[str]"] = {
 }
 
 
+def _check_zip_checkpoint(path: str) -> None:
+    # Match torch.load's local file header check. A 2.15 producer can also load pre-1.6
+    # bytes, but a 2.16 consumer restoring the same cache cannot (#7127).
+    with open(path, "rb") as stream:
+        if stream.read(4) != b"PK\x03\x04":
+            raise ValueError(f"Expected a zip checkpoint at {path}")
+    torch.load(path, map_location="cpu", weights_only=True)
+
+
+def _prefetch(file_name: str, url: str | list[str]) -> None:
+    # Don't pass model_dir - use the default from torch.hub.set_dir()
+    # This ensures files go to {hub_dir}/checkpoints/ matching test behavior.
+    # file_name is pinned so the entry lands where kornia will look for it.
+    if file_name.endswith(".safetensors"):
+        download_file_from_url(url, file_name=file_name, validate=check_safetensors)
+    elif file_name.endswith("-zip.pth"):
+        primary = url if isinstance(url, str) else url[0]
+        download_file_from_url(primary, file_name=file_name, validate=_check_zip_checkpoint)
+    else:
+        load_state_dict_from_url(url, map_location=torch.device("cpu"), file_name=file_name)
+
+
 if __name__ == "__main__":
     # Configured here rather than at import time: the drift guard imports this
     # file to read MODELS, and a test helper has no business installing a handler
@@ -243,13 +267,7 @@ if __name__ == "__main__":
     for file_name, url in MODELS.items():
         logger.info(f"Downloading `{file_name}` from `{url if isinstance(url, str) else url[0]}`...")
         try:
-            # Don't pass model_dir - use the default from torch.hub.set_dir()
-            # This ensures files go to {hub_dir}/checkpoints/ matching test behavior.
-            # file_name is pinned so the entry lands where kornia will look for it.
-            if file_name.endswith(".safetensors"):
-                download_file_from_url(url, file_name=file_name, validate=check_safetensors)
-            else:
-                load_state_dict_from_url(url, map_location=torch.device("cpu"), file_name=file_name)
+            _prefetch(file_name, url)
         except Exception as e:  # noqa: BLE001 - report every failure, not just the first
             logger.error(f"Failed to download `{file_name}`: {type(e).__name__}: {e}")
             failed.append(file_name)

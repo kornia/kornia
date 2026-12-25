@@ -70,8 +70,10 @@ from typing import Any, get_args, get_type_hints
 from urllib.parse import urlparse
 
 import pytest
+import torch
 
 from kornia.contrib import super_resolution
+from kornia.core import download
 from kornia.feature import affine_shape, defmo, hardnet, hynet, keynet, mkd, orientation, sosnet, tfeat, xfeat
 from kornia.feature import lightglue as lightglue_mod
 from kornia.feature.aliked import aliked
@@ -412,6 +414,34 @@ _CHECKPOINT_IDS = [label for label, _, _ in _CHECKPOINTS]
 
 
 class TestWeightsPrefetchCoverage:
+    @pytest.mark.parametrize("cached", [False, True])
+    def test_zip_prefetch_cannot_publish_legacy_weights(self, monkeypatch, tmp_path, cached):
+        # Even a pre-2.16 producer must build a cache that a 2.16 reader can use offline (#7127).
+        monkeypatch.setattr(torch.hub, "get_dir", lambda: str(tmp_path))
+        name = "model-zip.pth"
+        path = tmp_path / "checkpoints" / name
+        path.parent.mkdir()
+        primary, legacy = "https://example.org/" + name, "https://example.org/old.pth"
+        requests = []
+
+        def fetch(url, dst, *args, **kwargs):
+            requests.append(url)
+            if url == primary and not cached:
+                raise ValueError("zip unavailable")
+            torch.save({"epoch": 3}, dst, _use_new_zipfile_serialization=url == primary)
+
+        monkeypatch.setattr(download, "_download_url_to_file", fetch)
+        prefetch = _load_prefetch_script()._prefetch
+        if cached:
+            torch.save({"epoch": 3}, path, _use_new_zipfile_serialization=False)
+            prefetch(name, [primary, legacy])
+            assert path.read_bytes().startswith(b"PK\x03\x04")
+        else:
+            with pytest.raises(RuntimeError, match="zip unavailable"):
+                prefetch(name, [primary, legacy])
+            assert not path.exists()
+        assert requests == [primary]
+
     def test_script_is_importable(self) -> None:
         assert _SCRIPT.is_file(), f"{_SCRIPT} is missing"
         assert _load_prefetch_script().MODELS
