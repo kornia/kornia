@@ -522,8 +522,13 @@ class _AugmentationBase(_BasicAugmentationBase):
         output_transformed = self.apply_transform_mask(in_tensor, params, flags, transform=transform)
         output_not_transformed = self.apply_non_transform_mask(in_tensor, params, flags, transform=transform)
 
-        # An empty gate takes the transformed branch, so the mask lands on the image's canvas (#4429).
-        output = self._blend_by_prob(output_transformed, output_not_transformed, to_apply)
+        if self.p == 1.0 and self.p_batch == 1.0 and output_transformed.shape != output_not_transformed.shape:
+            # Two shapes cannot be blended: `_blend_by_prob` would read the gate back from the device to pick one of
+            # them. An always-applied resize or crop transforms every mask, so there is nothing to read.
+            output = output_transformed
+        else:
+            # An empty gate takes the transformed branch, so the mask lands on the image's canvas (#4429).
+            output = self._blend_by_prob(output_transformed, output_not_transformed, to_apply)
 
         if not self.keepdim:
             return output

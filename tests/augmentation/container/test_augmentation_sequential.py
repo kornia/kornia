@@ -3818,6 +3818,52 @@ class TestCrop3DShapePropagation(BaseTester):
             assert actual == (2, 1, 4, 5, 6)
             assert not any(event.key == "aten::_local_scalar_dense" for event in profiler.key_averages())
 
+    @pytest.mark.parametrize(
+        "make_op,expected",
+        [
+            pytest.param(lambda p: K.Resize((5, 6), p=p), (5, 6), id="Resize"),
+            pytest.param(lambda p: K.Resize(5, p=p), (5, 7), id="Resize-side"),
+            pytest.param(lambda p: K.CenterCrop((5, 6), p=p), (5, 6), id="CenterCrop"),
+            pytest.param(lambda p: K.RandomCrop((5, 6), p=p), (5, 6), id="RandomCrop"),
+            pytest.param(lambda p: K.RandomResizedCrop((5, 6), p=p), (5, 6), id="RandomResizedCrop"),
+        ],
+    )
+    def test_static_shape_2d(self, make_op, expected, device):
+        from kornia.augmentation.container.image import _get_new_batch_shape
+
+        shape = torch.Size((2, 3, 10, 14))
+        for p in (1.0, 0.0):
+            op = make_op(p)
+            params = {key: value.to(device) for key, value in op.forward_parameters(shape).items()}
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profiler:
+                actual = _get_new_batch_shape(ParamItem("op", params), shape, op)
+            assert actual == ((2, 3, *expected) if p == 1.0 else shape)
+            if p == 1.0:
+                assert not any(event.key == "aten::_local_scalar_dense" for event in profiler.key_averages())
+
+    @pytest.mark.parametrize("size", [4, (4, 4)])
+    def test_resize_subclass_that_samples_its_size(self, size, device, dtype):
+        # The next child has to get the size that the subclass draws and returns, not the one it was built with.
+        class MultiScaleResize(K.Resize):
+            def generate_parameters(self, batch_shape):
+                return K.Resize(8).generate_parameters(batch_shape)
+
+            def apply_transform(self, input, params, flags, transform=None):
+                flags = {**flags, "size": tuple(params["output_size"][0].tolist())}
+                return super().apply_transform(input, params, flags, transform)
+
+        aug = K.AugmentationSequential(MultiScaleResize(size), K.CenterCrop(6))
+        output = aug(torch.rand(2, 3, 10, 10, device=device, dtype=dtype))
+        assert output.shape == (2, 3, 6, 6)
+        assert aug._params[1].data["forward_input_shape"].tolist() == [2, 3, 8, 8]
+
+    def test_center_crop_with_a_reassigned_size(self, device, dtype):
+        crop = K.CenterCrop(4, cropping_mode="resample")
+        crop.size = (8, 8)
+        aug = K.AugmentationSequential(crop, K.CenterCrop(6))
+        assert aug(torch.rand(2, 3, 10, 10, device=device, dtype=dtype)).shape == (2, 3, 6, 6)
+        assert aug._params[1].data["forward_input_shape"].tolist() == [2, 3, 8, 8]
+
     @pytest.mark.parametrize("p", [0.0, 1.0])
     def test_export_shape_respects_static_crop_gate(self, p):
         from kornia.augmentation.container.image import _get_new_batch_shape
