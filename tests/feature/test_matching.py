@@ -1585,6 +1585,26 @@ class TestMatchSMNNBatched(BaseTester):
         self.assert_close(actual[1], expected[1])
 
     @pytest.mark.parametrize("masked", [False, True])
+    def test_dynamo_fullgraph(self, device, dtype, torch_optimizer, masked):
+        # 64 rows exercise parallel mask reductions on MPS. With both masks supplied, the first two
+        # pairs lack a second neighbour on opposite sides and only the last batch item contributes.
+        a = torch.eye(64, device=device, dtype=dtype).expand(3, -1, -1)
+        b = a.flip(1)
+        rows = torch.arange(64, device=device)
+        mask1 = rows < torch.tensor([[1], [64], [64]], device=device) if masked else None
+        mask2 = rows < torch.tensor([[64], [1], [64]], device=device) if masked else None
+        with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True):
+            op = torch_optimizer(matching.match_smnn_batched, fullgraph=True)
+            ratios, indices = op(a, b, mask1=mask1, mask2=mask2)
+
+        # Each basis vector matches its reversed copy exactly, with every other distance sqrt(2).
+        batches = torch.arange(2 if masked else 0, 3, device=device)
+        batch, first = torch.meshgrid(batches, rows, indexing="ij")
+        expected = torch.stack((batch, first, 63 - first), dim=-1).reshape(-1, 3)
+        self.assert_close(indices, expected)
+        self.assert_close(ratios, a.new_zeros((expected.size(0), 1)))
+
+    @pytest.mark.parametrize("masked", [False, True])
     @pytest.mark.parametrize("rows", [20, 30])
     def test_export_differences_match_cdist(self, device, dtype, monkeypatch, masked, rows):
         # Export accumulates direct differences in chunks of 16 coordinates, as MPS does for masks, for at most 25

@@ -713,14 +713,12 @@ def match_smnn_batched(
     if batch == 0 or n < 2 or m < 2:
         return desc1.new_empty((0, 1)), torch.empty((0, 3), dtype=torch.long, device=desc1.device)
 
-    valid1 = torch.ones((batch, n), dtype=torch.bool, device=desc1.device) if mask1 is None else mask1
-    valid2 = torch.ones((batch, m), dtype=torch.bool, device=desc1.device) if mask2 is None else mask2
     masked = mask1 is not None or mask2 is not None
     if dm is None:
         # Exclude padded values from the calculation itself. Masking the resulting
         # distances is too late for NaN/Inf padding, which can poison gradients.
-        work1 = desc1.masked_fill(~valid1.unsqueeze(-1), 0.0) if mask1 is not None else desc1
-        work2 = desc2.masked_fill(~valid2.unsqueeze(-1), 0.0) if mask2 is not None else desc2
+        work1 = desc1.masked_fill(~mask1.unsqueeze(-1), 0.0) if mask1 is not None else desc1
+        work2 = desc2.masked_fill(~mask2.unsqueeze(-1), 0.0) if mask2 is not None else desc2
         work1 = work1.float() if work1.dtype in (torch.float16, torch.bfloat16) else work1
         work2 = work2.float() if work2.dtype in (torch.float16, torch.bfloat16) else work2
         # Without the matrix-multiplication form, which it takes for unmasked pairs with more than
@@ -743,7 +741,9 @@ def match_smnn_batched(
             distances = torch.where(positive, torch.where(positive, squared, 1.0).sqrt(), 0.0)
     else:
         distances = dm
-    if mask1 is not None or mask2 is not None:
+    if masked:
+        valid1 = torch.ones((batch, n), dtype=torch.bool, device=desc1.device) if mask1 is None else mask1
+        valid2 = torch.ones((batch, m), dtype=torch.bool, device=desc1.device) if mask2 is None else mask2
         distances = distances.masked_fill(~(valid1.unsqueeze(2) & valid2.unsqueeze(1)), float("inf"))
     values1, neighbors1 = distances.topk(2, dim=2, largest=False)
     values2, neighbors2 = distances.transpose(1, 2).topk(2, dim=2, largest=False)
@@ -756,17 +756,13 @@ def match_smnn_batched(
     nearest2 = neighbors1[..., 0]
     reverse_ratio = ratios2.gather(1, nearest2)
     mutual = neighbors2[..., 0].gather(1, nearest2) == torch.arange(n, device=desc1.device)
-    enough = (valid1.sum(1) >= 2) & (valid2.sum(1) >= 2)
-    keep = (
-        valid1
-        & enough.unsqueeze(1)
-        & defined1
-        & defined2.gather(1, nearest2)
-        & mutual
-        & (ratios1 <= th)
-        & (reverse_ratio <= th)
-    )
-    batch_index, index1 = keep.nonzero(as_tuple=True)
+    # Padding has infinite distance. Two finite neighbours in each direction already require two valid
+    # descriptors per side. Summing all-true masks fails on MPS Inductor in torch 2.14-2.16 (pytorch/pytorch#207529).
+    keep = defined1 & defined2.gather(1, nearest2) & mutual & (ratios1 <= th) & (reverse_ratio <= th)
+    # Flat nonzero preserves batch-major order. Revisit when MPS and Inductor agree on 2-D nonzero strides
+    # (still different in torch 2.17 nightly). With both changes, M1 Pro eager times stayed within 2% at 2048 rows.
+    flat = keep.flatten().nonzero().squeeze(1)
+    batch_index, index1 = flat // n, flat % n
     indices = torch.stack((batch_index, index1, nearest2[batch_index, index1]), dim=1)
     ratios = torch.maximum(ratios1, reverse_ratio)[batch_index, index1].unsqueeze(1).to(desc1.dtype)
     return ratios, indices
