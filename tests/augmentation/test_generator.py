@@ -51,6 +51,17 @@ def _equal_params(left, right):
         assert left == right
 
 
+def _register_late_child(seq, registration, child):
+    if registration == "append":
+        seq.append(child)
+    elif registration == "replace":
+        seq[0] = child
+    elif registration == "setattr":
+        setattr(seq, next(iter(seq._modules)), child)
+    else:
+        seq.add_module(next(iter(seq._modules)), child)
+
+
 _CASES = [case for case in AUG_CASES if case.kind in ("2d", "3d", "mix") and case.name in K.__all__]
 
 
@@ -216,44 +227,57 @@ class TestExplicitGenerator(BaseTester):
         seq.set_generator(None)
         assert all(m._generator is None for m in seq.modules() if hasattr(m, "_generator"))
 
-    def test_child_added_after_set_generator_inherits_container_stream(self, device, dtype):
-        """A child registered later joins the container's persistent stream without a new set_generator call."""
-        stream = torch.Generator().manual_seed(23)
-        seq = K.ImageSequential(K.RandomHorizontalFlip(p=0.5)).set_generator(stream)
-        late = K.ImageSequential(K.RandomAffine(90.0, p=0.5))
-        seq.append(late)
-        assert late._generator is stream
-        assert late[0]._generator is stream
-        assert late[0]._param_generator._generator is stream
-
+    @pytest.mark.parametrize("container", [K.ImageSequential, K.AugmentationSequential])
+    @pytest.mark.parametrize("registration", ["append", "replace", "setattr", "add_module"])
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_child_added_after_set_generator_inherits_container_stream(
+        self, container, registration, nested, device, dtype
+    ):
+        """Every registration path binds the child and its sampler to the persistent stream."""
         image = torch.linspace(0, 1, 384, device=device, dtype=dtype).reshape(2, 3, 8, 8)
+
+        stream = torch.Generator().manual_seed(23)
+        affine = K.RandomAffine(90.0, p=1.0)
+        late = K.ImageSequential(affine) if nested else affine
+        seq = container(K.RandomHorizontalFlip(p=0.5)).set_generator(stream)
+        _register_late_child(seq, registration, late)
+        assert late._generator is stream
+        assert affine._generator is stream
+        assert affine._param_generator._generator is stream
+
         before = torch.random.get_rng_state().clone()
+        state = stream.get_state().clone()
         actual = seq(image)
         assert torch.equal(before, torch.random.get_rng_state())
-
-        expected_seq = K.ImageSequential(K.RandomHorizontalFlip(p=0.5)).set_generator(torch.Generator().manual_seed(23))
-        expected_seq.append(K.ImageSequential(K.RandomAffine(90.0, p=0.5)))
+        assert not torch.equal(state, stream.get_state())
+        reference = K.RandomAffine(90.0, p=1.0)
+        reference = K.ImageSequential(reference) if nested else reference
+        children = [K.RandomHorizontalFlip(p=0.5), reference] if registration == "append" else [reference]
+        expected_seq = container(*children).set_generator(torch.Generator().manual_seed(23))
         self.assert_close(actual, expected_seq(image), rtol=0, atol=0)
 
-    def test_rejected_late_child_does_not_change_container_membership(self):
-        """A child rejected by stream binding is removed, and a rejected replacement is rolled back."""
+    @pytest.mark.parametrize("container", [K.ImageSequential, K.AugmentationSequential])
+    @pytest.mark.parametrize("registration", ["append", "replace", "setattr", "add_module"])
+    def test_rejected_late_child_does_not_change_container_membership(self, container, registration):
+        """A rejected child leaves the previous sequence, generators and membership intact."""
 
         class OptedOut(K.RandomAffine):
             _supports_explicit_generator = False
 
         original = K.RandomHorizontalFlip(p=1.0)
-        seq = K.ImageSequential(original).set_generator(torch.Generator().manual_seed(3))
+        stream = torch.Generator().manual_seed(3)
+        seq = container(original).set_generator(stream)
+        rejected = K.ImageSequential(OptedOut(45.0))
+        name = next(iter(seq._modules))
+        state = stream.get_state().clone()
         with pytest.raises(NotImplementedError, match="OptedOut"):
-            seq.append(OptedOut(45.0))
-        assert len(seq) == 1
+            _register_late_child(seq, registration, rejected)
+        assert list(seq._modules) == [name]
         assert seq[0] is original
-
-        rejected = OptedOut(45.0)
-        with pytest.raises(NotImplementedError, match="OptedOut"):
-            seq.add_module("0", rejected)
-        assert len(seq) == 1
-        assert seq[0] is original
+        assert original._generator is stream
         assert rejected._generator is None
+        assert rejected[0]._generator is None
+        assert torch.equal(state, stream.get_state())
 
     @pytest.mark.parametrize("serialization", ["deepcopy", "pickle", "torch"])
     @pytest.mark.parametrize("nested", [False, True])

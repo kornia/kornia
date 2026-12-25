@@ -78,6 +78,14 @@ class BasicSequentialBase(_GeneratorMixin, nn.Sequential):
         super().__init__(_args)
         self._params: Optional[List[ParamItem]] = None
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        # nn.Sequential.__setitem__ uses setattr, bypassing add_module. Route
+        # registered child replacements through the same stream-binding transaction.
+        if isinstance(value, nn.Module) and self._generator is not None and name in self.__dict__.get("_modules", {}):
+            self.add_module(name, value)
+            return
+        super().__setattr__(name, value)
+
     def add_module(self, name: str, module: Optional[nn.Module]) -> None:
         """Register a child and inherit the container's persistent generator when one is set."""
         previous = self._modules.get(name)
