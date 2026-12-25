@@ -29,7 +29,7 @@ from kornia.augmentation.utils.helpers import _raise_input_rank_error
 from kornia.contrib.extract_patches import extract_tensor_patches
 from kornia.core.check import KORNIA_CHECK_SHAPE
 from kornia.core.ops import _device_literal
-from kornia.core.utils import _to_device_nonblocking, is_exporting
+from kornia.core.utils import _to_device_nonblocking
 from kornia.geometry.boxes import Boxes
 from kornia.geometry.keypoints import Keypoints
 
@@ -41,6 +41,18 @@ from .params import ParamItem, PatchParamItem
 __all__ = ["PatchSequential"]
 
 _Coordinates = TypeVar("_Coordinates", Boxes, Keypoints)
+
+
+class _EmptyPatchParams(List[PatchParamItem]):
+    """A draw that selected no child, with the image size that its missing :class:`PatchParamItem` would record.
+
+    ``padding="valid"`` crops the image even then, and the annotations have to follow. It equals ``[]``, and
+    ``copy.deepcopy`` and ``pickle`` keep the size.
+    """
+
+    def __init__(self, image_size: Tuple[int, int]) -> None:
+        super().__init__()
+        self.image_size = image_size
 
 
 def _patch_indices(indices: Union[List[int], torch.Tensor], device: torch.device) -> torch.Tensor:
@@ -240,7 +252,6 @@ class PatchSequential(ImageSequential):
         self.padding = padding
         self.patchwise_apply = patchwise_apply
         self._params: Optional[List[PatchParamItem]]
-        self._image_size: Optional[Tuple[int, int]] = None
 
     @staticmethod
     def _validate_grid_size(grid_size: Tuple[int, int]) -> None:
@@ -445,6 +456,8 @@ class PatchSequential(ImageSequential):
             params = self.generate_parameters(torch.Size([batch_shape[1], batch_shape[0], *batch_shape[2:]]))
             indices = torch.arange(0, batch_shape[0] * batch_shape[1], step=batch_shape[1])
             out_param = [PatchParamItem((indices + i).tolist(), p, image_size) for p, i in params]
+        if not out_param and image_size is not None:
+            return _EmptyPatchParams(image_size)
         return out_param
 
     def generate_parameters(self, batch_shape: torch.Size) -> Iterator[Tuple[ParamItem, int]]:
@@ -514,8 +527,6 @@ class PatchSequential(ImageSequential):
         if params is None:
             # Drawn from the image shape: the patch shape no longer tells how much was cropped.
             params = self.forward_parameters(input.shape)
-        if not is_exporting():
-            self._image_size = (input.shape[-2], input.shape[-1])
         input = self.extract_patches(input, self.grid_size, pad)
         input = self.forward_by_params(input, params)
         input = self.restore_from_patches(input, self.grid_size, pad=pad)
@@ -528,20 +539,14 @@ class PatchSequential(ImageSequential):
 
         Boxes, keypoints and every inverse need it, and none of them carries the size of the original image.
         """
-        image_size: Optional[Tuple[int, int]] = None
-        for item in params or []:
-            if item.image_size is not None:
-                image_size = item.image_size
-                break
-        if image_size is None and params is not None and params is self._params:
-            # No record holds the size when ``random_apply`` selected nothing, when there are no children, or when the
-            # parameters were drawn from a patch shape. The size of the last image is right for its own parameters
-            # only, so the parameters of another call raise below instead of using the wrong crop.
-            image_size = self._image_size
+        # Every draw from an image shape records the size, so a copy, a new container or a second use of this one gives
+        # the same crop. The size of the last image, kept on the container, would not.
+        source = params[0] if params else params
+        image_size: Optional[Tuple[int, int]] = getattr(source, "image_size", None)
         if image_size is None:
             raise ValueError(
-                'PatchSequential(padding="valid") cannot tell how the image was cropped: these parameters do not record '
-                "the image size. Run the forward pass on the image first, or draw the parameters with "
+                'PatchSequential(padding="valid") cannot tell how the image was cropped: these parameters do not '
+                "record the image size. Use the parameters of a forward pass, or draw them with "
                 "`forward_parameters(image.shape)`."
             )
         return self._compute_padding(torch.Size((1, 1, *image_size)), self.padding)
@@ -552,13 +557,11 @@ class PatchSequential(ImageSequential):
             return input
         return F.pad(input, [-side for side in self._recorded_padding(params)])
 
-    def _move_with_crop(
-        self, input: _Coordinates, params: List[PatchParamItem], inverse: bool = False
-    ) -> _Coordinates:
+    def _move_with_crop(self, input: _Coordinates, params: List[PatchParamItem], inverse: bool = False) -> _Coordinates:
         """Move boxes or keypoints into the frame of the cropped image, or back with ``inverse``."""
         if self.padding == "same":
             return input
-        padding = torch.tensor([self._recorded_padding(params)], device=input.device)
+        padding = _device_literal([self._recorded_padding(params)], device=input.device, dtype=torch.long)
         output = input.clone()  # ``pad`` and ``unpad`` write in place
         return output.unpad(padding) if inverse else output.pad(padding)
 
