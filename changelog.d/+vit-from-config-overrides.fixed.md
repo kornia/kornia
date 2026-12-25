@@ -1,0 +1,1 @@
+`VisionTransformer.from_config` now uses `patch_size`, `embed_dim`, `depth` and `num_heads` when they are passed. The variant's values silently replaced them, so `from_config("vit_ti/16", depth=2)` built 12 blocks.
