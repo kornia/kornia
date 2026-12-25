@@ -674,6 +674,7 @@ class TestWarpAffine(BaseTester):
         matrix = matrix.expand(transform_batch, -1, -1)
         if src_batch == transform_batch or (src_batch > 0 and transform_batch == 1):
             expected = warp(image, matrix)
+            self.assert_close(expected, image)  # an identity warp, one output per image
             if traced is not None:
                 self.assert_close(traced(image, matrix), expected)
         else:
