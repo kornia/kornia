@@ -49,14 +49,34 @@ _HF_BASE = "https://huggingface.co"
 _HF_KORNIA_ORG = "kornia"
 
 
+# Revisions containing the verified safetensors and ZIP copies of the pre-1.6 checkpoints (#7127).
+# Keep the original basenames so existing offline caches remain usable.
+_CHECKPOINT_REVISIONS = {
+    "affnet": "09e0f00d8c9da47fe474fe260a3950f9c124f7d4",
+    "defmo": "c42eb9b9ad96209f7b2e3caeacf281d486510267",
+    "disk": "14c67d3efe7859535775a66453e0de6e197cae81",
+    "hardnet": "3ef6cff5011fc847b5c0039992f04bb3a3e15356",
+    "hynet": "e1f248b93c91e22681857c7516bb1d0b2edfadc9",
+    "keynet": "1183b2d409a1088426afd97647dd3404c1ba444a",
+    "mkd": "d78ef741061825c7049463a7f139c586cbc907e3",
+    "orinet": "1b34fdfd33e8d991c11892efb3ee7617b7545509",
+    "small_sr": "b1f902c9503940990c5fa08477a84a54d2a14139",
+    "sold2": "e405765e9c81c8c4c57bd2978cc65aaa290b65ff",
+    "sosnet": "905b526518b3b65059dd17d226092ef748a0524c",
+    "tfeat": "4c34c8d5bb4e0a78a20d76d28e90d760c2a59421",
+}
+
+
 def _checkpoint_urls(repo: str, original: str, upstream: str | None = None) -> list[str]:
-    """Prefer inference weights, then the zip checkpoint. Keep the exact old cache key where readable (#7127)."""
+    """Prefer inference weights, then the ZIP checkpoint, then readable original sources."""
     stem = Path(original).stem
-    sources = [hf_url(repo, stem + ".safetensors"), hf_url(repo, stem + "-zip.pth")]
+    base = f"{_HF_BASE}/{_HF_KORNIA_ORG}/{repo}/resolve/{_CHECKPOINT_REVISIONS[repo]}"
+    sources = [f"{base}/{stem}.safetensors", f"{base}/{stem}-zip.pth"]
     if not torch_version_ge(2, 16):
-        # The HardNet++ upstream basename differs from the original mirror's cache key.
-        if upstream is None or Path(urlparse(upstream).path).name != original:
-            sources.append(hf_url(repo, original))
+        # Only MKD and SmallSR lack a mirror of the original. A matching cache name does
+        # not make the other mirrors redundant when the upstream server is unavailable.
+        if repo not in ("mkd", "small_sr"):
+            sources.append(f"{base}/{original}")
         if upstream is not None:
             sources.append(upstream)
     return sources

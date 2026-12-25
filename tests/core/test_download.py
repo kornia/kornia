@@ -1254,6 +1254,33 @@ class TestWeightsOnly(BaseTester):
 
         assert isinstance(excinfo.value.__cause__, pickle.UnpicklingError)
 
+    def test_hardnet_can_still_download_the_original_mirror(self, local_server, tmp_path, monkeypatch):
+        files, url, hits = local_server
+        name = "checkpoint_liberty_with_aug.pth"
+        monkeypatch.setattr(download_mod, "torch_version_ge", lambda *_: False)
+        sources = download_mod._checkpoint_urls("hardnet", name, "https://github.com/upstream/" + name)
+        files["/mirror/" + name] = _checkpoint_bytes({"epoch": 3})
+        paths = [
+            ("/mirror/" if source.startswith("https://huggingface.co/") else "/upstream/") + source.rsplit("/", 1)[1]
+            for source in sources
+        ]
+        for _ in range(2):
+            assert load_state_dict_from_url([url(path) for path in paths], model_dir=tmp_path) == {"epoch": 3}
+        assert hits == {paths[0]: 1, paths[1]: 1, "/mirror/" + name: 1}
+        assert paths[-1] == "/upstream/" + name
+
+    def test_converted_checkpoints_use_fixed_revisions(self):
+        from kornia.feature.mkd import urls
+        from kornia.models import small_sr
+
+        for sources in [*urls.values(), small_sr.urls]:
+            primary, fallback = sources[:2]
+            revision = primary.split("/resolve/")[1].split("/")[0]
+            assert len(revision) == 40
+            assert int(revision, 16)
+            assert f"/resolve/{revision}/" in fallback
+            assert len(sources) == 2 or (len(sources) == 3 and "huggingface.co" not in sources[2])
+
     def test_hardnet_reuses_readable_legacy_cache_offline(self, local_server, tmp_path) -> None:
         from kornia.core._compat import torch_version_ge
         from kornia.feature.hardnet import urls
