@@ -1,0 +1,1 @@
+An always-applied resize or crop, such as `Resize` or `RandomCrop`, no longer breaks the `torch.compile` graph of an `AugmentationSequential` or `ImageSequential` on PyTorch 2.15 and later, which made `fullgraph=True` fail. Neither does resizing, cropping or padding a mask next to the image.

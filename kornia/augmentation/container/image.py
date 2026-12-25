@@ -645,16 +645,27 @@ def _get_new_batch_shape(param: ParamItem, batch_shape: torch.Size, module: Opti
     # Carefully avoid evaluating expression multiple times; batch_prob is often a 1-element torch.Tensor
     if "output_size" in data:
         size = getattr(module, "flags", {}).get("size") if module is not None else None
-        # Fixed, always-applied 3D crops also use this static path in eager/compile:
-        # reading their gate and output-size tensors would add needless device synchronization.
-        static_crop3d = (
-            isinstance(module, (K.CenterCrop3D, K.RandomCrop3D))
+        # Fixed, always-applied crops and resizes also use this static path in eager/compile: reading their gate and
+        # output-size tensors would synchronize with the device, and recent torch versions cannot compile those reads
+        # with ``fullgraph=True``.
+        # A subclass of a 2D one may sample its own size, so it keeps reading the sampled size.
+        resizes = (K.Resize, K.LongestMaxSize, K.SmallestMaxSize)
+        static_size = (
+            (
+                type(module) in (K.CenterCrop, K.RandomCrop, K.RandomResizedCrop, *resizes)
+                or isinstance(module, (K.CenterCrop3D, K.RandomCrop3D))
+            )
             and module.p == 1.0
             and module.p_batch == 1.0
-            and size is not None
-            and all(isinstance(dim, int) for dim in size)
+            # ``CenterCrop`` draws its window from the attribute, which can be reassigned.
+            and getattr(module, "size", size) == size
+            and (
+                type(module) in resizes
+                if isinstance(size, int)
+                else size is not None and all(isinstance(dim, int) for dim in size)
+            )
         )
-        if is_exporting() or static_crop3d:
+        if is_exporting() or static_size:
             # The sampled ``output_size`` is an unbacked tensor under export (no python int for
             # ``torch.Size``). Use the module's static ``flags["size"]`` — known at construction —
             # so the tracked shape stays correct for a *subsequent* shape-dependent child (e.g. a

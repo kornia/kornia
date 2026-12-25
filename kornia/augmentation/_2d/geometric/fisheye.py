@@ -48,8 +48,13 @@ class RandomFisheye(AugmentationBase2D):
         At output coordinate ``(x, y)``, let ``r`` be its distance from the sampled center.
         The input sampling coordinate is ``(x * (1 + r**gamma), y * (1 + r**gamma))``:
         the center changes the distance, but scaling is about the coordinate origin.
-        Sampling is bilinear with zero padding and ``align_corners=True``; these settings are fixed.
-        There is no ``transform_matrix`` or ``inverse``. A ``mask``, keypoint or box data key raises
+        Images use bilinear sampling. In ``AugmentationSequential``, masks use the same mapping with nearest
+        sampling to preserve class labels. Both use zero padding and ``align_corners=True``. Mask pixels sampled from
+        outside the image receive label 0. These settings are fixed.
+        For mask-only replay, pass the sequence's saved ``_params`` from the image call to retain mask precision.
+        If the original masks used different working dtypes, supply all of them in the original order.
+        Parameters generated from a shape alone do not record a dtype.
+        There is no ``transform_matrix`` or ``inverse``. A keypoint or box data key raises
         ``NotImplementedError`` identifying this augmentation, even at ``p=0``
         (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
 
@@ -107,14 +112,22 @@ class RandomFisheye(AugmentationBase2D):
         flags: Dict[str, Any],
         transform: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        return self._warp(input, params, mode="bilinear")
+
+    def _warp(self, input: torch.Tensor, params: Dict[str, torch.Tensor], mode: str) -> torch.Tensor:
         # A half image is warped in float32: a half-precision sampling field is off by half a pixel or more at 256 px.
         out_dtype = input.dtype
         if _samples_half_in_float32(input):
             input = input.float()
         # create the initial sampling fields
         B, _, H, W = input.shape
-        # A float64 image gets a float64 grid; every other dtype keeps the default-dtype grid it had before.
-        grid_dtype = torch.float64 if input.dtype == torch.float64 else None
+        # Keep the default grid precision unless it is below float32. Float64 inputs always get a float64 grid.
+        if input.dtype == torch.float64:
+            grid_dtype = torch.float64
+        elif torch.get_default_dtype() in (torch.float16, torch.bfloat16):
+            grid_dtype = torch.float32
+        else:
+            grid_dtype = None
         grid = create_meshgrid(H, W, normalized_coordinates=True, dtype=grid_dtype)
         field_x = _to_device_nonblocking(grid[..., 0], input.device, input.dtype)  # 1xHxW
         field_y = _to_device_nonblocking(grid[..., 1], input.device, input.dtype)  # 1xHxW
@@ -128,7 +141,7 @@ class RandomFisheye(AugmentationBase2D):
         )
         field_x = field_x + field_x * distance**gamma  # BxHxw
         field_y = field_y + field_y * distance**gamma  # BxHxW
-        return remap(input, field_x, field_y, normalized_coordinates=True, align_corners=True).to(out_dtype)
+        return remap(input, field_x, field_y, mode=mode, normalized_coordinates=True, align_corners=True).to(out_dtype)
 
     def apply_transform_mask(
         self,
@@ -137,10 +150,8 @@ class RandomFisheye(AugmentationBase2D):
         flags: Dict[str, Any],
         transform: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Reject mask inputs, which this augmentation does not support."""
-        raise NotImplementedError(
-            f"{type(self).__name__} does not support mask inputs. See https://github.com/kornia/kornia/issues/4420."
-        )
+        """Sample categorical labels at the image's source coordinates."""
+        return self._warp(input, params, mode="nearest")
 
     def apply_non_transform_mask(
         self,
@@ -149,7 +160,5 @@ class RandomFisheye(AugmentationBase2D):
         flags: Dict[str, Any],
         transform: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Reject mask inputs even when the transformation is not applied."""
-        raise NotImplementedError(
-            f"{type(self).__name__} does not support mask inputs. See https://github.com/kornia/kornia/issues/4420."
-        )
+        """Keep labels for samples skipped by the probability gate."""
+        return input
