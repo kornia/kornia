@@ -460,7 +460,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         for arg in args:
             if isinstance(arg, PatchSequential) and not arg.is_intensity_only():
                 warnings.warn(
-                    "Geometric transformation detected in PatchSeqeuntial, which would break bbox, mask.", stacklevel=1
+                    "Geometric transformation detected in PatchSequential, which would break bbox, mask.", stacklevel=1
                 )
             if isinstance(arg, VideoSequential):
                 self.contains_video_sequential = True
