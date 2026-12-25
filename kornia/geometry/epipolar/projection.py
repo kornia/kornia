@@ -382,7 +382,7 @@ def projections_from_fundamental(F_mat: torch.Tensor) -> torch.Tensor:
         - ``[..., 0] = [I | 0]`` for the first image and ``[..., 1] = [[e2]_x F | e2]``, with ``e2`` the
           left null vector of ``F``, the epipole in the second image (``e2^T F = 0``).
         - ``F_mat`` must have exactly one batch dimension. A float16 or bfloat16 ``F_mat`` is decomposed and
-          multiplied in float32 and the pair is returned in its dtype.
+          multiplied in at least float32 and the pair is returned in its dtype.
         - A caller's autocast region does not change the result, outside TorchScript.
 
     Args:
