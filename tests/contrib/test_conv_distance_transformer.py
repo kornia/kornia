@@ -295,6 +295,19 @@ class TestConvDistanceTransform(BaseTester):
                     torch.autograd.grad(actual.sum(), sample)[0], torch.autograd.grad(expected.sum(), sample)[0]
                 )
 
+    def test_dynamo_multiple_tiles(self, device, dtype, torch_optimizer):
+        # 65 lines of 1031 pixels take two query tiles, the second one partial, and more than one line tile under every
+        # compiled budget.
+        sample = torch.zeros((1, 1, 65, 1031), device=device, dtype=dtype)
+        sample[..., ::7, ::97] = 0.75
+        op = kornia.contrib.distance_transform
+        op_optimized = torch_optimizer(op)
+        self.assert_close(op_optimized(sample), op(sample))
+        sample.requires_grad_()
+        actual, expected = op_optimized(sample), op(sample)
+        self.assert_close(actual, expected)
+        self.assert_close(torch.autograd.grad(actual.sum(), sample)[0], torch.autograd.grad(expected.sum(), sample)[0])
+
     def test_convention_distance_is_to_the_nearest_nonzero_pixel(self, device, dtype):
         image = torch.zeros(1, 1, 23, 37, device=device, dtype=dtype)
         image[0, 0, 4, 9] = 1.0
@@ -408,6 +421,21 @@ class TestConvDistanceTransform(BaseTester):
         expected = torch.zeros_like(image)
         expected[0, 0, 0, 0] = -0.35 / math.sqrt(1 - 0.35 * math.log(0.5))
         self.assert_close(image.grad, expected)
+
+    @pytest.mark.parametrize(
+        "strict",
+        [
+            False,
+            pytest.param(True, marks=pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)),
+        ],
+    )
+    def test_export_keeps_the_small_tiles(self, device, dtype, strict):
+        # Running an exported graph allocates every tile, which torch.compile fuses away on CUDA.
+        image = torch.ones((1, 1, 65, 1031), device=device, dtype=dtype)
+        program = torch.export.export(kornia.contrib.DistanceTransform(), (image,), strict=strict)
+        values = [node.meta.get("val") for node in program.graph.nodes]
+        sizes = [value.numel() for value in values if isinstance(value, torch.Tensor)]
+        assert max(sizes) <= 2**24
 
     @pytest.mark.parametrize(
         "strict",
