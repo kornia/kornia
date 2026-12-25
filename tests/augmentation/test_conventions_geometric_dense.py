@@ -417,7 +417,101 @@ class TestDenseGeometricConventions(BaseTester):
         output, moved = seq(image, keypoints, params=params)
         peak = (output[0, 0] == output.max()).nonzero()[0]
         self.assert_close(moved[0, 0], image.new_tensor([peak[1], peak[0]], dtype=dtype), atol=1.0, rtol=0)
-        self.assert_close(tps_params["forward_input_shape"], image.new_tensor([1, 1, 20, 24], dtype=torch.long))
+        assert tps_params["forward_input_shape"].tolist() == [1, 1, 20, 24]
+
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("save_kwargs", [False, True])
+    @pytest.mark.parametrize("probability", [0.5, 1.0])
+    def test_wrapped_tps_image_and_annotations_share_controls(self, device, dtype, nested, save_kwargs, probability):
+        from kornia.augmentation.auto.operations import OperationBase, PolicySequential
+
+        image = torch.zeros(2, 1, 10, 14, device=device, dtype=dtype)
+        image[:, 0, 5, 7] = 1
+        points = image.new_tensor([[[7.0, 5.0]], [[7.0, 5.0]]])
+        boxes = image.new_tensor([[[6.0, 4.0, 8.0, 6.0]], [[6.0, 4.0, 8.0, 6.0]]])
+        tps = K.RandomThinPlateSpline(scale=0, p=probability, align_corners=False)
+        control = tps.forward_parameters(image.shape)["src"]
+        policy = PolicySequential(OperationBase(tps))
+        seq = K.AugmentationSequential(
+            K.ImageSequential(policy) if nested else policy,
+            data_keys=["input", "keypoints", "bbox_xyxy_index"],
+            extra_args={
+                DataKey.INPUT: {
+                    "dst": control + control.new_tensor([4 / 13, -2 / 9]),
+                    "batch_prob": torch.tensor([0.0, 1.0], device=device),
+                    "align_corners": True,
+                    "save_kwargs": save_kwargs,
+                }
+            },
+        )
+        params = seq.forward_parameters(image.shape)
+        policy_params = params[0].data[0].data if nested else params[0].data
+        leaf = policy_params[0].data
+        leaf["batch_prob"] = torch.tensor([1.0, 0.0], device=device)
+        output, moved, bounds = seq(image, points, boxes, params=params)
+        expected = points + points.new_tensor([[[0.0, 0.0]], [[2.0, -1.0]]])
+        self.assert_close(moved, expected, atol=0.3, rtol=0)
+        for i in range(2):
+            peak = (output[i, 0] == output[i].max()).nonzero()[0]
+            self.assert_close(moved[i, 0], image.new_tensor([peak[1], peak[0]]), atol=1.0, rtol=0)
+        self.assert_close(
+            bounds, boxes + boxes.new_tensor([[[0.0, 0.0, 0.0, 0.0]], [[2.0, -1.0, 2.0, -1.0]]]), atol=0.3, rtol=0
+        )
+        replay_points, replay_boxes = seq(points, boxes, params=params, data_keys=["keypoints", "bbox_xyxy_index"])
+        self.assert_close(replay_points, moved)
+        self.assert_close(replay_boxes, bounds)
+        assert leaf["batch_prob"].tolist() == ([0, 1] if save_kwargs else [1, 0])
+
+    def test_wrapped_tps_mask_rejection_is_transactional(self, device, dtype):
+        from kornia.augmentation.auto.operations import OperationBase, PolicySequential
+
+        image = torch.zeros(1, 1, 10, 14, device=device, dtype=dtype)
+        policy = PolicySequential(OperationBase(K.RandomThinPlateSpline(scale=0, p=1)))
+        seq = K.AugmentationSequential(
+            K.RandomHorizontalFlip(p=0.5),
+            policy,
+            data_keys=["input", "mask"],
+            extra_args={DataKey.INPUT: {"batch_prob": torch.ones(1), "save_kwargs": True}},
+        )
+        params = seq.forward_parameters(image.shape)
+        params[0].data["batch_prob"] = torch.zeros(1)
+        with pytest.raises(NotImplementedError, match="RandomThinPlateSpline does not support mask inputs"):
+            seq(image, image, params=params)
+        assert params[0].data["batch_prob"].tolist() == [0]
+
+    def test_tps_patch_frame_is_not_published_on_outer_failure(self, device, dtype):
+        class RaiseAfterPatch(torch.nn.Module):
+            def forward(self, input):
+                raise RuntimeError("forced failure")
+
+        image = torch.zeros(1, 1, 8, 10, device=device, dtype=dtype)
+        larger = torch.zeros(1, 1, 12, 16, device=device, dtype=dtype)
+        patch = K.PatchSequential(K.RandomThinPlateSpline(scale=0, p=1), grid_size=(1, 1))
+        seq = K.AugmentationSequential(patch, RaiseAfterPatch(), data_keys=["input"])
+        params = seq.forward_parameters(image.shape)
+        leaf = params[0].data[0].param.data
+        before = leaf["forward_input_shape"].clone()
+        with pytest.raises(RuntimeError, match="forced failure"):
+            seq(larger, params=params)
+        assert torch.equal(leaf["forward_input_shape"], before)
+
+    def test_tps_patch_frame_is_published_only_after_restore(self, device, dtype):
+        class FailingRestore(K.PatchSequential):
+            def restore_from_patches(self, *args, **kwargs):
+                raise RuntimeError("forced restore failure")
+
+        image = torch.zeros(1, 1, 8, 10, device=device, dtype=dtype)
+        larger = torch.zeros(1, 1, 12, 16, device=device, dtype=dtype)
+        patch = FailingRestore(K.RandomThinPlateSpline(scale=0, p=1), grid_size=(1, 1))
+        params = patch.forward_parameters(image.shape)
+        leaf = params[0].param.data
+        before = leaf["forward_input_shape"].clone()
+        with pytest.raises(RuntimeError, match="forced restore failure"):
+            patch(larger, params=params)
+        assert torch.equal(leaf["forward_input_shape"], before)
+        ok = K.PatchSequential(K.RandomThinPlateSpline(scale=0, p=1), grid_size=(1, 1))
+        ok(larger, params=params)
+        assert leaf["forward_input_shape"].tolist() == [1, 1, 12, 16]
 
     def test_tps_mask_rejection_does_not_mutate_replay_params(self, device, dtype):
         image = torch.zeros(2, 1, 17, 21, device=device, dtype=dtype)

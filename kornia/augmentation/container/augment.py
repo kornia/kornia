@@ -49,6 +49,7 @@ from .ops import (
     DataType,
     InputSequentialOps,
     _filter_child_options,
+    _is_tps_module,
     _remember_repeated_draws,
     _tps_state_from_extra_args,
     _TPSFrameState,
@@ -718,7 +719,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         for param in params:
             item = param.param if isinstance(param, PatchParamItem) else param
             child = module.get_submodule(item.name)
-            if isinstance(child, RandomThinPlateSpline):
+            if _is_tps_module(child):
                 return True
             if isinstance(item.data, list) and AugmentationSequential._params_select_tps(child, item.data):
                 return True

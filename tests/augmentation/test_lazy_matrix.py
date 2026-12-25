@@ -29,6 +29,7 @@ import pytest
 import torch
 
 import kornia.augmentation as K
+from kornia.constants import DataKey
 
 from testing.base import BaseTester
 
@@ -142,6 +143,29 @@ class TestLazyMatrixState(BaseTester):
             dtype=dtype,
         )
         self.assert_close(augmentation.transform_matrix, expected)
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_container_pixel_dependent_matrix_with_image_gate(self, device, dtype, nested):
+        augmentation = ContentAwareFlip(p=1.0)
+        dark = torch.linspace(0, 0.4, 24, device=device, dtype=dtype).reshape(1, 1, 4, 6)
+        image = torch.cat([dark, dark + 0.6])
+        points = image.new_tensor([[[1.0, 2.0]], [[1.0, 2.0]]])
+        gate = torch.ones(2, device=device)
+        seq = K.AugmentationSequential(
+            K.ImageSequential(augmentation) if nested else augmentation,
+            data_keys=["input", "keypoints"],
+            extra_args={DataKey.INPUT: {"batch_prob": gate}},
+        )
+        params = seq.forward_parameters(image.shape)
+        leaf = params[0].data[0].data if nested else params[0].data
+        leaf["batch_prob"] = torch.zeros_like(gate)
+        output, moved = seq(image, points, params=params)
+        expected = points.new_tensor([[[1.0, 2.0]], [[4.0, 2.0]]])
+        self.assert_close(output, torch.cat([dark, (dark + 0.6).flip(-1)]))
+        self.assert_close(moved, expected)
+        self.assert_close(seq(points, params=params, data_keys=["keypoints"]), expected)
+        self.assert_close(seq.inverse(moved, params=params, data_keys=["keypoints"]), points)
+        assert leaf["batch_prob"].tolist() == [0, 0]
 
     @pytest.mark.parametrize(
         "method_name",
