@@ -719,37 +719,17 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
             else:
                 shared[name] = value
 
-        # An intensity child returns the mask itself for applied and skipped samples alike. Blending the
-        # two copies the whole mask and changes nothing, so a (1, C, H, W) mask passes through. On a T4,
-        # those copies took 4 of 35 ms for 156 masks of 640 x 640 and two such children. A class from
-        # outside kornia can override any hook that ``transform_masks`` calls, so it always runs in full.
-        base, cls = K.IntensityAugmentationBase2D, type(module)
-        unchanged = (
-            not extra_args
-            and cls.__module__.startswith("kornia.")
-            and getattr(operation, "__func__", None) is _AugmentationBase.transform_masks
-            and getattr(cls, "apply_transform_mask", None) is base.apply_transform_mask
-            and getattr(cls, "apply_non_transform_mask", None) is base.apply_non_transform_mask
-        )
-        # A mask that already has the working dtype was not converted, so it can be the caller's own tensor.
-        # It keeps the copy that blending makes: a later child may write to its input.
-        entries = masks.entries if isinstance(masks, _MaskList) else []
-        converted = {i for i, (mask, dtype) in enumerate(entries) if mask.dtype != dtype}
-
         def apply_one(i: int, mask: torch.Tensor) -> torch.Tensor:
-            if unchanged and i in converted and mask.ndim == 4:
-                out = mask
-            else:
-                selected = shared.copy()
-                for name, value in batched.items():
-                    selected[name] = value[i : i + 1]
-                out = operation(
-                    mask,
-                    params=selected,
-                    flags=module.flags,
-                    transform=transform[i : i + 1] if transform is not None else None,
-                    **extra_args,
-                )
+            selected = shared.copy()
+            for name, value in batched.items():
+                selected[name] = value[i : i + 1]
+            out = operation(
+                mask,
+                params=selected,
+                flags=module.flags,
+                transform=transform[i : i + 1] if transform is not None else None,
+                **extra_args,
+            )
             if i in (0, last):
                 # Each mask call records a slice. Keep the batch draw for the next child and for replay.
                 module._commit_state(params=params)

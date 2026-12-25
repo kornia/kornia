@@ -1767,8 +1767,8 @@ class TestConventionAugmentationSequential(BaseTester):
 
     @pytest.mark.parametrize("label_dtype", [None, torch.uint8])
     def test_mask_list_through_intensity_children_is_a_copy(self, label_dtype, device, dtype):
-        # These children leave masks alone, so no step makes a new tensor. Writing to an output must still not reach
-        # the caller's mask, also when the mask already has the image's dtype.
+        # These children leave masks alone. Writing to an output must not reach the caller's mask, also when the
+        # mask already has the image's dtype.
         label_dtype = label_dtype or dtype
         image = torch.rand(2, 3, 4, 6, device=device, dtype=dtype)
         masks = [torch.full((1, n, 4, 6), n, device=device, dtype=label_dtype) for n in (1, 3)]
@@ -1783,8 +1783,7 @@ class TestConventionAugmentationSequential(BaseTester):
 
     @pytest.mark.parametrize("label_dtype", [None, torch.uint8])
     def test_mask_list_keeps_the_mask_processing_of_a_custom_child(self, label_dtype, device, dtype):
-        # This child mirrors every input in a hook that is not about masks. Its two mask handlers are the inherited
-        # ones, which must not be read as "leaves masks alone".
+        # This child mirrors every input in a hook that is not about masks, and inherits its two mask handlers.
         class Mirror(K.RandomBrightness):
             def transform_tensor(self, input, **kwargs):
                 return super().transform_tensor(input, **kwargs).flip(-1)
