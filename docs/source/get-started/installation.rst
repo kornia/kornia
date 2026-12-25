@@ -69,6 +69,10 @@ whether to install the extra, or to ``"auto"`` to install the declared extra wit
 same ``ImportError``: for example in a CI job, when output is redirected to a file, or in a Jupyter
 notebook, whose kernel's stdin is not a terminal (use ``"auto"`` there). The default is ``"raise"``.
 
+Install the extras before starting worker processes. Kornia serializes its automatic installs
+within one Python process, but separate processes can still run pip concurrently. For image I/O,
+install ``kornia[io]`` before importing PyTorch so its NumPy support initializes on startup.
+
 .. list-table::
    :header-rows: 1
    :widths: 15 55 30

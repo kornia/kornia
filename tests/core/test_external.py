@@ -23,7 +23,9 @@ import sys
 import tempfile
 import textwrap
 import types
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from unittest import mock
 
 import pytest
@@ -610,6 +612,38 @@ class TestAutoMode:
             _ = LazyLoader(module_name).attr
         assert str(excinfo.value) == not_installed(module_name)
         assert commands == []
+
+    @pytest.mark.parametrize("succeeds", [True, False])
+    def test_concurrent_numpy_install_runs_pip_once(self, monkeypatch, restore_mode, commands, blocked, succeeds):
+        loader = LazyLoader("numpy", extra="io")
+        kornia_config.lazyloader.installation_mode = "auto"
+        blocked.add("numpy")
+        ready = Barrier(2)
+        should_install = loader._should_install
+
+        def simultaneous_requests():
+            decision = should_install()
+            ready.wait(timeout=10)  # both callers observed the missing dependency
+            return decision
+
+        def fake_pip(args, *, check):
+            commands.append(args)
+            if not succeeds:
+                raise subprocess.CalledProcessError(1, args)
+            blocked.discard("numpy")
+            return subprocess.CompletedProcess(args, 0)
+
+        monkeypatch.setattr(loader, "_should_install", simultaneous_requests)
+        monkeypatch.setattr(subprocess, "run", fake_pip)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = [pool.submit(getattr, loader, "ndarray") for _ in range(2)]
+            for call in calls:
+                if succeeds:
+                    assert call.result() is sys.modules["numpy"].ndarray
+                else:
+                    with pytest.raises(ImportError, match="failed"):
+                        call.result()
+        assert commands == [pip_install("io")]
 
     def test_pip_failure_raises_import_error_once(self, monkeypatch, restore_mode, commands, no_prompt):
         def failing_pip(args, *rest, check=False, **kwargs):
