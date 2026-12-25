@@ -2759,7 +2759,7 @@ class TestBbox3D(BaseTester):
     def test_from_tensor_validation_error_precedence(self, device, dtype):
         # Batched validation keeps the exact error order: non-finite > width > height > depth > rounded-to-zero extent.
         both_non_finite_and_bad_width = torch.tensor(
-            [[float("nan"), 0.0, 0.0, -1.0, 2.0, 2.0]], device=device, dtype=dtype
+            [[0.0, float("nan"), 0.0, -1.0, 2.0, 2.0]], device=device, dtype=dtype
         )
         with pytest.raises(ValueError, match="non-finite coordinates"):
             Boxes3D.from_tensor(both_non_finite_and_bad_width, mode="xyzxyz")
@@ -2776,7 +2776,9 @@ class TestBbox3D(BaseTester):
         with pytest.raises(ValueError, match="negative depths or 0"):
             Boxes3D.from_tensor(bad_depth, mode="xyzxyz")
 
-        collapsed = torch.tensor([[256.0, 0.0, 0.0, 1.0, 2.0, 2.0]], device=device, dtype=torch.bfloat16)
+        # At 2 / eps, ULP is 2 so x + 1 rounds back to x in every IEEE-754 floating-point dtype.
+        large_origin = 2.0 / torch.finfo(dtype).eps
+        collapsed = torch.tensor([[large_origin, 0.0, 0.0, 1.0, 2.0, 2.0]], device=device, dtype=dtype)
         with pytest.raises(ValueError, match="rounds to 0"):
             Boxes3D.from_tensor(collapsed, mode="xyzwhd")
 
