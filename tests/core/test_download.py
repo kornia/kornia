@@ -1254,6 +1254,116 @@ class TestWeightsOnly(BaseTester):
 
         assert isinstance(excinfo.value.__cause__, pickle.UnpicklingError)
 
+    def test_hardnet_can_still_download_the_original_mirror(self, local_server, tmp_path, monkeypatch):
+        files, url, hits = local_server
+        name = "checkpoint_liberty_with_aug.pth"
+        monkeypatch.setattr(download_mod, "torch_version_ge", lambda *_: False)
+        sources = download_mod._checkpoint_urls("hardnet", name, "https://github.com/upstream/" + name)
+        files["/mirror/" + name] = _checkpoint_bytes({"epoch": 3})
+        paths = [
+            ("/mirror/" if source.startswith("https://huggingface.co/") else "/upstream/") + source.rsplit("/", 1)[1]
+            for source in sources
+        ]
+        for _ in range(2):
+            assert load_state_dict_from_url([url(path) for path in paths], model_dir=tmp_path) == {"epoch": 3}
+        assert hits == {paths[0]: 1, paths[1]: 1, "/mirror/" + name: 1}
+        assert paths[-1] == "/upstream/" + name
+
+    def test_converted_checkpoints_use_fixed_revisions(self):
+        from kornia.feature.mkd import urls
+        from kornia.models import small_sr
+
+        for sources in [*urls.values(), small_sr.urls]:
+            primary, fallback = sources[:2]
+            revision = primary.split("/resolve/")[1].split("/")[0]
+            assert len(revision) == 40
+            assert int(revision, 16)
+            assert f"/resolve/{revision}/" in fallback
+            assert len(sources) == 2 or (len(sources) == 3 and "huggingface.co" not in sources[2])
+
+    def test_hardnet_reuses_readable_legacy_cache_offline(self, local_server, tmp_path) -> None:
+        from kornia.core._compat import torch_version_ge
+        from kornia.feature.hardnet import urls
+
+        files, url, hits = local_server
+        legacy = tmp_path / "checkpoint_liberty_with_aug.pth"
+        torch.save({"epoch": 3}, legacy, _use_new_zipfile_serialization=False)
+        original = legacy.read_bytes()
+        sources = urls["liberty_aug"]
+        assert isinstance(sources, list)
+        paths = ["/" + source.rsplit("/", 1)[-1] for source in sources]
+        safe = "/checkpoint_liberty_with_aug.safetensors"
+        assert paths[:2] == [safe, "/checkpoint_liberty_with_aug-zip.pth"]
+        # Safetensors header length, padded JSON header and a single uint8 value.
+        header = b'{"epoch":{"dtype":"U8","shape":[],"data_offsets":[0,1]}}'.ljust(64)
+        files[safe] = len(header).to_bytes(8, "little") + header + bytes([7])
+        for _ in range(2):
+            result = load_state_dict_from_url([url(path) for path in paths], model_dir=tmp_path)
+            if torch_version_ge(2, 16):
+                assert "/" + legacy.name not in paths
+                assert result["epoch"].item() == 7
+                assert hits == {safe: 1}
+            else:
+                assert result == {"epoch": 3}
+                assert not hits
+        assert legacy.read_bytes() == original
+
+    @pytest.mark.parametrize("cached", [True, False])
+    def test_mixed_formats_repair_all_mirrors_for_one_path(self, local_server, tmp_path, cached):
+        files, url, hits = local_server
+        if cached:
+            (tmp_path / "model.pth").write_bytes(b"corrupt cache")
+        files["/mirror/model.pth"] = b"bad transfer"
+        files["/upstream/model.pth"] = _checkpoint_bytes({"epoch": 3})
+        sources = [url("/model.safetensors"), url("/mirror/model.pth"), url("/upstream/model.pth")]
+        for _ in range(2):
+            assert load_state_dict_from_url(sources, model_dir=tmp_path) == {"epoch": 3}
+        assert hits == {"/model.safetensors": 1, "/mirror/model.pth": 1, "/upstream/model.pth": 1}
+        assert (tmp_path / "model.pth").read_bytes() == files["/upstream/model.pth"]
+        assert not (tmp_path / "model.safetensors").exists()
+
+    def test_mixed_formats_restore_failed_mirrors_before_trying_another_path(self, local_server, tmp_path):
+        files, url, hits = local_server
+        original = tmp_path / "model.pth"
+        original.write_bytes(b"original")
+        files["/first/model.pth"] = files["/second/model.pth"] = b"bad transfer"
+        files["/other.pt"] = _checkpoint_bytes({"epoch": 5})
+        paths = ["/first/model.pth", "/model.safetensors", "/second/model.pth", "/other.pt"]
+        assert load_state_dict_from_url([url(path) for path in paths], model_dir=tmp_path) == {"epoch": 5}
+        assert hits == dict.fromkeys(paths, 1)
+        assert original.read_bytes() == b"original"
+        assert (tmp_path / "other.pt").read_bytes() == files["/other.pt"]
+
+    def test_mixed_formats_use_separate_cache_entries(self, local_server, tmp_path) -> None:
+        files, url, hits = local_server
+        files["/model.pt"] = _checkpoint_bytes({"epoch": 3})
+        sources = [url("/model.safetensors"), url("/model.pt")]
+        with pytest.raises(ValueError, match="file_name"):
+            load_state_dict_from_url(sources, model_dir=tmp_path, file_name="shared")
+        with pytest.raises(TypeError, match="map_location"):
+            load_state_dict_from_url(sources, model_dir=tmp_path, map_location={})
+        for _ in range(2):
+            assert load_state_dict_from_url(sources, model_dir=tmp_path) == {"epoch": 3}
+        assert hits == {"/model.safetensors": 1, "/model.pt": 1}
+        assert not (tmp_path / "model.safetensors").exists()
+        assert (tmp_path / "model.pt").read_bytes() == files["/model.pt"]
+
+    def test_broken_safetensors_cache_does_not_block_offline_torch(self, local_server, tmp_path) -> None:
+        _, url, hits = local_server
+        (tmp_path / "model.safetensors").write_bytes(b"truncated")
+        (tmp_path / "model.pth").write_bytes(_checkpoint_bytes({"epoch": 3}))
+        sources = [url("/model.safetensors"), url("/model.pth")]
+        with pytest.warns(UserWarning, match="Failed to load cached weights"):
+            assert load_state_dict_from_url(sources, model_dir=tmp_path) == {"epoch": 3}
+        assert not hits
+
+    def test_safetensors_url_never_unpickles(self, local_server, tmp_path) -> None:
+        files, url, _ = local_server
+        files["/model.safetensors?download=true"] = _checkpoint_bytes({"epoch": 3})
+        with patch.object(torch, "load") as load, pytest.raises(RuntimeError, match=r"model\.safetensors"):
+            load_state_dict_from_url(url("/model.safetensors?download=true"), model_dir=tmp_path)
+        load.assert_not_called()
+
     def test_a_poisoned_cache_entry_is_refused_and_refetched(self, local_server, tmp_path, dtype) -> None:
         """A cached file is loaded under the same rule as a downloaded one, and a refused entry is refetched."""
         files, url, hits = local_server
