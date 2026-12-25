@@ -839,8 +839,8 @@ the next discard of the same path overwrites it.
 def _discard_cache_entry(url: str, kwargs: dict[str, Any]) -> str | None:
     """Move the cache entry for *url* aside, at most once per path per process.
 
-    Every URL in a fallback list resolves to the same path, because the cache
-    filename is pinned to the primary URL (see :func:`load_state_dict_from_url`).
+    All mirrors of one cache entry resolve to the same path (see
+    :func:`load_state_dict_from_url`).
     A single bad write -- a truncated transfer, or an HTML rate-limit page served
     with a 200 -- would therefore make :func:`_prefetch_to_cache` short-circuit on
     each remaining source and hand torch the same broken file every time. The
@@ -1055,7 +1055,9 @@ def load_state_dict_from_url(url: str | list[str], *, timeout: float | None = No
           (`GHSA-63cw-57p8-fm3p <https://github.com/pytorch/pytorch/security/advisories/GHSA-63cw-57p8-fm3p>`__).
           Load a checkpoint from a source you do not trust only on torch 2.10 or later.
         - A list mixing safetensors and PyTorch checkpoints uses each URL's own basename. Cached files are
-          tried in list order before any download. Omit ``file_name`` for such lists. Only list trusted PyTorch
+          tried in list order before any download. URLs with the same basename are mirrors of one entry.
+          Each entry and its mirrors are tried together in order of first appearance.
+          Omit ``file_name`` for such lists. Only list trusted PyTorch
           fallbacks. A safetensors URL alone never invokes the PyTorch unpickler.
         - For one format with no ``file_name``, all sources cache under the first URL's name, so a later call
           finds the file whichever source served it, and ``check_hash=True`` checks the hash in that one name.
@@ -1064,7 +1066,7 @@ def load_state_dict_from_url(url: str | list[str], *, timeout: float | None = No
           are retried after a doubling wait from 1 s, or after the delay the server names in ``Retry-After`` or
           ``X-RateLimit-Reset``; the waits of one call add up to at most 60 s. A warning names each retry and each
           source given up for the next.
-        - Cache repair runs separately for each format after checking for usable cached alternatives.
+        - Cache repair runs separately for each path after checking for usable cached alternatives.
           A file that fails to load is moved aside and the remaining mirrors are fetched into its path. When
           none of them transfers a file, the source that failed is fetched once more. If nothing loads, the file is
           put back. A file this call downloaded and could not load is deleted when another source remains,
@@ -1142,23 +1144,32 @@ def load_state_dict_from_url(url: str | list[str], *, timeout: float | None = No
     # .pt, .pth or .params file without guessing aliases for arbitrary user-supplied filenames.
     if file_name is not None:
         raise ValueError("Omit file_name when mixing safetensors and PyTorch checkpoints.")
+    # The discard ledger is per path. All mirrors for a path must share its one repair attempt,
+    # even when another source intervenes. Keep the first occurrence of each path as its priority.
+    entries: dict[str, list[str]] = {}
     for u in urls:
         _check_cache_file_name([u], None)
-    # A broken entry must not trigger a network repair while another format is available offline.
-    for u, is_safe in zip(urls, safe):
-        if os.path.isfile(_cached_file_path(u, kwargs)):
-            try:
-                return _read_checkpoint(u, kwargs, is_safe)
-            except Exception as error:  # noqa: BLE001 - try other cached formats before repairing this entry
-                _warn(f"Failed to load cached weights from {u!r}: {error}. Trying other sources.")
+        entries.setdefault(_cached_file_path(u, kwargs), []).append(u)
 
-    for i, (u, is_safe) in enumerate(zip(urls, safe)):
+    # A broken entry must not trigger a network repair while another format is available offline.
+    cache_errors: dict[str, Exception] = {}
+    for path, mirrors in entries.items():
+        if os.path.isfile(path):
+            try:
+                return _read_checkpoint(mirrors[0], kwargs, path.endswith(".safetensors"))
+            except Exception as error:  # noqa: BLE001 - try other cached formats before repairing this entry
+                cache_errors[path] = error
+                _warn(f"Failed to load cached weights from {mirrors[0]!r}: {error}. Trying other sources.")
+
+    for i, (path, mirrors) in enumerate(entries.items()):
         try:
-            return _load_checkpoint_sources([u], kwargs, is_safe, budget, timeout)
+            return _load_checkpoint_sources(
+                mirrors, kwargs.copy(), path.endswith(".safetensors"), budget, timeout, cache_errors.get(path)
+            )
         except RuntimeError as error:
-            if i == len(urls) - 1:
+            if i == len(entries) - 1:
                 raise
-            _warn(f"Failed to load weights from {u!r}: {error}. Trying next source.")
+            _warn(f"Failed to load weights from {mirrors[0]!r}: {error}. Trying next source.")
     raise AssertionError("Expected at least one checkpoint URL.")
 
 
@@ -1170,7 +1181,12 @@ def _read_checkpoint(url: str, kwargs: dict[str, Any], safetensors: bool) -> dic
 
 
 def _load_checkpoint_sources(
-    urls: list[str], kwargs: dict[str, Any], safetensors: bool, budget: _SleepBudget, timeout: float
+    urls: list[str],
+    kwargs: dict[str, Any],
+    safetensors: bool,
+    budget: _SleepBudget,
+    timeout: float,
+    cache_error: Exception | None = None,
 ) -> dict[str, Any]:
     """Try compatible mirrors sharing one cache entry and one quarantine."""
     # Pin the cache filename to the primary URL's basename so that all
@@ -1193,6 +1209,13 @@ def _load_checkpoint_sources(
     sources = urls
     re_attempted = False
     try:
+        # The mixed-format cache pass already tried these bytes. Set them aside now so
+        # the primary mirror also gets a real request, and restore them if every mirror fails.
+        if cache_error is not None:
+            quarantine = _discard_cache_entry(urls[0], kwargs)
+            if quarantine is not None:
+                discarded_url, discard_exc = urls[0], cache_error
+                re_attempted = True
         while True:
             for i, u in enumerate(sources):
                 fetched = False

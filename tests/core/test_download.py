@@ -1308,6 +1308,32 @@ class TestWeightsOnly(BaseTester):
                 assert not hits
         assert legacy.read_bytes() == original
 
+    @pytest.mark.parametrize("cached", [True, False])
+    def test_mixed_formats_repair_all_mirrors_for_one_path(self, local_server, tmp_path, cached):
+        files, url, hits = local_server
+        if cached:
+            (tmp_path / "model.pth").write_bytes(b"corrupt cache")
+        files["/mirror/model.pth"] = b"bad transfer"
+        files["/upstream/model.pth"] = _checkpoint_bytes({"epoch": 3})
+        sources = [url("/model.safetensors"), url("/mirror/model.pth"), url("/upstream/model.pth")]
+        for _ in range(2):
+            assert load_state_dict_from_url(sources, model_dir=tmp_path) == {"epoch": 3}
+        assert hits == {"/model.safetensors": 1, "/mirror/model.pth": 1, "/upstream/model.pth": 1}
+        assert (tmp_path / "model.pth").read_bytes() == files["/upstream/model.pth"]
+        assert not (tmp_path / "model.safetensors").exists()
+
+    def test_mixed_formats_restore_failed_mirrors_before_trying_another_path(self, local_server, tmp_path):
+        files, url, hits = local_server
+        original = tmp_path / "model.pth"
+        original.write_bytes(b"original")
+        files["/first/model.pth"] = files["/second/model.pth"] = b"bad transfer"
+        files["/other.pt"] = _checkpoint_bytes({"epoch": 5})
+        paths = ["/first/model.pth", "/model.safetensors", "/second/model.pth", "/other.pt"]
+        assert load_state_dict_from_url([url(path) for path in paths], model_dir=tmp_path) == {"epoch": 5}
+        assert hits == dict.fromkeys(paths, 1)
+        assert original.read_bytes() == b"original"
+        assert (tmp_path / "other.pt").read_bytes() == files["/other.pt"]
+
     def test_mixed_formats_use_separate_cache_entries(self, local_server, tmp_path) -> None:
         files, url, hits = local_server
         files["/model.pt"] = _checkpoint_bytes({"epoch": 3})

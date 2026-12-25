@@ -57,20 +57,20 @@ jobs:
           pixi-version: v0.40.0
           cache: true
 
+      - name: Hash the prefetch list and checkpoint revisions
+        id: hashid
+        run: echo "weights-hash=${{ hashFiles('.github/download-models-weights.py', 'kornia/core/download.py') }}" >> "$GITHUB_OUTPUT"
+
       - uses: actions/cache@v6
         id: cache-weights
         with:
           path: weights/
-          key: model-weights-${{ hashFiles('.github/download-models-weights.py') }}
+          key: model-weights-${{ steps.hashid.outputs.weights-hash }}
           enableCrossOsArchive: true
 
       - name: Download models weights...
         if: steps.cache-weights.outputs.cache-hit != 'true'
         run: pixi run uv run python .github/download-models-weights.py -t weights/
-
-      - name: write hashid
-        id: hashid
-        run: echo "weights-hash=${{ hashFiles('.github/download-models-weights.py') }}" >> "$GITHUB_OUTPUT"
 
   cpu-float32:
     needs: [pre-tests]
@@ -83,9 +83,6 @@ jobs:
       pytorch-dtype: float32
       cache-path: weights/
       cache-key: model-weights-${{ needs.pre-tests.outputs.hash }}
-      cache-restore-keys: |
-        model-weights-${{ needs.pre-tests.outputs.hash }}
-        model-weights-
 
   cpu-float64:
     needs: [pre-tests]
@@ -98,9 +95,6 @@ jobs:
       pytorch-dtype: float64
       cache-path: weights/
       cache-key: model-weights-${{ needs.pre-tests.outputs.hash }}
-      cache-restore-keys: |
-        model-weights-${{ needs.pre-tests.outputs.hash }}
-        model-weights-
 
   cpu-float16:
     needs: [pre-tests]
@@ -115,9 +109,6 @@ jobs:
       known-failure-mode: record
       cache-path: weights/
       cache-key: model-weights-${{ needs.pre-tests.outputs.hash }}
-      cache-restore-keys: |
-        model-weights-${{ needs.pre-tests.outputs.hash }}
-        model-weights-
 
   cpu-bfloat16:
     needs: [pre-tests]
@@ -132,9 +123,6 @@ jobs:
       known-failure-mode: record
       cache-path: weights/
       cache-key: model-weights-${{ needs.pre-tests.outputs.hash }}
-      cache-restore-keys: |
-        model-weights-${{ needs.pre-tests.outputs.hash }}
-        model-weights-
 
   python314:
     needs: [pre-tests]
@@ -147,6 +135,3 @@ jobs:
       pytorch-dtype: float32
       cache-path: weights/
       cache-key: model-weights-${{ needs.pre-tests.outputs.hash }}
-      cache-restore-keys: |
-        model-weights-${{ needs.pre-tests.outputs.hash }}
-        model-weights-
