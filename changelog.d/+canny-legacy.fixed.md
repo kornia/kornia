@@ -1,0 +1,1 @@
+Legacy ONNX export of Canny with hysteresis now raises when TorchScript cannot preserve the loop. Previously the exported model could drop edges longer than the example required. Use `dynamo=True` with PyTorch 2.11 or later.
