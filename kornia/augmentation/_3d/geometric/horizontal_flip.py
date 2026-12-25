@@ -21,6 +21,7 @@ import torch
 from torch import Tensor
 
 from kornia.augmentation._3d.geometric.base import GeometricAugmentationBase3D
+from kornia.core.check import _UNSIGNED_AS_SIGNED
 from kornia.core.ops import _device_literal
 
 
@@ -49,6 +50,10 @@ class RandomHorizontalFlip3D(GeometricAugmentationBase3D):
         - flips the width ``W`` axis (tensor axis ``-1``, coordinate ``x``). Its matrix maps ``x`` to
           ``W - 1 - x`` in inclusive voxel coordinates, rounded where the dtype cannot
           represent it (see the base).
+        - in :class:`~kornia.augmentation.container.AugmentationSequential` with ``data_keys=["input", "mask"]``,
+          a categorical mask of shape ``(B, 1, D, H, W)`` reuses the volume's per-sample flip decisions and
+          reverses its width axis exactly, preserving labels and dtype. Replaying the pair with ``params=`` uses
+          the same decisions.
 
     See Also:
         - :class:`RandomHorizontalFlip`: reverses image columns in 2D.
@@ -105,3 +110,15 @@ class RandomHorizontalFlip3D(GeometricAugmentationBase3D):
         self, input: Tensor, params: Dict[str, Tensor], flags: Dict[str, Any], transform: Optional[Tensor] = None
     ) -> Tensor:
         return torch.flip(input, [-1])
+
+    def _apply_paired_mask(self, mask: Tensor, params: Dict[str, Tensor]) -> Tensor:
+        """Flip a paired categorical mask horizontally using the volume's effective per-sample gate."""
+        # PyTorch 2.5.1 CPU kernels for ``flip`` and ``where`` reject uint16/uint32/uint64;
+        # view as same-width signed integers for the exact bit-preserving reorder/select.
+        signed_dtype = _UNSIGNED_AS_SIGNED.get(mask.dtype)
+        work = mask.contiguous().view(signed_dtype) if signed_dtype is not None else mask
+        flipped = torch.flip(work, [-1])
+        if self.p == 1.0 and self.p_batch == 1.0:
+            return flipped.view(mask.dtype) if signed_dtype is not None else flipped
+        out = self._blend_by_prob(flipped, work, self._gate(params))
+        return out.view(mask.dtype) if signed_dtype is not None else out

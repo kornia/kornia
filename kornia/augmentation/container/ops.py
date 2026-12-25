@@ -334,6 +334,30 @@ class AugmentationSequentialOps:
                 )
                 return [image, labels]
 
+        if type(module) is K.RandomHorizontalFlip3D and _data_keys == [DataKey.INPUT, DataKey.MASK]:
+            volume, mask = arg
+            if isinstance(volume, torch.Tensor) and isinstance(mask, torch.Tensor):
+                if (
+                    volume.ndim != 5
+                    or mask.shape != (volume.shape[0], 1, *volume.shape[-3:])
+                    or mask.device != volume.device
+                ):
+                    raise ValueError(
+                        "A volume mask must have shape (B, 1, D, H, W) matching the volume on the same device."
+                    )
+                raw_params = InputSequentialOps.get_instance_module_param(param)
+                input_args = _filter_child_options(module, extra_args.get(DataKey.INPUT), param)
+                # Keep the volume on the normal module call path so child hooks and input overrides run.
+                image = InputSequentialOps.transform(volume, module=module, param=param, extra_args=input_args)
+                # Eagerly, transform_inputs commits the child's effective params (after input overrides and any
+                # with_kwargs=True pre-hook replacement) to module._params. Fall back to raw_params + input_args
+                # under torch.export, where _commit_state skips writing module._params.
+                effective_params = (
+                    override_parameters(raw_params, input_args, in_place=False) if is_exporting() else module._params
+                )
+                labels = module._apply_paired_mask(mask, effective_params)
+                return [image, labels]
+
         if isinstance(module, K.RandomTransplantation):
             # This child reads the mask while drawing params, before the list-mask handler can reject it.
             for inp, dcate in zip(arg, _data_keys):
