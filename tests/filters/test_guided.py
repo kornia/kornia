@@ -27,11 +27,12 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from kornia.core.exceptions import BaseError, TypeCheckError
+from kornia.core._compat import torch_version_ge
+from kornia.core.exceptions import AsyncCheckError, BaseError, TypeCheckError
 from kornia.filters import GuidedBlur, box_blur, guided_blur
 from kornia.filters.guided import _preprocess_fast_guided_blur, _subsample_indices, _window_statistics
 
-from testing.base import BaseTester, supports_reflect_padding, supports_replicate_padding
+from testing.base import BaseTester, raises_value_check, supports_reflect_padding, supports_replicate_padding
 
 # The fast-filter grid checks retain their broad half-precision tolerances.
 # Small-regularization regressions below separately check covariance accuracy.
@@ -469,17 +470,21 @@ class TestGuidedBlur(BaseTester):
         with pytest.raises(BaseError, match="eps must be positive"):
             guided_blur(inp, inp, 3, eps)
 
+    @pytest.mark.cuda_device_assert
     @pytest.mark.parametrize(
-        "eps",
-        [torch.tensor(0.0), torch.tensor(-0.5), torch.tensor([0.1, 0.0]), torch.tensor(float("nan"))],
+        "eps_value",
+        [0.0, -0.5, [0.1, 0.0], float("nan")],
         ids=["zero", "negative", "mixed", "nan"],
     )
-    def test_invalid_tensor_eps_raises(self, eps):
-        from kornia.core.exceptions import AsyncCheckError
-
-        inp = torch.full((2, 1, 5, 5), 0.5)
-        with pytest.raises(AsyncCheckError, match="eps must be positive"):
+    def test_invalid_tensor_eps_raises(self, eps_value, device, dtype, capfd):
+        inp = torch.full((2, 1, 5, 5), 0.5, device=device, dtype=dtype)
+        eps = torch.tensor(eps_value, device=device, dtype=dtype)
+        mps_async = device.type == "mps" and torch_version_ge(2, 13)
+        expected = RuntimeError if mps_async else AsyncCheckError
+        with raises_value_check(device, "eps must be positive", capfd, expected_exception=expected):
             guided_blur(inp, inp, 3, eps)
+            if mps_async:
+                torch.mps.synchronize()
 
     def test_noncontiguous(self, device, dtype):
         batch_size = 3
