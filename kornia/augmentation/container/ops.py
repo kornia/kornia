@@ -56,20 +56,16 @@ class _MaskList:
             self.first = step(0, self.first)
         self.steps.append(step)
 
-    def _own(self, value: torch.Tensor, original: torch.Tensor) -> torch.Tensor:
-        # When no child changed the mask, ``value`` can be the caller's own tensor. Return a copy of it.
-        return value.clone() if self.steps and value is original else value.to(original.dtype)
-
     def finish(self, original: List[torch.Tensor]) -> List[torch.Tensor]:
         result = []
         if self.first is not None:
-            result.append(self._own(self.first, original[0]))
+            result.append(self.first.to(original[0].dtype))
             self.first = None
         for i, (mask, dtype) in enumerate(self.entries[1:], start=1):
             value = mask.to(dtype)
             for step in self.steps:
                 value = step(i, value)
-            result.append(self._own(value, original[i]))
+            result.append(value.to(original[i].dtype))
             # Free this working copy before the next sample's is allocated.
             del value
         return result
@@ -725,17 +721,23 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
 
         # An intensity child returns the mask itself for applied and skipped samples alike. Blending the
         # two copies the whole mask and changes nothing, so a (1, C, H, W) mask passes through. On a T4,
-        # those copies took 4 of 35 ms for 156 masks of 640 x 640 and two such children.
+        # those copies took 4 of 35 ms for 156 masks of 640 x 640 and two such children. A class from
+        # outside kornia can override any hook that ``transform_masks`` calls, so it always runs in full.
         base, cls = K.IntensityAugmentationBase2D, type(module)
         unchanged = (
             not extra_args
+            and cls.__module__.startswith("kornia.")
             and getattr(operation, "__func__", None) is _AugmentationBase.transform_masks
             and getattr(cls, "apply_transform_mask", None) is base.apply_transform_mask
             and getattr(cls, "apply_non_transform_mask", None) is base.apply_non_transform_mask
         )
+        # A mask that already has the working dtype was not converted, so it can be the caller's own tensor.
+        # It keeps the copy that blending makes: a later child may write to its input.
+        entries = masks.entries if isinstance(masks, _MaskList) else []
+        converted = {i for i, (mask, dtype) in enumerate(entries) if mask.dtype != dtype}
 
         def apply_one(i: int, mask: torch.Tensor) -> torch.Tensor:
-            if unchanged and mask.ndim == 4:
+            if unchanged and i in converted and mask.ndim == 4:
                 out = mask
             else:
                 selected = shared.copy()

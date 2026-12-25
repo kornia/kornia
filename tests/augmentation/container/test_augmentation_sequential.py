@@ -1781,6 +1781,41 @@ class TestConventionAugmentationSequential(BaseTester):
             actual.zero_()
             self.assert_close(mask, expected)
 
+    @pytest.mark.parametrize("label_dtype", [None, torch.uint8])
+    def test_mask_list_keeps_the_mask_processing_of_a_custom_child(self, label_dtype, device, dtype):
+        # This child mirrors every input in a hook that is not about masks. Its two mask handlers are the inherited
+        # ones, which must not be read as "leaves masks alone".
+        class Mirror(K.RandomBrightness):
+            def transform_tensor(self, input, **kwargs):
+                return super().transform_tensor(input, **kwargs).flip(-1)
+
+        image = torch.rand(2, 1, 1, 3, device=device, dtype=dtype)
+        row = torch.tensor([1, 2, 3], device=device, dtype=label_dtype or dtype)
+        masks = [row.expand(1, n, 1, 3).clone() for n in (1, 2)]
+        seq = K.AugmentationSequential(Mirror((0.9, 1.1), p=1.0), data_keys=["input", "mask"])
+        _, out = seq(image, masks)
+        for actual, n in zip(out, (1, 2)):
+            self.assert_close(actual, row.new_tensor([3, 2, 1]).expand(1, n, 1, 3))
+
+    @pytest.mark.parametrize("label_dtype", [None, torch.uint8])
+    def test_mask_list_protects_the_caller_from_a_later_in_place_child(self, label_dtype, device, dtype):
+        # ``Normalize`` leaves masks alone and has always handed the next child a tensor of its own.
+        class ClearInPlace(K.IntensityAugmentationBase2D):
+            def apply_transform(self, input, params, flags, transform=None):
+                return input
+
+            def apply_transform_mask(self, input, params, flags, transform=None):
+                return input.zero_()
+
+        image = torch.rand(2, 3, 4, 6, device=device, dtype=dtype)
+        masks = [torch.full((1, n, 4, 6), n, device=device, dtype=label_dtype or dtype) for n in (1, 3)]
+        normalize = K.Normalize(mean=torch.zeros(3), std=torch.ones(3)).to(device, dtype)
+        seq = K.AugmentationSequential(normalize, ClearInPlace(p=1.0), data_keys=["input", "mask"])
+        _, out = seq(image, masks)
+        for actual, mask, n in zip(out, masks, (1, 3)):
+            self.assert_close(actual, torch.zeros_like(mask))
+            self.assert_close(mask, torch.full((1, n, 4, 6), n, device=device, dtype=label_dtype or dtype))
+
     def test_per_sample_mask_lists_follow_mixed_gates_4477(self, device, dtype):
         image = torch.arange(24, device=device, dtype=dtype).reshape(2, 1, 3, 4)
         masks = [image[:1].clone(), image[1:].expand(-1, 2, -1, -1).clone()]
