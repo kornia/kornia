@@ -1242,11 +1242,10 @@ def sharpness(input: torch.Tensor, factor: Union[float, torch.Tensor]) -> torch.
     degenerate = torch.nn.functional.conv2d(input, kernel, bias=None, stride=1, groups=input.size(1))
     degenerate = _clamp_unit_range(degenerate)
 
-    # For the borders of the resulting image, fill in the values of the original image.
-    mask = torch.ones_like(degenerate)
-    padded_mask = F.pad(mask, [1, 1, 1, 1])
-    padded_degenerate = F.pad(degenerate, [1, 1, 1, 1])
-    result = torch.where(padded_mask == 1, padded_degenerate, input)
+    # For the borders of the resulting image, fill in the values of the original image. The filtered values were
+    # clamped to [0, 1], so padding with -1 marks the border. A filtered NaN is not negative and stays.
+    degenerate = F.pad(degenerate, [1, 1, 1, 1], value=-1.0)
+    result = torch.where(degenerate < 0, input, degenerate)
 
     # Blend the sharpened result with the input. factor may be 0-dim (whole batch) or
     # 1-d (per-sample); reshape to broadcast, then blend branchlessly so the op stays
