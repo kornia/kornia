@@ -61,6 +61,28 @@ class TestTokenMixPublicAPI(BaseTester):
         assert output.dtype == image.dtype
         self.assert_close(aug(image / 2, params=aug._params), expected / 2)
 
+    def test_replay_different_inputs(self, device, dtype):
+        aug = TokenMix(num_tokens=2)
+        aug(torch.zeros(3, 1, 4, 6, device=device, dtype=dtype))
+        params = aug._params
+        # Each partner has a distinct constant value. A 2x2 grid gives 2x3 patches.
+        image = torch.arange(3, device=device, dtype=dtype).view(3, 1, 1, 1).expand(3, 1, 4, 6)
+        expected = image.clone()
+        for i, row, col in params["token_mask"].nonzero().tolist():
+            partner = int(params["batch_perm"][i])
+            expected[i, :, 2 * row : 2 * row + 2, 3 * col : 3 * col + 3] = partner
+        self.assert_close(aug(image, params=params), expected)
+
+    def test_replay_token_count(self, device, dtype):
+        aug = TokenMix(num_tokens=2)
+        image = torch.arange(2, device=device, dtype=dtype).view(2, 1, 1, 1).expand(2, 1, 2, 2)
+        params = aug.forward_parameters(image.shape)
+        del params["token_mask"]
+        params["num_mix_tokens"] = torch.tensor([1, 3])
+        # Without a saved mask the first k tokens are replaced in row-major order.
+        expected = torch.tensor([[[[1, 0], [0, 0]]], [[[0, 0], [0, 1]]]], device=device, dtype=dtype)
+        self.assert_close(aug(image, params=params), expected)
+
     def test_batch_probability(self, device, dtype):
         x = torch.rand(4, 3, 32, 32, device=device, dtype=dtype)
 
@@ -75,19 +97,22 @@ class TestTokenMixPublicAPI(BaseTester):
         assert out_1.shape == x.shape
         assert bool(aug_1._params["batch_prob"].all())
 
-        # p=0.5: single Bernoulli gate across 16 seeds
-        for seed in range(16):
-            for same_on_batch in [False, True]:
+        # A constant gate would otherwise also pass the replay check.
+        for same_on_batch in (False, True):
+            seen = set()
+            for seed in range(16):
                 torch.manual_seed(seed)
                 aug = TokenMix(alpha=1.0, num_tokens=4, p=0.5, same_on_batch=same_on_batch)
                 out = aug(x)
                 bp = aug._params["batch_prob"]
                 assert (bp > 0.5).all() or (bp < 0.5).all()
+                seen.add(bool((bp > 0.5).all()))
                 if (bp < 0.5).all():
                     self.assert_close(out, x)
                 # Replay verification
                 out_replayed = aug(x, params=aug._params)
                 self.assert_close(out, out_replayed)
+            assert seen == {False, True}
 
     def test_shared_strength_and_partner_semantics(self, device, dtype):
         x = torch.rand(4, 3, 32, 32, device=device, dtype=dtype)
@@ -188,13 +213,10 @@ def test_tokenmix_params_keys():
     assert params["token_mask"].shape == (4, 4, 4)
 
 
-def test_tokenmix_different_inputs():
-    aug = TokenMix(alpha=1.0, num_tokens=4, p=1.0)
-    x = torch.rand(4, 3, 32, 32)
-    y = torch.rand(4, 3, 32, 32)
-    out1 = aug(x)
-    out2 = aug(y, params=aug._params)
-    assert not torch.allclose(out1, out2)
+@pytest.mark.parametrize("num_tokens", [0, -1])
+def test_tokenmix_invalid_grid(num_tokens):
+    with pytest.raises(ValueError, match="num_tokens must be positive"):
+        TokenMix(num_tokens=num_tokens, p=0.0)
 
 
 def test_tokenmix_grad():

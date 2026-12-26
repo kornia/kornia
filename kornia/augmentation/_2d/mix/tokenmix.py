@@ -106,6 +106,8 @@ class TokenMix(MixAugmentationBaseV2):
             data_keys: List of target data types. Default: ``None``.
 
         """
+        if num_tokens <= 0:
+            raise ValueError("num_tokens must be positive.")
         super().__init__(
             p=1.0,
             p_batch=p,
@@ -222,48 +224,21 @@ class TokenMix(MixAugmentationBaseV2):
     ) -> torch.Tensor:
         """Replace token-grid patches with patches from a permuted image."""
         self._validate_spatial_shape(input.shape)
-        B, _C, H, W = input.shape
+        B, C, H, W = input.shape
         token_h = H // self.num_tokens
         token_w = W // self.num_tokens
 
-        if token_h == 0 or token_w == 0:
-            raise ValueError(
-                f"TokenMix: num_tokens={self.num_tokens} exceeds spatial dimensions "
-                f"(H={H}, W={W}). num_tokens must be <= min(H, W)."
-            )
-        if H % self.num_tokens != 0 or W % self.num_tokens != 0:
-            raise ValueError(f"TokenMix: input size (H={H}, W={W}) must be divisible by num_tokens={self.num_tokens}.")
-
         idx = _to_device_nonblocking(params["batch_perm"], input.device)
-
-        shuffled = input[idx]
-        out = input.clone()
-
         if "token_mask" in params:
             token_mask = _to_device_nonblocking(params["token_mask"], input.device)
-            for ty in range(self.num_tokens):
-                y = ty * token_h
-                for tx in range(self.num_tokens):
-                    x = tx * token_w
-                    mask = token_mask[:, ty, tx].view(B, 1, 1, 1)
-                    out[:, :, y : y + token_h, x : x + token_w] = torch.where(
-                        mask,
-                        shuffled[:, :, y : y + token_h, x : x + token_w],
-                        out[:, :, y : y + token_h, x : x + token_w],
-                    )
         else:
-            num_mix_tokens = _to_device_nonblocking(params["num_mix_tokens"], input.device)
-            token_idx = 0
-            for ty in range(self.num_tokens):
-                y = ty * token_h
-                for tx in range(self.num_tokens):
-                    x = tx * token_w
-                    mask = (num_mix_tokens > token_idx).view(B, 1, 1, 1)
-                    out[:, :, y : y + token_h, x : x + token_w] = torch.where(
-                        mask,
-                        shuffled[:, :, y : y + token_h, x : x + token_w],
-                        out[:, :, y : y + token_h, x : x + token_w],
-                    )
-                    token_idx += 1
+            # Count-only replay selects the first k tokens in row-major order.
+            counts = _to_device_nonblocking(params["num_mix_tokens"], input.device)
+            positions = torch.arange(self.num_tokens**2, device=input.device)
+            token_mask = (positions < counts[:, None]).view(B, self.num_tokens, self.num_tokens)
 
-        return out
+        # Broadcast one decision per token over its channels and pixels, without
+        # materializing a full-resolution mask or launching one kernel per patch.
+        grid = (B, C, self.num_tokens, token_h, self.num_tokens, token_w)
+        mask = token_mask[:, None, :, None, :, None]
+        return torch.where(mask, input[idx].reshape(grid), input.reshape(grid)).reshape_as(input)
