@@ -49,7 +49,7 @@ def _constraint(a: Tensor, b: Tensor) -> Tensor:
 
 
 def _conic(b: Tensor) -> Tensor:
-    b = b * torch.where(b[:, 4:] >= 0, 1.0, -1.0)
+    b = torch.where(b[:, 4:] >= 0, b, -b)
     zero = torch.zeros_like(b[:, 0])
     return torch.stack((b[:, 0], zero, b[:, 2], zero, b[:, 1], b[:, 3], b[:, 2], b[:, 3], b[:, 4]), -1).reshape(
         -1, 3, 3

@@ -138,6 +138,19 @@ class TestIntrinsicsFromHomographies(BaseTester):
         actual.sum().backward()
         assert torch.isfinite(h.grad).all()
 
+    def test_default_dtype(self, device, intrinsics_dtype):
+        # Scalar branches of torch.where would create a float64 sign tensor on MPS.
+        expected, h = _scene(device, intrinsics_dtype)
+        previous = torch.get_default_dtype()
+        try:
+            torch.set_default_dtype(torch.float64)
+            actual, valid = intrinsics_from_homographies(h, (480, 640))
+        finally:
+            torch.set_default_dtype(previous)
+        assert valid.all()
+        assert actual.dtype == h.dtype
+        self.assert_close(actual, expected, atol=0.005, rtol=1e-5)
+
     def test_image_size_scalar_tensors(self, device, intrinsics_dtype):
         expected, h = _scene(device, intrinsics_dtype)
         actual, valid = intrinsics_from_homographies(
