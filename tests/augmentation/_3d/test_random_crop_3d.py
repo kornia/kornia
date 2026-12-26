@@ -91,13 +91,12 @@ class TestRandomCrop3D(BaseTester):
 
     # TODO: improve and implement more meaningful smoke tests e.g check for a consistent
     # return values such a torch.Tensor variable.
-    @pytest.mark.xfail(reason="might fail under windows OS due to printing preicision.")
     def test_smoke(self):
         f = RandomCrop3D(size=(2, 3, 4), padding=(0, 1, 2), fill=10, pad_if_needed=False, p=1.0)
         repr = (
-            "RandomCrop3D(crop_size=(2, 3, 4), padding=(0, 1, 2), fill=10, pad_if_needed=False, "
-            "padding_mode=constant, resample=BILINEAR, p=1.0, p_batch=1.0, same_on_batch=False, "
-            "return_transform=None)"
+            "RandomCrop3D(crop_size=(2, 3, 4), p=1.0, p_batch=1.0, same_on_batch=False, size=(2, 3, 4), "
+            "padding=(0, 1, 2), pad_if_needed=False, padding_mode=constant, fill=10, resample=bilinear, "
+            "align_corners=True)"
         )
         assert str(f) == repr
 

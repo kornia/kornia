@@ -28,12 +28,11 @@ from testing.base import BaseTester
 class TestRandomMotionBlur(BaseTester):
     # TODO: improve and implement more meaningful smoke tests e.g check for a consistent
     # return values such a torch.Tensor variable.
-    @pytest.mark.xfail(reason="might fail under windows OS due to printing preicision.")
     def test_smoke(self):
         f = RandomMotionBlur(kernel_size=(3, 5), angle=(10, 30), direction=0.5)
         repr = (
-            "RandomMotionBlur(kernel_size=(3, 5), angle=tensor([10., 30.]), direction=tensor([-0.5000, 0.5000]), "
-            "border_type='constant', p=0.5, p_batch=1.0, same_on_batch=False, return_transform=None)"
+            "RandomMotionBlur(kernel_size=(3, 5), angle=(10, 30), direction=0.5, "
+            "p=0.5, p_batch=1.0, same_on_batch=False, border_type=constant, resample=nearest)"
         )
         assert str(f) == repr
 
@@ -178,13 +177,11 @@ class TestRandomMotionBlur(BaseTester):
 class TestRandomMotionBlur3D(BaseTester):
     # TODO: improve and implement more meaningful smoke tests e.g check for a consistent
     # return values such a torch.Tensor variable.
-    @pytest.mark.xfail(reason="might fail under windows OS due to printing preicision.")
     def test_smoke(self):
         f = RandomMotionBlur3D(kernel_size=(3, 5), angle=(10, 30), direction=0.5)
         repr = (
-            "RandomMotionBlur3D(kernel_size=(3, 5), angle=tensor([[10., 30.],"
-            "\n        [10., 30.],\n        [10., 30.]]), direction=tensor([-0.5000, 0.5000]), "
-            "border_type='constant', p=0.5, p_batch=1.0, same_on_batch=False, return_transform=None)"
+            "RandomMotionBlur3D(kernel_size=(3, 5), angle=(10, 30), direction=0.5, "
+            "p=0.5, p_batch=1.0, same_on_batch=False, border_type=constant, resample=nearest)"
         )
         assert str(f) == repr
 

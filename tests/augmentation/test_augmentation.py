@@ -754,7 +754,6 @@ class TestRandomGrayscaleAlternative(CommonTests):
 class TestRandomHorizontalFlip(BaseTester):
     # TODO: improve and implement more meaningful smoke tests e.g check for a consistent
     # return values such a Tensor variable.
-    @pytest.mark.xfail(reason="might fail under windows OS due to printing preicision.")
     def test_smoke(self):
         f = RandomHorizontalFlip(p=0.5)
         repr = "RandomHorizontalFlip(p=0.5, p_batch=1.0, same_on_batch=False)"
@@ -946,7 +945,6 @@ class TestRandomHorizontalFlip(BaseTester):
 class TestRandomVerticalFlip(BaseTester):
     # TODO: improve and implement more meaningful smoke tests e.g check for a consistent
     # return values such a Tensor variable.
-    @pytest.mark.xfail(reason="might fail under windows OS due to printing preicision.")
     def test_smoke(self):
         f = RandomVerticalFlip(p=0.5)
         repr = "RandomVerticalFlip(p=0.5, p_batch=1.0, same_on_batch=False)"
@@ -1145,12 +1143,10 @@ class TestHueAugmentationBlackPixels(BaseTester):
 class TestColorJiggle(BaseTester):
     # TODO: improve and implement more meaningful smoke tests e.g check for a consistent
     # return values such a Tensor variable.
-    @pytest.mark.xfail(reason="might fail under windows OS due to printing preicision.")
     def test_smoke(self):
         f = ColorJiggle(brightness=0.5, contrast=0.3, saturation=[0.2, 1.2], hue=0.1)
         repr = (
-            "ColorJiggle(brightness=tensor([0.5000, 1.5000]), contrast=tensor([0.7000, 1.3000]), "
-            "saturation=tensor([0.2000, 1.2000]), hue=tensor([-0.1000,  0.1000]), "
+            "ColorJiggle(brightness=0.5, contrast=0.3, saturation=[0.2, 1.2], hue=0.1, "
             "p=1.0, p_batch=1.0, same_on_batch=False)"
         )
         assert str(f) == repr
@@ -1644,12 +1640,10 @@ class TestColorJiggle(BaseTester):
 class TestColorJitter(BaseTester):
     # TODO: improve and implement more meaningful smoke tests e.g check for a consistent
     # return values such a Tensor variable.
-    @pytest.mark.xfail(reason="might fail under windows OS due to printing preicision.")
     def test_smoke(self):
         f = ColorJitter(brightness=0.5, contrast=0.3, saturation=[0.2, 1.2], hue=0.1)
         repr = (
-            "ColorJitter(brightness=tensor([0.5000, 1.5000]), contrast=tensor([0.7000, 1.3000]), "
-            "saturation=tensor([0.2000, 1.2000]), hue=tensor([-0.1000,  0.1000]), "
+            "ColorJitter(brightness=0.5, contrast=0.3, saturation=[0.2, 1.2], hue=0.1, "
             "p=1.0, p_batch=1.0, same_on_batch=False)"
         )
         assert str(f) == repr
@@ -2194,11 +2188,10 @@ class TestRandomBrightness(BaseTester):
     def test_dynamo(self, device, dtype, torch_optimizer):
         _assert_dynamo_fullgraph(lambda: RandomBrightness((0.8, 1.2), p=1.0), self, device, dtype)
 
-    @pytest.mark.xfail(reason="might fail under windows OS due to printing preicision.")
     def test_smoke(self):
         f = RandomBrightness(brightness=(0.5, 1.5))
-        repr = "RandomBrightness(brightness_factor=tensor([0.5000, 1.5000]), p=1.0, p_batch=1.0, same_on_batch=False))"
-        assert str(f.__repr__) == repr
+        repr = "RandomBrightness(brightness_factor=tensor([0.5000, 1.5000]), p=1.0, p_batch=1.0, same_on_batch=False)"
+        assert str(f) == repr
 
     def test_random_brighness_identity(self, device, dtype):
         f = RandomBrightness()
@@ -2293,10 +2286,9 @@ class TestRandomContrast(BaseTester):
     def test_dynamo(self, device, dtype, torch_optimizer):
         _assert_dynamo_fullgraph(lambda: RandomContrast((0.8, 1.2), p=1.0), self, device, dtype)
 
-    @pytest.mark.xfail(reason="might fail under windows OS due to printing preicision.")
     def test_smoke(self):
         f = RandomContrast(contrast=(0.7, 1.3))
-        repr = "RandomContrast(contrast=tensor([0.7000, 1.3000]), p=1.0, p_batch=1.0, same_on_batch=False)"
+        repr = "RandomContrast(contrast_factor=tensor([0.7000, 1.3000]), p=1.0, p_batch=1.0, same_on_batch=False)"
         assert str(f) == repr
 
     def test_random_contrast_identity(self, device, dtype):
@@ -2389,10 +2381,9 @@ class TestRandomContrast(BaseTester):
 
 
 class TestRandomHue(BaseTester):
-    @pytest.mark.xfail(reason="might fail under windows OS due to printing preicision.")
     def test_smoke(self):
         f = RandomHue(hue=(-0.2, 0.3))
-        repr = "RandomHue(hue=tensor([-0.2000, 0.3000]), p=1.0, p_batch=1.0, same_on_batch=False)"
+        repr = "RandomHue(hue_factor=tensor([-0.2000,  0.3000]), p=1.0, p_batch=1.0, same_on_batch=False)"
         assert str(f) == repr
 
     def test_random_hue_identity(self, device, dtype):
@@ -2501,10 +2492,9 @@ class TestRandomHue(BaseTester):
 
 
 class TestRandomSaturation(BaseTester):
-    @pytest.mark.xfail(reason="might fail under windows OS due to printing preicision.")
     def test_smoke(self):
         f = RandomSaturation(saturation=(0.5, 1.5))
-        repr = "RandomSaturation(hue=tensor([0.5000, 1.5000]), p=1.0, p_batch=1.0, same_on_batch=False)"
+        repr = "RandomSaturation(saturation_factor=tensor([0.5000, 1.5000]), p=1.0, p_batch=1.0, same_on_batch=False)"
         assert str(f) == repr
 
     def test_random_saturation_identity(self, device, dtype):
@@ -2760,13 +2750,9 @@ class TestRectangleRandomErasing(BaseTester):
 
 class TestRandomGamma(BaseTester):
     # return values such a Tensor variable.
-    @pytest.mark.xfail(reason="might fail under windows OS due to printing preicision.")
     def test_smoke(self):
         f = RandomGamma(gamma=(0.5, 2.0), gain=(0.5, 0.5))
-        repr = (
-            "RandomGamma(gamma=tensor([0.5000, 2.5000]), gain=tensor([0.5000, 1.5000]), "
-            "p=1.0, p_batch=1.0, same_on_batch=False)"
-        )
+        repr = "RandomGamma(gamma_factor=(0.5, 2.0), gain_factor=(0.5, 0.5), p=1.0, p_batch=1.0, same_on_batch=False)"
         assert str(f) == repr
 
     def test_same_on_batch(self):
@@ -2881,7 +2867,6 @@ class TestRandomGrayscale(BaseTester):
 
     # TODO: improve and implement more meaningful smoke tests e.g check for a consistent
     # return values such a Tensor variable.
-    @pytest.mark.xfail(reason="might fail under windows OS due to printing preicision.")
     def test_smoke(self):
         f = RandomGrayscale()
         repr = "RandomGrayscale(p=0.1, p_batch=1.0, same_on_batch=False)"
@@ -3119,12 +3104,11 @@ class TestRandomRotation(BaseTester):
 
     # TODO: improve and implement more meaningful smoke tests e.g check for a consistent
     # return values such a Tensor variable.
-    @pytest.mark.xfail(reason="might fail under windows OS due to printing preicision.")
     def test_smoke(self):
         f = RandomRotation(degrees=45.5)
         repr = (
-            "RandomRotation(degrees=tensor([-45.5000,  45.5000]), interpolation=BILINEAR, p=0.5, "
-            "p_batch=1.0, same_on_batch=False)"
+            "RandomRotation(degrees=45.5, p=0.5, p_batch=1.0, same_on_batch=False, "
+            "resample=bilinear, align_corners=True)"
         )
         assert str(f) == repr
 
@@ -3440,12 +3424,12 @@ class TestRandomCrop(BaseTester):
 
     # TODO: improve and implement more meaningful smoke tests e.g check for a consistent
     # return values such a Tensor variable.
-    @pytest.mark.xfail(reason="might fail under windows OS due to printing preicision.")
     def test_smoke(self):
         f = RandomCrop(size=(2, 3), padding=(0, 1), fill=10, pad_if_needed=False, p=1.0)
         repr = (
-            "RandomCrop(crop_size=(2, 3), padding=(0, 1), fill=10, pad_if_needed=False, padding_mode=constant, "
-            "resample=BILINEAR, p=1.0, p_batch=1.0, same_on_batch=False)"
+            "RandomCrop(crop_size=(2, 3), p=1.0, p_batch=1.0, same_on_batch=False, size=(2, 3), padding=(0, 1), "
+            "pad_if_needed=False, fill=10, padding_mode=constant, resample=bilinear, align_corners=True, "
+            "cropping_mode=slice)"
         )
         assert str(f) == repr
 
@@ -3819,12 +3803,12 @@ class TestRandomCrop(BaseTester):
 class TestRandomResizedCrop(BaseTester):
     # TODO: improve and implement more meaningful smoke tests e.g check for a consistent
     # return values such a Tensor variable.
-    @pytest.mark.xfail(reason="might fail under windows OS due to printing preicision.")
     def test_smoke(self):
         f = RandomResizedCrop(size=(2, 3), scale=(1.0, 1.0), ratio=(1.0, 1.0))
         repr = (
-            "RandomResizedCrop(size=(2, 3), scale=tensor([1., 1.]), ratio=tensor([1., 1.]), "
-            "interpolation=BILINEAR, p=1.0, p_batch=1.0, same_on_batch=False)"
+            "RandomResizedCrop(scale=(1.0, 1.0), resize_to=(1.0, 1.0), output_size=(2, 3), "
+            "p=1.0, p_batch=1.0, same_on_batch=False, size=(2, 3), resample=bilinear, align_corners=True, "
+            "cropping_mode=slice, padding_mode=zeros)"
         )
         assert str(f) == repr
 
@@ -4030,7 +4014,6 @@ class TestRandomResizedCrop(BaseTester):
 class TestRandomEqualize(BaseTester):
     # TODO: improve and implement more meaningful smoke tests e.g check for a consistent
     # return values such a Tensor variable.
-    @pytest.mark.xfail(reason="might fail under windows OS due to printing precision.")
     def test_smoke(self):
         f = RandomEqualize(p=0.5)
         repr = "RandomEqualize(p=0.5, p_batch=1.0, same_on_batch=False)"
@@ -4110,10 +4093,12 @@ class TestRandomEqualize(BaseTester):
 class TestRandomGaussianBlur(BaseTester):
     # TODO: improve and implement more meaningful smoke tests e.g check for a consistent
     # return values such a Tensor variable.
-    @pytest.mark.xfail(reason="might fail under windows OS due to printing preicision.")
     def test_smoke(self):
         f = RandomGaussianBlur((3, 3), (0.1, 2.0), p=1.0)
-        repr = "RandomGaussianBlur(sigma=(0.1, 2.0), p=1.0, p_batch=1.0, same_on_batch=False)"
+        repr = (
+            "RandomGaussianBlur(sigma=(0.1, 2.0), p=1.0, p_batch=1.0, same_on_batch=False, "
+            "kernel_size=(3, 3), separable=True, border_type=reflect)"
+        )
         assert str(f) == repr
 
     @pytest.mark.parametrize("batch_shape", [(1, 4, 8, 15), (2, 3, 11, 7)])
@@ -4862,10 +4847,9 @@ class TestNormalize(BaseTester):
 
     # TODO: improve and implement more meaningful smoke tests e.g check for a consistent
     # return values such a Tensor variable.
-    @pytest.mark.xfail(reason="might fail under windows OS due to printing preicision.")
     def test_smoke(self):
         f = Normalize(mean=torch.tensor([1.0]), std=torch.tensor([1.0]))
-        repr = "Normalize(mean=torch.tensor([1.]), std=torch.tensor([1.]), p=1., p_batch=1.0, same_on_batch=False)"
+        repr = "Normalize(p=1.0, p_batch=1.0, same_on_batch=True, mean=tensor([1.]), std=tensor([1.]))"
         assert str(f) == repr
 
     @pytest.mark.parametrize(
@@ -4978,10 +4962,9 @@ class TestNormalize(BaseTester):
 class TestDenormalize(BaseTester):
     # TODO: improve and implement more meaningful smoke tests e.g check for a consistent
     # return values such a Tensor variable.
-    @pytest.mark.xfail(reason="might fail under windows OS due to printing preicision.")
     def test_smoke(self):
         f = Denormalize(mean=torch.tensor([1.0]), std=torch.tensor([1.0]))
-        repr = "Denormalize(mean=torch.tensor([1.]), std=torch.tensor([1.]), p=1., p_batch=1.0, same_on_batch=False)"
+        repr = "Denormalize(p=1.0, p_batch=1.0, same_on_batch=True, mean=tensor([1.]), std=tensor([1.]))"
         assert str(f) == repr
 
     @pytest.mark.parametrize(
