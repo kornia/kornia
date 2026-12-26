@@ -1317,7 +1317,7 @@ class Boxes:
 
             # Flatten mask to (BxN, H, W) and boxes to (BxN, 4) to iterate over all of them. ``flatten`` rather than
             # ``view(-1, height, width)``, which cannot infer BxN when a side of the image is 0.
-            for mask_channel, box_xyxy in zip(mask.flatten(0, -3), clipped_boxes_xyxy.view(-1, 4).int()):
+            for mask_channel, box_xyxy in zip(mask.flatten(0, -3), clipped_boxes_xyxy.view(-1, 4).int().tolist()):
                 # Mask channel dimensions: (height, width)
                 mask_channel[box_xyxy[1] : box_xyxy[3], box_xyxy[0] : box_xyxy[2]] = 1
 
@@ -2174,7 +2174,8 @@ class Boxes3D:
 
         # Flatten mask to (BxN, D, H, W) to iterate over the (BxN, 6) boxes. ``flatten`` rather than
         # ``view(-1, depth, height, width)``, which cannot infer BxN when a side of the volume is 0.
-        for mask_channel, box_xyzxyz in zip(mask.flatten(0, -4), xyzxyz):
+        # Read all the bounds at once: a tensor used as a slice bound makes the host wait for the device.
+        for mask_channel, box_xyzxyz in zip(mask.flatten(0, -4), xyzxyz.tolist()):
             # Mask channel dimensions: (depth, height, width)
             mask_channel[
                 box_xyzxyz[2] : box_xyzxyz[5], box_xyzxyz[1] : box_xyzxyz[4], box_xyzxyz[0] : box_xyzxyz[3]
