@@ -1062,6 +1062,22 @@ class TestPatchSequentialAnnotations7154(BaseTester):
         data = self._data(device, dtype)
         self._assert_cropped(seq(*data, params=seq.forward_parameters(torch.Size((1, 1, 8, 8)))), data[0])
 
+    @pytest.mark.parametrize("key", ["mask", "keypoints", "bbox_xyxy"])
+    @pytest.mark.parametrize("inverse", [False, True])
+    def test_draw_keeps_the_size_that_annotations_used(self, key, inverse, device, dtype):
+        # Annotations can use a draw before any image does. A later image must not give it another crop.
+        seq = K.AugmentationSequential(self._patch(), data_keys=self.KEYS)
+        data = self._data(device, dtype)
+        params = seq.forward_parameters(data[0].shape)
+        annotation = data[self.KEYS.index(key)]
+        if inverse:
+            seq.inverse(annotation[..., 1:9, 1:9] if key == "mask" else annotation, params=params, data_keys=[key])
+        else:
+            seq(annotation, params=params, data_keys=[key])
+        with pytest.raises(ValueError, match=r"image of size \(10, 11\).* image of size \(8, 8\)"):
+            seq(*self._data(device, dtype, 1, 8, 8), params=params)
+        self._assert_cropped(seq(*data, params=params), data[0])
+
     def test_geometric_replay_on_another_image_size(self, device, dtype):
         # No annotation can follow geometric children, so their replay does not depend on the recorded size.
         patch = K.PatchSequential(
