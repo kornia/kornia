@@ -15,13 +15,67 @@
 # limitations under the License.
 #
 
-from typing import Dict, List, Tuple
+from collections import Counter
+from typing import Dict, List, Set, Tuple
 
 import torch
 
 from kornia.core.check import KORNIA_CHECK, KORNIA_CHECK_SAME_SIZE
 
 from .mean_iou import mean_iou_bbox
+
+# The most detection-object pairs per IoU matrix, to bound the memory of an image with thousands of boxes.
+_MAX_IOU_PAIRS = 2**20
+
+
+def _match_detections(
+    pred_boxes: torch.Tensor,
+    pred_labels: List[int],
+    pred_counts: List[int],
+    gt_boxes: torch.Tensor,
+    gt_labels: List[int],
+    gt_counts: List[int],
+) -> Tuple[List[float], List[int]]:
+    """Return, for each detection, its largest IoU with an object of its image and class, and that object's row.
+
+    The boxes and labels are concatenated image by image, with the number of rows of each image in the counts. A
+    detection without such an object gets a NaN overlap, which exceeds no threshold. Background (class 0) and boxes
+    without a counterpart of their class in the image are left out of the IoU, so they are not validated either.
+    """
+    pred_rows: List[int] = []
+    gt_rows: List[List[int]] = []
+    max_ious: List[torch.Tensor] = []
+    max_inds: List[torch.Tensor] = []
+    pred_start = gt_start = 0
+    for n_pred, n_gt in zip(pred_counts, gt_counts):
+        pred_end, gt_end = pred_start + n_pred, gt_start + n_gt
+        classes = (set(pred_labels[pred_start:pred_end]) & set(gt_labels[gt_start:gt_end])) - {0}
+        if classes:
+            image_rows = [i for i in range(pred_start, pred_end) if pred_labels[i] in classes]
+            cols = [j for j in range(gt_start, gt_end) if gt_labels[j] in classes]
+            objects = gt_boxes[cols]
+            step = max(1, _MAX_IOU_PAIRS // len(cols))
+            for k in range(0, len(image_rows), step):
+                rows = image_rows[k : k + step]
+                iou = mean_iou_bbox(pred_boxes[rows], objects)
+                if len(classes) > 1:
+                    row_labels = torch.tensor([pred_labels[i] for i in rows], device=iou.device)
+                    col_labels = torch.tensor([gt_labels[j] for j in cols], device=iou.device)
+                    iou = iou.masked_fill(row_labels[:, None] != col_labels, -1.0)
+                max_iou, ind = iou.max(1)
+                max_ious.append(max_iou)
+                max_inds.append(ind)
+                pred_rows += rows
+                gt_rows += [cols] * len(rows)
+        pred_start, gt_start = pred_end, gt_end
+
+    overlaps = [float("nan")] * len(pred_labels)
+    matched_objects = [-1] * len(pred_labels)
+    if max_ious:
+        for i, cols, overlap, j in zip(pred_rows, gt_rows, torch.cat(max_ious).tolist(), torch.cat(max_inds).tolist()):
+            overlaps[i] = overlap
+            matched_objects[i] = cols[j]
+    return overlaps, matched_objects
 
 
 def mean_average_precision(
@@ -99,31 +153,25 @@ def mean_average_precision(
     if len(pred_boxes) == 0:
         return torch.tensor(-1.0), dict.fromkeys(range(1, n_classes), -1.0)
 
-    # Store all (true) objects in a single continuous torch.Tensor while keeping track of the image it is from.
+    # Store all (true) objects in a single continuous torch.Tensor, image by image.
     # The counts are checked per image: totals that agree can still pair the rows of one image with another's.
-    gt_images = []
     for i, (boxes, labels) in enumerate(zip(gt_boxes, gt_labels)):
         KORNIA_CHECK_SAME_SIZE(
             boxes, labels, msg=f"gt_boxes and gt_labels must have one row per object in every image (image {i})."
         )
-        gt_images.extend([i] * labels.size(0))
     # (n_objects), n_objects is the total no. of objects across all images
     _gt_boxes = torch.cat(gt_boxes, 0)  # (n_objects, 4)
     _gt_labels = torch.cat(gt_labels, 0)  # (n_objects)
-    _gt_images = torch.tensor(gt_images, device=_gt_boxes.device, dtype=torch.long)
 
-    # Store all detections in a single continuous torch.Tensor while keeping track of the image it is from
-    pred_images = []
+    # Store all detections in a single continuous torch.Tensor, image by image
     for i, (boxes, labels, scores) in enumerate(zip(pred_boxes, pred_labels, pred_scores)):
         for name, other in (("pred_labels", labels), ("pred_scores", scores)):
             KORNIA_CHECK_SAME_SIZE(
                 boxes, other, msg=f"pred_boxes and {name} must have one row per detection in every image (image {i})."
             )
-        pred_images.extend([i] * labels.size(0))
     _pred_boxes = torch.cat(pred_boxes, 0)  # (n_detections, 4)
     _pred_labels = torch.cat(pred_labels, 0)  # (n_detections)
     _pred_scores = torch.cat(pred_scores, 0)  # (n_detections)
-    _pred_images = torch.tensor(pred_images, device=_pred_boxes.device, dtype=torch.long)  # (n_detections)
 
     # The precisions need a floating dtype. Integer boxes count as float32, as mean_iou_bbox computes their overlaps,
     # and the two sets meet in their promoted dtype: integer and float16 boxes give float32, not float16.
@@ -149,81 +197,53 @@ def mean_average_precision(
         if labels.is_floating_point():
             KORNIA_CHECK(bool((labels == labels.round()).all()), f"{name} must contain integer-valued labels.")
 
+    # The labels are matched on the host: with a few boxes per image, masking and indexing tensors costs more than the
+    # IoU. The boxes need no graph, as the APs depend on them only through comparisons.
+    pred_label_list: List[int] = _pred_labels.tolist()
+    gt_label_list: List[int] = _gt_labels.tolist()
+    max_overlaps, matched_objects = _match_detections(
+        _pred_boxes.detach(),
+        pred_label_list,
+        [labels.size(0) for labels in pred_labels],
+        _gt_boxes.detach(),
+        gt_label_list,
+        [labels.size(0) for labels in gt_labels],
+    )
+    object_counts = Counter(gt_label_list)
+    pred_inds_by_class: Dict[int, List[int]] = {}
+    for i, label in enumerate(pred_label_list):
+        pred_inds_by_class.setdefault(label, []).append(i)
+
     # Calculate APs for each class (except background)
     average_precisions = torch.zeros((n_classes - 1), device=_pred_boxes.device, dtype=ap_dtype)  # (n_classes - 1)
     for c in range(1, n_classes):
-        # Extract only objects with this class
-        gt_class_images = _gt_images[_gt_labels == c]  # (n_class_objects)
-        gt_class_boxes = _gt_boxes[_gt_labels == c]  # (n_class_objects, 4)
+        n_class_objects = object_counts[c]
 
-        if gt_class_images.size(0) == 0:
+        if n_class_objects == 0:
             average_precisions[c - 1] = -1.0
             continue
 
-        # Keep track of which true objects with this class have already been 'detected'
-        # (n_class_objects)
-        gt_class_boxes_detected = torch.zeros(
-            (gt_class_images.size(0)), dtype=torch.uint8, device=gt_class_images.device
-        )
-
         # Extract only detections with this class
-        pred_class_images = _pred_images[_pred_labels == c]  # (n_class_detections)
-        pred_class_boxes = _pred_boxes[_pred_labels == c]  # (n_class_detections, 4)
-        pred_class_scores = _pred_scores[_pred_labels == c]  # (n_class_detections)
-        n_class_detections = pred_class_boxes.size(0)
-        if n_class_detections == 0:
+        pred_class_inds = pred_inds_by_class.get(c)
+        if pred_class_inds is None:
             continue
+        pred_class_scores = _pred_scores[pred_class_inds]  # (n_class_detections)
 
         # Sort detections in decreasing order of confidence/scores
-        pred_class_scores, sort_ind = torch.sort(pred_class_scores, dim=0, descending=True)  # (n_class_detections)
-        pred_class_images = pred_class_images[sort_ind]  # (n_class_detections)
-        pred_class_boxes = pred_class_boxes[sort_ind]  # (n_class_detections, 4)
+        sort_ind = torch.sort(pred_class_scores, dim=0, descending=True)[1]  # (n_class_detections)
 
-        # Ground truth was concatenated image by image, and the class mask preserves that order. Its image groups
-        # are therefore contiguous slices. Record their bounds once instead of scanning every class object and
-        # allocating a full class-sized index tensor for every detection, including detections in other images.
-        gt_image_ids: List[int] = gt_class_images.tolist()
-        image_ranges: Dict[int, Tuple[int, int]] = {}
-        start = 0
-        for end in range(1, len(gt_image_ids) + 1):
-            if end == len(gt_image_ids) or gt_image_ids[end] != gt_image_ids[start]:
-                image_ranges[gt_image_ids[start]] = (start, end)
-                start = end
-        pred_image_ids: List[int] = pred_class_images.tolist()
-
-        # In the order of decreasing scores, check if true or false positive
-        gt_positives = torch.zeros((n_class_detections,), dtype=statistics_dtype, device=pred_class_boxes.device)
-        false_positives = torch.zeros((n_class_detections,), dtype=statistics_dtype, device=pred_class_boxes.device)
-        for d, this_image in enumerate(pred_image_ids):
-            this_detection_box = pred_class_boxes[d].unsqueeze(0)  # (1, 4)
-
-            # If no such object in this image, then the detection is a false positive
-            bounds = image_ranges.get(this_image)
-            if bounds is None:
-                false_positives[d] = 1
-                continue
-            start, end = bounds
-            object_boxes = gt_class_boxes[start:end]  # (n_class_objects_in_img), a view
-
-            # Find maximum overlap of this detection with objects in this image of this class
-            overlaps = mean_iou_bbox(this_detection_box, object_boxes)  # (1, n_class_objects_in_img)
-            max_overlap, ind = torch.max(overlaps.squeeze(0), dim=0)  # (), () - scalars
-
-            # Convert the image-local index back to the class-level detected-object flags.
-            original_ind = ind + start
-
-            # If the maximum overlap is greater than the threshold of 0.5, it's a match
-            if max_overlap.item() > threshold:
-                # If this object has already not been detected, it's a true positive
-                if gt_class_boxes_detected[original_ind] == 0:
-                    gt_positives[d] = 1
-                    gt_class_boxes_detected[original_ind] = 1  # this object has now been detected/accounted for
-                # Otherwise, it's a false positive (since this object is already accounted for)
-                else:
-                    false_positives[d] = 1
-            # Otherwise, the detection occurs in a different location than the actual object, and is a false positive
-            else:
-                false_positives[d] = 1
+        # In the order of decreasing scores, a detection is a true positive if it overlaps its object by more than the
+        # threshold and no earlier detection took that object, and a false positive otherwise
+        detected: Set[int] = set()
+        is_match: List[bool] = []
+        for i in sort_ind.tolist():
+            d = pred_class_inds[i]
+            matched = max_overlaps[d] > threshold and matched_objects[d] not in detected
+            if matched:
+                detected.add(matched_objects[d])
+            is_match.append(matched)
+        gt_positives = torch.tensor(is_match, dtype=statistics_dtype, device=_pred_boxes.device)
+        false_positives = 1 - gt_positives
 
         # Compute cumulative precision and recall at each detection in the order of decreasing scores
         cumul_gt_positives = torch.cumsum(gt_positives, dim=0)  # (n_class_detections)
@@ -231,19 +251,14 @@ def mean_average_precision(
         cumul_precision = cumul_gt_positives / (
             cumul_gt_positives + cumul_false_positives + 1e-10
         )  # (n_class_detections)
-        cumul_recall = cumul_gt_positives / gt_class_images.size(0)  # (n_class_detections)
+        cumul_recall = cumul_gt_positives / n_class_objects  # (n_class_detections)
 
         # Find the mean of the maximum of the precisions corresponding to recalls above the threshold 't'
-        # Exact tenths as Python floats: each comparison below casts them to the recall dtype. A float32 arange widened
-        # to Python floats gives 0.10000000149..., which a float64 recall of exactly 1/10 never reaches (#5083).
-        recall_thresholds = [i / 10 for i in range(11)]  # (11)
-        precisions = torch.zeros((len(recall_thresholds)), device=_gt_boxes.device, dtype=statistics_dtype)  # (11)
-        for i, t in enumerate(recall_thresholds):
-            recalls_above_t = cumul_recall >= t
-            if recalls_above_t.any():
-                precisions[i] = cumul_precision[recalls_above_t].max()
-            else:
-                precisions[i] = 0.0
+        # Exact tenths, rounded once to the recall dtype. A float32 arange widened to float64 gives 0.10000000149...,
+        # which a float64 recall of exactly 1/10 never reaches (#5083).
+        recall_thresholds = cumul_recall.new_tensor([i / 10 for i in range(11)])  # (11)
+        recalls_above_t = cumul_recall >= recall_thresholds[:, None]  # (11, n_class_detections)
+        precisions = cumul_precision.masked_fill(~recalls_above_t, 0.0).max(1)[0]  # (11)
         average_precisions[c - 1] = precisions.mean()  # c is in [1, n_classes - 1]
 
     # Calculate Mean Average Precision (mAP)
