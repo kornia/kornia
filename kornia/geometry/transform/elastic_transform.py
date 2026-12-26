@@ -36,12 +36,62 @@ from kornia.core.utils import (
     _autocast_disabled,
     _convolution_outside_autocast,
     _samples_half_in_float32,
+    _to_device_nonblocking,
     _torch_grid_sample,
 )
 from kornia.filters import filter2d_separable
 from kornia.filters.kernels import get_gaussian_kernel1d
 
 __all__ = ["elastic_transform2d"]
+
+
+def _elastic_displacement(
+    noise: torch.Tensor,
+    kernel_size: Tuple[int, int],
+    sigma: Union[Tuple[float, float], torch.Tensor],
+    alpha: Union[Tuple[float, float], torch.Tensor],
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Return the ``(B, H, W, 2)`` displacement of :func:`elastic_transform2d` in normalized ``grid_sample`` units."""
+    # Normalise sigma to a (B, 2) = (sigma_y, sigma_x) tensor, matching get_gaussian_kernel2d.
+    # Python numbers are filled on the device: ``torch.tensor(..., device=cuda)`` copies from the host and waits for
+    # every queued kernel. The values round from the same numbers either way.
+    if isinstance(sigma, torch.Tensor):
+        sigma = sigma.expand(2)[None, ...]
+    elif all(isinstance(s, (int, float)) for s in sigma):
+        sigma = _device_literal([sigma], device=device, dtype=dtype)
+    else:
+        sigma = torch.tensor([sigma], device=device, dtype=dtype)
+    ksize_y, ksize_x = kernel_size
+    sigma_y, sigma_x = sigma[:, 0, None], sigma[:, 1, None]
+
+    # The Gaussian used to smooth the displacement field is separable, so filter with two 1-D
+    # passes rather than a full (ksize_y x ksize_x) 2-D convolution: numerically identical up to
+    # float-accumulation order (~1e-7) and ~30-60x cheaper for the default (63, 63) kernel.
+    kernel_1d_x = get_gaussian_kernel1d(ksize_x, sigma_x, device=device, dtype=dtype)
+    kernel_1d_y = get_gaussian_kernel1d(ksize_y, sigma_y, device=device, dtype=dtype)
+
+    if isinstance(alpha, torch.Tensor):
+        alpha_x = alpha[0]
+        alpha_y = alpha[1]
+    elif all(isinstance(a, (int, float)) for a in alpha):
+        alpha_x = _device_literal(alpha[0], device=device, dtype=dtype)
+        alpha_y = _device_literal(alpha[1], device=device, dtype=dtype)
+    else:
+        alpha_x = torch.tensor(alpha[0], device=device, dtype=dtype)
+        alpha_y = torch.tensor(alpha[1], device=device, dtype=dtype)
+
+    # Convolve over the random displacement matrix and scale by 'alpha'.
+    # The field and the identity grid below are sampling positions: a caller's autocast region would round them to half
+    # precision, 0.018 off on a [0, 1] image in bfloat16, and the result would still come back in its dtype (#6601).
+    # Compiled on MPS the guard is skipped: a convolution in it raises there (see _convolution_outside_autocast).
+    with _convolution_outside_autocast(device.type):
+        disp_x = filter2d_separable(noise[:, :1], kernel_1d_x, kernel_1d_y, border_type="constant") * alpha_x
+        disp_y = filter2d_separable(noise[:, 1:], kernel_1d_x, kernel_1d_y, border_type="constant") * alpha_y
+
+        # torch.stack and F.normalize displacement
+        return torch.cat([disp_x, disp_y], 1).permute(0, 2, 3, 1)
 
 
 def elastic_transform2d(
@@ -142,44 +192,7 @@ def elastic_transform2d(
 
     device, dtype = image.device, image.dtype
 
-    # Normalise sigma to a (B, 2) = (sigma_y, sigma_x) tensor, matching get_gaussian_kernel2d.
-    # Python numbers are filled on the device: ``torch.tensor(..., device=cuda)`` copies from the host and waits for
-    # every queued kernel. The values round from the same numbers either way.
-    if isinstance(sigma, torch.Tensor):
-        sigma = sigma.expand(2)[None, ...]
-    elif all(isinstance(s, (int, float)) for s in sigma):
-        sigma = _device_literal([sigma], device=device, dtype=dtype)
-    else:
-        sigma = torch.tensor([sigma], device=device, dtype=dtype)
-    ksize_y, ksize_x = kernel_size
-    sigma_y, sigma_x = sigma[:, 0, None], sigma[:, 1, None]
-
-    # The Gaussian used to smooth the displacement field is separable, so filter with two 1-D
-    # passes rather than a full (ksize_y x ksize_x) 2-D convolution: numerically identical up to
-    # float-accumulation order (~1e-7) and ~30-60x cheaper for the default (63, 63) kernel.
-    kernel_1d_x = get_gaussian_kernel1d(ksize_x, sigma_x, device=device, dtype=dtype)
-    kernel_1d_y = get_gaussian_kernel1d(ksize_y, sigma_y, device=device, dtype=dtype)
-
-    if isinstance(alpha, torch.Tensor):
-        alpha_x = alpha[0]
-        alpha_y = alpha[1]
-    elif all(isinstance(a, (int, float)) for a in alpha):
-        alpha_x = _device_literal(alpha[0], device=device, dtype=dtype)
-        alpha_y = _device_literal(alpha[1], device=device, dtype=dtype)
-    else:
-        alpha_x = torch.tensor(alpha[0], device=device, dtype=dtype)
-        alpha_y = torch.tensor(alpha[1], device=device, dtype=dtype)
-
-    # Convolve over the random displacement matrix and scale by 'alpha'.
-    # The field and the identity grid below are sampling positions: a caller's autocast region would round them to half
-    # precision, 0.018 off on a [0, 1] image in bfloat16, and the result would still come back in its dtype (#6601).
-    # Compiled on MPS the guard is skipped: a convolution in it raises there (see _convolution_outside_autocast).
-    with _convolution_outside_autocast(device.type):
-        disp_x = filter2d_separable(noise[:, :1], kernel_1d_x, kernel_1d_y, border_type="constant") * alpha_x
-        disp_y = filter2d_separable(noise[:, 1:], kernel_1d_x, kernel_1d_y, border_type="constant") * alpha_y
-
-        # torch.stack and F.normalize displacement
-        disp = torch.cat([disp_x, disp_y], 1).permute(0, 2, 3, 1)
+    disp = _elastic_displacement(noise, kernel_size, sigma, alpha, device, dtype)
 
     # Warp image based on displacement matrix. ``create_meshgrid`` uses the
     # corner-aligned coordinate convention, while ``grid_sample`` interprets
@@ -199,3 +212,60 @@ def elastic_transform2d(
     return _torch_grid_sample(image, grid + disp, align_corners=align_corners, mode=mode, padding_mode=padding_mode).to(
         out_dtype
     )
+
+
+# Iterates the keypoint solver scores: the start and 39 averaged fixed-point steps, each shrinking the error by
+# (1 + L) / 2 where |grad D| <= L < 1.
+_POINT_SOLVER_STEPS = 40
+
+
+def _elastic_transform_points2d(
+    points: torch.Tensor,
+    noise: torch.Tensor,
+    kernel_size: Tuple[int, int],
+    sigma: Union[Tuple[float, float], torch.Tensor],
+    alpha: Union[Tuple[float, float], torch.Tensor],
+    align_corners: bool,
+) -> torch.Tensor:
+    """Move ``(B, N, 2)`` pixel-centre points to where :func:`elastic_transform2d` moves their content.
+
+    Output pixel ``q`` samples the input at ``q + D(q)``, so a point ``p`` moves to the ``q`` that solves
+    ``q + D(q) = p``. The Convention block of :class:`~kornia.augmentation.RandomElasticTransform` says how the solver
+    converges and which preimage it returns where the field folds.
+    """
+    if points.numel() == 0:
+        return points.clone()
+    out_dtype = points.dtype
+    work_dtype = torch.promote_types(torch.promote_types(points.dtype, noise.dtype), torch.float32)
+    target = points.to(work_dtype)
+    noise = _to_device_nonblocking(noise, target.device, work_dtype)
+    if isinstance(sigma, torch.Tensor):
+        sigma = sigma.to(device=target.device, dtype=work_dtype)
+    if isinstance(alpha, torch.Tensor):
+        alpha = alpha.to(device=target.device, dtype=work_dtype)
+    _, _, height, width = noise.shape
+    disp = _elastic_displacement(noise, kernel_size, sigma, alpha, target.device, work_dtype)
+    # Pixels per normalized unit and the pixel-centre offset of grid_sample, for either align_corners.
+    scale_x, scale_y = ((width - 1) / 2, (height - 1) / 2) if align_corners else (width / 2, height / 2)
+    shift = 0.0 if align_corners else 0.5
+    field = torch.stack([disp[..., 0] * scale_x, disp[..., 1] * scale_y], dim=1)
+
+    def displacement(q: torch.Tensor) -> torch.Tensor:
+        # A one-pixel axis with align_corners has a zero field, so any finite grid value samples it.
+        grid_x = (q[..., 0] + shift) / max(scale_x, 0.5) - 1
+        grid_y = (q[..., 1] + shift) / max(scale_y, 0.5) - 1
+        grid = torch.stack([grid_x, grid_y], dim=-1)[:, :, None]
+        sampled = _torch_grid_sample(field, grid, padding_mode="border", align_corners=align_corners)
+        return sampled[..., 0].transpose(1, 2)
+
+    best = target
+    best_error = torch.full_like(target[..., 0], float("inf"))
+    q = target
+    for _ in range(_POINT_SOLVER_STEPS):
+        residual = q + displacement(q) - target
+        error = residual.square().sum(dim=-1)
+        better = error < best_error
+        best = torch.where(better[..., None], q, best)
+        best_error = torch.where(better, error, best_error)
+        q = q - 0.5 * residual
+    return best.to(out_dtype)

@@ -22,7 +22,6 @@ import torch
 from torch import nn
 
 from kornia.augmentation._2d.base import RigidAffineAugmentationBase2D, _InputMetadata
-from kornia.augmentation._2d.geometric.elastic_transform import RandomElasticTransform
 from kornia.augmentation._2d.geometric.fisheye import RandomFisheye
 from kornia.augmentation._2d.geometric.grid_distortion import RandomGridDistortion
 from kornia.augmentation._2d.geometric.thin_plate_spline import RandomThinPlateSpline
@@ -64,8 +63,8 @@ _KEYPOINTS_OPTIONS = _KEYPOINT_KEYS
 _IMG_OPTIONS = (DataKey.INPUT, DataKey.IMAGE)
 _MSK_OPTIONS = (DataKey.MASK,)
 _CLS_OPTIONS = (DataKey.CLASS, DataKey.LABEL)
-# Warps without a transformation matrix: they move the image but not keypoints or boxes (#4420).
-_NON_RIGID_WARPS = (RandomElasticTransform, RandomFisheye, RandomGridDistortion, RandomThinPlateSpline)
+# Warps without a transformation matrix that cannot move keypoints or boxes yet (#4420).
+_NON_RIGID_WARPS = (RandomFisheye, RandomGridDistortion, RandomThinPlateSpline)
 
 _FISHEYE_REPLAY_DTYPE_PREFIX = "_fisheye_replay_dtype_"
 
@@ -234,8 +233,9 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           the image, after a newer draw or after an edit follows ``params``. Inference tensors have no version
           counter, so an in-place edit made inside ``torch.inference_mode`` is not seen; replace the value instead.
           The mask limitations above apply; a handler the subclass does not implement raises
-          ``NotImplementedError``. A non-rigid warp child has no matrix, so the coordinate keys are refused; see
-          the note below.
+          ``NotImplementedError``. A non-rigid warp child has no matrix:
+          :class:`~kornia.augmentation.RandomElasticTransform` moves the coordinate keys through its own field and
+          the others refuse them; see the note below.
         - a direct :class:`~kornia.augmentation.RandomAffine3D` child accepts a ``(B, C, D, H, W)`` volume
           paired with one ``(B, 1, D, H, W)`` categorical mask on the same device. Forward and paired replay
           use one grid, the image's ``align_corners`` and nearest sampling for the mask. The mask keeps its
@@ -265,16 +265,16 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           and keypoints flipped while the pixels stay unchanged.
 
     .. note::
-        :class:`~kornia.augmentation.RandomElasticTransform`, :class:`~kornia.augmentation.RandomGridDistortion`,
-        :class:`~kornia.augmentation.RandomThinPlateSpline`
+        :class:`~kornia.augmentation.RandomGridDistortion`, :class:`~kornia.augmentation.RandomThinPlateSpline`
         and :class:`~kornia.augmentation.RandomFisheye` warp the image without a transformation matrix, so a
         keypoint or box data key raises ``NotImplementedError`` when any of them is in the pipeline, nested
         containers included. The check reads the pipeline, not the sampled gates: it raises at ``p=0`` and when
-        ``random_apply`` does not draw the warp. A ``mask`` key follows the image through
-        :class:`~kornia.augmentation.RandomElasticTransform`, :class:`~kornia.augmentation.RandomGridDistortion`
-        and :class:`~kornia.augmentation.RandomFisheye`. The last always samples masks with nearest neighbours.
-        :class:`~kornia.augmentation.RandomThinPlateSpline` raises on masks
-        (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
+        ``random_apply`` does not draw the warp. :class:`~kornia.augmentation.RandomElasticTransform` has no matrix
+        either, but it moves keypoints and boxes through its own displacement field. A ``mask`` key follows the
+        image through :class:`~kornia.augmentation.RandomElasticTransform`,
+        :class:`~kornia.augmentation.RandomGridDistortion` and :class:`~kornia.augmentation.RandomFisheye`. The last
+        always samples masks with nearest neighbours. :class:`~kornia.augmentation.RandomThinPlateSpline` raises on
+        masks (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
 
     .. note::
         A mix child (e.g. RandomMixUpV2, RandomCutMixV2, RandomMosaic) receives ``mask``, box and ``keypoints``

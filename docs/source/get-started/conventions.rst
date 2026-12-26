@@ -561,13 +561,14 @@ Augmentations
   intensity and non-rigid children are skipped, so their effect
   stays. Tensor box outputs are axis-aligned enclosures, so a rotation round
   trip does not restore a box.
-- Non-rigid children cannot move coordinate annotations, so a pipeline that
-  contains :class:`kornia.augmentation.RandomElasticTransform`,
-  :class:`kornia.augmentation.RandomThinPlateSpline` or
+- Non-rigid children have no matrix. :class:`kornia.augmentation.RandomElasticTransform`
+  moves keypoints and boxes through its own displacement field. A pipeline
+  that contains :class:`kornia.augmentation.RandomThinPlateSpline`,
+  :class:`kornia.augmentation.RandomGridDistortion` or
   :class:`kornia.augmentation.RandomFisheye` raises ``NotImplementedError`` on
-  a keypoint or box data key, even at ``p=0``. Elastic and fisheye warps support
-  masks. Fisheye uses nearest sampling with zero padding for masks. Thin-plate
-  spline raises on masks (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
+  a keypoint or box data key, even at ``p=0``. Elastic, fisheye and grid distortion
+  warps support masks. Fisheye uses nearest sampling with zero padding for masks.
+  Thin-plate spline raises on masks (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
 - Intensity augmentations leave masks unchanged, except
   :class:`kornia.augmentation.RandomErasing`, which erases the same rectangle
   in the mask and fills it with ``0`` (background) whatever ``value`` fills
@@ -1523,8 +1524,9 @@ Quick self-review for generated code, most common first:
 15. Assuming one rotation direction across the augmentations — a positive
     ``degrees`` on ``RandomAffine`` turns the image clockwise, on
     ``RandomRotation`` counter-clockwise.
-16. Expecting ``RandomElasticTransform``, ``RandomThinPlateSpline`` or
-    ``RandomFisheye`` to move boxes and keypoints with the image — they do not.
+16. Expecting ``RandomThinPlateSpline``, ``RandomFisheye`` or
+    ``RandomGridDistortion`` to move boxes and keypoints with the image. They
+    raise on those keys.
 17. Feeding mean/std-normalized or otherwise out-of-``[0, 1]`` tensors
     through a range-dependent intensity augmentation — input clamping discards
     out-of-range information and can produce zeros for an all-negative image.
