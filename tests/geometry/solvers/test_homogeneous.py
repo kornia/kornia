@@ -280,6 +280,21 @@ class TestConventionNullVector3x4(BaseTester):
 class TestNullSpaceLU(BaseTester):
     """``_null_space_lu``, the batched null space behind the seven-, eight- and four-point minimal solvers."""
 
+    @staticmethod
+    def _assert_null_vectors(A, basis):
+        # Finite, linearly independent columns that A annihilates. The residual alone would accept a zero or a
+        # duplicated column.
+        assert basis.shape == (A.shape[0], A.shape[2], A.shape[2] - A.shape[1])
+        assert torch.isfinite(basis).all()
+        tolerance = 10 * torch.finfo(basis.dtype).eps
+        A, basis = A.detach().cpu().double(), basis.detach().cpu().double()
+        norm = basis.norm(dim=1, keepdim=True)
+        assert (norm > 0).all()
+        basis = basis / norm
+        assert torch.linalg.svdvals(basis).amin() > 1e-2
+        residual = (A @ basis).norm(dim=1) / torch.linalg.matrix_norm(A)[:, None].clamp_min(torch.finfo(A.dtype).tiny)
+        assert residual.amax() < tolerance
+
     @pytest.mark.applies_to(devices=("mps",), dtypes=("float32",), reason="MPS float32 regression")
     @pytest.mark.parametrize("rows", [7, 8])
     @pytest.mark.parametrize("batch_size", [1, 32])
@@ -342,15 +357,21 @@ class TestNullSpaceLU(BaseTester):
     @pytest.mark.parametrize("rows", [7, 8])
     def test_square_cuda_factorization_matches_non_square(self, device, dtype, rows):
         # Without a gradient, CUDA factorizes A^T padded with zero columns to a square matrix in one batched kernel
-        # instead of the looped non-square one, which rank_deficient_basis keeps: on full-rank matrices, including
-        # badly scaled columns and a repeated row, the two give the same basis to the bit.
+        # instead of the non-square one, which rank_deficient_basis keeps. On full-rank matrices, including badly
+        # scaled columns, the two give the same basis to rounding. A repeated row leaves a larger null space, from
+        # which rounding picks the basis, so each one is checked on its own.
         generator = torch.Generator().manual_seed(rows)
         A = torch.randn(256, rows, 9, generator=generator, dtype=torch.float64)
         A[64:128] *= torch.logspace(-6, 6, 9, dtype=torch.float64)
         A[128:192, 3] = A[128:192, 1]
         A = A.to(device, dtype)
         expected = _null_space_lu(A, rank_deficient_basis=True)
-        assert torch.equal(_null_space_lu(A), expected)
+        actual = _null_space_lu(A)
+        full_rank = torch.ones(256, dtype=torch.bool, device=device)
+        full_rank[128:192] = False
+        self.assert_close(actual[full_rank], expected[full_rank])
+        self._assert_null_vectors(A, actual)
+        self._assert_null_vectors(A, expected)
         # A gradient keeps the non-square factorization: the padded square matrix is singular.
         assert torch.equal(_null_space_lu(A.requires_grad_()).detach(), expected)
 
@@ -358,13 +379,14 @@ class TestNullSpaceLU(BaseTester):
         dtypes=("float32", "float64"), reason="no backend factorizes half precision; callers promote to float32"
     )
     def test_square_cuda_factorization_under_function_transforms(self, device, dtype, monkeypatch):
-        # torch.func.vmap takes the square factorization and gives the same basis; torch.func.grad, whose inputs
+        # torch.func.vmap takes the square factorization, as the plain call does; torch.func.grad, whose inputs
         # require a gradient, and every forward-mode tangent keep the non-square one, since the padded square
         # matrix is singular and its derivatives are not finite.
         generator = torch.Generator().manual_seed(1)
         A = torch.randn(6, 8, 9, generator=generator, dtype=torch.float64).to(device, dtype)
         tangent = torch.randn(6, 8, 9, generator=generator, dtype=torch.float64).to(device, dtype)
-        expected = _null_space_lu(A, rank_deficient_basis=True)
+        expected = _null_space_lu(A)
+        self.assert_close(expected, _null_space_lu(A, rank_deficient_basis=True))
         assert torch.equal(torch.func.vmap(_null_space_lu)(A[:, None]), expected[:, None])
         grad = torch.func.grad(lambda a: _null_space_lu(a).sum())(A)
         self.assert_close(grad, torch.func.grad(lambda a: _null_space_lu(a, rank_deficient_basis=True).sum())(A))
@@ -397,7 +419,7 @@ class TestNullSpaceLU(BaseTester):
     def test_square_cuda_factorization_rank_deficient(self, device, dtype):
         # The batched square kernel stops at the first exactly zero pivot, where the non-square factorization skips
         # the column: a zero pivot before the last column (zero rows above the last) reports the matrix as NaN on
-        # CUDA without a gradient, and a zero last row, the last pivot, still gives the same basis.
+        # CUDA without a gradient, and a zero last row, the last pivot, still gives a null vector.
         generator = torch.Generator().manual_seed(0)
         A = torch.randn(5, 8, 9, generator=generator, dtype=torch.float64).to(device, dtype)
         A[0, 0] = 0
@@ -405,11 +427,12 @@ class TestNullSpaceLU(BaseTester):
         A[2] = 0
         A[3, 7] = 0
         expected = _null_space_lu(A, rank_deficient_basis=True)
-        assert torch.isfinite(expected).all()
+        self._assert_null_vectors(A, expected)
         actual = _null_space_lu(A)
         if device.type == "cuda":
             assert torch.isnan(actual[:3]).all()
-            assert torch.equal(actual[3:], expected[3:])
+            self._assert_null_vectors(A[3:], actual[3:])
+            self.assert_close(actual[4:], expected[4:])
         else:
             assert torch.equal(actual, expected)
         assert torch.equal(_null_space_lu(A.requires_grad_()).detach(), expected)
