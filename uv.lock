@@ -889,13 +889,13 @@ name = "kornia"
 source = { editable = "." }
 dependencies = [
     { name = "kornia-rs" },
-    { name = "numpy" },
     { name = "torch" },
 ]
 
 [package.optional-dependencies]
 dev = [
     { name = "coverage" },
+    { name = "numpy" },
     { name = "onnx" },
     { name = "onnxruntime" },
     { name = "onnxscript" },
@@ -907,6 +907,7 @@ dev = [
 ]
 docs = [
     { name = "matplotlib" },
+    { name = "numpy" },
     { name = "onnx" },
     { name = "pillow" },
     { name = "pydata-sphinx-theme" },
@@ -921,7 +922,11 @@ docs = [
     { name = "sphinxcontrib-youtube" },
 ]
 image = [
+    { name = "numpy" },
     { name = "pillow" },
+]
+io = [
+    { name = "numpy" },
 ]
 onnx = [
     { name = "onnx" },
@@ -942,7 +947,10 @@ requires-dist = [
     { name = "diffusers", marker = "extra == 'sd'" },
     { name = "kornia-rs", specifier = ">=0.2.0" },
     { name = "matplotlib", marker = "extra == 'docs'" },
-    { name = "numpy", specifier = ">=1.21" },
+    { name = "numpy", marker = "extra == 'dev'", specifier = ">=1.21" },
+    { name = "numpy", marker = "extra == 'docs'", specifier = ">=1.21" },
+    { name = "numpy", marker = "extra == 'image'", specifier = ">=1.21" },
+    { name = "numpy", marker = "extra == 'io'", specifier = ">=1.21" },
     { name = "onnx", marker = "extra == 'dev'" },
     { name = "onnx", marker = "extra == 'docs'" },
     { name = "onnx", marker = "extra == 'onnx'" },
@@ -971,7 +979,7 @@ requires-dist = [
     { name = "torch", specifier = ">=2.5.1" },
     { name = "transformers", marker = "extra == 'sd'" },
 ]
-provides-extras = ["dev", "docs", "image", "onnx", "profiler", "sd"]
+provides-extras = ["dev", "docs", "image", "io", "onnx", "profiler", "sd"]
 
 [[package]]
 name = "kornia-rs"

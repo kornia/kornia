@@ -148,9 +148,7 @@ class ResizePostProcessor(nn.Module):
         for i in range(iters):
             img = imgs[i]
             size = original_sizes[i]
-            resized_imgs.append(
-                resize(img[None], size=size.cpu().long().numpy().tolist(), interpolation=self.interpolation_mode)
-            )
+            resized_imgs.append(resize(img[None], size=size.long().tolist(), interpolation=self.interpolation_mode))
 
         return resized_imgs
 

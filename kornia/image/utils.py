@@ -19,10 +19,12 @@
 from functools import wraps
 from typing import Any, Callable, List, Optional
 
-import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+from kornia.core.external import _require_numpy
+from kornia.core.mixin.image_module import _is_numpy_array
 
 
 def image_to_tensor(image: Any, keepdim: bool = True) -> torch.Tensor:
@@ -72,7 +74,7 @@ def image_to_tensor(image: Any, keepdim: bool = True) -> torch.Tensor:
         torch.Size([1, 3, 4, 4])
 
     """
-    if not isinstance(image, np.ndarray):
+    if not _is_numpy_array(image):
         raise TypeError(f"Input type is not a numpy.ndarray. Got {type(image)}")
 
     if len(image.shape) > 4 or len(image.shape) < 2:
@@ -137,7 +139,7 @@ def image_list_to_tensor(images: List[Any]) -> torch.Tensor:
                 img = torch.as_tensor(img)
             except ValueError:
                 # A negative stride. Checking img.strides up front would fail fullgraph torch.compile on any array.
-                if not isinstance(img, np.ndarray):
+                if not _is_numpy_array(img):
                     raise
                 img = torch.as_tensor(img.copy())
         images_t.append(img)
@@ -233,6 +235,7 @@ def tensor_to_image(tensor: torch.Tensor, keepdim: bool = False, force_contiguou
         image of the form ``(H, W)``, ``(H, W, C)``, ``(B, H, W)`` or ``(B, H, W, C)``.
 
     Raises:
+        ImportError: if NumPy is missing. Install ``kornia[io]``.
         TypeError: if ``tensor`` is not a ``torch.Tensor``.
         ValueError: if ``tensor`` is not two, three or four dimensional.
 
@@ -257,6 +260,7 @@ def tensor_to_image(tensor: torch.Tensor, keepdim: bool = False, force_contiguou
     if len(tensor.shape) > 4 or len(tensor.shape) < 2:
         raise ValueError("Input size must be a two, three or four dimensional tensor")
 
+    _require_numpy()
     input_shape = tensor.shape
     image = tensor.cpu().detach()
     if image.dtype == torch.bfloat16:
