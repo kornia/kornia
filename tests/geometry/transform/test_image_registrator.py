@@ -50,7 +50,6 @@ def _rotated_blob_scene(
     return img[None, None].to(dtype).to(device)
 
 
-
 class TestSimilarity(BaseTester):
     def test_smoke(self, device, dtype):
         expected = torch.eye(3, device=device, dtype=dtype)[None]
