@@ -145,10 +145,11 @@ def triangulate_points(
           :math:`3 \times 3` blocks or zero/roundoff-level baselines keep the input world frame (so derivatives with
           respect to the camera matrices across an exact zero baseline are not smooth).
         - The scale of each projection matrix weights its view: multiplying ``P2`` by a constant multiplies its two DLT
-          equations. Exact correspondences give the same point at any scale, but noisy ones are fitted more closely in
-          the view with the larger scale. ``P = K [R | t]`` with a rotation ``R`` and ``K[2, 2] = 1`` is on a common
-          scale already. Bring other finite perspective cameras to it with
-          ``P / P[..., 2:3, :3].norm(dim=-1, keepdim=True)``; for an affine camera that norm is zero.
+          equations. Exact correspondences give the same point at any scale. Noisy ones do not: the solvers minimize
+          an algebraic residual, not the reprojection error, and the view with the larger scale has more weight in it.
+          ``P = K [R | t]`` with a rotation ``R`` and ``K[2, 2] = 1`` is on a common scale already. Bring other finite
+          perspective cameras to it with ``P / P[..., 2:3, :3].norm(dim=-1, keepdim=True)``; for an affine camera that
+          norm is zero.
         - Cheirality and baseline are not checked: a point behind a camera is returned with negative depth, and with
           zero baseline the depth is undefined: ``"svd"`` and ``"eigh"`` return an arbitrary point on the line of
           sight, possibly behind the camera or at infinity (NaN), and ``"cofactor"`` returns NaN.
