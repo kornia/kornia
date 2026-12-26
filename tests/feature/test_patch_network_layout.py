@@ -150,6 +150,7 @@ class TestPatchConvLayout(BaseTester):
         channels_last = _patch_conv_layout(probe) is not probe
         convs = [m for m in net.modules() if isinstance(m, nn.Conv2d)]
         supplied: list[torch.Tensor] = []
+        received: list[torch.Tensor] = []
         seen: list[tuple[str, bool, bool]] = []
 
         def supply(x):
@@ -161,6 +162,7 @@ class TestPatchConvLayout(BaseTester):
             seen.append((repr(module), x.is_contiguous(memory_format=torch.channels_last), x.is_contiguous()))
 
         hooks = [conv.register_forward_pre_hook(record) for conv in convs]
+        hooks += [m.register_forward_pre_hook(lambda _, args: received.extend(args)) for m in net.modules()]
         try:
             with monkeypatch.context() as patch:
                 for module in CALLERS:
@@ -177,6 +179,9 @@ class TestPatchConvLayout(BaseTester):
         assert supplied
         for x in supplied:
             assert (x.stride(1) == 1) == channels_last, tuple(x.stride())
+            # A layer receives that very tensor: dropping the helper's result fails wherever it converts, also where the
+            # kernels do not pass the layout on.
+            assert any(x is y for y in received), tuple(x.shape)
         # The layout a convolution returns is its kernel's choice. MPS and CUDA keep the input's, so every later
         # convolution sees the helper's layout there too. A CPU kernel need not: on macOS arm64 with torch 2.16,
         # HardNet's convolutions return the default layout (#7158).
