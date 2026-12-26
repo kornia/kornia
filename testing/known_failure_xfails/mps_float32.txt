@@ -8,4 +8,5 @@
 # Format: <exact exception type>\t<pytest node ID>
 # Recorded on https://github.com/kornia/kornia/actions/runs/51928711203/job/160552851479
 # #7157 (pytorch/pytorch#211159). MPS eigh gives a maximum 3D error of 2.28e-4 on the seed-0 scene.
+# Remove this entry in the same PR that fixes #7157 to avoid a strict XPASS.
 AssertionError	tests/geometry/epipolar/test_triangulation.py::TestTriangulation::test_two_view[mps-float32]

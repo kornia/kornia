@@ -229,20 +229,10 @@ jobs:
   # PyTorch 2.15 rejected the paravirtual GPU on GitHub-hosted arm64 runners (#6390).
   # PyTorch 2.16 restores support. Keep the device check and strict failure manifest enabled.
   #
-  # The image is pinned to macos-15 rather than macos-latest, and that is not cosmetic.
-  # macos-latest is macos-26-arm64, whose GPU is paravirtualized; on macOS 26 torch 2.14
-  # emits Metal 4 `mpp::tensor_ops::matmul2d` cooperative-tensor shaders, and that virtual
-  # GPU cannot compile them. One shader specialization (matmul2d_descriptor<64,64,-1>) took
-  # 664 tests down across every subpackage -- `linalg.inv`, `linalg.solve`, `inv_ex`,
-  # `lu_factor_ex` and `F.conv3d` all route through it -- where the same runner on torch
-  # 2.9.1 had 200 failures. The blocker is the *virtual* GPU and not macOS 26: a physical M1
-  # on macOS 26.5 compiled those shaders in the #4202 comparison.
-  # The macOS 15 image is Metal 3 and takes the older kernel path, which is the path that
-  # works on the runner fleet. Two consequences: no job here exercises the Metal 4 path that
-  # users on current macOS run, and when GitHub retires macos-15 this leg stops scheduling
-  # and `collector` goes red with no fallback -- so re-test macos-latest once upstream guards
-  # those kernels by device capability, rather than waiting for the image to be retired.
-  # Measured in https://github.com/kornia/kornia/issues/4159#issuecomment-5532655834.
+  # Keep macos-15. On the hosted macos-26 GPU, PyTorch 2.16 compiles the shaders that
+  # failed on 2.14, but 15 tests still get wrong values in addition to #7157.
+  # See https://github.com/kornia/kornia/issues/6390#issuecomment-8089872737.
+  # Recheck the full suite before macos-15 retires. There is no fallback for collector.
   # macos-14 segfaults inside MPS kernels and must not be used.
   tests-mps:
     needs: [pre-tests]
