@@ -15,7 +15,6 @@
 # limitations under the License.
 #
 
-import pytest
 import torch
 
 from kornia.augmentation import RandomRotation3D
@@ -41,14 +40,11 @@ class TestRandomRotation3D(BaseTester):
 
     # TODO: improve and implement more meaningful smoke tests e.g check for a consistent
     # return values such a torch.Tensor variable.
-    @pytest.mark.xfail(reason="might fail under windows OS due to printing preicision.")
     def test_smoke(self):
         f = RandomRotation3D(degrees=45.5)
         repr = (
-            """RandomRotation3D(degrees=tensor([[-45.5000, 45.5000],
-        [-45.5000, 45.5000],
-        [-45.5000, 45.5000]]), resample=BILINEAR, align_corners=False, p=0.5, """
-            """p_batch=1.0, same_on_batch=False, return_transform=None)"""
+            "RandomRotation3D(degrees=45.5, p=0.5, p_batch=1.0, same_on_batch=False, "
+            "resample=bilinear, align_corners=False)"
         )
         assert str(f) == repr
 

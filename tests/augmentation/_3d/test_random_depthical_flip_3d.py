@@ -15,7 +15,6 @@
 # limitations under the License.
 #
 
-import pytest
 import torch
 
 from kornia.augmentation import RandomDepthicalFlip3D
@@ -27,10 +26,9 @@ from testing.base import BaseTester
 class TestRandomDepthicalFlip3D(BaseTester):
     # TODO: improve and implement more meaningful smoke tests e.g check for a consistent
     # return values such a torch.Tensor variable.
-    @pytest.mark.xfail(reason="might fail under windows OS due to printing preicision.")
     def test_smoke(self):
-        f = RandomDepthicalFlip3D(0.5)
-        repr = "RandomDepthicalFlip3D(p=0.5, p_batch=1.0, same_on_batch=False, return_transform=None)"
+        f = RandomDepthicalFlip3D(p=0.5)
+        repr = "RandomDepthicalFlip3D(p=0.5, p_batch=1.0, same_on_batch=False)"
         assert str(f) == repr
 
     def test_random_dflip(self, device, dtype):
