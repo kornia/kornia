@@ -40,7 +40,13 @@ from kornia.geometry.bbox import (
 from kornia.geometry.boxes import Boxes3D
 from kornia.geometry.transform.crop3d import crop_and_resize3d, crop_by_boxes3d
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, requires_torchscript
+from testing.base import (
+    DYNAMO_UNAVAILABLE_REASON,
+    BaseTester,
+    dynamo_is_available,
+    host_synchronizations,
+    requires_torchscript,
+)
 
 
 def _coordinate_tolerances(dtype, scale):
@@ -1112,6 +1118,27 @@ class TestNMS(BaseTester):
         assert actual.shape == (0,)
         assert actual.dtype == torch.long
         assert actual.device == boxes.device
+
+    def test_suppresses_across_blocks(self, device, dtype):
+        # 200 disjoint boxes, then the same boxes with lower scores. Each copy is more than the largest block (128
+        # boxes) after the box that suppresses it, and the kept boxes themselves span several blocks.
+        row, col = torch.meshgrid(torch.arange(20), torch.arange(10), indexing="ij")
+        corner = 4 * torch.stack([row, col], -1).reshape(-1, 2)
+        boxes = torch.cat([corner, corner + 2], -1).repeat(2, 1).to(device, dtype)
+        scores = torch.arange(400, 0, -1, device=device, dtype=torch.float32)
+        expected = torch.arange(200, device=device)
+        self.assert_close(nms(boxes, scores, 0.5), expected, atol=0, rtol=0)
+
+    @pytest.mark.applies_to(devices=("cuda",), reason="Host synchronization is observable on CUDA only.")
+    @pytest.mark.parametrize("default_device", ["cpu", "cuda"])
+    def test_waits_for_the_device_per_block_not_per_box(self, device, dtype, default_device):
+        # 32 disjoint boxes are all kept and take two blocks of 16. The waits are for the first block, for the
+        # boxes that remain after it, and for the second block.
+        x1 = 4.0 * torch.arange(32, device=device, dtype=dtype)
+        boxes = torch.stack([x1, x1, x1 + 2, x1 + 2], -1)
+        scores = torch.arange(32, device=device, dtype=dtype)
+        with torch.device(default_device):
+            assert host_synchronizations(nms, boxes, scores, 0.5) == 3
 
     def test_smoke(self, device, dtype):
         boxes = torch.tensor(

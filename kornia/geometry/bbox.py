@@ -63,7 +63,7 @@ import torch
 
 from kornia.core._compat import _emit_deprecation_warning
 from kornia.core.check import KORNIA_CHECK_SHAPE
-from kornia.core.utils import is_compiling
+from kornia.core.utils import _to_device_nonblocking, is_compiling
 
 from .linalg import transform_points
 
@@ -915,6 +915,29 @@ def transform_bbox(
     return transformed_boxes
 
 
+# The number of boxes ``nms`` compares at once: the first block is small, and each next one doubles up to the maximum.
+# The first boxes often suppress most of the others, so a small first block saves work and memory when there are many
+# overlapping boxes. Larger blocks then wait for the device less often. Comparing a block with the remaining boxes holds
+# up to ``block size * N`` values.
+_NMS_FIRST_BLOCK_SIZE = 16
+_NMS_MAX_BLOCK_SIZE = 128
+
+
+def _iou_above(boxes1: torch.Tensor, boxes2: torch.Tensor, iou_threshold: float) -> torch.Tensor:
+    """Return the ``(N, M)`` mask of ``(N, 4)`` and ``(M, 4)`` xyxy box pairs with an IoU above the threshold."""
+    ax1, ay1, ax2, ay2 = boxes1[:, None].unbind(-1)
+    bx1, by1, bx2, by2 = boxes2.unbind(-1)
+    w = torch.clamp(torch.min(ax2, bx2) - torch.max(ax1, bx1), min=0.0)
+    h = torch.clamp(torch.min(ay2, by2) - torch.max(ay1, by1), min=0.0)
+    inter = w * h
+    union = (ax2 - ax1) * (ay2 - ay1) + (bx2 - bx1) * (by2 - by1) - inter
+    # Two zero-area boxes have a zero union, and their IoU is 0 rather than 0 / 0, so they compare with
+    # iou_threshold like disjoint boxes. The intersection is 0 whenever the union is not positive, so dividing it
+    # by 1 there gives 0, and a NaN coordinate still gives a NaN IoU. A NaN IoU compares false, so a box with NaN
+    # coordinates does not suppress the remaining boxes.
+    return inter / torch.where(union > 0, union, torch.ones_like(union)) > iou_threshold
+
+
 def nms(boxes: torch.Tensor, scores: torch.Tensor, iou_threshold: float) -> torch.Tensor:
     """Suppress overlapping (N, 4) xyxy boxes by IoU, keeping the highest-scored ones.
 
@@ -993,35 +1016,35 @@ def nms(boxes: torch.Tensor, scores: torch.Tensor, iou_threshold: float) -> torc
     elif boxes.dtype in (torch.uint8, torch.int8, torch.int16, torch.int32):
         boxes = boxes.to(torch.int64)
 
-    x1, y1, x2, y2 = boxes.unbind(-1)
-    areas = (x2 - x1) * (y2 - y1)
-
     _, order = scores.sort(descending=True)
+    boxes = boxes.detach()[order]
 
+    # Which boxes are kept depends on the boxes kept before them, so testing one kept box at a time makes the host wait
+    # for the device at every step. Take the highest-scored remaining boxes in blocks instead: compare a block with
+    # itself on the device, pick its kept boxes on the host, then drop everything they suppress in one step.
     keep = []
+    block_size = _NMS_FIRST_BLOCK_SIZE
     while order.shape[0] > 0:
-        i = order[0]
-        keep.append(i)
-        xx1 = torch.max(x1[i], x1[order[1:]])
-        yy1 = torch.max(y1[i], y1[order[1:]])
-        xx2 = torch.min(x2[i], x2[order[1:]])
-        yy2 = torch.min(y2[i], y2[order[1:]])
+        if order.shape[0] == 1:  # nothing is left to compare it with
+            keep.append(order)
+            break
 
-        w = torch.clamp(xx2 - xx1, min=0.0)
-        h = torch.clamp(yy2 - yy1, min=0.0)
-        inter = w * h
-        union = areas[i] + areas[order[1:]] - inter
-        # Two zero-area boxes have a zero union, and their IoU is 0 rather than 0 / 0, so they compare with
-        # iou_threshold like disjoint boxes. The intersection is 0 whenever the union is not positive, so dividing it
-        # by 1 there gives 0, and a NaN coordinate still gives a NaN IoU.
-        ovr = inter / torch.where(union > 0, union, torch.ones_like(union))
+        block, boxes = boxes[:block_size], boxes[block_size:]
+        compatible = (~_iou_above(block, block, iou_threshold)).cpu()
+        candidates = torch.ones(block.shape[0], dtype=torch.bool, device="cpu")
+        kept_list: list[int] = []
+        for i in range(block.shape[0]):
+            if candidates[i]:
+                kept_list.append(i)
+                candidates &= compatible[i]
+        kept = _to_device_nonblocking(torch.tensor(kept_list, dtype=torch.long, device="cpu"), order.device)
+        keep.append(order[kept])
+        if boxes.shape[0] == 0:
+            break
 
-        # Suppress only when IoU is strictly above the threshold. In particular, NaN IoUs compare false here, so a
-        # box with NaN coordinates does not suppress the remaining boxes.
-        inds = torch.where(~(ovr > iou_threshold))[0]
-        order = order[inds + 1]
+        order = order[block_size:]
+        remaining = torch.where(~_iou_above(block[kept], boxes, iou_threshold).any(0))[0]
+        order, boxes = order[remaining], boxes[remaining]
+        block_size = min(2 * block_size, _NMS_MAX_BLOCK_SIZE)
 
-    if len(keep) > 0:
-        return torch.stack(keep)
-
-    return boxes.new_empty((0,), dtype=torch.long)
+    return torch.cat(keep) if keep else order
