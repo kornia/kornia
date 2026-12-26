@@ -31,7 +31,7 @@ from kornia.models.sam.architecture.mask_decoder import MaskDecoder
 from kornia.models.sam.architecture.prompt_encoder import PositionEmbeddingRandom, PromptEncoder
 from kornia.models.sam.architecture.transformer import Attention, TwoWayAttentionBlock, TwoWayTransformer
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 def _pad_rb(x, size):
@@ -393,6 +393,7 @@ class TestSamDecoderAttention(BaseTester):
         with torch.no_grad():
             self.assert_close(torch_optimizer(model)(q, k, v), model(q, k, v))
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         model = Attention(8, 2).to(device, dtype).eval()
         q = torch.rand(2, 3, 8, device=device, dtype=dtype)

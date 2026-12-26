@@ -22,7 +22,7 @@ import torch
 from torch import nn
 
 from kornia.core.check import KORNIA_CHECK_LAF, KORNIA_CHECK_SHAPE
-from kornia.core.download import hf_url, load_state_dict_from_url
+from kornia.core.download import _checkpoint_urls, load_state_dict_from_url
 from kornia.filters.kernels import get_gaussian_kernel2d
 from kornia.filters.sobel import SpatialGradient
 
@@ -39,10 +39,11 @@ from .laf import (
 )
 
 urls: Dict[str, str | list[str]] = {}
-urls["affnet"] = [
-    hf_url("affnet", "AffNet.pth"),
+urls["affnet"] = _checkpoint_urls(
+    "affnet",
+    "AffNet.pth",
     "https://github.com/ducha-aiki/affnet/raw/master/pretrained/AffNet.pth",
-]
+)
 
 
 class PatchAffineShapeEstimator(nn.Module):
@@ -355,7 +356,10 @@ class LAFAffNetShapeEstimator(nn.Module):
         # use torch.hub to load pretrained model
         if pretrained:
             pretrained_dict = load_state_dict_from_url(urls["affnet"], map_location=torch.device("cpu"))
-            self.load_state_dict(pretrained_dict["state_dict"], strict=False)
+            if "state_dict" in pretrained_dict:
+                self.load_state_dict(pretrained_dict["state_dict"], strict=False)
+            else:
+                self.load_state_dict(pretrained_dict)
             self.eval()
         self.preserve_orientation = preserve_orientation
 

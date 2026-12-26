@@ -125,7 +125,11 @@ def _scripted_hysteresis_loop() -> Callable[[torch.Tensor, torch.Tensor], torch.
         # and torch.jit.trace already warns for them, so this would be noise.
         warnings.simplefilter("ignore", DeprecationWarning)
         warnings.simplefilter("ignore", FutureWarning)
-        return torch.jit.script(_hysteresis_loop)
+        scripted = torch.jit.script(_hysteresis_loop)
+    # With PYTORCH_JIT=0, script is a no-op. Tracing that Python function would unroll the example again.
+    if scripted is _hysteresis_loop:
+        raise RuntimeError("TorchScript is disabled")
+    return scripted
 
 
 def _hysteresis_loop_traced(strong: torch.Tensor, low: torch.Tensor) -> torch.Tensor:
@@ -133,7 +137,14 @@ def _hysteresis_loop_traced(strong: torch.Tensor, low: torch.Tensor) -> torch.Te
     # function called from a trace keeps its control flow (and becomes an ONNX Loop).
     try:
         scripted_loop = _scripted_hysteresis_loop()
-    except Exception as error:  # noqa: BLE001 - TorchScript may be absent, or unable to read the source
+    except Exception as error:
+        # A trace can only unroll the example's iterations. Without the scripted loop (removed in torch 2.16),
+        # exporting that trace would silently truncate longer edges in ONNX Runtime (#7139).
+        if torch.onnx.is_in_onnx_export():
+            raise RuntimeError(
+                "Legacy ONNX export of Canny with hysteresis=True requires TorchScript to preserve the loop. "
+                "Use torch.onnx.export(..., dynamo=True) with PyTorch 2.11 or later."
+            ) from error
         warnings.warn(
             "canny with hysteresis=True could not compile its hysteresis loop with TorchScript, so the traced "
             "graph repeats the hysteresis round as many times as the traced input needed, on every input: a "
@@ -192,10 +203,10 @@ def canny(
           it as an ONNX ``Loop`` from torch 2.11 and cannot export it before.
           Under ``torch.jit.trace``, and so the legacy TorchScript ONNX exporter (``torch.onnx.export(...,
           dynamo=False)``), the loop is a scripted function that the trace calls, so the traced graph also repeats
-          until nothing changes, for any input, and the exporter writes it as an ONNX ``Loop``. A trace cannot
-          record a loop whose condition depends on the data on its own: if TorchScript cannot compile the function,
-          a ``RuntimeWarning`` says so and the traced graph repeats the rounds the traced image needed on every input,
-          which cuts a longer edge chain short without an error.
+          until nothing changes, for any input, and the exporter writes it as an ONNX ``Loop``. If scripting fails,
+          legacy ONNX export raises ``RuntimeError``. This includes PyTorch 2.16, which removed ``torch.jit.script``.
+          Use ``dynamo=True`` on PyTorch 2.11 or later. A plain JIT trace without scripting warns and repeats
+          only the rounds the example needed, which can cut longer edge chains short.
         - An integer image is promoted to float32 before the grayscale conversion, so a 3-channel integer image
           is converted with the floating weights rather than rounded to an integer grey.
 

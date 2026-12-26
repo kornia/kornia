@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import torch
 
+from kornia.core.exceptions import ShapeError
 from kornia.geometry.camera.projection_orthographic import (
     project_points_orthographic,
     unproject_points_orthographic,
@@ -82,9 +83,10 @@ class Z1Projection:
 
         Args:
             points: Vector2 representing the points to unproject.
-            depth: a :class:`torch.Tensor` of shape ``(*,)`` or ``(*, 1)`` matching the points' leading
-                dimensions, as :func:`~kornia.geometry.camera.unproject_points_z1` accepts, or a python scalar for a
-                single point.
+            depth: a :class:`torch.Tensor` of shape ``(*,)`` broadcastable to the points' leading dimensions, or
+                ``(*, 1)`` with the same rank as ``points`` (for example ``(1, 5, 1)`` rather than ``(5, 1)`` for
+                ``(2, 5, 2)`` points, matching :func:`~kornia.geometry.camera.unproject_points_z1`), or a python
+                scalar.
 
         Returns:
             Vector3 representing the unprojected points.
@@ -102,7 +104,13 @@ class Z1Projection:
         elif points.data.ndim >= 2 and depth.ndim == points.data.ndim and depth.shape[-1] == 1:
             # A (..., N, 1) depth would broadcast against the (..., N) coordinates to (..., N, N).
             depth = depth.squeeze(-1)
-        return Vector3.from_coords(points.x * depth, points.y * depth, depth)
+        # A scalar for one point is represented by (1,). Otherwise depth must fit the leading axes.
+        if depth.ndim > max(points.data.ndim - 1, 1):
+            raise ShapeError("depth has more dimensions than the point coordinates", actual_shape=depth.shape)
+        x = points.x * depth
+        y = points.y * depth
+        # Expand depth to the broadcast coordinate shape so scalar and broadcast depths stack cleanly.
+        return Vector3.from_coords(x, y, depth.expand_as(x))
 
 
 class OrthographicProjection:

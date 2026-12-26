@@ -35,7 +35,7 @@ from kornia.filters import (
     max_blur_pool2d,
 )
 
-from testing.base import BaseTester, dynamic_export_is_available, supports_reflect_padding
+from testing.base import BaseTester, dynamic_export_is_available, requires_torchscript, supports_reflect_padding
 
 
 class _FunctionalBlurPool(torch.nn.Module):
@@ -709,6 +709,7 @@ class TestConventionsBlurPool(BaseTester):
 
 @pytest.mark.parametrize("module_cls", [BlurPool2D, MaxBlurPool2D])
 class TestBlurPoolScript(BaseTester):
+    @requires_torchscript
     def test_script_roundtrip(self, module_cls, device, dtype):
         module = module_cls(3).to(device=device, dtype=dtype)
         image = torch.rand(1, 2, 8, 10, device=device, dtype=dtype)
@@ -719,6 +720,7 @@ class TestBlurPoolScript(BaseTester):
         restored = torch.jit.load(buffer, map_location=device)
         self.assert_close(restored(image), module(image))
 
+    @requires_torchscript
     @pytest.mark.parametrize("input_dtype", [torch.uint8, torch.int32, torch.bool])
     def test_script_rejects_nonfloating_input(self, module_cls, device, input_dtype):
         scripted = torch.jit.script(module_cls(3).to(device=device))

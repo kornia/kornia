@@ -1,0 +1,1 @@
+The base install keeps PyTorch and kornia-rs and no longer installs NumPy. Install `kornia[io]` for image files, NumPy conversion, and binary PLY support, or `kornia[image]` to include Pillow as well. EfficientLoFTR fusion and `ResizePostProcessor` now work without NumPy.

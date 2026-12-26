@@ -24,7 +24,7 @@ import torch
 
 import kornia
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 def _reference_nms_mask(x: torch.Tensor, kernel_size: tuple[int, ...]) -> torch.Tensor:
@@ -281,6 +281,7 @@ class TestNMS2d(BaseTester):
         assert out.shape == inp.shape
         assert out.dtype == (torch.bool if mask_only else dtype)
 
+    @requires_torchscript
     def test_scripted_module_exports_with_the_legacy_onnx_exporter(self):
         # A scripted device check would leave prim::is_cuda in the graph, which the legacy exporter cannot export.
         pytest.importorskip("onnx")

@@ -44,7 +44,6 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional, Tuple
 
-import numpy as np
 import torch
 from torch import Tensor, nn
 
@@ -186,10 +185,8 @@ class RepVGGBlock(nn.Module):
                 raise AssertionError(branch)
             if not hasattr(self, "id_tensor"):
                 input_dim = self.in_channels // self.groups
-                kernel_value = np.zeros((self.in_channels, input_dim, 3, 3), dtype=np.float32)
-                for i in range(self.in_channels):
-                    kernel_value[i, i % input_dim, 1, 1] = 1
-                self.id_tensor = torch.from_numpy(kernel_value)
+                kernel_value = torch.empty(self.in_channels, input_dim, 3, 3, device="cpu", dtype=torch.float32)
+                self.id_tensor = nn.init.dirac_(kernel_value, groups=self.groups)
             # A plain attribute, which a later .to(), .half() or .double() of the block does not convert.
             kernel = self.id_tensor.to(branch.weight.device, branch.weight.dtype)
             running_mean = branch.running_mean

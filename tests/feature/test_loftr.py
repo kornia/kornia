@@ -35,7 +35,7 @@ from kornia.feature.loftr.utils.fine_matching import FineMatching
 from kornia.feature.loftr.utils.position_encoding import PositionEncodingSine
 from kornia.geometry import resize, transform_points, warp_perspective
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 from testing.casts import dict_to
 
 
@@ -1184,6 +1184,7 @@ class TestLinearAttention(BaseTester):
         for grad in torch.autograd.grad(out.sum(), (q, k, v)):
             self.assert_close(grad, torch.zeros_like(grad), rtol=0.0, atol=0.0)
 
+    @requires_torchscript
     @pytest.mark.parametrize("kv_len", [5, 1024])
     def test_jit_uniform_average(self, device, dtype, kv_len):
         q = torch.ones(1, 3, 8, 32, device=device, dtype=dtype)

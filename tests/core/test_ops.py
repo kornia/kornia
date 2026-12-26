@@ -23,7 +23,7 @@ from kornia.core.check import are_checks_enabled, disable_checks, enable_checks
 from kornia.core.exceptions import BaseError, TypeCheckError
 from kornia.core.ops import eye_like, vec_like
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 # Every `n` below is built by a factory, so no tensor is created at collection time.
 ACCEPTED_INTEGERS = {
@@ -221,6 +221,7 @@ class _BatchLikeMixin(BaseTester):
         make_fx(run, tracing_mode="symbolic")(torch.zeros(2, 4, device=device, dtype=dtype))
         assert seen == [torch.SymInt]
 
+    @requires_torchscript
     def test_scripts(self, device, dtype):
         x = torch.zeros(2, 2, device=device, dtype=dtype)
         scripted = torch.jit.script(self.op)

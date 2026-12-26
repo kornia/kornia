@@ -5497,6 +5497,78 @@ class TestResize:
         torch.testing.assert_close(aug.transform_matrix, expected.to(device, dtype))
         assert torch.isfinite(aug.inverse(out)).all()
 
+    def test_inverse_bilinear_align_corners_false_preserves_constant_image(self, device, dtype):
+        input = torch.ones(1, 1, 4, 4, device=device, dtype=dtype)
+
+        op = Resize((2, 2), align_corners=False)
+        resized = op(input)
+        restored = op.inverse(resized)
+
+        torch.testing.assert_close(restored, torch.ones_like(input))
+
+    def test_inverse_bilinear_align_corners_false_matches_interpolate(self, device, dtype):
+        input = torch.arange(35, device=device, dtype=dtype).reshape(1, 1, 5, 7)
+
+        op = Resize((3, 4), align_corners=False)
+        resized = op(input)
+        restored = op.inverse(resized)
+
+        expected = torch.nn.functional.interpolate(
+            resized,
+            size=(5, 7),
+            mode="bilinear",
+            align_corners=False,
+        )
+        torch.testing.assert_close(restored, expected)
+
+    @pytest.mark.parametrize("align_corners", [False, True])
+    @pytest.mark.parametrize(
+        "src_size, dst_size", [((4, 4), (2, 2)), ((1, 4), (1, 2))], ids=["4x4_to_2x2", "1x4_to_1x2"]
+    )
+    def test_inverse_bicubic_preserves_constant_image_7111(self, align_corners, src_size, dst_size, device, dtype):
+        img = torch.ones(1, 1, *src_size, device=device, dtype=dtype)
+        op = Resize(dst_size, resample="bicubic", align_corners=align_corners)
+        small = op(img)
+        restored = op.inverse(small)
+        torch.testing.assert_close(restored, torch.ones_like(img))
+
+    @pytest.mark.parametrize("align_corners", [False, True])
+    def test_inverse_bicubic_matches_interpolate_7111(self, align_corners, device, dtype):
+        img = torch.arange(35, device=device, dtype=dtype).reshape(1, 1, 5, 7)
+        op = Resize((3, 4), resample="bicubic", align_corners=align_corners)
+        small = op(img)
+        restored = op.inverse(small)
+        expected = torch.nn.functional.interpolate(small, size=(5, 7), mode="bicubic", align_corners=align_corners)
+        torch.testing.assert_close(restored, expected, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("align_corners", [False, True])
+    def test_inverse_bicubic_large_smooth_matches_interpolate_7111(self, align_corners, device, dtype):
+        # Avoids matrix rounding in float16/bfloat16 (0.018 / 0.29 on main for 224->96->224).
+        y = torch.linspace(0, 1, 224, device=device, dtype=dtype)[:, None]
+        x = torch.linspace(0, 1, 224, device=device, dtype=dtype)[None, :]
+        img = (0.5 * (y + x))[None, None]
+        op = Resize((96, 96), resample="bicubic", align_corners=align_corners)
+        small = op(img)
+        restored = op.inverse(small)
+        expected = torch.nn.functional.interpolate(small, size=(224, 224), mode="bicubic", align_corners=align_corners)
+        torch.testing.assert_close(restored, expected, rtol=0, atol=0)
+
+    @pytest.mark.parametrize(
+        "src_size, dst_size, axis",
+        [((6, 7), (1, 7), -2), ((6, 7), (1, 4), -2), ((6, 7), (4, 1), -1)],
+        ids=["one_row_same_w", "one_row_scaled_w", "one_col_scaled_h"],
+    )
+    def test_inverse_bicubic_one_pixel_axis_preserves_6655_7111(self, src_size, dst_size, axis, device, dtype):
+        img = torch.ones(1, 2, *src_size, device=device, dtype=dtype)
+        op = Resize(dst_size, resample="bicubic", align_corners=True)
+        restored = op.inverse(op(img))
+        if axis == -2:
+            torch.testing.assert_close(restored[..., 0, :], torch.ones_like(restored[..., 0, :]))
+            assert (restored[..., 1:, :] == 0).all()
+        else:
+            torch.testing.assert_close(restored[..., :, 0], torch.ones_like(restored[..., :, 0]))
+            assert (restored[..., :, 1:] == 0).all()
+
 
 class TestSmallestMaxSize:
     def test_smoke(self, device, dtype):

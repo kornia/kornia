@@ -314,8 +314,8 @@ class ResizedCropGenerator(CropGenerator):
         # As in torchvision's get_params: ``ratio`` is width / height, so an input narrower than min(ratio) keeps
         # its full width, one wider than max(ratio) keeps its full height, and one in range is kept whole.
         in_ratio = float(size[1]) / float(size[0])
-        _min = float(self.ratio.min()) if isinstance(self.ratio, torch.Tensor) else min(self.ratio)
-        _max = float(self.ratio.max()) if isinstance(self.ratio, torch.Tensor) else max(self.ratio)
+        _min = float(self.ratio.detach().min()) if isinstance(self.ratio, torch.Tensor) else min(self.ratio)
+        _max = float(self.ratio.detach().max()) if isinstance(self.ratio, torch.Tensor) else max(self.ratio)
         if in_ratio < _min:
             w_ct = torch.full((), size[1], device=_device, dtype=_cdtype)
             h_ct = torch.round(w_ct / _min)

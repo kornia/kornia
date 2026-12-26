@@ -25,7 +25,7 @@ import kornia
 from kornia.contrib.face_detection import FaceKeypoint
 from kornia.models.yunet import YuNet
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 class TestFaceDetection(BaseTester):
@@ -45,6 +45,7 @@ class TestFaceDetection(BaseTester):
         assert isinstance(dets[0], torch.Tensor)
         assert dets[0].shape[1] == 15  # dims of each detection
 
+    @requires_torchscript
     @pytest.mark.slow
     def test_jit(self, device, dtype):
         op = kornia.contrib.FaceDetector().to(device, dtype)

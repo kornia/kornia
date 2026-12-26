@@ -33,7 +33,7 @@ from kornia.geometry.depth import (
     warp_frame_depth,
 )
 
-from testing.base import BaseTester, skip_unsupported_autocast
+from testing.base import BaseTester, requires_torchscript, skip_unsupported_autocast
 
 
 def _k_asymmetric(device, dtype, fy=100.0):
@@ -123,6 +123,7 @@ class TestDepthTo3d(BaseTester):
         out_uncached = kornia.geometry.depth.depth_to_3d_v2(depth, camera_matrix)
         self.assert_close(out_cached, out_uncached)
 
+    @requires_torchscript
     @pytest.mark.parametrize("normalize_points", [False, True])
     def test_jit(self, normalize_points, device, dtype):
         depth = torch.rand(2, 1, 3, 4, device=device, dtype=dtype).add_(1)
@@ -469,7 +470,7 @@ class TestDepthTo3d(BaseTester):
 class TestUnprojectMeshgrid(BaseTester):
     @pytest.mark.parametrize("entry_point", ["unproject_meshgrid", "depth_to_3d", "depth_to_3d_v2"])
     @pytest.mark.parametrize("coordinate", [0, 1])
-    @pytest.mark.parametrize("traced", [False, True])
+    @pytest.mark.parametrize("traced", [False, pytest.param(True, marks=requires_torchscript)])
     def test_scaled_intrinsics_gradients_remain_finite(self, entry_point, coordinate, traced, device, dtype):
         camera_matrix = torch.tensor(
             [[[4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 1.0]]],
@@ -811,6 +812,7 @@ class TestWarpFrameDepth(BaseTester):
         assert warped.dtype == torch.float32
         self.assert_close(warped, image, rtol=0, atol=5e-4)
 
+    @requires_torchscript
     @pytest.mark.parametrize("normalize_points", [False, True])
     def test_jit(self, normalize_points, device, dtype):
         image = torch.rand(2, 3, 3, 4, device=device, dtype=dtype)
@@ -1086,6 +1088,7 @@ class TestDepthWarpAutocast(BaseTester):
         with pytest.raises(TypeError, match="pinhole_src expected to be of class PinholeCamera"):
             warper.compute_projection_matrix("not a camera")
 
+    @requires_torchscript
     def test_still_scriptable_6601(self, device):
         # TorchScript has no context managers, so a scripted call skips the autocast guard; it must keep scripting.
         image, depth, pose, camera_matrix = self._inputs(device)

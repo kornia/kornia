@@ -27,7 +27,7 @@ from kornia.filters import bilateral_blur, joint_bilateral_blur
 from kornia.filters.bilateral import _bilateral_blur_cpu, _bilateral_blur_cpu_eligible
 from kornia.filters.kernels import get_gaussian_kernel2d
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available
+from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, requires_torchscript
 
 bilateral_module = importlib.import_module("kornia.filters.bilateral")
 
@@ -352,6 +352,7 @@ class TestBilateralBlurCpuTapLoop(BaseTester):
         expected = _unfold_reference(image.detach(), None, 5, sigma_color.detach(), (1.5, 1.5))
         self.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
 
+    @requires_torchscript
     @NATIVE_CPU
     def test_jit_trace_uses_unfold(self, monkeypatch, device, dtype):
         image = torch.rand(*_ELIGIBLE, device=device, dtype=dtype)
