@@ -60,37 +60,38 @@ def intrinsics_from_homographies(
 ) -> tuple[Tensor, Tensor]:
     """Initialize zero-skew pinhole camera intrinsics from multiple planar homographies.
 
-    Implements the linear initialization stage of :cite:`zhang2000calibration`,
-    https://doi.org/10.1109/34.888718. Zero skew is imposed in the linear system, leaving
-    four intrinsic parameters to estimate. The five-column constraint system estimates
+    ``K, valid = intrinsics_from_homographies(homographies, image_size)`` takes plane-to-pixel
+    homographies of shape ``(B, V, 3, 3)`` and returns one intrinsic matrix in pixel units and
+    a validity flag per camera. The linear initialization stage of :cite:`zhang2000calibration`
+    with zero skew leaves four intrinsic parameters to estimate. The five-column constraint system estimates
     ``B = K^{-T} K^{-1}`` with ``B12 = 0``; a Cholesky factorization recovers the intrinsic
     matrix. This factorization and numerical conditioning are implementation choices.
 
     Args:
-        homographies: Plane-to-pixel homographies (B,V,3,3), with at least two views of
+        homographies: Plane-to-pixel homographies of shape ``(B, V, 3, 3)``, with at least two views of
             the same metric plane in diverse orientations. Each view may have an arbitrary
             nonzero homogeneous scale, including a negative scale. Float32 and float64
             are supported. Nonfinite or singular views with nonzero weight invalidate
             their camera; zero-weight views are ignored, including nonfinite entries.
-        image_size: True image (height,width), as positive integers or an :class:`~kornia.image.ImageSize`
+        image_size: True image size ``(height, width)``, as positive integers or an :class:`~kornia.image.ImageSize`
             with integer dimensions (Python integers or scalar integer tensors), shared
             by all cameras. It sets the image-coordinate
             normalization and therefore affects the algebraic-error objective and noisy
             estimates. The principal point is estimated, not fixed to the image center.
-        weights: Optional nonnegative finite per-view weights (B,V), with the same dtype
+        weights: Optional nonnegative finite per-view weights of shape ``(B, V)``, with the same dtype
             and device as ``homographies``. The sum of squared constraint residuals for
             each view is multiplied by its weight. Zero removes a view; at least two
             positive-weight views are needed per camera. None gives equal weights.
-        degeneracy_rtol: Relative rank and smallest-subspace separation threshold in (0,1).
+        degeneracy_rtol: Relative rank and smallest-subspace separation threshold strictly between zero and one.
             The dtype-independent default is 0.01: both sigma4/sigma1 and
             (sigma4-sigma5)/sigma1 must exceed it, with descending singular values of the
             normalized weighted system. This flags weak viewing geometry, not calibration
             accuracy. See the calibration guide for the tilt/noise sweep motivating it.
 
     Returns:
-        A tuple ``(intrinsics, valid)``. Intrinsics have shape (B,3,3), positive focal
-        lengths, zero skew and final row (0,0,1), on the input dtype and device. ``valid``
-        is a boolean tensor (B,) on the same device. Invalid cameras return the identity
+        A tuple ``(intrinsics, valid)``. Intrinsics have shape ``(B, 3, 3)``, positive focal
+        lengths, zero skew and final row ``(0, 0, 1)``, on the input dtype and device. ``valid``
+        is a boolean tensor of shape ``(B,)`` on the same device. Invalid cameras return the identity
         matrix as a placeholder, not a calibration; always check the mask.
 
     Raises:
@@ -116,6 +117,12 @@ def intrinsics_from_homographies(
         use tensor masks without Python data-dependent branches. Weight-value validation
         raises eagerly and may cause a compile graph break when weights are supplied.
         TorchScript and ONNX export are not promised.
+
+    See Also:
+        - :func:`~kornia.geometry.homography.find_homography_dlt`: estimate each input homography from
+          corresponding points on the metric plane and in the image.
+        - :func:`solve_pnp_dlt`: estimate camera pose from non-coplanar 3D points and their image
+          coordinates when the intrinsics are known.
     """
     if not isinstance(homographies, Tensor):
         raise TypeError("homographies must be a Tensor.")

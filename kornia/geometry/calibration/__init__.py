@@ -15,7 +15,7 @@
 # limitations under the License.
 #
 
-r"""Lens distortion of pixel coordinates with OpenCV's Brown-Conrady model, and camera pose from 3D-2D points.
+r"""Pinhole camera intrinsics, Brown-Conrady lens distortion and camera pose from 3D-2D points.
 
 Image points are pixel coordinates ``(u, v)`` = (column, row) with integer pixel centres, and ``K`` is a ``(*, 3, 3)``
 pinhole matrix. ``dist`` is OpenCV's coefficient vector
@@ -25,6 +25,7 @@ elements: radial, tangential, thin-prism and sensor-tilt terms, as ``cv2.project
 
 Which function to use:
 
+- Initial zero-skew intrinsics from multiple views of a metric plane: :func:`intrinsics_from_homographies`.
 - Add the distortion to ideal pixels: :func:`distort_points`. Remove it from measured pixels:
   :func:`undistort_points`; from a whole image: :func:`undistort_image`.
 - The sensor-tilt matrix of the last two coefficients, or its inverse: :func:`tilt_projection`.
