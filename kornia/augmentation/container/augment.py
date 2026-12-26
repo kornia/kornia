@@ -162,8 +162,10 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     :class:`~kornia.augmentation.RandomResizedCrop` in the default ``cropping_mode='slice'``
                     ignores it for nearest resampling.
                     :class:`~kornia.augmentation.RandomElasticTransform` has its own mask path and honours
-                    both entries. As in the constructors, ``resample`` may be a string, an int or a
-                    ``kornia.constants.Resample`` member.
+                    both entries. It moves keypoints and boxes with the gate and the displacement field of the
+                    image: the ``DataKey.INPUT`` entry applies to them, also in a replay without the image, and
+                    an entry under their own key does not. As in the constructors, ``resample`` may be a string,
+                    an int or a ``kornia.constants.Resample`` member.
 
     Convention:
         - each child keeps the contract of its own base and class; mix and 3D children do not inherit every
