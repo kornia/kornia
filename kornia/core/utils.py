@@ -855,6 +855,12 @@ def safe_solve_with_mask(B: torch.Tensor, A: torch.Tensor) -> Tuple[torch.Tensor
         The solution ``(*, N, K)``, the LU factor of the solved matrices ``(*, N, N)`` and the
         validity mask ``(*)``.
     """
+    X, A_LU, _, valid_mask = _safe_lu_solve(B, A)
+    return X, A_LU.to(A.dtype), valid_mask
+
+
+def _safe_lu_solve(B: torch.Tensor, A: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Solve with a validity mask and keep the factors and pivots for another right-hand side."""
     # Based on https://github.com/pytorch/pytorch/issues/31546#issuecomment-694135622
     KORNIA_CHECK_IS_TENSOR(B, "B must be torch.Tensor")
     KORNIA_CHECK_IS_TENSOR(A, "A must be torch.Tensor")
@@ -886,7 +892,7 @@ def safe_solve_with_mask(B: torch.Tensor, A: torch.Tensor) -> Tuple[torch.Tensor
     A_LU, pivots, _ = torch.linalg.lu_factor_ex(A_safe)
     X = torch.linalg.lu_solve(A_LU, pivots, B_cast)
 
-    return X.to(B.dtype), A_LU.to(A.dtype), valid_mask
+    return X.to(B.dtype), A_LU, pivots, valid_mask
 
 
 def safe_inverse_with_mask(A: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
