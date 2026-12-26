@@ -13,6 +13,7 @@ whenever the hardware is available.
 
 | File | Measured at | Superseded by |
 | --- | --- | --- |
+| `0.10.0/*--apple-m1-pro--{cpu,mps}.json` | `209eec00f`, 2026-12-23 | #7118 changed CPU Dice loss, #7119 changed guided blur and #7141 fixed compiled MPS matching. Keep this set together until the M1 Pro refresh so older versions of individual suites do not reappear in the comparison. |
 | `0.9.0rc1/filters--apple-m1--cpu.json` | `83725c6b`, 2026-08-08 | #4647 — box, median, Laplacian and compiled Gaussian filters were accelerated after this run; the Apple replacement is `filters--apple-m1-pro--*` |
 | `0.9.0rc1/filters--apple-m1--mps.json` | `83725c6b`, 2026-08-08 | as above |
 | `0.9.0rc1/filters--apple-m4--cpu.json` | `f0a06c70`, 2026-08-18 | as above; no post-#4647 M4 run exists yet |
