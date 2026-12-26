@@ -127,6 +127,17 @@ class TestIntrinsicsFromHomographies(BaseTester):
         actual.sum().backward()
         assert torch.isfinite(h.grad).all()
 
+    def test_large_batch(self, device, intrinsics_dtype):
+        # 144 cameras x 12 rows x 5 columns exercises the shared MPS SVD fallback.
+        expected, h = _scene(device, intrinsics_dtype)
+        h = h.repeat(72, 1, 1, 1).requires_grad_()
+        actual, valid = intrinsics_from_homographies(h, (480, 640))
+        assert valid.all()
+        assert valid.device == device
+        self.assert_close(actual, expected.repeat(72, 1, 1), atol=0.005, rtol=1e-5)
+        actual.sum().backward()
+        assert torch.isfinite(h.grad).all()
+
     def test_image_size_scalar_tensors(self, device, intrinsics_dtype):
         expected, h = _scene(device, intrinsics_dtype)
         actual, valid = intrinsics_from_homographies(
@@ -184,6 +195,16 @@ class TestIntrinsicsFromHomographies(BaseTester):
         actual, valid = intrinsics_from_homographies(h, (480, 640), weights=weights)
         assert not valid.any()
         self.assert_close(actual, torch.eye(3, device=device, dtype=intrinsics_dtype).expand_as(actual))
+
+    def test_extreme_weight_gradient_on_invalid_camera(self, device, intrinsics_dtype):
+        # Both weights are positive, but their ratio underflows in the input dtype.
+        h = torch.zeros(1, 2, 3, 3, device=device, dtype=intrinsics_dtype)
+        scale = 1e300 if intrinsics_dtype == torch.float64 else 1e30
+        weights = h.new_tensor([[scale, 1 / scale]], requires_grad=True)
+        actual, valid = intrinsics_from_homographies(h, (480, 640), weights=weights)
+        assert not valid.any()
+        actual.sum().backward()
+        self.assert_close(weights.grad, torch.zeros_like(weights), atol=0, rtol=0)
 
     def test_weighted_least_squares(self, device, intrinsics_dtype):
         h = _noisy_homographies(0.5).to(device=device, dtype=intrinsics_dtype)
@@ -355,6 +376,22 @@ class TestIntrinsicsFromHomographies(BaseTester):
         actual, valid = intrinsics_from_homographies(h, (480, 640))
         assert valid.tolist() == [False, True]
         assert torch.isfinite(actual).all()
+
+    def test_dependent_third_column(self, device, intrinsics_dtype):
+        expected, h = _scene(device, intrinsics_dtype)
+        # K times the orthogonal columns (16, -2, 8) and (-2, 16, 8) satisfies the
+        # calibration constraints. Their sum as the third column makes H singular.
+        h[0, 0] = h.new_tensor([[15296, 896, 16192], [320, 15080, 15400], [8, 8, 16]])
+        actual, valid = intrinsics_from_homographies(h, (480, 640))
+        assert valid.tolist() == [False, True]
+        self.assert_close(actual[0], torch.eye(3, device=device, dtype=intrinsics_dtype))
+        self.assert_close(actual[1], expected[1], atol=0.005, rtol=1e-5)
+
+        weights = h.new_ones(h.shape[:2])
+        weights[0, 0] = 0
+        actual, valid = intrinsics_from_homographies(h, (480, 640), weights=weights)
+        assert valid.all()
+        self.assert_close(actual, expected, atol=0.005, rtol=1e-5)
 
     @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.int64, torch.complex64])
     def test_unsupported_dtype(self, device, dtype):

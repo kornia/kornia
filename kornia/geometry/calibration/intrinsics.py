@@ -24,10 +24,15 @@ import math
 import torch
 from torch import Tensor
 
-from kornia.core._small_linalg import _adjugate_3x3
+from kornia.core._compat import torch_version_ge
+from kornia.core.utils import _is_singular, _torch_svd_cast
 from kornia.image import ImageSize
 
 __all__ = ["intrinsics_from_homographies"]
+
+# MPS acquired aten::linalg_cholesky_ex.L in torch 2.7. Remove the CPU path for older
+# MPS builds once the minimum supported torch reaches 2.7.
+_MPS_HAS_CHOLESKY_EX = torch_version_ge(2, 7)
 
 
 def _constraint(a: Tensor, b: Tensor) -> Tensor:
@@ -107,9 +112,10 @@ def intrinsics_from_homographies(
         Two suitably diverse views suffice under zero skew; more views are recommended
         with noise. The threshold is a heuristic and cannot guarantee accurate intrinsics.
 
-        CPU and CUDA float32 inputs compute in float64; MPS retains float32. The small
-        constraint matrix is decomposed without forming normal equations: CPU/CUDA use
-        reduced QR followed by a 5x5 SVD; MPS uses the direct SVD. Local first-order
+        CPU and CUDA compute in float64 using reduced QR followed by a 5x5 SVD.
+        On MPS, torch before 2.7 uses the CPU path. Newer MPS builds use float32
+        with a direct SVD, which can run on CPU for unsupported or large inputs.
+        Results and gradients stay on the input device. Local first-order
         gradients require a separated smallest singular value, but the other singular
         values may coincide. Higher-order derivatives are not supported, and gradients
         are not globally stable at degeneracy.
@@ -162,6 +168,12 @@ def intrinsics_from_homographies(
         if not bool((torch.isfinite(weights) & (weights >= 0)).all()):
             raise ValueError("weights must be finite and nonnegative.")
 
+    output_device = homographies.device
+    if output_device.type == "mps" and not _MPS_HAS_CHOLESKY_EX:
+        # Move before casting: these builds perform a combined cast on MPS, which cannot represent float64.
+        homographies = homographies.cpu()
+        if weights is not None:
+            weights = weights.cpu()
     work_dtype = torch.float32 if homographies.device.type == "mps" else torch.float64
     work = homographies.to(work_dtype)
     view_weights = torch.ones_like(work[..., 0, 0]) if weights is None else weights.to(work_dtype)
@@ -170,9 +182,9 @@ def intrinsics_from_homographies(
     finite = torch.isfinite(work).all(dim=(-2, -1))
     # Sanitize BEFORE normalization: even a masked NaN can poison a backward pass.
     work = torch.where((active & finite)[..., None, None], work, eye)
-    gauge = work.detach().abs().amax(dim=(-2, -1), keepdim=True)
-    _, determinant = _adjugate_3x3(work.detach() / torch.where(gauge > 0, gauge, 1.0))
-    view_valid = finite & (determinant != 0)
+    # Test all three columns before dropping the translation. A dependent column
+    # can leave a small nonzero determinant through cancellation.
+    view_valid = finite & ~_is_singular(work.detach())
     valid = ((~active) | view_valid).all(-1) & (active.sum(-1) >= 2)
     work = torch.where(view_valid[..., None, None], work, eye)
     h = work[..., :2]
@@ -187,10 +199,11 @@ def intrinsics_from_homographies(
     h = h / torch.linalg.vector_norm(h, dim=(-2, -1), keepdim=True)
     first, second = h[..., 0], h[..., 1]
     system = torch.stack((_constraint(first, second), _constraint(first, first) - _constraint(second, second)), -2)
-    # A common weight scale is irrelevant to this homogeneous least-squares problem.
-    weight_scale = view_weights.detach().amax(-1, keepdim=True)
-    view_weights = view_weights / torch.where(weight_scale > 0, weight_scale, 1.0)
+    # Take roots before scaling. A positive weight divided by the maximum can
+    # underflow to zero and make sqrt backward undefined even for a masked camera.
     root_weights = torch.where(active, torch.where(active, view_weights, 1.0).sqrt(), 0.0)
+    weight_scale = root_weights.detach().amax(-1, keepdim=True)
+    root_weights = root_weights / torch.where(weight_scale > 0, weight_scale, 1.0)
     system = system * root_weights[..., None, None]
     system = system.reshape(batch, 2 * views, 5)
     if views == 2:
@@ -202,11 +215,11 @@ def intrinsics_from_homographies(
     decomposition = system.detach()
     if homographies.device.type != "mps":
         decomposition = torch.linalg.qr(decomposition, mode="r")[1]
-    _, diagnostics, diagnostic_vh = torch.linalg.svd(decomposition, full_matrices=False)
+    _, diagnostics, diagnostic_v = _torch_svd_cast(decomposition, full_matrices=False)
     valid = valid & torch.isfinite(diagnostics).all(-1) & (diagnostics[:, 0] > 0)
     valid = valid & (diagnostics[:, 3] > degeneracy_rtol * diagnostics[:, 0])
     valid = valid & (diagnostics[:, 3] - diagnostics[:, 4] > degeneracy_rtol * diagnostics[:, 0])
-    null = diagnostic_vh[:, -1]
+    null = diagnostic_v[..., -1]
     _, info = torch.linalg.cholesky_ex(_conic(null))
     valid = valid & (info == 0)
     # The derivative of the smallest right singular vector only involves gaps to
@@ -214,7 +227,7 @@ def intrinsics_from_homographies(
     # producing NaNs at harmless ties. Use its first-order perturbation formula,
     # with the detached basis; the existing validity check protects these gaps.
     system = torch.where(valid[:, None, None], system, 0.0)
-    basis = diagnostic_vh[:, :-1].transpose(-1, -2)
+    basis = diagnostic_v[..., :-1]
     gaps = (diagnostics[:, :-1] - diagnostics[:, -1:]) * (diagnostics[:, :-1] + diagnostics[:, -1:])
     gaps = torch.where(valid[:, None], gaps, 1.0)
     residual = system @ null[..., None]
@@ -231,4 +244,5 @@ def intrinsics_from_homographies(
     intrinsics = intrinsics / intrinsics[:, 2:3, 2:3]
     intrinsics = intrinsics.to(homographies.dtype)
     valid = valid & torch.isfinite(intrinsics).all(dim=(-2, -1))
-    return torch.where(valid[:, None, None], intrinsics, eye.to(homographies.dtype)), valid
+    result = torch.where(valid[:, None, None], intrinsics, eye.to(homographies.dtype))
+    return result.to(output_device), valid.to(output_device)
