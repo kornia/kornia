@@ -90,6 +90,7 @@ class _ImageDraw(ParamItem):
 
     original: ParamItem
     matrix: Optional[torch.Tensor] = None
+    matrix_gate: Optional[torch.Tensor] = None
 
 
 def _remember_repeated_draws(module: nn.Module, param: ParamItem, seen: set[int]) -> ParamItem:
@@ -240,7 +241,13 @@ def _with_tps_state(extra_args: Optional[Dict[str, Any]], state: _TPSFrameState)
     carrier = options.get(_TPS_IMAGE_OPTIONS)
     if isinstance(carrier, _TPSImageOptions) and carrier.state is not None:
         return options
-    image_options = carrier.options if isinstance(carrier, _TPSImageOptions) else {}
+    # Standalone image containers have no multi-key dispatcher to build the carrier.
+    # Preserve their validated image controls when creating the transaction.
+    image_options = (
+        carrier.options
+        if isinstance(carrier, _TPSImageOptions)
+        else {key: options[key] for key in _TPS_CONTROL_KEYS if key in options}
+    )
     return {**options, _TPS_IMAGE_OPTIONS: _TPSImageOptions(image_options, state=state)}
 
 
@@ -308,11 +315,18 @@ class SequentialOpsInterface(Generic[T], metaclass=ABCMeta):
         cls, module: nn.Module, param: ParamItem, input: Any, extra_args: Optional[Dict[str, Any]] = None
     ) -> torch.Tensor:
         """Get the matrix recorded by these params, not by the module's most recent image call."""
-        if isinstance(param, _ImageDraw) and param.matrix is not None:
-            return param.matrix
         extra_args = _filter_child_options(module, extra_args, param)
         params = cls.get_instance_module_param(param)
         overrides = {key: value for key, value in extra_args.items() if key in params}
+        # Repeated occurrences retain their image matrices for this call, subject to the same effective-gate
+        # contract as the ordinary cache. A mask with an independently supplied gate must not reuse a skipped draw.
+        if (
+            isinstance(param, _ImageDraw)
+            and param.matrix is not None
+            and not any(key != "batch_prob" for key in overrides)
+            and param.matrix_gate is overrides.get("batch_prob", params["batch_prob"])
+        ):
+            return param.matrix
         # The image call records the params dict it was given, and its values and their versions, next to the matrix
         # it computed. The matrix is reused while the dict holds the same values unedited: the annotations of the same
         # draw share it, and a replay after a caller replaced or edited a value is recomputed from the values.
@@ -656,6 +670,7 @@ class InputSequentialOps(SequentialOpsInterface[torch.Tensor]):
                 matrix = module.transform_matrix
                 if matrix is not None:
                     param.matrix = matrix.clone()
+                    param.matrix_gate = extra_args.get("batch_prob", cls.get_instance_module_param(param)["batch_prob"])
         elif isinstance(module, (K.container.ImageSequentialBase,)):
             input_dtype = input.dtype
             input = module.transform_inputs(input, params=cls.get_sequential_module_param(param), extra_args=extra_args)
@@ -808,7 +823,7 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
                 input,
                 params=cls.get_instance_module_param(param),
                 flags=module.flags,
-                transform=cls.get_transform_matrix(module, param, input),
+                transform=cls.get_transform_matrix(module, param, input, extra_args=extra_args),
                 **extra_args,
             )
 
@@ -892,18 +907,24 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
                 module, K.IntensityAugmentationBase2D
             ):
                 extra_args = cls._mask_extra_args(module, extra_args)
-                transform = cls.get_transform_matrix(module, param, input)
+                transform = cls.get_transform_matrix(module, param, input, extra_args=extra_args)
+            # Resolve batch-shaped overrides before slicing per sample. Forwarding a batch gate or control
+            # tensor as an unsliced keyword here would turn a single mask into a batch.
+            effective = _resolve_transform_params(params, extra_args)
+            sample_args = {key: value for key, value in extra_args.items() if key not in params}
             output = [
                 module.transform_masks(
                     inp,
-                    params=cls._sample_params(params, i),
+                    params=cls._sample_params(effective, i),
                     flags=module.flags,
                     transform=transform[i : i + 1] if transform is not None else None,
-                    **extra_args,
+                    **sample_args,
                 )
                 for i, inp in enumerate(input)
             ]
             # Each call recorded one sample's slice; keep the batch draw as the child's params, as a tensor mask does.
+            if extra_args.get("save_kwargs", False):
+                params.update(effective)
             module._commit_state(params=params)
             return output
         return input
@@ -925,14 +946,21 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
 
         if isinstance(module, (K.GeometricAugmentationBase2D,)):
             extra_args = cls._mask_extra_args(module, extra_args)
-            transform = module.compute_inverse_transformation(cls.get_transform_matrix(module, param, input))
+            transform = module.compute_inverse_transformation(
+                cls.get_transform_matrix(module, param, input, extra_args=extra_args)
+            )
+            params = cls.get_instance_module_param(param)
+            effective = _resolve_transform_params(params, extra_args)
             input = module.inverse_masks(
                 input,
-                params=cls.get_instance_module_param(param),
+                params=effective,
                 flags=module.flags,
                 transform=transform,
                 **extra_args,
             )
+            if extra_args.get("save_kwargs", False):
+                params.update(effective)
+            module._commit_state(params=params)
 
         elif isinstance(module, (K.GeometricAugmentationBase3D,)):
             raise NotImplementedError(
@@ -965,18 +993,24 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
         extra_args = _filter_child_options(module, extra_args, param)
         if isinstance(module, K.GeometricAugmentationBase2D):
             extra_args = cls._mask_extra_args(module, extra_args)
-            transform = module.compute_inverse_transformation(cls.get_transform_matrix(module, param, input))
+            transform = module.compute_inverse_transformation(
+                cls.get_transform_matrix(module, param, input, extra_args=extra_args)
+            )
             params = cls.get_instance_module_param(param)
+            effective = _resolve_transform_params(params, extra_args)
+            sample_args = {key: value for key, value in extra_args.items() if key not in params}
             output = [
                 module.inverse_masks(
                     inp,
-                    params=cls._sample_params(params, i),
+                    params=cls._sample_params(effective, i),
                     flags=module.flags,
                     transform=transform[i : i + 1],
-                    **extra_args,
+                    **sample_args,
                 )
                 for i, inp in enumerate(input)
             ]
+            if extra_args.get("save_kwargs", False):
+                params.update(effective)
             module._commit_state(params=params)
             return output
         if isinstance(module, K.GeometricAugmentationBase3D):
@@ -1044,6 +1078,9 @@ class BoxSequentialOps(SequentialOpsInterface[Boxes]):
             params = cls.get_instance_module_param(param)
             if isinstance(module, K.RandomThinPlateSpline):
                 params = _tps_params_with_frame(params, tps_frame)
+                # Only image dispatch may publish TPS parameter overrides. Annotation-only replay
+                # must not let a label's save_kwargs persist the image controls.
+                extra_args = {**extra_args, "save_kwargs": False}
             _input = module.transform_boxes(_input, params, module.flags, **extra_args)
 
         elif isinstance(module, K.container.ImageSequentialBase):
@@ -1159,6 +1196,7 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
             params = cls.get_instance_module_param(param)
             if isinstance(module, K.RandomThinPlateSpline):
                 params = _tps_params_with_frame(params, tps_frame)
+                extra_args = {**extra_args, "save_kwargs": False}
             _input = module.transform_keypoints(_input, params, module.flags, **extra_args)
 
         elif isinstance(module, K.container.ImageSequentialBase):
