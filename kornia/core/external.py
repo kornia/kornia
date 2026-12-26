@@ -20,12 +20,17 @@ import importlib
 import logging
 import subprocess
 import sys
+from threading import RLock
 from types import ModuleType
 from typing import Any, Dict, List, Optional
 
 from kornia.config import InstallationMode, kornia_config
 
 logger = logging.getLogger(__name__)
+
+# pip modifies the same environment for every extra. Keep the lock off the loaders
+# themselves so copying or pickling a loader never needs to serialize a lock.
+_INSTALL_LOCK = RLock()
 
 # The loader's own instance attributes. ``__getattr__`` sees them only on a copy or an unpickled loader whose state is
 # not restored yet; answering them from the module would recurse.
@@ -191,7 +196,13 @@ class LazyLoader:
             raise ImportError(
                 f"Optional dependency '{self.module_name}' is not installed. {self._install_hint}"
             ) from import_error
-        self._install_extra()
+        # Another thread may have finished the same request since our failed import.
+        with _INSTALL_LOCK:
+            if self.module is not None:
+                return
+            if self._install_error is not None:
+                raise ImportError(self._install_error) from import_error
+            self._install_extra()
 
     def __getattr__(self, item: str) -> object:
         """Load the module (if not already loaded) and returns the requested attribute.
@@ -244,8 +255,14 @@ class LazyLoader:
 # NOTE: kornia's Sphinx build (docs/source/conf.py sets a ``__sphinx_build__`` builtin) leaves the loaders created
 #       with ``dev_dependency=False`` empty instead of importing their modules, so the documentation environment does
 #       not need those packages.
-numpy = LazyLoader("numpy", dev_dependency=True)
+numpy = LazyLoader("numpy", dev_dependency=True, extra="io")
 PILImage = LazyLoader("PIL.Image", dev_dependency=True, extra="image")
 onnx = LazyLoader("onnx", dev_dependency=True, extra="onnx")
 diffusers = LazyLoader("diffusers", extra="sd")
 onnxruntime = LazyLoader("onnxruntime", extra="onnx")
+
+
+def _require_numpy() -> None:
+    """Check NumPy before a native call that needs it but does not access the lazy loader."""
+    if not hasattr(sys.modules.get("numpy"), "ndarray"):
+        numpy._load()

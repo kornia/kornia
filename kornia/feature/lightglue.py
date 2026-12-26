@@ -501,8 +501,9 @@ class LightGlue(nn.Module):
           with ``width_confidence > 0``, no padding to the ``static_lengths`` of ``LightGlue.compile`` (which wraps
           the transformer layers in :func:`torch.compile`), and an image with more keypoints than
           ``pruning_min_kpts(device)`` returns: any number on CPU and MPS, more than 1536 on CUDA with the default
-          ``flash=True`` and more than 1024 without. Pruning keeps a different number of points in each
-          pair, so then the pairs run one at a time: ``matches0``, ``matches1``, ``matching_scores0``,
+          ``flash=True``, and more than 1024 on CUDA without it and on other device types, such as XPU. Pruning
+          keeps a different number of points in each pair, so then the pairs run one at a time: ``matches0``,
+          ``matches1``, ``matching_scores0``,
           ``matching_scores1``, ``prune0`` and ``prune1`` stack the rows of the pairs, ``matches`` and ``scores`` list
           them, ``stop`` is the largest number of layers that a pair ran, and there is no ``log_assignment``.
           Otherwise a batch runs as one, and early stopping (``depth_confidence``) ends it at a layer only when every
@@ -1047,8 +1048,11 @@ class LightGlue(nn.Module):
 
         Returns:
             With point pruning enabled, it runs on an image while the image has more keypoints than this number,
-            so ``-1`` means always.
+            so ``-1`` means always. A device type without an entry in ``pruning_keypoint_thresholds``, such as
+            ``"xpu"``, gets 1024, the value of CUDA without ``flash``: off CUDA, :class:`Attention` runs in the input
+            dtype, as CUDA does without ``flash``.
         """
         if self.conf.flash and device.type == "cuda":
             return self.pruning_keypoint_thresholds["flash"]
-        return self.pruning_keypoint_thresholds[device.type]
+        # An entry in pruning_keypoint_thresholds tunes a device type.
+        return self.pruning_keypoint_thresholds.get(device.type, 1024)
