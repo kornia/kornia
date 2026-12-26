@@ -28,7 +28,7 @@ import torch
 from kornia.models.qwen25 import Qwen25VisionConfig, Qwen25VisionTransformer
 from kornia.models.qwen25.vision import Qwen25VisionAttention, scaled_dot_product_attention
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 def _tiny_config(**kwargs) -> Qwen25VisionConfig:
@@ -74,6 +74,7 @@ def _save_safetensors(tensors: dict[str, torch.Tensor], path: Path) -> None:
 
 
 class TestQwen25VisionTransformer(BaseTester):
+    @requires_torchscript
     def test_scripted_window_attention(self, device, dtype):
         attention = Qwen25VisionAttention(16, 4).to(device, dtype).eval()
         image_tokens = torch.rand(2, 12, 16, device=device, dtype=dtype)

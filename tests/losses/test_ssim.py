@@ -26,7 +26,7 @@ import kornia
 from kornia.core.check import are_checks_enabled, disable_checks, enable_checks
 from kornia.core.exceptions import BaseError
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 class TestSSIMLoss(BaseTester):
@@ -484,6 +484,7 @@ class TestMS_SSIMLoss(BaseTester):
 
         self.gradcheck(loss, (img1, img2), nondet_tol=1e-8)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         img1 = torch.rand(1, 3, 10, 10, device=device, dtype=dtype)
         img2 = torch.rand(1, 3, 10, 10, device=device, dtype=dtype)

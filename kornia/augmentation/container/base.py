@@ -355,15 +355,18 @@ class ImageSequentialBase(SequentialBase):
             extra_args = _with_tps_state(extra_args, tps_state)
             publish_tps = True
         if not is_exporting():
-            self._sequence_matrices: List[Optional[torch.Tensor]] = []
+            self._sequence_matrices: List[_MatrixPair] = []
         for param in params:
             module = self.get_submodule(param.name)
             input = InputSequentialOps.transform(input, module=module, param=param, extra_args=extra_args)
             if not is_exporting():
-                if isinstance(module, K.AugmentationSequential):
+                if isinstance(module, TransformMatrixMinIn):
                     # A repeated child can replace or mutate its matrix on the next invocation.
-                    matrix = module.transform_matrix
-                    self._sequence_matrices.append(None if matrix is None else matrix.clone())
+                    matrix, replay_matrix = module.transform_matrix, module._replay_matrix()
+                    snapshot = None if matrix is None else matrix.clone()
+                    if replay_matrix is not None:
+                        replay_matrix = snapshot if replay_matrix is matrix else replay_matrix.clone()
+                    self._sequence_matrices.append((snapshot, replay_matrix))
                 elif type(module) is K.ImageSequential:
                     self._sequence_matrices.extend(module._sequence_matrices)
         if publish_tps:
@@ -583,6 +586,10 @@ def _materialize_matrix(matrix: Any) -> Optional[torch.Tensor]:
     return matrix.materialize() if isinstance(matrix, _DeferredMatrix) else matrix
 
 
+# The matrix of a child in an image call, and the one a replay of that call with no image reports for it.
+_MatrixPair = Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]
+
+
 class TransformMatrixMinIn:
     """Enables computation matrix computation."""
 
@@ -609,10 +616,18 @@ class TransformMatrixMinIn:
         # So that it was None in the beginning. We hereby use lazy computation here.
         if self._transform_matrix is None and len(self._transform_matrices) != 0:
             matrices = [_materialize_matrix(mat) for mat in self._transform_matrices]
+            if any(mat is None for mat in matrices):
+                # A step without a matrix, such as an elastic warp in a policy, leaves the chain undefined. Chaining
+                # ``None`` raised instead, and a container reads a policy's matrix on every image call.
+                return None
             self._transform_matrix = matrices[0]
             for mat in matrices[1:]:
                 self._update_transform_matrix(mat)
         return self._transform_matrix
+
+    def _replay_matrix(self) -> Optional[torch.Tensor]:
+        """Get what a replay with no image reports for the last image call: nothing for an auto-augment policy."""
+        return None
 
     def _update_transform_matrix_for_valid_op(self, module: nn.Module) -> None:
         raise NotImplementedError(module)

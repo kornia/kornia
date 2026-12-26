@@ -29,6 +29,7 @@ from kornia.feature.xfeat import InterpolateSparse2d, XFeat, XFeatModel
 
 from testing.base import (
     BaseTester,
+    requires_torchscript,
     supports_bicubic_2d_grid_sample,
     supports_bilinear_2d_grid_sample,
     supports_nearest_2d_grid_sample,
@@ -115,6 +116,7 @@ class TestInterpolateSparse2d(BaseTester):
         op = torch_optimizer(interp)
         self.assert_close(op(x, pos, 16, 16), interp(x, pos, 16, 16))
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         # TorchScript keeps compiling the sampler: normgrid takes the host-copy path when scripted (#6797).
         interp = InterpolateSparse2d("bilinear")

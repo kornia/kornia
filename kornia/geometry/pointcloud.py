@@ -40,8 +40,10 @@ import sys
 import warnings
 from typing import BinaryIO, Dict, List, NamedTuple, Optional, Tuple
 
-import numpy as np
 import torch
+
+from kornia.core.external import _require_numpy
+from kornia.core.external import numpy as np
 
 __all__ = [
     "load_pointcloud_ply",
@@ -141,6 +143,7 @@ def save_pointcloud_ply_binary(filename: str | os.PathLike[str], pointcloud: tor
           point :math:`(X, Y, Z)`.
 
     Raises:
+        ImportError: if the point cloud is nonempty and NumPy is missing. Install ``kornia[io]``.
         TypeError: if ``filename`` is not a ``str`` or ``os.PathLike[str]`` ending in ``.ply``, if ``pointcloud`` is
             not a tensor, or if it has fewer than two dimensions or a last dimension other than 3.
 
@@ -163,6 +166,14 @@ def save_pointcloud_ply_binary(filename: str | os.PathLike[str], pointcloud: tor
     xyz = pointcloud.reshape(-1, 3)
     num_points = xyz.shape[0]
 
+    # Finish the NumPy conversion before truncating the file. PyTorch can lack NumPy support
+    # even with NumPy installed if it was installed after PyTorch initialized.
+    payload = None
+    if num_points > 0:
+        _require_numpy()
+        arr = xyz.detach().cpu().to(torch.float64).contiguous()
+        payload = arr.numpy(force=True).astype("<f8", copy=False)
+
     with open(filename, "wb") as f:
         # Write PLY header : Binary version
         header = [
@@ -177,12 +188,8 @@ def save_pointcloud_ply_binary(filename: str | os.PathLike[str], pointcloud: tor
         ]
         f.writelines(s.encode("utf-8") for s in header)
 
-        if num_points > 0:
-            # Write the contiguous float64 storage directly, without materializing a
-            # Python float for every coordinate or another full payload bytes object.
-            # The dtype conversion also fixes byte order on big-endian hosts.
-            arr = xyz.detach().cpu().to(torch.float64).contiguous()
-            payload = arr.numpy(force=True).astype("<f8", copy=False)
+        if payload is not None:
+            # Write the contiguous float64 storage without another full payload bytes object.
             f.write(memoryview(payload).cast("B"))
 
 
@@ -423,6 +430,7 @@ def load_pointcloud_ply_binary(filename: str | os.PathLike[str], header_size: Op
         :math:`N` is the declared vertex count.
 
     Raises:
+        ImportError: if the vertex layout needs NumPy and it is missing. Install ``kornia[io]``.
         TypeError: if ``filename`` is not a ``str`` or ``os.PathLike[str]`` ending in ``.ply``.
         ValueError: if the file does not exist or does not start with a well-formed PLY header; if it is an ASCII
             PLY file; if it has no ``vertex`` element or no ``x``, ``y`` or ``z`` vertex property; if a ``list``

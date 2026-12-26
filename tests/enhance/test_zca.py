@@ -22,7 +22,7 @@ import torch
 
 import kornia
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 class TestZCA(BaseTester):
@@ -123,6 +123,7 @@ class TestZCA(BaseTester):
             self.assert_close(inverse, torch.full_like(inverse, std))
             self.assert_close(kornia.enhance.zca_whiten(data), data / std)
 
+    @requires_torchscript
     def test_covariance_accumulation_jit(self, device, dtype):
         """Scripted fitting matches eager fitting outside autocast."""
         data = torch.tensor([[-127.5], [127.5]], device=device, dtype=dtype).repeat(4, 1)
@@ -434,6 +435,7 @@ class TestZCA(BaseTester):
         with pytest.raises(RuntimeError):
             zca.inverse_transform(data)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         data = torch.rand(10, 3, 1, 2, device=device, dtype=dtype)
         zca = kornia.enhance.ZCAWhitening().fit(data)

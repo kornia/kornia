@@ -36,6 +36,9 @@ jobs:
           python -c "import torch;print('Pytorch version: ', torch.__version__)"
           python -c "import kornia;print('Kornia version: ', kornia.__version__)"
 
+      - name: Install NumPy through the image I/O extra
+        run: pip install "kornia[io]"
+
       # A bare import proves nothing about the Rust backend: kornia_rs 0.1.11 moved its image I/O into
       # ``kornia_rs.io`` and ``import kornia`` still succeeded while ``load_image`` raised AttributeError on
       # every JPEG (kornia#4325). Round-trip a pixel through every writable container instead. This is red

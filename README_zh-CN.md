@@ -131,7 +131,9 @@ Kornia 是一个由志愿者开发和维护的开源项目。无论您是将其�
   pip install kornia
   ```
 
-部分功能（ONNX、Stable Diffusion 溶解）需要额外的软件包；请参阅[可选扩展](https://kornia.readthedocs.io/en/latest/get-started/installation.html#optional-extras)。
+如需读写图像文件、转换 NumPy 数组或处理二进制 PLY 文件，请运行 `pip install "kornia[io]"`。
+如需同时支持 Pillow，请运行 `pip install "kornia[image]"`。
+有关 ONNX 和 Stable Diffusion 溶解功能的安装说明，请参阅[可选扩展](https://kornia.readthedocs.io/en/latest/get-started/installation.html#optional-extras)。
 
 <details>
   <summary>其他安装选项</summary>

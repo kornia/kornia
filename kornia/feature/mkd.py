@@ -22,7 +22,7 @@ import torch
 from torch import nn
 
 from kornia.core.check import KORNIA_CHECK_SHAPE
-from kornia.core.download import load_state_dict_from_url
+from kornia.core.download import _checkpoint_urls, load_state_dict_from_url
 from kornia.core.utils import _l2_normalize
 from kornia.filters import GaussianBlur2d, SpatialGradient
 from kornia.geometry.conversions import cart2pol
@@ -35,8 +35,10 @@ COEFFS_N2_K8: List[float] = [0.14343168, 0.268285, 0.21979234]
 COEFFS_N3_K8: List[float] = [0.14343168, 0.268285, 0.21979234, 0.15838885]
 COEFFS: Dict[str, List[float]] = {"xy": COEFFS_N1_K1, "rhophi": COEFFS_N2_K8, "theta": COEFFS_N3_K8}
 
-urls: Dict[str, str] = {
-    k: f"https://github.com/manyids2/mkd_pytorch/raw/master/mkd_pytorch/mkd-{k}-64.pth"
+urls = {
+    k: _checkpoint_urls(
+        "mkd", f"mkd-{k}-64.pth", f"https://github.com/manyids2/mkd_pytorch/raw/master/mkd_pytorch/mkd-{k}-64.pth"
+    )
     for k in ["cart", "polar", "concat"]
 }
 
@@ -655,8 +657,7 @@ class MKDDescriptor(nn.Module):
 
         # Load supervised(lw)/unsupervised(pca) model trained on training_set.
         if self.whitening is not None:
-            whitening_models = load_state_dict_from_url(urls[self.kernel_type], map_location=torch.device("cpu"))
-            whitening_model = whitening_models[training_set]
+            whitening_model = load_whitening_model(self.kernel_type, training_set)
             self.whitening_layer = Whitening(
                 whitening, whitening_model, in_dims=self.odims, output_dims=self.output_dims
             )
@@ -721,7 +722,13 @@ class MKDDescriptor(nn.Module):
 def load_whitening_model(kernel_type: str, training_set: str) -> Dict[str, Any]:
     """Load whitening model."""
     whitening_models = load_state_dict_from_url(urls[kernel_type], map_location=torch.device("cpu"))
-    return whitening_models[training_set]
+    if training_set in whitening_models:
+        return whitening_models[training_set]
+    # Safetensors stores the three levels as dataset.algorithm.parameter.
+    return {
+        algo: {key: whitening_models[f"{training_set}.{algo}.{key}"] for key in ("mean", "eigvecs", "eigvals")}
+        for algo in ("pca", "lw")
+    }
 
 
 class SimpleKD(nn.Module):

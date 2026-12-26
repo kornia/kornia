@@ -30,7 +30,7 @@ from kornia.core._compat import torch_version_ge
 from kornia.core.utils import is_exporting
 from kornia.losses import DiceLoss, dice_loss
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available
+from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, requires_torchscript
 
 dice_module = importlib.import_module("kornia.losses.dice")
 
@@ -132,7 +132,14 @@ class TestDiceLossCpu(BaseTester):
     )
     @pytest.mark.parametrize(
         "case",
-        ["small", "float32-pred-float64-weight", "half", "trace", "functorch", "autocast"],
+        [
+            "small",
+            "float32-pred-float64-weight",
+            "half",
+            pytest.param("trace", marks=requires_torchscript),
+            "functorch",
+            "autocast",
+        ],
         ids=lambda case: case,
     )
     def test_other_inputs_keep_the_one_hot_target(self, monkeypatch, case, device, dtype):

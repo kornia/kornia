@@ -27,7 +27,7 @@ from kornia.feature.siftdesc import DenseSIFTDescriptor, SIFTDescriptor, _exact_
 from kornia.filters import spatial_gradient
 from kornia.geometry.conversions import rad2deg
 
-from testing.base import BaseTester, supports_reflect_padding, supports_replicate_padding
+from testing.base import BaseTester, requires_torchscript, supports_reflect_padding, supports_replicate_padding
 
 
 def _skip_without_half_padding(device: torch.device, dtype: torch.dtype) -> None:
@@ -345,6 +345,7 @@ class TestOriNet(BaseTester):
         expected = torch.tensor([70.58], device=device)
         self.assert_close(rad2deg(ang), expected, atol=1e-2, rtol=1e-3)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         B, C, H, W = 2, 1, 32, 32
         patches = torch.ones(B, C, H, W, device=device, dtype=dtype)

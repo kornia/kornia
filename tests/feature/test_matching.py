@@ -22,6 +22,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from kornia.core._compat import torch_version_lt
 from kornia.feature import matching
 from kornia.feature.adalam import AdalamFilter, get_adalam_default_config
 from kornia.feature.integrated import LightGlueMatcher, LocalFeatureMatcher
@@ -51,7 +52,7 @@ from kornia.feature.matching import (
 )
 from kornia.feature.steerers import DiscreteSteerer
 
-from testing.base import BaseTester, host_synchronizations, supports_matmul
+from testing.base import BaseTester, host_synchronizations, requires_torchscript, supports_matmul
 from testing.casts import dict_to
 
 
@@ -372,6 +373,7 @@ class TestReductionsOverRowBlocks(BaseTester):
         self.gradcheck(lambda x: _min_over_rows(x, block=4)[0], (dm,))
         self.gradcheck(lambda x: _nearest_neighbour_ratio_over_rows(x, block=4)[0], (dm,))
 
+    @requires_torchscript
     @pytest.mark.parametrize("traced_rows, rows", [(12, 13), (13, 12)])
     def test_traced_graph_keeps_one_reduction(self, device, traced_rows, rows):
         # A trace records whether the last block is partial: traced with 12 rows, blocks of 4 would drop the 13th
@@ -549,6 +551,7 @@ class TestMatchSMNN(BaseTester):
         self.gradcheck(match_smnn, (desc1, desc2, 0.8), nondet_tol=1e-4)
         self.gradcheck(matcher, (desc1, desc2), nondet_tol=1e-4)
 
+    @requires_torchscript
     @pytest.mark.parametrize("match_type", ["nn", "snn", "mnn", "smnn"])
     def test_jit(self, match_type, device, dtype):
         desc1 = torch.rand(5, 8, device=device, dtype=dtype)
@@ -1275,7 +1278,7 @@ class TestCDist(BaseTester):
     )
     @pytest.mark.parametrize("desc_dtype", [torch.float16, torch.bfloat16])
     @pytest.mark.parametrize("use_autocast", [False, True])
-    @pytest.mark.parametrize("scripted", [False, True])
+    @pytest.mark.parametrize("scripted", [False, pytest.param(True, marks=requires_torchscript)])
     def test_half_precision_nearby_descriptors(self, device, desc_dtype, use_autocast, scripted):
         desc1 = torch.full((1, 128), 0.0625, device=device, dtype=desc_dtype)
         desc2 = desc1.repeat(2, 1)
@@ -1334,6 +1337,7 @@ class TestCDist(BaseTester):
         assert actual.dtype == torch.float32
         self.assert_close(actual, torch.tensor(_NEARBY_DISTANCES, device=device))
 
+    @requires_torchscript
     @pytest.mark.applies_to(devices=("mps",), reason="the documented limitation is on MPS only")
     @pytest.mark.xfail(strict=True, reason="a scripted call on MPS ignores the autocast guard; see stability.rst")
     def test_scripted_fallback_under_mixed_precision_on_mps_7022(self, device):
@@ -1583,6 +1587,51 @@ class TestMatchSMNNBatched(BaseTester):
         actual = torch_optimizer(matching.match_smnn_batched)(a, b, **kwargs)
         self.assert_close(actual[0], expected[0])
         self.assert_close(actual[1], expected[1])
+
+    @pytest.mark.parametrize("masked", [False, True])
+    def test_dynamo_fullgraph(self, device, dtype, torch_optimizer, masked):
+        # 64 rows exercise parallel mask reductions on MPS. With both masks supplied, the first two
+        # pairs lack a second neighbour on opposite sides and only the last batch item contributes.
+        a = torch.eye(64, device=device, dtype=dtype).expand(3, -1, -1)
+        b = a.flip(1)
+        rows = torch.arange(64, device=device)
+        mask1 = rows < torch.tensor([[1], [64], [64]], device=device) if masked else None
+        mask2 = rows < torch.tensor([[64], [1], [64]], device=device) if masked else None
+        with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True):
+            op = torch_optimizer(matching.match_smnn_batched, fullgraph=True)
+            ratios, indices = op(a, b, mask1=mask1, mask2=mask2)
+
+        # Each basis vector matches its reversed copy exactly, with every other distance sqrt(2).
+        batches = torch.arange(2 if masked else 0, 3, device=device)
+        batch, first = torch.meshgrid(batches, rows, indexing="ij")
+        expected = torch.stack((batch, first, 63 - first), dim=-1).reshape(-1, 3)
+        self.assert_close(indices, expected)
+        self.assert_close(ratios, a.new_zeros((expected.size(0), 1)))
+
+    @pytest.mark.skipif(torch_version_lt(2, 6, 0), reason="torch 2.5 cannot export new_zeros with symbolic sizes")
+    def test_onnx_dynamic_descriptor_counts(self):
+        pytest.importorskip("onnxscript")
+        ort = pytest.importorskip("onnxruntime")
+
+        class Matcher(torch.nn.Module):
+            def forward(self, a, b):
+                return matching.match_smnn_batched(a, b, 0.9)
+
+        example = (torch.randn(2, 12, 1), torch.randn(2, 15, 1))
+        shapes = ({1: torch.export.Dim.AUTO}, {1: torch.export.Dim.AUTO})
+        program = torch.onnx.export(
+            Matcher().eval(), example, dynamo=True, dynamic_shapes=shapes, input_names=["a", "b"]
+        )
+        session = ort.InferenceSession(program.model_proto.SerializeToString(), providers=["CPUExecutionProvider"])
+
+        # Change both counts. In the second batch, recovering a row from its flat index must use the new width.
+        a = torch.tensor([[0.0, 4.0, 8.0], [8.0, 4.0, 0.0]]).unsqueeze(-1)
+        b = torch.tensor([[9.0, 1.0, 5.0, 50.0]]).expand(2, -1).unsqueeze(-1)
+        ratios, indices = session.run(None, {"a": a.numpy(), "b": b.numpy()})
+        expected = torch.tensor([[0, 0, 1], [0, 1, 2], [0, 2, 0], [1, 0, 0], [1, 1, 2], [1, 2, 1]])
+        self.assert_close(torch.from_numpy(indices), expected)
+        # Each nearest distance is 1 and the smaller of the two second-nearest distances is 3.
+        self.assert_close(torch.from_numpy(ratios), torch.full((6, 1), 1 / 3))
 
     @pytest.mark.parametrize("masked", [False, True])
     @pytest.mark.parametrize("rows", [20, 30])

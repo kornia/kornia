@@ -24,7 +24,7 @@ import kornia
 from kornia.core.check import disable_checks, enable_checks
 from kornia.core.exceptions import BaseError, ShapeError, TypeCheckError
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 class TestEnhanceConventions(BaseTester):
@@ -81,6 +81,25 @@ class TestEnhanceConventions(BaseTester):
         std = torch.tensor([[0.5, 0.6, 0.7, 0.8]], device=device, dtype=dtype)
         normalized = kornia.enhance.normalize(data, mean, std)
         self.assert_close(kornia.enhance.denormalize(normalized, mean, std), data)
+
+    @pytest.mark.parametrize("fn_name", ["normalize", "denormalize"])
+    @pytest.mark.parametrize("wrong", ["mean", "std"])
+    @pytest.mark.parametrize(
+        "data_shape, bad_shape",
+        [
+            ((2, 1, 4, 4), (1, 3)),
+            ((1, 2, 4, 4), (2, 2)),
+        ],
+    )
+    def test_convention_normalize_and_denormalize_never_expand_shape(
+        self, fn_name, wrong, data_shape, bad_shape, device, dtype
+    ):
+        data = torch.ones(data_shape, device=device, dtype=dtype)
+        valid = torch.ones(1, device=device, dtype=dtype)
+        invalid = torch.ones(bad_shape, device=device, dtype=dtype)
+        mean, std = (invalid, valid) if wrong == "mean" else (valid, invalid)
+        with pytest.raises(ValueError, match=f"{wrong} length and number of channels do not match"):
+            getattr(kornia.enhance, fn_name)(data, mean, std)
 
     def test_convention_image_histogram_triangular_range(self, device, dtype):
         # Centers are 0.25 and 0.75; 1.1 lies outside [0, 1] and keeps its triangular weight
@@ -450,6 +469,7 @@ class TestEnhanceConventions(BaseTester):
         ),
     }
 
+    @requires_torchscript
     @pytest.mark.parametrize("op", sorted(_SCRIPTABLE_FLOAT_ONLY_OPS))
     def test_convention_integer_image_check_keeps_torchscript_5981(self, op, device, dtype):
         # The ops that scripted before the check still script, match eager on a float image and reject an integer one.

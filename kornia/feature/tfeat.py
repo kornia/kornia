@@ -21,22 +21,25 @@ import torch
 from torch import nn
 
 from kornia.core.check import KORNIA_CHECK_SHAPE
-from kornia.core.download import hf_url, load_state_dict_from_url
+from kornia.core.download import _checkpoint_urls, load_state_dict_from_url
 from kornia.feature._layout import _mark_patch_convolutions, _patch_conv_layout
 
 urls: Dict[str, str | list[str]] = {}
-urls["liberty"] = [
-    hf_url("tfeat", "tfeat-liberty.params"),
+urls["liberty"] = _checkpoint_urls(
+    "tfeat",
+    "tfeat-liberty.params",
     "https://github.com/vbalnt/tfeat/raw/master/pretrained-models/tfeat-liberty.params",
-]  # pylint: disable
-urls["notredame"] = [
-    hf_url("tfeat", "tfeat-notredame.params"),
+)  # pylint: disable
+urls["notredame"] = _checkpoint_urls(
+    "tfeat",
+    "tfeat-notredame.params",
     "https://github.com/vbalnt/tfeat/raw/master/pretrained-models/tfeat-notredame.params",
-]  # pylint: disable
-urls["yosemite"] = [
-    hf_url("tfeat", "tfeat-yosemite.params"),
+)  # pylint: disable
+urls["yosemite"] = _checkpoint_urls(
+    "tfeat",
+    "tfeat-yosemite.params",
     "https://github.com/vbalnt/tfeat/raw/master/pretrained-models/tfeat-yosemite.params",
-]  # pylint: disable
+)  # pylint: disable
 
 
 class TFeat(nn.Module):

@@ -15,7 +15,7 @@
 # limitations under the License.
 #
 
-import io
+from pathlib import Path
 
 import pytest
 import torch
@@ -31,9 +31,10 @@ from testing.base import DYNAMO_UNAVAILABLE_REASON, assert_close, dynamo_is_avai
 pytestmark = pytest.mark.device_agnostic
 
 
-def _export_codec(model: JPEGCodecDifferentiable, example: tuple[torch.Tensor, torch.Tensor], dynamo: bool) -> bytes:
+def _export_codec(
+    model: JPEGCodecDifferentiable, example: tuple[torch.Tensor, torch.Tensor], dynamo: bool, output_path: Path
+) -> Path:
     """Export ``model`` to ONNX with a dynamic batch, height and width."""
-    buffer = io.BytesIO()
     if dynamo:
         from torch.export import Dim
 
@@ -41,7 +42,7 @@ def _export_codec(model: JPEGCodecDifferentiable, example: tuple[torch.Tensor, t
         torch.onnx.export(
             model,
             example,
-            buffer,
+            str(output_path),
             dynamo=True,
             dynamic_shapes={"image_rgb": {0: batch, 2: height, 3: width}, "jpeg_quality": {0: batch}},
         )
@@ -49,7 +50,7 @@ def _export_codec(model: JPEGCodecDifferentiable, example: tuple[torch.Tensor, t
         torch.onnx.export(
             model,
             example,
-            buffer,
+            str(output_path),
             dynamo=False,
             opset_version=17,
             input_names=["image", "quality"],
@@ -60,7 +61,7 @@ def _export_codec(model: JPEGCodecDifferentiable, example: tuple[torch.Tensor, t
                 "out": {0: "B", 2: "H", 3: "W"},
             },
         )
-    return buffer.getvalue()
+    return output_path
 
 
 # One exporter per ID, on every torch version. conftest.py deselects IDs that contain "dynamo" unless
@@ -83,7 +84,7 @@ def _export_codec(model: JPEGCodecDifferentiable, example: tuple[torch.Tensor, t
         ),
     ],
 )
-def test_jpeg_codec_onnx_matches_eager_at_other_shapes(dynamo):
+def test_jpeg_codec_onnx_matches_eager_at_other_shapes(dynamo, tmp_path):
     """Traced once, the graph follows the batch, height and width, including sizes that are not multiples of 16."""
     pytest.importorskip("onnx")
     ort = pytest.importorskip("onnxruntime")
@@ -92,7 +93,8 @@ def test_jpeg_codec_onnx_matches_eager_at_other_shapes(dynamo):
 
     model = JPEGCodecDifferentiable().eval()
     example = (torch.rand(2, 3, 32, 48), torch.tensor([50.0, 80.0]))
-    session = ort.InferenceSession(_export_codec(model, example, dynamo), providers=["CPUExecutionProvider"])
+    onnx_path = _export_codec(model, example, dynamo, tmp_path / "codec.onnx")
+    session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     input_names = [i.name for i in session.get_inputs()]
 
     generator = torch.Generator().manual_seed(0)

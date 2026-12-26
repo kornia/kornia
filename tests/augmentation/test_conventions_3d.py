@@ -29,6 +29,7 @@ import kornia.augmentation as K
 
 from testing.base import (
     BaseTester,
+    requires_torchscript,
     supports_bilinear_3d_grid_sample,
     supports_nearest_3d_grid_sample,
     supports_replicate_padding_3d,
@@ -227,6 +228,7 @@ class Test3DAugmentationConventions(BaseTester):
             else:
                 assert not torch.allclose(mapped[..., axis], points[..., axis], atol=1e-2)
 
+    @requires_torchscript
     @pytest.mark.parametrize(
         "depth,height,width", [(1, 4, 5), (4, 1, 5), (4, 5, 1), (1, 1, 5), (1, 4, 1), (4, 1, 1), (1, 1, 1), (2, 3, 4)]
     )
