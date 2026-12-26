@@ -632,6 +632,25 @@ class TestUndistortImage(BaseTester):
         self.assert_close(out, expected, atol=0.0, rtol=0.0)
         self.assert_close(out, remap(image.to(work), mapx, mapy, align_corners=False).to(dtype))
 
+    @pytest.mark.applies_to(
+        devices=("cpu",), dtypes=("float32",), reason="reproduces mixed float64 calibration on a float32 CPU image"
+    )
+    @pytest.mark.parametrize(
+        ("k_dtype", "dist_dtype"),
+        [(torch.float64, torch.float32), (torch.float32, torch.float64), (torch.float64, torch.float64)],
+    )
+    def test_mixed_calibration_dtypes(self, device, dtype, k_dtype, dist_dtype):
+        image = _ramp_image(1, 3, 5, 7, device, dtype)
+        K = _k_short_focal(device, k_dtype)
+        dist = torch.tensor([[0.1, 0.01, 0.001, 0.002]], device=device, dtype=dist_dtype)
+
+        expected = undistort_image(image, K.to(dtype), dist.to(dtype))
+        actual = undistort_image(image, K, dist)
+
+        assert actual.shape == image.shape
+        assert actual.dtype == image.dtype
+        self.assert_close(actual, expected, atol=0.0, rtol=0.0)
+
     def test_convention_half_image_samples_at_float32_positions(self, device, dtype):
         # In half precision the pixel coordinates of a 640 px row round to half pixels (float16) or to 4 px
         # (bfloat16), so a map built in the image dtype sampled up to 0.79 px (float16) and 6.3 px (bfloat16) away

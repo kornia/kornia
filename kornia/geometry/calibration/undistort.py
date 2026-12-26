@@ -235,9 +235,10 @@ def undistort_image(image: torch.Tensor, K: torch.Tensor, dist: torch.Tensor) ->
         - the sampling map applies :func:`~kornia.geometry.calibration.distort_points` to the integer pixel
           centres (see :class:`~kornia.geometry.camera.pinhole.PinholeCamera`) and is resampled bilinearly with
           a fixed ``align_corners=True``, so all-zero coefficients return the input only to rounding.
-        - a float16 or bfloat16 image builds the map, distorts it and samples in float32, with ``K`` and ``dist``
-          cast to float32, and returns the image dtype; in half precision the pixel coordinates themselves round to
-          half pixels (float16, from 512) or whole pixels (bfloat16, from 128).
+        - floating-point ``K`` and ``dist`` are cast to the image's working dtype before building the sampling map.
+          For float16 and bfloat16 images, the working dtype is float32; for float32 and float64 images, it is
+          the image dtype. The output always has the image dtype. In half precision the pixel coordinates
+          themselves round to half pixels (float16, from 512) or whole pixels (bfloat16, from 128).
 
     Args:
         image: Input image with shape ``(*, C, H, W)``.
@@ -292,8 +293,11 @@ def undistort_image(image: torch.Tensor, K: torch.Tensor, dist: torch.Tensor) ->
     # Pixel coordinates reach the image size, where float16 rounds them to half pixels from 512 and bfloat16 to whole
     # pixels from 128, so a half image builds and distorts its map and samples in float32, as the warps do.
     work_dtype = torch.float32 if image.dtype in (torch.float16, torch.bfloat16) else image.dtype
-    if work_dtype != image.dtype:
-        K, dist = K.to(work_dtype), dist.to(work_dtype)
+    # Match floating calibration tensors to the sampling dtype, including mixed-precision OpenCV calibration.
+    if K.is_floating_point() or work_dtype != image.dtype:
+        K = K.to(work_dtype)
+    if dist.is_floating_point() or work_dtype != image.dtype:
+        dist = dist.to(work_dtype)
 
     # Create point coordinates for each pixel of the image
     xy_grid: torch.Tensor = create_meshgrid(rows, cols, False, image.device, work_dtype)
