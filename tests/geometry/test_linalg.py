@@ -372,24 +372,25 @@ class TestTransformPoints(BaseTester):
         else:
             self.assert_close(actual, expected, rtol=0.0, atol=0.0)
 
-    def test_half_intermediate_overflow_stays_finite_6615(self, device):
+    @pytest.mark.parametrize("half_dtype", [torch.float16])
+    def test_half_intermediate_overflow_stays_finite_6615(self, device, half_dtype):
         # Projecting a 3D point given in millimetres with a float16 matrix overflows the homogeneous numerator
         # (740_000, 410_000) past 65504 when multiplied in float16, even though the projected pixel (740, 410) fits;
         # the backward pass overflowed to non-finite gradients for the same reason.
         trans = torch.tensor(
             [[1000, 0, 640, 0], [0, 1000, 360, 0], [0, 0, 0, 1], [0, 0, 1, 0]],
             device=device,
-            dtype=torch.float16,
+            dtype=half_dtype,
             requires_grad=True,
         )
-        points = torch.tensor([[[100, 50, 1000]]], device=device, dtype=torch.float16, requires_grad=True)
-        expected = torch.tensor([[[740.0, 410.0, 1e-3]]], device=device, dtype=torch.float16)
+        points = torch.tensor([[[100, 50, 1000]]], device=device, dtype=half_dtype, requires_grad=True)
+        expected = torch.tensor([[[740.0, 410.0, 1e-3]]], device=device, dtype=half_dtype)
         # Analytic gradient of (1000*x/z + 640) + (1000*y/z + 360) + 1/z at (100, 50, 1000): (1, 1, -0.150001).
-        expected_points_grad = torch.tensor([[[1.0, 1.0, -0.150001]]], device=device, dtype=torch.float16)
+        expected_points_grad = torch.tensor([[[1.0, 1.0, -0.150001]]], device=device, dtype=half_dtype)
 
         actual = kgl.transform_points(trans, points)
 
-        assert actual.dtype == torch.float16
+        assert actual.dtype == half_dtype
         assert torch.isfinite(actual).all()
         self.assert_close(actual, expected, rtol=0.0, atol=0.0)
         actual.sum().backward()
@@ -397,28 +398,28 @@ class TestTransformPoints(BaseTester):
         assert torch.isfinite(points.grad).all()
         self.assert_close(points.grad, expected_points_grad, rtol=1e-3, atol=1e-3)
 
-    def test_half_matrix_integer_points_do_not_narrow_before_transform_6615(self, device):
+    @pytest.mark.parametrize("half_dtype", [torch.float16])
+    def test_half_matrix_integer_points_do_not_narrow_before_transform_6615(self, device, half_dtype):
         # In float16, 2049 rounds to 2048 before subtracting 2048; promoting before the product preserves 1.0.
-        trans = torch.tensor(
-            [[1.0, 0.0, -2048.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], device=device, dtype=torch.float16
-        )
+        trans = torch.tensor([[1.0, 0.0, -2048.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], device=device, dtype=half_dtype)
         points = torch.tensor([[[2049, 100]]], device=device, dtype=torch.int64)
-        expected = torch.tensor([[[1.0, 100.0]]], device=device, dtype=torch.float16)
+        expected = torch.tensor([[[1.0, 100.0]]], device=device, dtype=half_dtype)
 
         actual = kgl.transform_points(trans, points)
 
-        assert actual.dtype == torch.float16
+        assert actual.dtype == half_dtype
         self.assert_close(actual, expected, rtol=0.0, atol=0.0)
 
-    def test_integer_matrix_half_points_do_not_narrow_before_transform_6615(self, device):
+    @pytest.mark.parametrize("half_dtype", [torch.float16])
+    def test_integer_matrix_half_points_do_not_narrow_before_transform_6615(self, device, half_dtype):
         # Casting an int64 matrix to the float16 output dtype before promotion rounded -2049 to -2048.
         trans = torch.tensor([[1, 0, -2049], [0, 1, 0], [0, 0, 1]], device=device, dtype=torch.int64)
-        points = torch.tensor([[[2048.0, 100.0]]], device=device, dtype=torch.float16)
-        expected = torch.tensor([[[-1.0, 100.0]]], device=device, dtype=torch.float16)
+        points = torch.tensor([[[2048.0, 100.0]]], device=device, dtype=half_dtype)
+        expected = torch.tensor([[[-1.0, 100.0]]], device=device, dtype=half_dtype)
 
         actual = kgl.transform_points(trans, points)
 
-        assert actual.dtype == torch.float16
+        assert actual.dtype == half_dtype
         self.assert_close(actual, expected, rtol=0.0, atol=0.0)
 
 
