@@ -656,10 +656,11 @@ class TestNormalizeIntegerInput(BaseTester):
 
 
 class TestNormalizeMinMax(BaseTester):
-    def test_float16_ten_bit_to_byte_range(self, device):
+    @pytest.mark.parametrize("half_dtype", [torch.float16])
+    def test_float16_ten_bit_to_byte_range(self, device, half_dtype):
         """A 10-bit ramp maps to the same fractions of the 8-bit range without overflow."""
-        image = torch.tensor([[[[0, 341], [682, 1023]]]], device=device, dtype=torch.float16)
-        expected = torch.tensor([[[[0, 85], [170, 255]]]], device=device, dtype=torch.float16)
+        image = torch.tensor([[[[0, 341], [682, 1023]]]], device=device, dtype=half_dtype)
+        expected = torch.tensor([[[[0, 85], [170, 255]]]], device=device, dtype=half_dtype)
 
         actual = kornia.enhance.normalize_min_max(image, min_val=0.0, max_val=255.0)
 
