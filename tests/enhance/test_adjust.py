@@ -2043,6 +2043,29 @@ class TestPosterize(BaseTester):
         self.assert_close(TestPosterize.f(inputs, 0), torch.zeros_like(inputs))
         self.assert_close(TestPosterize.f(inputs, 8), inputs)
 
+    @pytest.mark.parametrize("as_float_tensor", [False, True])
+    @pytest.mark.parametrize("bits", range(9))
+    def test_every_level(self, bits, as_float_tensor, device, dtype):
+        # Zero the lowest 8 - bits bits of each of the 256 levels.
+        level = torch.arange(256, device=device).view(1, 1, 16, 16)
+        img = (level.to(torch.float32) / 255.0).to(dtype)
+        step = 2 ** (8 - bits)
+        value = torch.tensor([float(bits)], device=device, dtype=torch.float32) if as_float_tensor else bits
+        # Compare whole levels: two neighbours are closer than the default tolerance of bfloat16.
+        out = TestPosterize.f(img, value)
+        assert out.dtype == dtype
+        assert torch.equal((out.float() * 255).round().long(), level // step * step)
+
+    @pytest.mark.parametrize("bits_dtype", [torch.int8, torch.uint8, torch.int32, torch.int64, torch.float32])
+    def test_bits_per_image_and_channel(self, bits_dtype, device, dtype):
+        img = torch.full((2, 3, 2, 2), 215 / 255, device=device, dtype=dtype)  # 215 is 0b11010111
+        bits = torch.tensor([[0, 1, 3], [4, 7, 8]], device=device, dtype=bits_dtype)
+        expected = torch.tensor([[0, 128, 192], [208, 214, 215]], device=device)
+        level = (TestPosterize.f(img, bits).float() * 255).round().long()
+        assert torch.equal(level, expected[..., None, None].expand_as(img))
+        level = (TestPosterize.f(img, bits[:, 1]).float() * 255).round().long()
+        assert torch.equal(level, expected[:, 1].view(2, 1, 1, 1).expand_as(img))
+
     def test_dynamo(self, device, dtype, torch_optimizer):
         img = torch.rand(2, 3, 4, 4, device=device, dtype=dtype)
         op = kornia.enhance.posterize
