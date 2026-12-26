@@ -20,15 +20,11 @@ import torch
 
 from kornia.morphology import opening
 
-from testing.base import BaseTester, assert_close, supports_replicate_padding
+from testing.base import BaseTester, assert_close, requires_torchscript, supports_replicate_padding
 from testing.parametrized_tester import parametrized_test
 
 
 @parametrized_test(
-    smoke_inputs=lambda device, dtype: (
-        torch.rand(1, 3, 4, 4, device=device, dtype=dtype),
-        torch.ones((3, 3), device=device, dtype=dtype),
-    ),
     cardinality_tests=[
         {
             "inputs": lambda device, dtype: (
@@ -59,14 +55,16 @@ from testing.parametrized_tester import parametrized_test
             "expected_shape": torch.Size([3, 2, 5, 5]),
         },
     ],
-    gradcheck_inputs=lambda device: (
-        torch.rand(2, 3, 4, 4, requires_grad=True, device=device, dtype=torch.float64),
-        torch.rand(3, 3, requires_grad=True, device=device, dtype=torch.float64),
-    ),
 )
 class TestOpening(BaseTester):
     def setup_method(self) -> None:
         self.func = opening
+
+    def test_gradcheck(self, device):
+        tensor = torch.rand(2, 3, 4, 4, device=device, dtype=torch.float64)
+        # The kernel is a discrete membership mask, not a differentiable input.
+        kernel = torch.ones(3, 3, device=device, dtype=torch.float64)
+        self.gradcheck(lambda image: self.func(image, kernel), (tensor,))
 
     def test_kernel(self, device, dtype):
         tensor = torch.tensor([[0.5, 1.0, 0.3], [0.7, 0.3, 0.8], [0.4, 0.9, 0.2]], device=device, dtype=dtype)[
@@ -111,6 +109,7 @@ class TestOpening(BaseTester):
         with pytest.raises(ValueError):
             assert opening(tensor, test)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         op = opening
         op_script = torch.jit.script(op)

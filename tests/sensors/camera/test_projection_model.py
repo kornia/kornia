@@ -18,6 +18,7 @@
 import pytest
 import torch
 
+from kornia.core.exceptions import ShapeError
 from kornia.geometry.camera import project_points_orthographic, unproject_points_orthographic
 from kornia.geometry.vector import Vector2, Vector3
 from kornia.sensors.camera.projection_model import OrthographicProjection, Z1Projection
@@ -26,45 +27,22 @@ from testing.base import BaseTester
 
 
 class TestProjection(BaseTester):
-    @pytest.mark.skip(reason="Unnecessary test")
-    def test_smoke(self, device, dtype):
-        pass
-
-    @pytest.mark.skip(reason="Unnecessary test")
-    def test_cardinality(self, device, dtype):
-        pass
-
-    @pytest.mark.skip(reason="Unnecessary test")
-    def test_exception(self, device, dtype):
-        pass
-
-    @pytest.mark.skip(reason="Unnecessary test")
-    def test_gradcheck(self, device):
-        pass
-
-    @pytest.mark.skip(reason="Unnecessary test")
-    def test_jit(self, device, dtype):
-        pass
-
-    @pytest.mark.skip(reason="Unnecessary test")
-    def test_module(self, device, dtype):
-        pass
-
     def test_project(self, device, dtype):
         projection = Z1Projection()
+        # x != y in every point, so a swapped or shared coordinate changes the result.
         points = torch.tensor(
-            [[0.0, 0.0, 1.0], [1.0, 1.0, 1.0], [6.0, 6.0, 2.0], [9.0, 9.0, 3.0]],
+            [[0.0, 2.0, 1.0], [1.0, -1.0, 1.0], [6.0, 4.0, 2.0], [9.0, -3.0, 3.0]],
             device=device,
             dtype=dtype,
         )
-        expected = torch.tensor([[0.0, 0.0], [1.0, 1.0], [3.0, 3.0], [3.0, 3.0]], device=device, dtype=dtype)
+        expected = torch.tensor([[0.0, 2.0], [1.0, -1.0], [3.0, 2.0], [3.0, -1.0]], device=device, dtype=dtype)
         self.assert_close(projection.project(Vector3(points)).data, expected)
 
     def test_unproject(self, device, dtype):
         projection = Z1Projection()
-        points = torch.tensor([[0.0, 0.0], [1.0, 1.0], [3.0, 3.0], [3.0, 3.0]], device=device, dtype=dtype)
+        points = torch.tensor([[0.0, 2.0], [1.0, -1.0], [3.0, 2.0], [3.0, -1.0]], device=device, dtype=dtype)
         expected = torch.tensor(
-            [[0.0, 0.0, 1.0], [1.0, 1.0, 1.0], [6.0, 6.0, 2.0], [9.0, 9.0, 3.0]],
+            [[0.0, 2.0, 1.0], [1.0, -1.0, 1.0], [6.0, 4.0, 2.0], [9.0, -3.0, 3.0]],
             device=device,
             dtype=dtype,
         )
@@ -75,6 +53,23 @@ class TestProjection(BaseTester):
             ).data,
             expected,
         )
+
+    def test_unproject_trailing_unit_depth(self, device, dtype):
+        # A (N, 1) depth, as unproject_points_z1 and OrthographicProjection accept, gives the (N,) result.
+        projection = Z1Projection()
+        points = torch.tensor([[0.0, 2.0], [1.0, -1.0], [3.0, 2.0], [3.0, -1.0]], device=device, dtype=dtype)
+        depth = torch.tensor([1.0, 1.0, 2.0, 3.0], device=device, dtype=dtype)
+        expected = torch.tensor(
+            [[0.0, 2.0, 1.0], [1.0, -1.0, 1.0], [6.0, 4.0, 2.0], [9.0, -3.0, 3.0]],
+            device=device,
+            dtype=dtype,
+        )
+        self.assert_close(projection.unproject(Vector2(points), depth[:, None]).data, expected)
+        # N = 1 used to broadcast silently to (1, 1, 3).
+        self.assert_close(projection.unproject(Vector2(points[:1]), depth[:1, None]).data, expected[:1])
+        # Batched (B, N, 2) points with a (B, N, 1) depth.
+        batched = projection.unproject(Vector2(points[None].repeat(2, 1, 1)), depth[None, :, None].repeat(2, 1, 1))
+        self.assert_close(batched.data, expected[None].repeat(2, 1, 1))
 
     def test_wart_project_divides_by_z_with_no_guard_4267(self, device, dtype):
         # Wart pin for #4267: Z1Projection.project divides xy / z with no guard, so a point on the camera plane
@@ -93,8 +88,6 @@ class TestProjection(BaseTester):
         assert torch.isinf(zero_numerator.data[..., 1]).all()
         assert (zero_numerator.data[..., 1] > 0).all()
 
-
-class TestOrthographicProjection(BaseTester):
     def test_unproject_scalar_depth(self, device, dtype):
         """Regression test: scalar depth must preserve device and dtype.
 
@@ -113,10 +106,73 @@ class TestOrthographicProjection(BaseTester):
             assert out.data.device.type == device.type, f"expected device {device.type}, got {out.data.device.type}"
             assert out.data.dtype == dtype, f"expected dtype {dtype}, got {out.data.dtype}"
             self.assert_close(out.data, expected, atol=0.0, rtol=0.0)
-        # Also verify a vector depth still works unchanged
-        out_vec = projection.unproject(points, torch.tensor([4.0], device=device, dtype=dtype))
-        self.assert_close(out_vec.data, expected, atol=0.0, rtol=0.0)
 
+    def test_unproject_broadcast_depth(self, device, dtype):
+        """Python scalars and broadcastable tensor depths work for batched and empty points."""
+        projection = Z1Projection()
+        # Non-unit batch (N = 4): scalar float/int, 0-d tensor, and (1,) tensor all broadcast across points.
+        points = torch.tensor([[0.0, 2.0], [1.0, -1.0], [3.0, 2.0], [3.0, -1.0]], device=device, dtype=dtype)
+        expected = torch.tensor(
+            [[0.0, 4.0, 2.0], [2.0, -2.0, 2.0], [6.0, 4.0, 2.0], [6.0, -2.0, 2.0]],
+            device=device,
+            dtype=dtype,
+        )
+        for depth in (
+            2,
+            2.0,
+            torch.tensor(2.0, device=device, dtype=dtype),
+            torch.tensor([2.0], device=device, dtype=dtype),
+        ):
+            out = projection.unproject(Vector2(points), depth)
+            assert out.data.device.type == device.type
+            assert out.data.dtype == dtype
+            self.assert_close(out.data, expected, atol=0.0, rtol=0.0)
+
+        # Batched (B, N, 2) with Python scalar and per-camera (B, 1) depth.
+        batched_points = points[None].repeat(2, 1, 1)
+        self.assert_close(projection.unproject(Vector2(batched_points), 2.0).data, expected[None].repeat(2, 1, 1))
+        per_cam_depth = torch.tensor([[2.0], [3.0]], device=device, dtype=dtype)
+        expected_per_cam = torch.stack(
+            [
+                expected,
+                torch.tensor(
+                    [[0.0, 6.0, 3.0], [3.0, -3.0, 3.0], [9.0, 6.0, 3.0], [9.0, -3.0, 3.0]],
+                    device=device,
+                    dtype=dtype,
+                ),
+            ],
+            dim=0,
+        )
+        self.assert_close(projection.unproject(Vector2(batched_points), per_cam_depth).data, expected_per_cam)
+
+        # Empty batch (0, 2) with Python scalar depth.
+        empty_out = projection.unproject(Vector2(torch.empty(0, 2, device=device, dtype=dtype)), 2.0)
+        assert empty_out.data.shape == (0, 3)
+        assert empty_out.data.dtype == dtype
+
+        # Round-trip property: project(unproject(points, depth)) == points.
+        if dtype in (torch.float32, torch.float64):
+            unproj = projection.unproject(Vector2(batched_points), per_cam_depth)
+            self.assert_close(projection.project(unproj).data, batched_points)
+
+    def test_unproject_rejects_extra_depth_axes(self, device, dtype):
+        points = Vector2(torch.ones(3, 2, device=device, dtype=dtype))
+        # Multiplying (3,) by (2, 3, 1) would silently create a (2, 3, 3) grid of depths.
+        with pytest.raises(ShapeError, match="depth"):
+            Z1Projection().unproject(points, torch.ones(2, 3, 1, device=device, dtype=dtype))
+
+        single = Vector2(torch.tensor([1.0, 2.0], device=device, dtype=dtype))
+        expected = torch.tensor([[3.0, 6.0, 3.0]], device=device, dtype=dtype)
+        self.assert_close(Z1Projection().unproject(single, 3.0).data, expected)
+
+    def test_unproject_broadcast_depth_gradcheck(self, device):
+        projection = Z1Projection()
+        points = torch.tensor([[0.5, -1.0], [2.0, 1.5], [-0.5, 0.25]], device=device, dtype=torch.float64)
+        depth_0d = torch.tensor(2.5, device=device, dtype=torch.float64)
+        self.gradcheck(lambda p, d: projection.unproject(Vector2(p), d).data, (points, depth_0d))
+
+
+class TestOrthographicProjection(BaseTester):
     def test_orthographic_project_matches_geometry(self, device, dtype):
         projection = OrthographicProjection()
         points = torch.tensor(

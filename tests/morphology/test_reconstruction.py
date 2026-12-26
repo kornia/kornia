@@ -24,7 +24,7 @@ from kornia.core.check import are_checks_enabled, disable_checks, enable_checks
 from kornia.core.exceptions import BaseError, ShapeError, TypeCheckError, ValueCheckError
 from kornia.morphology import reconstruction
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 from testing.parametrized_tester import parametrized_test
 
 # Generated with scikit-image 0.26.0 / numpy 2.5.3:
@@ -71,10 +71,6 @@ def _distinct(*shape, device):
 
 
 @parametrized_test(
-    smoke_inputs=lambda device, dtype: (
-        torch.rand(1, 3, 4, 4, device=device, dtype=dtype) * 0.5,
-        torch.rand(1, 3, 4, 4, device=device, dtype=dtype),
-    ),
     cardinality_tests=[
         {
             "inputs": lambda device, dtype: (
@@ -284,6 +280,7 @@ class TestReconstruction(BaseTester):
             if checks_were_enabled:
                 enable_checks()
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         op_script = torch.jit.script(reconstruction)
 

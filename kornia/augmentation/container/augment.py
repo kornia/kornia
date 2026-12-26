@@ -15,31 +15,42 @@
 # limitations under the License.
 #
 
-import sys
 import warnings
-from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union, cast
+from typing import Any, Dict, Iterator, List, Literal, Optional, Sequence, Tuple, Union, cast
 
 import torch
 from torch import nn
 
-from kornia.augmentation._2d.base import RigidAffineAugmentationBase2D
+from kornia.augmentation._2d.base import RigidAffineAugmentationBase2D, _InputMetadata
+from kornia.augmentation._2d.geometric.elastic_transform import RandomElasticTransform
+from kornia.augmentation._2d.geometric.fisheye import RandomFisheye
+from kornia.augmentation._2d.geometric.grid_distortion import RandomGridDistortion
+from kornia.augmentation._2d.geometric.thin_plate_spline import RandomThinPlateSpline
 from kornia.augmentation._3d.base import AugmentationBase3D, RigidAffineAugmentationBase3D
 from kornia.augmentation.base import _AugmentationBase
-from kornia.augmentation.utils.helpers import _boxes_to_padded_tensor
+from kornia.augmentation.utils.box_frames import _BOX_KEYS, _KEYPOINT_KEYS, _box_key, _warn_about_frames
+from kornia.augmentation.utils.helpers import _boxes_to_padded_tensor, _raise_input_rank_error, _video_boxes
 from kornia.constants import DataKey, Resample
-from kornia.core._compat import torch_version_lt
+from kornia.core.check import _check_async
 from kornia.core.external import PILImage as Image
 from kornia.core.external import numpy as np
-from kornia.core.mixin.image_module import _rebuild_container
+from kornia.core.mixin.image_module import _is_numpy_array, _is_pil_image, _rebuild_container
 from kornia.core.ops import eye_like
 from kornia.core.utils import _normalize_to_float32_or_float64, is_autocast_enabled, is_exporting
 from kornia.geometry.boxes import Boxes, VideoBoxes
 from kornia.geometry.keypoints import Keypoints, VideoKeypoints
 from kornia.image.utils import image_to_tensor
 
-from .base import TransformMatrixMinIn
+from .base import TransformMatrixMinIn, _chain_transform_matrices, _DeferredMatrix, _materialize_matrix, _MatrixPair
 from .image import ImageSequential
-from .ops import AugmentationSequentialOps, DataType, InputSequentialOps
+from .ops import (
+    AugmentationSequentialOps,
+    DataType,
+    InputSequentialOps,
+    _filter_child_options,
+    _remember_repeated_draws,
+    _validate_extra_args,
+)
 from .params import ParamItem
 from .patch import PatchSequential
 from .video import VideoSequential
@@ -48,31 +59,41 @@ __all__ = ["AugmentationSequential"]
 
 # Dynamo cannot trace membership checks against a Python set; tuples keep these constants
 # capture-friendly while preserving the membership-only behavior used below.
-_BOXES_OPTIONS = (DataKey.BBOX, DataKey.BBOX_XYXY, DataKey.BBOX_XYWH)
-_KEYPOINTS_OPTIONS = (DataKey.KEYPOINTS,)
+_BOXES_OPTIONS = tuple(_BOX_KEYS)
+_KEYPOINTS_OPTIONS = _KEYPOINT_KEYS
 _IMG_OPTIONS = (DataKey.INPUT, DataKey.IMAGE)
 _MSK_OPTIONS = (DataKey.MASK,)
 _CLS_OPTIONS = (DataKey.CLASS, DataKey.LABEL)
+# Warps without a transformation matrix: they move the image but not keypoints or boxes (#4420).
+_NON_RIGID_WARPS = (RandomElasticTransform, RandomFisheye, RandomGridDistortion, RandomThinPlateSpline)
+
+_FISHEYE_REPLAY_DTYPE_PREFIX = "_fisheye_replay_dtype_"
 
 MaskDataType = Union[torch.Tensor, List[torch.Tensor]]
 
 
-def _is_numpy_array(arg: Any) -> bool:
-    # Look NumPy up instead of importing it through the lazy loader: an array can exist only once NumPy is
-    # imported, and an import inside a compiled ``forward`` is a graph break (``importlib.import_module``).
-    numpy_module = sys.modules.get("numpy")
-    return numpy_module is not None and isinstance(arg, numpy_module.ndarray)
+# The inputs AugmentationSequential accepts next to a 3D child; a 4D tensor is ambiguous there.
+_VOLUME_BATCH_SHAPES = "either (D, H, W) or (B, C, D, H, W)"
 
 
-def _is_pil_image(arg: Any) -> bool:
-    # Look PIL up for the same reason as NumPy above, and because Pillow is optional: a PIL image can exist only once
-    # PIL is imported, so a tensor mask must not load it through the lazy loader.
-    pil_module = sys.modules.get("PIL.Image")
-    return pil_module is not None and isinstance(arg, pil_module.Image)
+def _contains_3d_augmentation(module: nn.Module) -> bool:
+    """Inspect image-sequence children without entering containers with their own video or patch layout."""
+    if isinstance(module, AugmentationBase3D):
+        return True
+    if isinstance(module, ImageSequential) and not isinstance(module, (VideoSequential, PatchSequential)):
+        return any(_contains_3d_augmentation(child) for child in module.children())
+    return False
 
 
 class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
-    r"""AugmentationSequential for handling multiple input types like inputs, masks, keypoints at once.
+    r"""Augment aligned images, masks, boxes, keypoints and labels with one parameter draw.
+
+    ``augmented = AugmentationSequential(*transforms, data_keys=keys)(*inputs)`` applies each selected child to the
+    aligned positional inputs and returns them in the same order. ``data_keys`` supports images, masks, boxes,
+    keypoints and class labels; inversion only reverses supported geometric children, so it is not generally a lossless
+    round trip. It records the selected children and their sampled parameters in ``_params`` for replay; use
+    :class:`~kornia.augmentation.container.ImageSequential` for an image tensor alone, or
+    :class:`~kornia.augmentation.container.VideoSequential` for a video tensor alone.
 
     .. image:: _static/img/AugmentationSequential.png
 
@@ -80,7 +101,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         *args: a list of kornia augmentation modules.
 
         data_keys: the input type sequential for applying augmentations. Accepts "input", "image", "mask",
-                   "bbox", "bbox_xyxy", "bbox_xywh", "keypoints", "class", "label".
+                   "bbox_xyxy_edge", "bbox_xyxy_index", "bbox_edge", "bbox_index", "bbox_xywh", "keypoints",
+                   "keypoints_edge", "class", "label", and the bare "bbox" and "bbox_xyxy".
 
         same_on_batch: apply the same transformation across the batch. If None, it will not overwrite the function-wise
                        settings.
@@ -88,13 +110,26 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         keepdim: whether to keep the output shape the same as input (True) or broadcast it to the batch form (False).
                  If None, it will not overwrite the function-wise settings.
 
-        random_apply: randomly select children to apply. The selected children run in random order and may repeat
-                      when the requested count exceeds the sum of the selection weights.
+        random_apply: randomly select children to apply. The selected children run in random order and repeat when the
+                      requested count exceeds the number of children that can be drawn: the children with a nonzero
+                      selection weight, mix augmentations not counted, plus one place when the count and the mix
+                      augmentations together reach the number of children, since a mix augmentation is then certain to
+                      take a place. With only mix children one of them is drawn, and with all weights 0 and no mix child
+                      nothing is.
+                      An int or a range that is not fixed to the number of children also repeats when the drawn count
+                      exceeds the sum of the weights. That rule is deprecated since kornia 0.9.1, with a
+                      ``FutureWarning`` on the calls whose draw it changes, as in
+                      :class:`~kornia.augmentation.container.ImageSequential`.
                       If int, a fixed number of transformations will be selected.
                       If (a,), x number of transformations (a <= x <= len(args)) will be selected.
                       If (a, b), x number of transformations (a <= x <= b) will be selected.
-                      If True, the whole list of args will be processed as a sequence in a random order.
+                      If True, the whole list of args will be processed as a sequence in a random order, whatever the
+                      scale of the weights, and so will a count fixed to the number of children. With a non-mix child of
+                      weight 0 or more than one mix augmentation, that count cannot be filled: children repeat and some
+                      may be left out.
                       If False, the whole list of args will be processed as a sequence in original order.
+        random_apply_weights: selection weights for each child, as in
+                              :class:`~kornia.augmentation.container.ImageSequential`.
 
         transformation_matrix_mode: computation mode for the chained transformation matrix, via `.transform_matrix`
                                     attribute.
@@ -104,6 +139,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                                     If `rigid`, transformation matrix will be computed silently and the non-rigid
                                     modules will trigger errors.
                                     If `skip`, transformation matrix will be totally ignored.
+                                    In a caller's autocast region `.transform_matrix` keeps the input's dtype, and
+                                    float32 input is computed in float32.
                                     The validator also accepts `silence`, an alias that behaves
                                     like `silent`; any other value raises ``ValueError``.
 
@@ -125,14 +162,16 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         - each child keeps the contract of its own base and class; mix and 3D children do not inherit every
           :class:`~kornia.augmentation.AugmentationBase2D` convention.
         - ``data_keys`` names one entry per positional argument, case-insensitively: ``input`` (alias
-          ``image``), ``mask``, ``bbox``, ``bbox_xyxy``, ``bbox_xywh``, ``keypoints`` and ``label`` (alias
-          ``class``); any other name raises a ``ValueError`` that is also a ``KeyError``. With ``data_keys=None``
-          the call takes a dict whose keys are these names, optionally followed by a ``_`` or ``-`` suffix
-          (``mask_2``, ``class_id``). The longest matching name wins and a suffix needs its separator:
-          ``bbox_xyxy2`` is a ``bbox`` key and must hold vertices. Unrecognized keys (``images``, ``masks``,
-          ``labels``) are returned unchanged, without a warning. The input dict is not modified.
-        - the layouts are ``(B, C, H, W)`` for images and masks, ``(B, N, 4, 2)`` vertices for ``bbox``,
-          ``(B, N, 4)`` for ``bbox_xyxy`` and ``bbox_xywh``, and ``(B, N, 2)`` in ``(x, y)`` for ``keypoints``;
+          ``image``), ``mask``, a box key, a keypoint key and ``label`` (alias ``class``); the box and keypoint keys
+          are the members of :class:`~kornia.constants.DataKey`, named by frame below. Any other name raises a
+          ``ValueError`` that is also a ``KeyError``. With ``data_keys=None`` the call takes a dict whose keys are
+          these names, optionally followed by a ``_`` or ``-`` suffix (``mask_2``, ``class_id``). The longest
+          matching name wins and a suffix needs its separator: ``bbox_xyxy2`` is a ``bbox`` key and must hold
+          vertices. Unrecognized keys (``images``, ``masks``, ``labels``) are returned unchanged, without a warning.
+          The input dict is not modified.
+        - the layouts are ``(B, C, H, W)`` for images and masks, ``(B, N, 4, 2)`` vertices for the ``bbox`` keys,
+          ``(B, N, 4)`` for the ``bbox_xyxy`` keys and ``bbox_xywh``, and ``(B, N, 2)`` in ``(x, y)`` for the
+          ``keypoints`` keys;
           ``N = 0`` is accepted. 3D inputs are ``(D, H, W)`` or ``(B, C, D, H, W)``; rank 4 is rejected as
           ambiguous. A ``(B, H, W)`` mask is returned as ``(B, 1, H, W)``, or as ``(B, H, W)`` under
           ``keepdim=True``. A single tensor mask, ``(H, W)``, ``(1, H, W)``, ``(1, C, H, W)`` or one ``(C, H, W)``,
@@ -141,25 +180,51 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           masks is not repeated. A single ``(1, T, C, H, W)`` mask is repeated the same way next to a
           ``(B, T, C, H, W)`` video. Next to a BTCHW video a ``(B, T, H, W)`` mask is read with one channel and
           returned as ``(B, T, 1, H, W)``, and a single ``(1, T, H, W)`` mask is repeated too. Any other mask rank
-          next to a video, or a 5D mask next to a non-video image, raises ``ValueError`` instead of guessing. A
+          next to a video, or a 5D mask next to a 2D image, raises ``ValueError`` instead of guessing. A
           replay with no image (``params=`` given, no ``INPUT`` key) reads the batch to repeat to from the recorded
-          params instead. A wrong input rank raises ``RuntimeError`` here rather than the ``ValueError`` of a bare
-          augmentation (`#4424 <https://github.com/kornia/kornia/issues/4424>`_).
-        - boxes use the inclusive ``xyxy_plus`` convention of :class:`~kornia.geometry.boxes.Boxes`. Flips map
-          ``x' = W - 1 - x`` and ``y' = H - 1 - y`` for every key, as :func:`~kornia.geometry.transform.hflip`
-          does. Labels pass through geometric steps untouched.
+          params instead. A wrong input rank raises :class:`~kornia.core.exceptions.InputRankError` with the message
+          a bare augmentation gives; next to a video or 3D child it lists the shapes the container runs, the
+          video's 5D layout or ``(D, H, W)`` and ``(B, C, D, H, W)``
+          (`#4424 <https://github.com/kornia/kornia/issues/4424>`_).
+        - box and keypoint keys name a coordinate frame
+          (`#6710 <https://github.com/kornia/kornia/issues/6710>`_). A tensor under ``bbox_xyxy_edge``,
+          ``bbox_edge``, ``bbox_xywh`` or ``keypoints_edge`` is in the edge frame of COCO and torchvision, pixel
+          ``i`` spanning ``[i, i + 1)``: the pixel-centre matrices of the children apply as
+          ``e' = M (e - 1/2) + 1/2``, so a flip maps ``x' = W - x`` and a 2x resize with
+          ``align_corners=False`` maps ``x' = 2 x``. A tensor under
+          ``bbox_xyxy_index``, ``bbox_index`` or ``keypoints`` is in the pixel-centre frame, pixel ``i`` centred at
+          ``i``: the matrices move it as they are, as :func:`~kornia.geometry.transform.hflip` moves pixels, so a
+          flip maps ``x' = W - 1 - x`` and the same resize maps ``x' = 2 x + 1/2``. Boxes are regions in both frames:
+          ``RandomMosaic`` clips them to ``[0, W]`` in the edge frame and to ``[-1/2, W - 1/2]`` in the pixel-centre
+          frame, and ``min_bbox_size`` compares ``(xmax - xmin) * (ymax - ymin)``. Under the frame-named box keys a
+          row with zero width or height is no box: it is accepted, so one container's output is another's input,
+          and every output gives an all-zero row for it. Negative coordinate extents raise for ``xyxy`` and
+          ``xywh`` inputs. Corner tensors describe quadrilaterals and can have any vertex order. A
+          :class:`~kornia.geometry.boxes.Boxes` object under any key is in the edge frame, and a
+          :class:`~kornia.geometry.keypoints.Keypoints` object under any key in the pixel-centre frame.
+          Integer box and ``keypoints_edge`` tensors return floating-point coordinates even under autocast.
+        - with a :class:`VideoSequential` child, box tensors can hold ``(B, T, N, 4, 2)`` corners under
+          every key. The explicit ``bbox_xyxy_edge`` and ``bbox_xyxy_index`` keys also accept their
+          ``(B, T, N, 4)`` output layout as input. The older ``bbox_xywh`` video path takes inclusive corners.
+        - the bare ``bbox_xyxy`` and ``bbox`` keys are aliases of ``bbox_xyxy_index`` and ``bbox_index`` and keep the
+          numbers of the releases before `#6710 <https://github.com/kornia/kornia/issues/6710>`_ for every
+          transformed coordinate. Two differences keep their earlier inputs working: an all-zero row is a box at the
+          origin, and an extent above ``-1`` passes. They warn once per process with
+          :class:`~kornia.augmentation.BoxFrameWarning`, as does a call that mixes the two frames. Labels pass
+          through geometric steps untouched.
         - masks are resampled with nearest interpolation by default (see ``extra_args``; padding can still add the
           fill value) and come back in their own dtype. Floating masks use the image's working dtype; integer
           masks use at least float32 (float64 with a float64 image). Integer labels not exactly representable
-          in that working dtype raise ``RuntimeError`` instead of being rounded. On accelerators an asynchronous
-          assertion may report at the next synchronization; MPS before torch 2.13 checks on the host.
+          in that working dtype raise ``RuntimeError`` instead of being rounded, unless checks are disabled
+          (``kornia.core.check.disable_checks``, ``python -O`` or ``KORNIA_CHECKS=0``). On accelerators an
+          asynchronous assertion may report by the next synchronization; MPS before torch 2.13 checks on the host.
         - a ``mask`` list contains one tensor per image sample, in sample order. Each entry is
           ``(H, W)``, ``(C, H, W)`` or ``(1, C, H, W)``, with matching spatial dimensions; channel counts
           may differ. Each entry uses its sample's gate, transform parameters and matrix, including in
           nested sequences, auto-augment policies, replay and inverse. Full-batch mask tensors must use
           separate ``mask`` data keys; a list with incompatible length or entry shape raises ``ValueError``,
           also in an inverse without an image. Video, mix and 3D children, and a geometric
-          :class:`~kornia.augmentation.PatchSequential`, do not support mask lists and raise
+          :class:`~kornia.augmentation.container.PatchSequential`, do not support mask lists and raise
           ``NotImplementedError``. Inverse warps can only approximately restore resampled pixels and
           cannot recover pixels moved out of the frame.
         - the ``mask``, box and ``keypoints`` handlers of a geometric child, or of a custom
@@ -169,8 +234,12 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           the image, after a newer draw or after an edit follows ``params``. Inference tensors have no version
           counter, so an in-place edit made inside ``torch.inference_mode`` is not seen; replace the value instead.
           The mask limitations above apply; a handler the subclass does not implement raises
-          ``NotImplementedError``. A non-rigid warp child has no matrix, so the coordinate keys are left unchanged;
-          see the warning below.
+          ``NotImplementedError``. A non-rigid warp child has no matrix, so the coordinate keys are refused; see
+          the note below.
+        - a direct :class:`~kornia.augmentation.RandomAffine3D` child accepts a ``(B, C, D, H, W)`` volume
+          paired with one ``(B, 1, D, H, W)`` categorical mask on the same device. Forward and paired replay
+          use one grid, the image's ``align_corners`` and nearest sampling for the mask. The mask keeps its
+          dtype. Mask-only replay, mask lists and independent mask transforms are unsupported for this child.
         - ``.inverse()`` undoes the 2D geometric steps and leaves intensity, custom rigid and non-rigid steps
           applied. 3D geometric children raise ``NotImplementedError``, mix children ``RuntimeError``. Tensor
           boxes come back as axis-aligned enclosures; pass :class:`~kornia.geometry.boxes.Boxes` to keep rotated
@@ -179,16 +248,33 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           ``True`` or ``False`` overrides it.
         - Nested :class:`AugmentationSequential` children contribute the matrix they record for the current call
           under their own ``transformation_matrix_mode``; one whose children are all non-rigid records none and is
-          skipped. A plain :class:`ImageSequential` child is still omitted from the outer matrix
-          (`#4476 <https://github.com/kornia/kornia/issues/4476>`_).
+          skipped. In ``silent`` mode, plain :class:`ImageSequential` children contribute their geometric operations,
+          using each operation's recorded parameters even when the sampled sequence repeats a member. The ``rigid``
+          mode still rejects a plain image sequence, and ``skip`` records no matrix.
+        - Auto-augment policies (:class:`~kornia.augmentation.auto.AutoAugment`,
+          :class:`~kornia.augmentation.auto.RandAugment`, :class:`~kornia.augmentation.auto.TrivialAugment`) and
+          :class:`~kornia.augmentation.auto.PolicySequential` contribute the matrix they record in the image call in
+          ``silent`` mode, as a direct child or inside a plain :class:`ImageSequential`. One with a step that has no
+          matrix, such as an elastic warp, or whose own ``transformation_matrix_mode`` is ``skip``, records none and
+          is skipped. ``rigid`` mode rejects them. After a replay with no image (``params=`` given, no
+          ``INPUT`` key), the matrix leaves the policies out, although the annotations are still moved by them.
+        - For policies, use the sampled gates when mapping coordinates with the matrix. A manually supplied
+          fractional ``batch_prob`` blends two images, which a single matrix cannot represent. The recorded matrix
+          describes the wrapped operation. For example, a quarter-weight flip can record a full flip while the
+          keypoint stays in place. Overriding the gate of an always-applied flip with zero can leave its matrix
+          and keypoints flipped while the pixels stay unchanged.
 
-    .. warning::
-        A non-rigid child silently desynchronizes the coordinate data keys:
-        :class:`~kornia.augmentation.RandomElasticTransform` warps the image **and** a ``mask`` key with it,
-        but returns keypoints and boxes unchanged, and
-        :class:`~kornia.augmentation.RandomThinPlateSpline` and :class:`~kornia.augmentation.RandomFisheye`
-        return keypoints and boxes unchanged and raise a bare ``NotImplementedError`` on a ``mask`` key.
-        Tracked in `#4420 <https://github.com/kornia/kornia/issues/4420>`_.
+    .. note::
+        :class:`~kornia.augmentation.RandomElasticTransform`, :class:`~kornia.augmentation.RandomGridDistortion`,
+        :class:`~kornia.augmentation.RandomThinPlateSpline`
+        and :class:`~kornia.augmentation.RandomFisheye` warp the image without a transformation matrix, so a
+        keypoint or box data key raises ``NotImplementedError`` when any of them is in the pipeline, nested
+        containers included. The check reads the pipeline, not the sampled gates: it raises at ``p=0`` and when
+        ``random_apply`` does not draw the warp. A ``mask`` key follows the image through
+        :class:`~kornia.augmentation.RandomElasticTransform`, :class:`~kornia.augmentation.RandomGridDistortion`
+        and :class:`~kornia.augmentation.RandomFisheye`. The last always samples masks with nearest neighbours.
+        :class:`~kornia.augmentation.RandomThinPlateSpline` raises on masks
+        (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
 
     .. note::
         A mix child (e.g. RandomMixUpV2, RandomCutMixV2, RandomMosaic) receives ``mask``, box and ``keypoints``
@@ -197,6 +283,10 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
 
     .. note::
         See a working example `here <https://www.kornia.org/tutorials/nbs/data_augmentation_sequential.html>`__.
+
+    See Also:
+        - :class:`~kornia.augmentation.container.ImageSequential`: chains transforms for an image tensor only.
+        - :class:`~kornia.augmentation.container.VideoSequential`: chains transforms for a video tensor only.
 
     Examples:
         >>> import kornia
@@ -212,7 +302,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         >>> aug_list = AugmentationSequential(
         ...     kornia.augmentation.ColorJiggle(0.1, 0.1, 0.1, 0.1, p=1.0),
         ...     kornia.augmentation.RandomAffine(360, p=1.0),
-        ...     data_keys=["input", "mask", "bbox", "keypoints"],
+        ...     data_keys=["input", "mask", "bbox_index", "keypoints"],
         ...     same_on_batch=False,
         ...     random_apply=10,
         ... )
@@ -245,7 +335,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         ...         kornia.augmentation.ColorJiggle(0.1, 0.1, 0.1, 0.1, p=1.0),
         ...         kornia.augmentation.RandomAffine(360, p=1.0),
         ...     ),
-        ...     data_keys=["input", "mask", "bbox", "keypoints"]
+        ...     data_keys=["input", "mask", "bbox_index", "keypoints"]
         ... )
         >>> out = aug_list(input, mask, bbox, points)
         >>> [o.shape for o in out]  # doctest: +ELLIPSIS
@@ -271,7 +361,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         ...     VideoSequential(
         ...         kornia.augmentation.ColorJiggle(0.1, 0.1, 0.1, 0.1, p=1.0),
         ...     ),
-        ...     data_keys=["input", "mask", "bbox", "keypoints"],
+        ...     data_keys=["input", "mask", "bbox_index", "keypoints"],
         ...     random_apply=1,
         ...     random_apply_weights=[0.5, 0.3]
         ... )
@@ -295,7 +385,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
 
     With ``data_keys=None``, dictionary keys match data-key names case-insensitively, optionally followed
     by an underscore or hyphen suffix (for example, ``image_2`` or ``bbox_xyxy-left``). The longest matching
-    name wins, so coordinate boxes with an underscore/hyphen suffix retain their coordinate format.
+    name wins, so coordinate boxes with an underscore/hyphen suffix retain their coordinate format, and
+    ``bbox_xyxy_edge`` is the edge-frame key, not ``bbox_xyxy`` with an ``_edge`` suffix.
     Without that separator, ``bbox_xyxy2`` matches ``bbox`` and requires vertex boxes. ``input`` and ``class`` are
     aliases of ``image`` and ``label``. Unrecognized items are returned without augmentation, and the
     caller's dictionary is left intact.
@@ -307,7 +398,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         ...    torch.tensor([[28.0, 53.0, 143.0, 164.0], [254.0, 158.0, 364.0, 290.0], [307.0, 204.0, 413.0, 350.0]]),
         ...    torch.tensor([[254.0, 158.0, 364.0, 290.0], [307.0, 204.0, 413.0, 350.0]])
         ... ]
-        >>> bbox = [Boxes.from_tensor(i).data for i in bbox]
+        >>> bbox = [Boxes.from_tensor(i).to_tensor("vertices") for i in bbox]
         >>> aug_dict = K.AugmentationSequential(
         ...    K.ColorJiggle(0.1, 0.1, 0.1, 0.1, p=1.0),
         ...    K.RandomHorizontalFlip(p=1.0),
@@ -317,10 +408,10 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         ...    same_on_batch=False,
         ...    random_apply=10,
         ... )
-        >>> data = {'image': img, 'mask': mask[0], 'mask-b': mask[1], 'bbox': bbox[0], 'bbox-other':bbox[1]}
+        >>> data = {'image': img, 'mask': mask[0], 'mask-b': mask[1], 'bbox_edge': bbox[0], 'bbox_edge-other': bbox[1]}
         >>> out = aug_dict(data)
         >>> out.keys()
-        dict_keys(['image', 'mask', 'mask-b', 'bbox', 'bbox-other'])
+        dict_keys(['image', 'mask', 'mask-b', 'bbox_edge', 'bbox_edge-other'])
 
     """
 
@@ -334,12 +425,14 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         same_on_batch: Optional[bool] = None,
         keepdim: Optional[bool] = None,
         random_apply: Union[int, bool, Tuple[int, int]] = False,
-        random_apply_weights: Optional[List[float]] = None,
+        random_apply_weights: Optional[Union[Sequence[float], torch.Tensor]] = None,
         transformation_matrix_mode: str = "silent",
         extra_args: Optional[Dict[DataKey, Dict[str, Any]]] = None,
     ) -> None:
         self._transform_matrix: Optional[torch.Tensor]
         self._transform_matrices: List[Optional[torch.Tensor]] = []
+        # What a replay with no image reports instead of the recorded matrix at that index, where a policy ran.
+        self._replay_matrices: Dict[int, Optional[torch.Tensor]] = {}
 
         super().__init__(
             *args,
@@ -372,6 +465,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             if self.data_keys[0] != DataKey.INPUT:
                 raise NotImplementedError(f"The first input must be {DataKey.INPUT}.")
 
+            _warn_about_frames(self.data_keys)
+
         self.transform_op = AugmentationSequentialOps(self.data_keys)
 
         self.contains_video_sequential: bool = False
@@ -379,12 +474,11 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         for arg in args:
             if isinstance(arg, PatchSequential) and not arg.is_intensity_only():
                 warnings.warn(
-                    "Geometric transformation detected in PatchSeqeuntial, which would break bbox, mask.", stacklevel=1
+                    "Geometric transformation detected in PatchSequential, which would break bbox, mask.", stacklevel=1
                 )
             if isinstance(arg, VideoSequential):
                 self.contains_video_sequential = True
-            # NOTE: only for images are supported for 3D.
-            if isinstance(arg, AugmentationBase3D):
+            if _contains_3d_augmentation(arg):
                 self.contains_3d_augmentation = True
         self._transform_matrix = None
         extra_args = extra_args or {DataKey.MASK: {"resample": Resample.NEAREST, "align_corners": None}}
@@ -397,16 +491,128 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
     def clear_state(self) -> None:
         """Reset cached params and transformation-matrix state."""
         self._reset_transform_matrix_state()
+        if not is_exporting():
+            self._replay_matrices = {}
         return super().clear_state()
+
+    def _replay_matrix(self) -> Optional[torch.Tensor]:
+        """Get what a replay with no image reports for the last image call: its matrix without the policies."""
+        # A container unpickled from an earlier version has no such attribute until its next call.
+        replacements = getattr(self, "_replay_matrices", None)
+        if not replacements:
+            return self.transform_matrix
+        recorded = (replacements.get(index, mat) for index, mat in enumerate(self._transform_matrices))
+        matrices = [_materialize_matrix(mat) for mat in recorded if mat is not None]
+        if not matrices or any(mat is None for mat in matrices):
+            return None
+        chained = matrices[0]
+        for mat in matrices[1:]:
+            chained = _chain_transform_matrices(mat, chained)
+        return chained
+
+    def _record_matrix(self, matrix: Optional[torch.Tensor], replay_matrix: Optional[torch.Tensor]) -> None:
+        # A nested container whose children are all non-rigid records no matrix under its own mode: skip it, as its
+        # own mode skipped them. Appending ``None`` made the product raise or drop it depending on the child order.
+        if matrix is None:
+            return
+        if replay_matrix is not matrix:
+            self._replay_matrices[len(self._transform_matrices)] = replay_matrix
+        self._transform_matrices.append(matrix)
 
     def _update_transform_matrix_for_valid_op(self, module: nn.Module) -> None:
         if is_exporting():
             return
+        lazy_args = getattr(module, "_lazy_matrix_args", None)
+        if (
+            lazy_args is not None
+            and isinstance(lazy_args[0], _InputMetadata)
+            and getattr(module, "_transform_matrix", None) is None
+        ):
+            # The child deferred its matrix and keeps only the input's shape, dtype and device for it: keep deferring
+            # it until the chained matrix is read. Reading it here built every child's matrix on every forward, even
+            # when nothing reads them. A child that needs the pixels is read now, as before, so the container never
+            # holds an input.
+            self._transform_matrices.append(_DeferredMatrix(module, lazy_args))
+            return
         matrix = module.transform_matrix
-        # A nested container whose children are all non-rigid records no matrix under its own mode: skip it, as its
-        # own mode skipped them. Appending ``None`` made the product raise or drop it depending on the child order.
-        if matrix is not None:
-            self._transform_matrices.append(matrix)
+        self._record_matrix(matrix, module._replay_matrix() if isinstance(module, TransformMatrixMinIn) else matrix)
+
+    @staticmethod
+    def _image_sequence_matrices(
+        container: ImageSequential,
+        params: List[ParamItem],
+        input: DataType,
+        extra_args: Optional[Dict[str, Any]] = None,
+        sequence_matrices: Optional[Iterator[_MatrixPair]] = None,
+    ) -> Iterator[_MatrixPair]:
+        """Read invocation snapshots and parameter-aware geometric matrices from a plain image sequence.
+
+        ``sequence_matrices`` is ``None`` in a replay with no image.
+        """
+        for param in params:
+            module = container.get_submodule(param.name)
+            child_args = _filter_child_options(module, extra_args, param)
+            if type(module) is ImageSequential:
+                yield from AugmentationSequential._image_sequence_matrices(
+                    module, InputSequentialOps.get_sequential_module_param(param), input, child_args, sequence_matrices
+                )
+            elif isinstance(module, TransformMatrixMinIn):
+                if sequence_matrices is None and type(module) is AugmentationSequential:
+                    if module._transformation_matrix_arg != "skip":
+                        yield from AugmentationSequential._image_sequence_matrices(
+                            module, InputSequentialOps.get_sequential_module_param(param), input, child_args
+                        )
+                elif sequence_matrices is None:
+                    # The matrix a policy holds is the one of its last image call, which can have another batch size
+                    # than the matrices rebuilt from ``params``.
+                    matrix = module._replay_matrix()
+                    yield matrix, matrix
+                else:
+                    yield next(sequence_matrices)
+            elif isinstance(module, (RigidAffineAugmentationBase2D, RigidAffineAugmentationBase3D)):
+                matrix = InputSequentialOps.get_transform_matrix(module, param, input, extra_args=child_args)
+                yield matrix, matrix
+
+    def _update_image_sequence_matrix(
+        self,
+        module: nn.Module,
+        param: ParamItem,
+        input: DataType,
+        extra_args: Optional[Dict[str, Any]] = None,
+        image_transformed: bool = True,
+    ) -> None:
+        """Collect nested matrices, using invocation snapshots only after an image call."""
+        extra_args = _filter_child_options(module, extra_args, param)
+        if (
+            type(module) is ImageSequential
+            and self._transformation_matrix_arg in ("silent", "silence")
+            and not is_exporting()
+        ):
+            for pair in self._image_sequence_matrices(
+                module,
+                InputSequentialOps.get_sequential_module_param(param),
+                input,
+                extra_args,
+                iter(module._sequence_matrices) if image_transformed else None,
+            ):
+                self._record_matrix(*pair)
+        elif not image_transformed and isinstance(module, AugmentationSequential) and not is_exporting():
+            # Read as its last image call left it, like any direct child, but without the policies it ran.
+            if self._transformation_matrix_arg != "skip":
+                matrix = module._replay_matrix()
+                self._record_matrix(matrix, matrix)
+        elif (
+            image_transformed
+            and self._transformation_matrix_arg in ("silent", "silence")
+            and isinstance(module, TransformMatrixMinIn)
+            and not isinstance(module, AugmentationSequential)
+        ):
+            # An auto-augment policy or a ``PolicySequential`` records its own matrix in the image call that runs
+            # it, so it is read in that call only: a replay with no image leaves it out. ``rigid`` mode keeps
+            # rejecting a policy, since one can run a step that has no matrix.
+            self._update_transform_matrix_for_valid_op(module)
+        else:
+            self._update_transform_matrix_by_module(module)
 
     def transform_inputs(
         self, input: torch.Tensor, params: List[ParamItem], extra_args: Optional[Dict[str, Any]] = None
@@ -423,13 +629,15 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         Returns:
             Transformed tensor.
         """
+        extra_args = _validate_extra_args(self, extra_args, params)
         self.clear_state()
+        input_dtype = input.dtype
         for param in params:
             module = self.get_submodule(param.name)
             input = InputSequentialOps.transform(input, module=module, param=param, extra_args=extra_args)
-            self._update_transform_matrix_by_module(module)
+            self._update_image_sequence_matrix(module, param, input, extra_args=extra_args)
         if not is_exporting():
-            self._params = params
+            self._params = self._record_fisheye_replay_dtypes(self, params, [input_dtype])
         return input
 
     def identity_matrix(self, input: torch.Tensor) -> torch.Tensor:
@@ -464,11 +672,14 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         self.transform_op.data_keys = self.transform_op.preproc_datakeys(data_keys)
 
         try:
+            _warn_about_frames(self.transform_op.data_keys)
             if params is None:
                 params = self._params
             self._validate_args_datakeys(*args, data_keys=self.transform_op.data_keys, params=params)
 
-            in_args = self._arguments_preproc(*args, data_keys=self.transform_op.data_keys)
+            in_args, _ = self._arguments_preproc(
+                *args, data_keys=self.transform_op.data_keys, params=params, broadcast_replay_masks=False
+            )
 
             if params is None:
                 raise ValueError(
@@ -476,10 +687,16 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     "or passing valid params into this function."
                 )
 
+            present = set(self.transform_op.data_keys)
+            extra_args = {
+                key: _validate_extra_args(self, value, params)
+                for key, value in self.extra_args.items()
+                if key in present
+            }
             outputs: List[DataType] = in_args
             for param in params[::-1]:
                 module = self.get_submodule(param.name)
-                outputs = self.transform_op.inverse(*outputs, module=module, param=param, extra_args=self.extra_args)
+                outputs = self.transform_op.inverse(*outputs, module=module, param=param, extra_args=extra_args)
                 if len(self.transform_op.data_keys) == 1 or not isinstance(outputs, (list, tuple)):
                     # One data key can itself hold a mask list; keep it as one argument for the next child.
                     outputs = [outputs]
@@ -514,6 +731,19 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 )
             if size is not None and entry.shape[-2:] != size:
                 raise ValueError(f"Mask list entry {i} must have spatial size {tuple(size)}; got {tuple(entry.shape)}.")
+
+    def _reject_coordinates_through_non_rigid_warps(self, data_keys: List[DataKey]) -> None:
+        # The check reads the pipeline, not the sampled gates, so a call raises at any ``p`` and whichever children
+        # ``random_apply`` draws: a pipeline cannot pass on some batches and fail on others.
+        for key in data_keys:
+            if key not in _KEYPOINTS_OPTIONS and key not in _BOXES_OPTIONS:
+                continue
+            for module in self.modules():
+                if isinstance(module, _NON_RIGID_WARPS):
+                    raise NotImplementedError(
+                        f"{type(module).__name__} does not support {key.name.lower()} inputs. "
+                        "See https://github.com/kornia/kornia/issues/4420."
+                    )
 
     def _validate_args_datakeys(
         self, *args: DataType, data_keys: List[DataKey], params: Optional[List[ParamItem]] = None
@@ -585,15 +815,94 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     f"(1 or {image_batch}); got image {tuple(image.shape)} and mask {tuple(mask.shape)}."
                 )
 
+    @staticmethod
+    def _record_fisheye_replay_dtypes(
+        sequential: nn.Module, params: List[ParamItem], dtypes: List[torch.dtype]
+    ) -> List[ParamItem]:
+        """Copy the draw and publish the same mask-slot precision in each nested replay cache."""
+        metadata = None
+        recorded = params
+        for index, param in enumerate(params):
+            child = sequential.get_submodule(param.name)
+            data = param.data
+            updated: Union[Dict[str, torch.Tensor], List[ParamItem]]
+            if isinstance(child, RandomFisheye) and isinstance(data, dict):
+                # One dtype per mask slot, or the image dtype for an image-only call. Empty tensors
+                # carry dtype without allocating elements or requiring a device sync on replay.
+                if metadata is None:
+                    metadata = {
+                        f"{_FISHEYE_REPLAY_DTYPE_PREFIX}{i}": torch.empty(0, dtype=dtype, device="cpu")
+                        for i, dtype in enumerate(dtypes)
+                    }
+                updated = {
+                    key: value for key, value in data.items() if not key.startswith(_FISHEYE_REPLAY_DTYPE_PREFIX)
+                }
+                updated.update(metadata)
+            elif (
+                isinstance(child, ImageSequential) and not isinstance(child, PatchSequential) and isinstance(data, list)
+            ):
+                updated = AugmentationSequential._record_fisheye_replay_dtypes(child, data, dtypes)
+                if updated is not data and isinstance(child, AugmentationSequential):
+                    # Image dispatch publishes an image-only fallback. Once the parent has processed its
+                    # masks, the completed draw is authoritative for both the parent and the inner cache.
+                    # The source tree has no temporary matrices from repeated-draw dispatch.
+                    child._params = updated
+            else:
+                continue
+            if updated is not data:
+                if recorded is params:
+                    recorded = list(params)
+                recorded[index] = ParamItem(param.name, updated)
+        return recorded
+
+    @staticmethod
+    def _fisheye_replay_dtypes(params: List[ParamItem]) -> List[torch.dtype]:
+        """Read the saved positional mask precisions from the fisheye draw."""
+        for param in params:
+            if not isinstance(param, ParamItem):
+                continue  # Patch-param records do not carry fisheye replay metadata.
+            if isinstance(param.data, dict):
+                dtypes = [
+                    value.dtype for key, value in param.data.items() if key.startswith(_FISHEYE_REPLAY_DTYPE_PREFIX)
+                ]
+            elif isinstance(param.data, list):
+                dtypes = AugmentationSequential._fisheye_replay_dtypes(param.data)
+            else:
+                continue
+            if dtypes:
+                return dtypes
+        return []
+
+    @staticmethod
+    def _mask_replay_dtypes(params: List[ParamItem], mask_count: int) -> List[torch.dtype]:
+        """Match replay masks to saved slots, or reuse a common dtype for every mask."""
+        if mask_count == 0:
+            return []
+        dtypes = AugmentationSequential._fisheye_replay_dtypes(params)
+        if not dtypes:
+            return []
+        if all(dtype == dtypes[0] for dtype in dtypes):
+            return [dtypes[0]] * mask_count
+        if len(dtypes) != mask_count:
+            raise ValueError("For mask-only replay with mixed precisions, supply all original masks in the same order.")
+        return dtypes
+
     def _arguments_preproc(
-        self, *args: DataType, data_keys: List[DataKey], params: Optional[List[ParamItem]] = None
-    ) -> List[DataType]:
+        self,
+        *args: DataType,
+        data_keys: List[DataKey],
+        params: Optional[List[ParamItem]] = None,
+        broadcast_replay_masks: bool = True,
+    ) -> Tuple[List[DataType], List[torch.dtype]]:
         # Resolve this call's image dtype before any mask is converted, so a mask that precedes the image in
         # dictionary insertion order uses it too, rather than the previous call's image dtype (or ``float32`` on
         # a fresh container). It is kept in a local rather than read back from ``self.input_dtype``, so the same
         # conversion happens under ``torch.export``, where that attribute is deliberately left untouched. Masks
-        # after an image use the most recent image, as before; a call with no image falls back to the attribute.
+        # after an image use the most recent image in the call. For mask-only fisheye replay, prefer the dtype
+        # attached to the saved draw over the last image seen by this container.
         working_dtype = self.input_dtype
+        mask_dtypes: List[torch.dtype] = []
+        replay_dtypes: List[torch.dtype] = []
         image_batch: Optional[int] = None
         has_image = False
         for arg, dcate in zip(args, data_keys):
@@ -608,8 +917,11 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     image_batch = arg.shape[0]
                 break
         if not has_image and params is not None:
-            # A replay has no image in this call; fall back to the batch its params were drawn for.
-            image_batch = self._batch_size_from_params(params)
+            # A forward replay can broadcast a singleton to the recorded batch. An inverse takes the
+            # masks as supplied, but must still use the same precision as a replay of that draw.
+            if broadcast_replay_masks:
+                image_batch = self._batch_size_from_params(params)
+            replay_dtypes = self._mask_replay_dtypes(params, data_keys.count(DataKey.MASK))
         inp: List[DataType] = []
         for arg, dcate in zip(args, data_keys):
             if DataKey.get(dcate) in _IMG_OPTIONS:
@@ -630,7 +942,12 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                             self.mask_dtype = arg[0].dtype
                     else:
                         self.mask_dtype = cast(torch.Tensor, arg).dtype
-                inp.append(self._preproc_mask(arg, working_dtype, image_batch))
+                dtype = replay_dtypes[len(mask_dtypes)] if replay_dtypes else working_dtype or torch.float32
+                if self.contains_3d_augmentation and isinstance(arg, torch.Tensor) and arg.ndim == 5:
+                    # The half-precision volume warp uses a float32 grid. Keep its labels at that precision too.
+                    dtype = _normalize_to_float32_or_float64(dtype)
+                mask_dtypes.append(dtype)
+                inp.append(self._preproc_mask(arg, dtype, image_batch))
             elif DataKey.get(dcate) in _KEYPOINTS_OPTIONS:
                 inp.append(self._preproc_keypoints(arg, dcate))
             elif DataKey.get(dcate) in _BOXES_OPTIONS:
@@ -639,46 +956,64 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 inp.append(arg)
             else:
                 raise NotImplementedError(f"input type of {dcate} is not implemented.")
-        return inp
+        return inp, mask_dtypes or [working_dtype or torch.float32]
 
     def _arguments_postproc(
         self, in_args: List[DataType], out_args: List[DataType], data_keys: List[DataKey]
     ) -> List[DataType]:
         out: List[DataType] = []
         for in_arg, out_arg, dcate in zip(in_args, out_args, data_keys):
-            if DataKey.get(dcate) in _IMG_OPTIONS:
+            key = DataKey.get(dcate)
+            if key in _IMG_OPTIONS:
                 # It is torch.Tensor type already.
                 out.append(out_arg)
                 # TODO: may add the float to integer (for masks), etc.
-            elif DataKey.get(dcate) in _MSK_OPTIONS:
+            elif key in _MSK_OPTIONS:
                 _out_m = self._postproc_mask(cast(MaskDataType, out_arg), cast(MaskDataType, in_arg))
                 out.append(_out_m)
 
-            elif DataKey.get(dcate) in _KEYPOINTS_OPTIONS:
-                _out_k = self._postproc_keypoint(in_arg, cast(Keypoints, out_arg), dcate)
-                if is_autocast_enabled() and isinstance(in_arg, (torch.Tensor, Keypoints)):
+            elif key in _KEYPOINTS_OPTIONS:
+                _out_k = self._postproc_keypoint(in_arg, cast(Keypoints, out_arg), key)
+                if (
+                    is_autocast_enabled()
+                    and key != DataKey.KEYPOINTS_EDGE
+                    and isinstance(in_arg, (torch.Tensor, Keypoints))
+                ):
                     if isinstance(_out_k, list):
                         _out_k = [i.type(in_arg.dtype) for i in _out_k]
                     else:
                         _out_k = _out_k.type(in_arg.dtype)
                 out.append(_out_k)
 
-            elif DataKey.get(dcate) in _BOXES_OPTIONS:
-                _out_b = self._postproc_boxes(in_arg, cast(Boxes, out_arg), dcate)
-                if is_autocast_enabled() and isinstance(in_arg, (torch.Tensor, Boxes)):
+            elif key in _BOXES_OPTIONS:
+                _out_b = self._postproc_boxes(in_arg, cast(Boxes, out_arg), key)
+                if (
+                    is_autocast_enabled()
+                    and isinstance(in_arg, (torch.Tensor, Boxes))
+                    and in_arg.dtype.is_floating_point
+                ):
                     if isinstance(_out_b, list):
                         _out_b = [i.type(in_arg.dtype) for i in _out_b]
                     else:
                         _out_b = _out_b.type(in_arg.dtype)
                 out.append(_out_b)
 
-            elif DataKey.get(dcate) in _CLS_OPTIONS:
+            elif key in _CLS_OPTIONS:
                 out.append(out_arg)
 
             else:
                 raise NotImplementedError(f"input type of {dcate} is not implemented.")
 
         return out
+
+    def _video_or_volume_shapes(self) -> str:
+        """Describe the input shapes this container accepts next to a video or 3D child, for a rejected rank."""
+        # A list, not next(generator, None), as in _preproc_mask. Read from the children at error time, so that a
+        # module unpickled from an older kornia, which lacks any newer attribute, still runs.
+        videos = [c for c in self.children() if isinstance(c, VideoSequential)]
+        if videos:
+            return "(" + ", ".join(videos[0].data_format) + ")"
+        return _VOLUME_BATCH_SHAPES
 
     def forward(
         self,
@@ -705,12 +1040,14 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             original_keys, data_keys, args, invalid_data = self._preproc_dict_data(cast(Dict[str, DataType], args[0]))
 
         original_data_keys = self.transform_op.preproc_datakeys(data_keys)
+        _warn_about_frames(original_data_keys)
         self.transform_op.data_keys = original_data_keys
 
         try:
             self._validate_args_datakeys(*args, data_keys=original_data_keys, params=params)
+            self._reject_coordinates_through_non_rigid_warps(original_data_keys)
 
-            in_args = self._arguments_preproc(*args, data_keys=original_data_keys, params=params)
+            in_args, replay_dtypes = self._arguments_preproc(*args, data_keys=original_data_keys, params=params)
 
             # Annotation handlers may read the matrix recorded by the image call. Process INPUT first for every child,
             # including nested containers and policies, then restore the caller's order below.
@@ -726,10 +1063,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 if not isinstance(inp, torch.Tensor):
                     raise ValueError(f"`INPUT` should be a torch.Tensor but `{type(inp)}` received.")
                 if self.contains_3d_augmentation and len(inp.shape) == 4:
-                    raise RuntimeError(
-                        f"3D augmentations in AugmentationSequential expect input shape "
-                        f"(D, H, W) or (B, C, D, H, W), but got {inp.shape}."
-                    )
+                    # A 4D tensor is ambiguous next to 3D augmentations: (C, D, H, W) or a 2D batch.
+                    _raise_input_rank_error(inp.shape, _VOLUME_BATCH_SHAPES)
 
             if params is None:
                 # image data must exist if params is not provided.
@@ -737,6 +1072,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     inp = in_args[0]
                     # A video input shall be BCDHW while an image input shall be BCHW
                     if self.contains_video_sequential or self.contains_3d_augmentation:
+                        if len(inp.shape) not in (3, 4, 5):
+                            _raise_input_rank_error(inp.shape, self._video_or_volume_shapes())
                         _, out_shape = self.autofill_dim(inp, dim_range=(3, 5))
                     else:
                         _, out_shape = self.autofill_dim(inp, dim_range=(2, 4))
@@ -744,14 +1081,37 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 else:
                     raise ValueError("`params` must be provided whilst INPUT is not in data_keys.")
 
+            # Validate only the options of data keys in this call; INPUT options also reach the matrix collection.
+            present = {*original_data_keys, DataKey.INPUT}
+            extra_args = {
+                key: _validate_extra_args(self, value, params)
+                for key, value in self.extra_args.items()
+                if key in present
+            }
             outputs: Union[torch.Tensor, List[DataType]] = in_args
             for param in params:
                 module = self.get_submodule(param.name)
-                outputs = self.transform_op.transform(*outputs, module=module, param=param, extra_args=self.extra_args)
+                if (
+                    type(module) in (ImageSequential, AugmentationSequential)
+                    and DataKey.INPUT in original_data_keys
+                    and not is_exporting()
+                    and (
+                        (type(module) is ImageSequential and self._transformation_matrix_arg in ("silent", "silence"))
+                        or any(key in _MSK_OPTIONS + _BOXES_OPTIONS + _KEYPOINTS_OPTIONS for key in original_data_keys)
+                    )
+                ):
+                    param = _remember_repeated_draws(module, param, set())
+                outputs = self.transform_op.transform(*outputs, module=module, param=param, extra_args=extra_args)
                 if len(self.transform_op.data_keys) == 1 or not isinstance(outputs, (list, tuple)):
                     # One data key can itself hold a mask list; keep it as one argument for the next child.
                     outputs = [outputs]
-                self._update_transform_matrix_by_module(module)
+                self._update_image_sequence_matrix(
+                    module,
+                    param,
+                    outputs[0],
+                    extra_args=extra_args.get(DataKey.INPUT),
+                    image_transformed=DataKey.INPUT in original_data_keys,
+                )
 
             if input_first_order != list(range(len(input_first_order))):
                 restore_order = [input_first_order.index(i) for i in range(len(input_first_order))]
@@ -762,7 +1122,11 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         finally:
             self.transform_op.data_keys = self.data_keys
         if not is_exporting():
-            self._params = params
+            self._params = (
+                self._record_fisheye_replay_dtypes(self, params, replay_dtypes)
+                if DataKey.INPUT in original_data_keys
+                else params
+            )
 
         if isinstance(original_keys, tuple):
             result = {k: v for v, k in zip(outputs, original_keys)}
@@ -1022,12 +1386,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 f"Integer mask labels must be exactly representable in {dtype}. "
                 "Use a float64 image where supported or remap labels to smaller integers."
             )
-            if mask.device.type == "mps" and torch_version_lt(2, 13, 0):
-                # Older MPS has no asynchronous assertion kernel. Do not skip a correctness check there.
-                if not bool(exact):
-                    raise RuntimeError(message)
-            else:
-                torch._assert_async(exact, message)
+            _check_async(exact, message)
         return converted
 
     @staticmethod
@@ -1110,35 +1469,29 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         return arg.to(ref.dtype)
 
     def _preproc_boxes(self, arg: DataType, dcate: DataKey) -> Boxes:
-        if DataKey.get(dcate) in [DataKey.BBOX]:
-            mode = "vertices_plus"
-        elif DataKey.get(dcate) in [DataKey.BBOX_XYXY]:
-            mode = "xyxy_plus"
-        elif DataKey.get(dcate) in [DataKey.BBOX_XYWH]:
-            mode = "xywh"
-        else:
-            raise ValueError(f"Unsupported mode `{DataKey.get(dcate).name}`.")
+        key = DataKey.get(dcate)
+        spec = _box_key(key)
         if isinstance(arg, Boxes):
             return arg
         if self.contains_video_sequential:
-            arg = cast(torch.Tensor, arg)
-            return VideoBoxes.from_tensor(arg)
+            # Explicit xyxy keys also accept their own (B, T, N, 4) output on replay and inverse.
+            if spec.mode == "xyxy" and isinstance(arg, torch.Tensor) and arg.ndim == 4:
+                return _video_boxes(spec.import_boxes(arg.flatten(0, 1)), arg.shape[1])
+            # All keys accept four corners per frame. The bare keys and xywh retain their legacy imports.
+            corner_mode = "vertices_plus" if spec.bare or key == DataKey.BBOX_XYWH else "vertices"
+            video = VideoBoxes._from_corners(cast(torch.Tensor, arg), mode=corner_mode, inclusive=spec.bare)
+            if not spec.bare:
+                video._drop_empty()
+            video._index_frame = spec.pixel_centre
+            return video
         if self.contains_3d_augmentation:
             raise NotImplementedError("3D box handlers are not yet supported.")
-        arg = cast(torch.Tensor, arg)
-        return Boxes.from_tensor(arg, mode=mode)
+        return spec.import_boxes(cast(torch.Tensor, arg))
 
     def _postproc_boxes(
         self, in_arg: DataType, out_arg: Boxes, dcate: DataKey
     ) -> Union[torch.Tensor, List[torch.Tensor], Boxes]:
-        if DataKey.get(dcate) in [DataKey.BBOX]:
-            mode = "vertices_plus"
-        elif DataKey.get(dcate) in [DataKey.BBOX_XYXY]:
-            mode = "xyxy_plus"
-        elif DataKey.get(dcate) in [DataKey.BBOX_XYWH]:
-            mode = "xywh"
-        else:
-            raise ValueError(f"Unsupported mode `{DataKey.get(dcate).name}`.")
+        mode = _box_key(DataKey.get(dcate)).mode
 
         # TODO: handle 3d scenarios
         if isinstance(in_arg, Boxes):
@@ -1151,8 +1504,19 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
 
     def _preproc_keypoints(self, arg: DataType, dcate: DataKey) -> Keypoints:
         dtype = None
+        edge = DataKey.get(dcate) == DataKey.KEYPOINTS_EDGE
+        if edge and isinstance(arg, torch.Tensor):
+            # Keep continuous edge coordinates through the pipeline. Cast once at export for floating inputs.
+            arg = arg.to(torch.promote_types(arg.dtype, torch.float32))
 
         if self.contains_video_sequential:
+            if isinstance(arg, VideoKeypoints):
+                return arg
+            if isinstance(arg, Keypoints):
+                raise TypeError(
+                    "A VideoSequential pipeline needs VideoKeypoints or a (B, T, N, 2) tensor for its keypoints, which"
+                    " carry the number of frames per video. Got Keypoints."
+                )
             arg = cast(Union[torch.Tensor, List[torch.Tensor]], arg)
             if isinstance(arg, list):
                 if not torch.is_floating_point(arg[0]):
@@ -1162,6 +1526,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 dtype = arg.dtype
                 arg = arg.float()
             video_result = VideoKeypoints.from_tensor(arg)
+            video_result._edge_frame = edge
             return video_result.type(dtype) if dtype else video_result
         if self.contains_3d_augmentation:
             raise NotImplementedError("3D keypoint handlers are not yet supported.")
@@ -1173,6 +1538,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             arg = arg.float()
         # TODO: Add List[torch.Tensor] in the future.
         result = Keypoints.from_tensor(arg)
+        result._edge_frame = edge
         return result.type(dtype) if dtype else result
 
     def _postproc_keypoint(
@@ -1181,4 +1547,11 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         if isinstance(in_arg, Keypoints):
             return out_arg
 
-        return out_arg.to_tensor()
+        out = out_arg.to_tensor()
+        if (
+            DataKey.get(dcate) == DataKey.KEYPOINTS_EDGE
+            and isinstance(in_arg, torch.Tensor)
+            and in_arg.is_floating_point()
+        ):
+            return cast(torch.Tensor, out).to(in_arg.dtype)
+        return out

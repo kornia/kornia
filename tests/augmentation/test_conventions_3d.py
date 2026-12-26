@@ -29,10 +29,10 @@ import kornia.augmentation as K
 
 from testing.base import (
     BaseTester,
+    requires_torchscript,
     supports_bilinear_3d_grid_sample,
     supports_nearest_3d_grid_sample,
     supports_replicate_padding_3d,
-    supports_unit_size_3d_affine_grid,
 )
 
 
@@ -136,8 +136,6 @@ class Test3DAugmentationConventions(BaseTester):
         # _LinAlgError here, because a size-1 axis makes the vertices coplanar.
         if not supports_bilinear_3d_grid_sample(device, dtype):
             pytest.skip("bilinear 3D grid_sample is unavailable for this device and dtype")
-        if not supports_unit_size_3d_affine_grid(device, dtype):
-            pytest.skip("3D affine_grid cannot build a size-1 axis for this device and dtype")
         volume = torch.arange(120, device=device, dtype=dtype).reshape(1, 1, 4, 5, 6)
         for augmentation in (K.CenterCrop3D(size, p=1.0), K.RandomCrop3D(size, p=1.0)):
             output = augmentation(volume)
@@ -163,23 +161,15 @@ class Test3DAugmentationConventions(BaseTester):
         self.assert_close(affine(volume), volume)
         self.assert_close(rotation(volume), volume)
 
-    def test_wart_random_perspective3d_identity_align_corners_false_4503(self, device, dtype):
-        # #4503: the default false-setting perspective path still mixes coordinate normalizations. A zero
-        # distortion matrix is identity, but a non-constant volume is resampled away from its voxel centres.
+    def test_convention_random_perspective3d_identity_under_either_align_corners_4503(self, device, dtype):
+        # #4503: the 3D normalization follows the flag handed to grid_sample, so a zero-distortion perspective
+        # warp is an identity under both settings. Before the fix the default False setting resampled this
+        # non-constant volume away from its voxel centres by more than 1.
         if not supports_bilinear_3d_grid_sample(device, dtype):
             pytest.skip("bilinear 3D grid_sample is unavailable for this device and dtype")
-        volume = torch.arange(60, device=device, dtype=dtype).reshape(1, 1, 3, 4, 5)
-        default = K.RandomPerspective3D(0.0, p=1.0)
-        aligned = K.RandomPerspective3D(0.0, p=1.0, align_corners=True)
-        assert (default(volume) - volume).abs().max() > 1
-        self.assert_close(aligned(volume), volume)
-
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason="3D normalization ignores align_corners, #4503")
-    def test_convention_random_perspective3d_identity_align_corners_false(self, device, dtype):
-        if not supports_bilinear_3d_grid_sample(device, dtype):
-            pytest.skip("bilinear 3D grid_sample is unavailable for this device and dtype")
-        volume = torch.arange(60, device=device, dtype=dtype).reshape(1, 1, 3, 4, 5)
+        volume = torch.arange(60, device=device, dtype=dtype).reshape(1, 1, 3, 4, 5) / 64
         self.assert_close(K.RandomPerspective3D(0.0, p=1.0)(volume), volume)
+        self.assert_close(K.RandomPerspective3D(0.0, p=1.0, align_corners=True)(volume), volume)
 
     @pytest.mark.parametrize("size", [(1, 4, 5), (4, 1, 5), (4, 5, 1), (1, 1, 5), (1, 4, 1), (4, 1, 1), (1, 1, 1)])
     @pytest.mark.parametrize("align_corners", [False, True])
@@ -238,6 +228,7 @@ class Test3DAugmentationConventions(BaseTester):
             else:
                 assert not torch.allclose(mapped[..., axis], points[..., axis], atol=1e-2)
 
+    @requires_torchscript
     @pytest.mark.parametrize(
         "depth,height,width", [(1, 4, 5), (4, 1, 5), (4, 5, 1), (1, 1, 5), (1, 4, 1), (4, 1, 1), (1, 1, 1), (2, 3, 4)]
     )

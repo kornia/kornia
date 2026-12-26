@@ -83,15 +83,14 @@ class ResizeGenerator(RandomGeneratorBase):
         ).repeat(batch_size, 1, 1)
 
         if isinstance(self.output_size, int):
-            aspect_ratio = w / h
-            output_size = _side_to_image_size(self.output_size, aspect_ratio, self.side)
+            output_size = _side_to_image_size(self.output_size, h, w, self.side)
         else:
             output_size = self.output_size
 
         if not (
             len(output_size) == 2
-            and isinstance(output_size[0], (int,))
-            and isinstance(output_size[1], (int,))
+            and isinstance(output_size[0], (int, torch.SymInt))
+            and isinstance(output_size[1], (int, torch.SymInt))
             and output_size[0] > 0
             and output_size[1] > 0
         ):

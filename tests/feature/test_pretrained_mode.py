@@ -31,19 +31,26 @@ from torch import nn
 
 from kornia.feature import (
     ALIKED,
+    CLIDD,
     DISK,
     SOLD2,
     DeDoDe,
     DeFMO,
+    DoGAffNetHardNet,
+    DoGHardNet,
+    GFTTAffNetHardNet,
     HardNet,
     HardNet8,
+    HesAffNetHardNet,
     HyNet,
     KeyNet,
     KeyNetAffNetHardNet,
     KeyNetDetector,
+    KeyNetHardNet,
     LAFAffNetShapeEstimator,
     LAFDescriptor,
     LightGlue,
+    LightGlueMatcher,
     LoFTR,
     OriNet,
     SOLD2_detector,
@@ -51,7 +58,6 @@ from kornia.feature import (
     TFeat,
     XFeat,
 )
-from kornia.feature.sold2 import sold2, sold2_detector
 
 from testing.base import BaseTester
 
@@ -77,6 +83,7 @@ _RANDOM_INIT = [
     pytest.param(lambda: LoFTR(pretrained=None), id="LoFTR"),
     pytest.param(XFeat, id="XFeat"),
     pytest.param(lambda: ALIKED(model_name="aliked-n16"), id="ALIKED"),
+    pytest.param(lambda: CLIDD("A48"), id="CLIDD"),
     pytest.param(DISK, id="DISK", marks=pytest.mark.slow),
     # The B descriptor: the default G one downloads the DINOv2 backbone in its constructor.
     pytest.param(lambda: DeDoDe(descriptor_model="B"), id="DeDoDe", marks=pytest.mark.slow),
@@ -89,6 +96,14 @@ _WEIGHTED = [
     pytest.param(lambda: LoFTR("outdoor"), id="LoFTR"),
     pytest.param(XFeat.from_pretrained, id="XFeat"),
     pytest.param(lambda: ALIKED.from_pretrained("aliked-n16"), id="ALIKED"),
+    pytest.param(lambda: CLIDD.from_pretrained("A48"), id="CLIDD"),
+    pytest.param(lambda: GFTTAffNetHardNet(num_features=8), id="GFTTAffNetHardNet"),
+    pytest.param(lambda: HesAffNetHardNet(num_features=8), id="HesAffNetHardNet"),
+    pytest.param(lambda: DoGHardNet(num_features=8), id="DoGHardNet"),
+    pytest.param(lambda: DoGAffNetHardNet(num_features=8), id="DoGAffNetHardNet"),
+    pytest.param(lambda: KeyNetHardNet(num_features=8), id="KeyNetHardNet"),
+    pytest.param(lambda: KeyNetAffNetHardNet(num_features=8), id="KeyNetAffNetHardNet"),
+    pytest.param(LightGlueMatcher, id="LightGlueMatcher"),
     pytest.param(DISK.from_pretrained, id="DISK", marks=pytest.mark.slow),
     # The pair of the DeDoDe.from_pretrained doctest, which CI prefetches; the default G descriptor is 2.2 GB.
     pytest.param(
@@ -117,6 +132,12 @@ class TestPretrainedMode(BaseTester):
         for key, value in expected.items():
             assert torch.equal(actual[key], value), key
 
+    @pytest.mark.parametrize("cls", [OriNet, LAFAffNetShapeEstimator])
+    def test_incomplete_flat_weights_cannot_leave_the_model_random(self, cls, monkeypatch):
+        monkeypatch.setattr(inspect.getmodule(cls), "load_state_dict_from_url", lambda *args, **kwargs: {})
+        with pytest.raises(RuntimeError, match="Missing key"):
+            cls(pretrained=True)
+
     @pytest.mark.parametrize("factory", _RANDOM_INIT)
     def test_random_init_is_training_mode(self, factory):
         model = _network(factory())
@@ -124,10 +145,7 @@ class TestPretrainedMode(BaseTester):
         assert all(m.training for m in model.modules())
 
     @pytest.mark.parametrize("factory", _WEIGHTED)
-    def test_weighted_factories_are_eval(self, factory, monkeypatch):
-        # SOLD2_detector fetches the wireframe checkpoint from a URL whose file CI does not prefetch; SOLD2's mirror
-        # serves the same bytes and is prefetched.
-        monkeypatch.setitem(sold2_detector.urls, "wireframe", sold2.urls["wireframe"])
+    def test_weighted_factories_are_eval(self, factory):
         model = factory()
         assert not model.training
         assert not any(m.training for m in model.modules())
@@ -185,18 +203,44 @@ class TestPretrainedMode(BaseTester):
         assert {module.training for module in model.modules()} == {expected_training}
         for name, value in weights.items():
             self.assert_close(model.state_dict()[name], value)
+        if source == "url":
+            wrapper = LightGlueMatcher("superpoint", params=config)
+            assert wrapper.training is expected_training
+            assert {module.training for module in wrapper.modules()} == {expected_training}
+            for name, value in weights.items():
+                self.assert_close(wrapper.matcher.state_dict()[name], value)
 
-    @pytest.mark.slow
     def test_composites_build_pretrained_eval_modules(self):
-        # The containers (LocalFeature, KeyNetDetector, LAFOrienter, LAFDescriptor) never set their own mode; the
-        # learned networks they hold are built with their weights and come back in evaluation mode.
+        # Self-contained pipelines (KeyNetAffNetHardNet and the other presets in _WEIGHTED) return in evaluation mode
+        # at the root and across all submodules. KeyNetDetector and LAFDescriptor take caller modules, so they put only
+        # their default pretrained KeyNet / HardNet in evaluation mode, report training=True at the root, and preserve
+        # the mode of any module passed in.
         learned = (HardNet, OriNet, LAFAffNetShapeEstimator, KeyNet)
         composite = KeyNetAffNetHardNet(num_features=8)
         networks = [m for m in composite.modules() if isinstance(m, learned)]
         assert {type(m) for m in networks} == set(learned)
-        assert not any(m.training for net in networks for m in net.modules())
+        assert not composite.training
+        assert not any(m.training for m in composite.modules())
+
+        detector = KeyNetDetector(num_features=8)
+        assert detector.training is True
+        assert not detector.model.training
+        assert not any(m.training for m in detector.model.modules())
+        for training in (True, False):
+            ori = nn.Identity().train(training)
+            aff = nn.Identity().train(not training)
+            det = KeyNetDetector(num_features=8, ori_module=ori, aff_module=aff)
+            assert det.training is True
+            assert det.ori.training is training
+            assert det.aff.training is (not training)
 
         descriptor = LAFDescriptor(None)
+        assert descriptor.training is True
         networks = [m for m in descriptor.modules() if isinstance(m, learned)]
         assert [type(m) for m in networks] == [HardNet]
         assert not any(m.training for m in networks[0].modules())
+        for training in (True, False):
+            patch_desc = nn.Identity().train(training)
+            wrapped = LAFDescriptor(patch_desc)
+            assert wrapped.training is True
+            assert wrapped.descriptor.training is training

@@ -21,63 +21,51 @@ import torch
 from kornia.core.check import ShapeError
 from kornia.feature import HardNet, HardNet8, HyNet, MKDDescriptor, SIFTDescriptor, SOSNet, TFeat
 
-from testing.base import BaseTester, supports_conv2d, supports_replicate_padding
+from testing.base import BaseTester, requires_torchscript, supports_conv2d, supports_replicate_padding
 
 
 class TestHardNet(BaseTester):
-    @pytest.mark.slow
-    def test_shape(self, device):
-        inp = torch.ones(1, 1, 32, 32, device=device)
-        hardnet = HardNet(pretrained=False).to(device)
-        hardnet.eval()  # batchnorm with size 1 is not allowed in train mode
-        out = hardnet(inp)
-        assert out.shape == (1, 128)
-
-    @pytest.mark.slow
-    def test_shape_batch(self, device):
-        inp = torch.ones(4, 1, 32, 32, device=device)
-        hardnet = HardNet(pretrained=False).to(device).eval()
-        out = hardnet(inp)
-        assert out.shape == (4, 128)
+    def test_empty_batch(self, device, dtype):
+        # A batch of zero patches returns an empty descriptor batch, in the dtype a non-empty call returns.
+        model = HardNet(pretrained=False).to(device, dtype).eval()
+        one = model(torch.ones(1, 1, 32, 32, device=device, dtype=dtype))
+        out = model(torch.zeros(0, 1, 32, 32, device=device, dtype=dtype))
+        assert out.shape == (0, one.shape[1])
+        assert out.dtype == one.dtype
+        assert out.device == one.device
 
     def test_gradcheck(self, device):
         patches = torch.rand(2, 1, 32, 32, device=device, dtype=torch.float64)
         hardnet = HardNet(pretrained=False).to(patches.device, patches.dtype).eval()
         self.gradcheck(hardnet, (patches,), eps=1e-4, atol=1e-4, nondet_tol=1e-8)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
+        # `torch.ones` is standardised to an all-zero patch, which any weights map to the constant 1/sqrt(128): random
+        # patches and scripting the same instance make the comparison depend on the weights (see TestSOSNet::test_jit).
         B, C, H, W = 2, 1, 32, 32
-        patches = torch.ones(B, C, H, W, device=device, dtype=dtype)
+        patches = torch.rand(B, C, H, W, device=device, dtype=dtype)
         model = HardNet(pretrained=False).to(patches.device, patches.dtype).eval()
-        model_jit = torch.jit.script(HardNet(pretrained=False).to(patches.device, patches.dtype).eval())
+        model_jit = torch.jit.script(model)
         self.assert_close(model(patches), model_jit(patches))
 
 
 class TestHardNet8(BaseTester):
-    def test_shape(self, device):
-        inp = torch.ones(1, 1, 32, 32, device=device)
-        hardnet = HardNet8(pretrained=False).to(device)
-        hardnet.eval()  # batchnorm with size 1 is not allowed in train mode
-        out = hardnet(inp)
-        assert out.shape == (1, 128)
+    def test_empty_batch(self, device, dtype):
+        # A batch of zero patches returns an empty descriptor batch, in the dtype a non-empty call returns.
+        model = HardNet8(pretrained=False).to(device, dtype).eval()
+        one = model(torch.ones(1, 1, 32, 32, device=device, dtype=dtype))
+        out = model(torch.zeros(0, 1, 32, 32, device=device, dtype=dtype))
+        assert out.shape == (0, one.shape[1])
+        assert out.dtype == one.dtype
+        assert out.device == one.device
 
-    def test_shape_batch(self, device):
-        inp = torch.ones(4, 1, 32, 32, device=device)
-        hardnet = HardNet8(pretrained=False).to(device).eval()
-        out = hardnet(inp)
-        assert out.shape == (4, 128)
-
-    @pytest.mark.skip("jacobian not well computed")
-    def test_gradcheck(self, device):
-        patches = torch.rand(2, 1, 32, 32, device=device, dtype=torch.float32)
-        hardnet = HardNet8(pretrained=False).to(patches.device, patches.dtype).eval()
-        self.gradcheck(hardnet, (patches,), eps=1e-4, atol=1e-4)
-
+    @requires_torchscript
     def test_jit(self, device, dtype):
         B, C, H, W = 2, 1, 32, 32
-        patches = torch.ones(B, C, H, W, device=device, dtype=dtype)
+        patches = torch.rand(B, C, H, W, device=device, dtype=dtype)  # see TestHardNet::test_jit
         model = HardNet8(pretrained=False).to(patches.device, patches.dtype).eval()
-        model_jit = torch.jit.script(HardNet8(pretrained=False).to(patches.device, patches.dtype).eval())
+        model_jit = torch.jit.script(model)
         self.assert_close(model(patches), model_jit(patches))
 
     def test_untrained_descriptors_are_distinct_5692(self, device, dtype):
@@ -103,10 +91,12 @@ class TestHardNet8(BaseTester):
         expected = torch.nn.functional.normalize(torch.nn.functional.normalize(features, dim=1)[:, :128], dim=1)
         self.assert_close(model(patches), expected)
 
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"),
+        reason="half-precision rounding leaves a noise gradient on the degenerate placeholder as well",
+    )
     def test_untrained_model_is_trainable_5692(self, device, dtype):
         # The all-ones placeholder made the normalised output constant, so the gradient was zero (~1e-15).
-        if dtype in (torch.float16, torch.bfloat16):
-            pytest.skip("half-precision rounding leaves a noise gradient on the degenerate placeholder as well")
         torch.manual_seed(0)
         patches = torch.rand(4, 1, 32, 32, device=device, dtype=dtype)
         model = HardNet8(pretrained=False).to(device, dtype).eval()

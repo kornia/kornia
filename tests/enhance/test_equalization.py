@@ -23,10 +23,12 @@ import torch
 
 from kornia import enhance
 from kornia.core._compat import torch_version_ge
+from kornia.core.check import are_checks_enabled, disable_checks, enable_checks
 from kornia.enhance.equalization import _compute_tiles
 from kornia.geometry import rotate
 
-from testing.base import BaseTester
+from testing.base import BaseTester, raises_value_check
+from testing.default_device import default_device
 
 
 def _clahe_interpolation_reference(img, luts, tile_size):
@@ -34,8 +36,13 @@ def _clahe_interpolation_reference(img, luts, tile_size):
     # these centres pixel by pixel, independently of production's half-tile indexing.
     values = img.detach().cpu().double()
     tables = luts.detach().cpu().double()
+    scale = 255 * (1 + 2**-21) if img.dtype in (torch.float32, torch.float64) else 255
     expected = torch.zeros_like(values)
     gh, gw = tables.shape[1:3]
+    # Preserve the input dtype's lookup quantization, the 8-bit level with 255 raised by four float32 epsilons in
+    # float32 and float64; this reference tests only interpolation. Computed once on the input's device: the same
+    # elementwise product and truncation per pixel, without a device round trip for each.
+    levels = (img * scale).long().cpu()
     for y in range(values.shape[-2]):
         fy = (y + 0.5) / tile_size[0] - 0.5
         y0 = math.floor(fy)
@@ -44,8 +51,7 @@ def _clahe_interpolation_reference(img, luts, tile_size):
             fx = (x + 0.5) / tile_size[1] - 0.5
             x0 = math.floor(fx)
             ax = fx - x0
-            # Preserve the input dtype's lookup quantization; this reference tests only interpolation.
-            index = (img[..., y, x] * 255).long().cpu().unsqueeze(-1)
+            index = levels[..., y, x].unsqueeze(-1)
             for row, wy in [(y0, 1 - ay), (y0 + 1, ay)]:
                 for col, wx in [(x0, 1 - ax), (x0 + 1, ax)]:
                     lut = tables[:, min(max(row, 0), gh - 1), min(max(col, 0), gw - 1)]
@@ -165,7 +171,6 @@ class TestEqualization(BaseTester):
     @pytest.mark.parametrize(
         "B, clip, grid, exception_type, expected_error_msg",
         [
-            (0, 1.0, (2, 2), ValueError, "Invalid input tensor, it is empty."),  # from perform_keep_shape_image
             (1, 1, (2, 2), TypeError, "Input clip_limit type is not float. Got"),
             (1, 2.0, 2, TypeError, "Input grid_size type is not Tuple. Got"),
             (1, 2.0, (2, 2, 2), TypeError, "Input grid_size is not a Tuple with 2 elements. Got 3"),
@@ -236,7 +241,7 @@ class TestEqualization(BaseTester):
 
         y = enhance.equalize_clahe(x, 40.0, (1, 1))
 
-        assert y.sum().item() == pytest.approx(8416 / 255)
+        assert y.sum().item() == pytest.approx(8539 / 255)
         assert y.max().item() == pytest.approx(1.0)
 
     @pytest.mark.parametrize("grid_size", [(1, 1), (1, 2), (2, 1), (2, 2)])
@@ -248,16 +253,17 @@ class TestEqualization(BaseTester):
         assert out.shape == img.shape
         assert torch.isfinite(out).all()
 
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"), reason="1.0000001 and -1e-7 round to 1 and 0 in half precision"
+    )
     def test_histogram_skips_out_of_range(self, device, dtype):
-        # torch.histc on CPU counts only values inside [min, max] and _tiles_histc must too. 1.0000001 and
-        # -1e-7 are inside the window equalize_clahe admits (see RandomClahe's warning and #4564), and MPS's
-        # torch.histc counts them, so this also pins CPU/MPS parity.
+        # Like torch.histc on CPU, _tiles_histc counts only values inside [0, 1]. 1.0000001 and -1e-7 are inside the
+        # window equalize_clahe admits (see RandomClahe's warning and #4564), and MPS's torch.histc counts them, so
+        # this also pins CPU/MPS parity. With 4 bins a value is counted in (x * 3).long(): 0.5 in 1 and 0.25 in 0.
         from kornia.enhance.equalization import _tiles_histc
 
-        if dtype in (torch.float16, torch.bfloat16):
-            pytest.skip("1.0000001 and -1e-7 round to 1 and 0 in half precision")
         tiles = torch.tensor([[0.5, 1.0000001, -1e-7, 0.25]], device=device, dtype=dtype)
-        expected = torch.tensor([[0.0, 1.0, 1.0, 0.0]], device=device, dtype=dtype)
+        expected = torch.tensor([[1.0, 1.0, 0.0, 0.0]], device=device, dtype=dtype)
         self.assert_close(_tiles_histc(tiles, 4), expected)
 
     def test_dynamo(self, device, dtype, torch_optimizer):
@@ -285,30 +291,32 @@ class TestEqualization(BaseTester):
 
         self.gradcheck(grad_rot, (inputs, 40.0, grid_size, True), nondet_tol=1e-4)
 
-    @pytest.mark.skip(reason="args and kwargs in decorator")
-    def test_jit(self, device, dtype):
-        batch_size, channels, height, width = 1, 2, 10, 20
-        inp = torch.rand(batch_size, channels, height, width, device=device, dtype=dtype)
-        op = enhance.equalize_clahe
-        op_script = torch.jit.script(op)
-        self.assert_close(op(inp), op_script(inp))
-
-    def test_module(self):
-        # equalize_clahe is only a function
-        pass
-
+    @pytest.mark.cuda_device_assert
     @pytest.mark.parametrize("scale, shift", [(2.0, 0.0), (1.0, -1.0)])
-    def test_out_of_range_input_names_the_range(self, scale, shift, device, dtype):
+    def test_out_of_range_input_names_the_range(self, scale, shift, device, dtype, capfd):
         # kornia#4564: the tile-LUT gather used to fail with a raw
         # "index ... is out of bounds for dimension 5 with size 256". MPS range-checks it too
         # (kornia#4600): from torch 2.13 the assert is asynchronous there, so the message arrives at
         # the sync.
-        if device.type == "cuda":
-            pytest.skip("not on CUDA: the value assert is a device-side assert that poisons the context")
         torch.manual_seed(0)
         x = torch.rand(2, 3, 32, 40, device=device, dtype=dtype) * scale + shift
-        with pytest.raises(RuntimeError, match=r"equalize_clahe expects input values in \[0, 1\]"):
+        with raises_value_check(device, r"equalize_clahe expects input values in \[0, 1\]", capfd):
             _sync(enhance.equalize_clahe(x).device)
+
+    @pytest.mark.cuda_device_assert
+    def test_out_of_range_input_names_the_range_with_checks_disabled(self, device, dtype, capfd):
+        # The range check keeps the gather in bounds, so it runs with checks disabled too (``python -O``,
+        # ``KORNIA_CHECKS=0``): compiled on the CPU, the gather with an index out of range terminates the process.
+        torch.manual_seed(0)
+        x = torch.rand(2, 3, 32, 40, device=device, dtype=dtype) * 2.0
+        were_checks_enabled = are_checks_enabled()
+        disable_checks()
+        try:
+            with raises_value_check(device, r"equalize_clahe expects input values in \[0, 1\]", capfd):
+                _sync(enhance.equalize_clahe(x).device)
+        finally:
+            if were_checks_enabled:
+                enable_checks()
 
     def test_input_the_lookup_can_index_is_still_accepted(self, device, dtype):
         # The check covers exactly the domain the gather can index, so a hair above 1 keeps working.
@@ -322,19 +330,41 @@ class TestEqualization(BaseTester):
         compiled = torch.compile(enhance.equalize_clahe, fullgraph=True, backend="eager")
         self.assert_close(compiled(x), enhance.equalize_clahe(x))
 
-    def test_dynamo_fullgraph_out_of_range_input_names_the_range(self, device, dtype):
+    @pytest.mark.cuda_device_assert
+    def test_dynamo_fullgraph_out_of_range_input_names_the_range(self, device, dtype, capfd):
         # The compiled graph has to carry the same check: on MPS kornia#4600 is only fixed while
         # compiling if the asynchronous assert is traced, because a host read cannot be.
-        if device.type == "cuda":
-            pytest.skip("not on CUDA: the value assert is a device-side assert that poisons the context")
         if device.type == "mps" and not torch_version_ge(2, 13):
             pytest.skip("no MPS kernel for _assert_async before torch 2.13, so the check is skipped here")
         torch.manual_seed(0)
         x = torch.rand(2, 3, 32, 40, device=device, dtype=dtype) * 2.0
         torch._dynamo.reset()
         compiled = torch.compile(enhance.equalize_clahe, fullgraph=True, backend="eager")
-        with pytest.raises(RuntimeError, match=r"equalize_clahe expects input values in \[0, 1\]"):
+        with raises_value_check(device, r"equalize_clahe expects input values in \[0, 1\]", capfd):
             _sync(compiled(x).device)
+
+    @pytest.mark.cuda_device_assert
+    def test_dynamo_grad_out_of_range_input_names_the_range(self, device, dtype, capfd):
+        # The range check keeps the gather in bounds, so a compiled torch.func.grad keeps it, although a compiled
+        # functorch transform skips the value checks that guard no index.
+        if device.type == "mps" and not torch_version_ge(2, 13):
+            pytest.skip("no MPS kernel for _assert_async before torch 2.13, so the check is skipped here")
+        if not torch_version_ge(2, 14):
+            pytest.skip("Dynamo in torch 2.9.1 and older cannot compile torch.func.grad over equalize_clahe")
+        x = torch.linspace(0, 2, 2 * 3 * 32 * 40, device=device, dtype=dtype).reshape(2, 3, 32, 40)
+        torch._dynamo.reset()
+        gradient = torch.func.grad(lambda image: enhance.equalize_clahe(image).sum())
+        compiled = torch.compile(gradient, fullgraph=True, backend="eager")
+        # An exception inside compiled torch.func.grad can leave saved-tensor hooks disabled. Keep the expected
+        # failure in an outer context that restores the caller's hook state, including on that error path.
+        with (
+            torch.autograd.graph.disable_saved_tensors_hooks("compiled torch.func.grad value-check test"),
+            raises_value_check(device, r"equalize_clahe expects input values in \[0, 1\]", capfd),
+        ):
+            _sync(compiled(x).device)
+        # A later checkpoint or saved-tensor-hook test must still be able to install its hooks.
+        with torch.autograd.graph.saved_tensors_hooks(lambda tensor: tensor, lambda tensor: tensor):
+            pass
 
     @pytest.fixture
     def img(self, device, dtype):
@@ -343,46 +373,14 @@ class TestEqualization(BaseTester):
         return torch.arange(width, device=device).div(float(width - 1))[None].expand(height, width)[None][None]
 
     def test_he(self, img):
-        # should be similar to enhance.equalize but slower. Similar because the lut is computed in a different way.
-        clip_limit: float = 0.0
-        grid_size: Tuple = (1, 1)
-        res = enhance.equalize_clahe(img, clip_limit=clip_limit, grid_size=grid_size)
-        # NOTE: for next versions we need to improve the computation of the LUT
-        # and test with a better image
-        self.assert_close(
-            res[..., 0, :],
-            torch.tensor(
-                [
-                    [
-                        [
-                            0.051,
-                            0.102,
-                            0.1490,
-                            0.2000,
-                            0.251,
-                            0.2980,
-                            0.3490,
-                            0.3490,
-                            0.451,
-                            0.451,
-                            0.5490,
-                            0.5490,
-                            0.651,
-                            0.651,
-                            0.6980,
-                            0.7490,
-                            0.8000,
-                            0.851,
-                            0.902,
-                            1.0000,
-                        ]
-                    ]
-                ],
-                dtype=res.dtype,
-                device=res.device,
-            ),
-            low_tolerance=True,
-        )
+        # With no clip limit and one tile this is global equalization with OpenCV's rounded LUT: the 20-step ramp maps
+        # to 20 evenly spaced levels, round(12.75 * (i + 1)) with ties to even, as an exact rational evaluation of
+        # CLAHE gives. Counting each pixel in floor(256 x) instead of the entry floor(255 x) it reads merged four pairs
+        # of neighbouring steps (#6181).
+        res = enhance.equalize_clahe(img, clip_limit=0.0, grid_size=(1, 1))
+        levels = [13, 26, 38, 51, 64, 76, 89, 102, 115, 128, 140, 153, 166, 178, 191, 204, 217, 230, 242, 255]
+        expected = torch.tensor(levels, dtype=res.dtype, device=res.device) / 255
+        self.assert_close(res[0, 0, 0], expected, rtol=0, atol=0)
 
     def test_ahe(self, img):
         clip_limit: float = 0.0
@@ -426,8 +424,8 @@ class TestEqualization(BaseTester):
         # its range; piling them into the first 6 bins mapped every pixel but the first above 0.77. No other test
         # pins the values of the differentiable path's soft histogram.
         expected_row = torch.tensor(
-            [0.2235, 0.3333, 0.332, 0.2967, 0.4431, 0.4458, 0.4078, 0.4431, 0.5556, 0.4444]
-            + [0.6667, 0.5922, 0.6301, 0.6667, 0.7033, 0.668, 0.7765, 0.8523, 0.851, 1.0],
+            [0.2235, 0.3333, 0.332, 0.2967, 0.4431, 0.4458, 0.4078, 0.5569, 0.5556, 0.5176]
+            + [0.6667, 0.6654, 0.6301, 0.7765, 0.7791, 0.7412, 0.8902, 0.9255, 0.9268, 1.0],
             dtype=res.dtype,
             device=res.device,
         )
@@ -437,7 +435,7 @@ class TestEqualization(BaseTester):
             dtype=res.dtype,
             device=res.device,
         )
-        self.assert_close(res[0, 0, 0], expected_row, low_tolerance=True)
+        self.assert_close(res[0, 0, 0], expected_row, rtol=0, atol=1e-4)
         self.assert_close(res_diff[0, 0, 0], expected_row_diff, low_tolerance=True)
 
     @pytest.mark.parametrize("count, expected_level", [(100, 100), (128, 128)])
@@ -460,8 +458,8 @@ class TestEqualization(BaseTester):
         assert out.device == device
 
     def test_clahe_lut_rounding_ties_to_even(self, device, dtype):
-        # Four bins with counts [1, 2, 1, 2] give CDF values [0.5, 1.5, 2, 3].
-        tiles = torch.tensor([0.0, 0.25, 0.25, 0.5, 0.75, 0.75], device=device, dtype=dtype)
+        # Four bins with counts [1, 2, 1, 2] give CDF values [0.5, 1.5, 2, 3]. A value is counted in (x * 3).long().
+        tiles = torch.tensor([0.0, 0.34, 0.34, 0.67, 1.0, 1.0], device=device, dtype=dtype)
         luts = enhance.equalization._compute_luts(tiles.view(1, 1, 1, 1, 2, 3), num_bins=4, clip=0.0)
         expected = torch.tensor([0.0, 2.0, 2.0, 3.0], device=device, dtype=dtype)
         self.assert_close(luts.flatten(), expected, rtol=0, atol=0)
@@ -494,7 +492,7 @@ class TestEqualization(BaseTester):
         # round(cumsum * 255 / 1024): bin 100 maps to round(535 * 255 / 1024) = 133 and bin 200 to
         # round(908 * 255 / 1024) = 226, where writing the residual into bins 0..31 would give 138 and 228.
         # The counts stay in float32 for half-precision tiles too, so this is exact in every dtype.
-        values = torch.cat([torch.zeros(342), torch.full((341,), 100 / 256), torch.full((341,), 200 / 256)])
+        values = torch.cat([torch.zeros(342), torch.full((341,), 100 / 255), torch.full((341,), 200 / 255)])
         tiles = values.to(device, dtype).view(1, 1, 1, 1, 32, 32)
         clip = torch.tensor([40.0], device=device, dtype=dtype) if clip_as_tensor else 40.0
         luts = enhance.equalization._compute_luts(tiles, clip=clip)
@@ -511,7 +509,7 @@ class TestEqualization(BaseTester):
         # is a multiple of 1/8, so 64 * 255 * output is an integer. The expected integers come from an exact
         # rational evaluation of CLAHE pixel by pixel, independent of this implementation's tile indexing; the
         # reference is an exact-Fraction restatement of _compute_tiles/_compute_luts/_compute_equalized_tiles
-        # (tile size ceil(n/g) rounded up to even, trailing reflect pad, floor(v*256) histogram, clip and
+        # (tile size ceil(n/g) rounded up to even, trailing reflect pad, floor(v*255) histogram, clip and
         # redistribute, round(cumsum*255/P), axis blend weight (T-k-0.5)/T); the reference posted on #4628 is
         # evaluated here with round-to-even LUTs and the clipped residual spread over every (256 // residual)-th
         # bin from bin 0, as OpenCV does.
@@ -532,14 +530,14 @@ class TestEqualization(BaseTester):
         img = levels[codes][None, None]
         expected = torch.tensor(
             [
-                [2048, 3072, 10304, 11840, 2048, 11328, 2048, 8792, 6528, 16320, 6144, 10176],
-                [3072, 12224, 12096, 16320, 2048, 7168, 11328, 4096, 8552, 2048, 4096, 2048],
-                [5248, 5248, 8265, 8411, 11488, 3760, 6816, 16320, 8411, 8265, 6144, 6144],
-                [9792, 8192, 2384, 7120, 8087, 5056, 3424, 16320, 2288, 5440, 12224, 12224],
-                [3712, 2688, 2608, 11040, 3152, 16320, 16320, 4800, 3616, 3936, 6144, 6144],
-                [16320, 3968, 2832, 5056, 16320, 5712, 8769, 2384, 3424, 7983, 2944, 12224],
-                [16320, 16320, 3840, 4992, 16320, 8312, 8440, 4224, 2688, 6016, 16320, 6144],
-                [4096, 10176, 16320, 10560, 6912, 11072, 11328, 6912, 2688, 2944, 10176, 3072],
+                [3072, 5120, 12096, 13888, 3712, 13376, 4096, 10816, 8552, 16320, 8192, 11200],
+                [5120, 14272, 14144, 16320, 2048, 9032, 13376, 5760, 10560, 2048, 5120, 4096],
+                [7296, 7296, 10040, 10264, 13536, 5696, 8703, 16320, 10339, 10145, 8192, 8192],
+                [11072, 9432, 2384, 8129, 9832, 6544, 5056, 16320, 3808, 6176, 13888, 13888],
+                [5760, 3712, 2608, 13088, 4800, 16320, 16320, 5984, 5184, 5568, 8192, 8192],
+                [16320, 6016, 2832, 7056, 16320, 6729, 10416, 2384, 5056, 9191, 2944, 13376],
+                [16320, 16320, 5760, 7040, 16320, 10048, 10304, 5504, 3328, 7936, 16320, 8192],
+                [6144, 12224, 16320, 12608, 8192, 13120, 13248, 8552, 2688, 2944, 11200, 3072],
             ],
             dtype=torch.float64,
         )
@@ -560,8 +558,8 @@ class TestEqualization(BaseTester):
         self.assert_close(out_t, out.transpose(-2, -1))
 
     # The fast path counts, clips and accumulates each tile's histogram in float32 (float64 for float64 images) and
-    # casts only the finished LUT back, so a half-precision tile gets the LUT a float32 tile with the same pixels gets.
-    # Counting in float16 overflowed the clipped total of a 256 x 256 tile to inf, the tile the default 8 x 8 grid
+    # casts only the finished LUT back, so a half-precision tile gets the LUT a float32 tile with the same 8-bit levels
+    # gets. Counting in float16 overflowed the clipped total of a 256 x 256 tile to inf, the tile the default 8 x 8 grid
     # gives on a 2048 x 2048 image, and rounded counts above 2048; bfloat16 rounded counts above 256.
     @pytest.mark.parametrize("clip_as_tensor", [False, True])
     @pytest.mark.parametrize(
@@ -575,7 +573,12 @@ class TestEqualization(BaseTester):
         clip = torch.tensor([40.0], device=device) if clip_as_tensor else 40.0
         luts = enhance.equalization._compute_luts(tiles, clip=clip)
         count_dtype = torch.float64 if dtype == torch.float64 else torch.float32
-        expected = enhance.equalization._compute_luts(tiles.to(count_dtype), clip=clip)
+        # A pixel is counted in the level it reads, (x * 255).long() in the image dtype, with the 255 raised by four
+        # float32 epsilons, relative, in float32 and float64; float16 can round 255 x to another level than float32
+        # does, so the reference tiles hold those levels.
+        scale = 255 * (1 + 2**-21) if dtype in (torch.float32, torch.float64) else 255
+        levels = (tiles * scale).long().to(count_dtype) / 255
+        expected = enhance.equalization._compute_luts(levels, clip=clip)
         assert luts.dtype == dtype
         assert torch.equal(luts.to(count_dtype), expected)
 
@@ -584,8 +587,10 @@ class TestEqualization(BaseTester):
     @pytest.mark.parametrize("clip_limit", [40.0, 300.0])
     @pytest.mark.parametrize("slow_and_differentiable", [False, True])
     def test_clahe_half_precision_tile_of_65536_pixels(self, slow_and_differentiable, clip_limit, device, dtype):
-        torch.manual_seed(5374)
-        img = torch.rand(1, 1, 256, 256, device=device, dtype=dtype)
+        # Drawn on the CPU, so every device equalizes the same values. The level a pixel reads is computed in its own
+        # dtype: a float32 value just outside the 2**-21 margin below a level boundary can round into it and read the
+        # level above the one float64 reads. About 3 in 10 uniform images this size hold such a value; this one none.
+        img = torch.rand(1, 1, 256, 256, dtype=dtype, generator=torch.Generator().manual_seed(5374)).to(device)
         out = enhance.equalize_clahe(img, clip_limit, (1, 1), slow_and_differentiable)
         assert out.dtype == dtype
         assert torch.isfinite(out).all()
@@ -674,6 +679,42 @@ class TestEqualization(BaseTester):
         flipped = enhance.equalize_clahe(img.flip(dim), 2.0, (3, 3), slow_and_differentiable)
         self.assert_close(flipped, out.flip(dim))
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS has no float64")
+    def test_clahe_slow_path_does_not_depend_on_the_default_dtype_6366(self, device, dtype):
+        # Differentiable CLAHE takes its bin centres and 0.001 bandwidth from the tile dtype, so
+        # torch.set_default_dtype(torch.float64) must not change the output (#6366). The image is the
+        # 2x3x32x40 seed-10 case from that report, cast to the parametrized dtype.
+        x = torch.rand(2, 3, 32, 40, generator=torch.Generator().manual_seed(10), dtype=torch.float64).to(device, dtype)
+        out = enhance.equalize_clahe(x, slow_and_differentiable=True)
+        previous = torch.get_default_dtype()
+        torch.set_default_dtype(torch.float64)
+        try:
+            expected = enhance.equalize_clahe(x, slow_and_differentiable=True)
+        finally:
+            torch.set_default_dtype(previous)
+        self.assert_close(out, expected, rtol=0, atol=0)
+
+    def test_clahe_slow_path_centres_in_promoted_tile_dtype_6366(self, device, dtype, monkeypatch):
+        # Float64 tiles get float64 centres and bandwidth; every other dtype keeps the float32 ones it had, so its
+        # output is unchanged (#6366). The test above cannot see a dtype that ignores the default dtype but is wrong.
+        from kornia.enhance import equalization
+
+        calls = []
+        histogram = equalization.histogram
+
+        def spy(x, bins, bandwidth, *args, **kwargs):
+            calls.append((bins, bandwidth))
+            return histogram(x, bins, bandwidth, *args, **kwargs)
+
+        monkeypatch.setattr(equalization, "histogram", spy)
+        img = torch.linspace(0, 1, 256, device=device, dtype=dtype).view(1, 1, 16, 16)
+        enhance.equalize_clahe(img, slow_and_differentiable=True)
+        expected = torch.promote_types(dtype, torch.float32)
+        ((bins, bandwidth),) = calls
+        assert bins.dtype == expected
+        assert bandwidth.dtype == expected
+        self.assert_close(bins, torch.linspace(0, 1, 256, device=device, dtype=expected), rtol=0, atol=0)
+
     def test_clahe_odd_tiles_gradcheck_5812(self, device):
         torch.manual_seed(4)
         img = torch.rand(1, 1, 9, 15, device=device, dtype=torch.float64)
@@ -697,3 +738,47 @@ class TestEqualization(BaseTester):
         ).transpose(-2, -1)
 
         self.assert_close(output, output_transposed, low_tolerance=True)
+
+    @pytest.mark.parametrize("shape", [(0, 3, 16, 24), (0, 3, 16, 16), (2, 0, 3, 16, 24)])
+    def test_clahe_empty_batch(self, shape, device, dtype):
+        # An empty batch reaches the function and comes back empty, with the same shape (#6266).
+        x = torch.rand(*shape, device=device, dtype=dtype)
+        out = enhance.equalize_clahe(x, slow_and_differentiable=True)
+        assert out.shape == x.shape
+        assert out.dtype == x.dtype
+        out = enhance.equalize_clahe(x, slow_and_differentiable=False)
+        assert out.shape == x.shape
+        assert out.dtype == x.dtype
+
+    @pytest.mark.parametrize("grid_size", [(1, 1), (1, 2), (2, 1), (2, 2)])
+    @pytest.mark.parametrize("slow_and_differentiable", [False, True])
+    def test_clahe_under_default_device(self, grid_size, slow_and_differentiable, device, dtype):
+        # Neither the fast path's CPU index tables nor the slow path's Gaussian bandwidth may allocate
+        # on PyTorch's ambient default device: a meta default exposes both without accelerator hardware.
+        torch.manual_seed(0)
+        img = torch.rand(1, 2, 16, 16, device=device, dtype=dtype)
+        expected = enhance.equalize_clahe(img, 40.0, grid_size, slow_and_differentiable)
+        with torch.device("meta"):
+            actual = enhance.equalize_clahe(img, 40.0, grid_size, slow_and_differentiable)
+        assert actual.device == img.device
+        assert actual.dtype == img.dtype
+        self.assert_close(actual, expected)
+
+    @pytest.mark.parametrize("size", [(12, 12), (15, 15)])
+    def test_clahe_slow_path_grad_under_set_default_device(self, size, device, dtype):
+        # Odd and even tile layouts must also preserve gradients when torch.set_default_device is non-CPU.
+        torch.manual_seed(0)
+        base = torch.rand(1, 2, *size, device=device, dtype=dtype)
+        img_ref = base.clone().requires_grad_(True)
+        expected = enhance.equalize_clahe(img_ref, 40.0, (3, 3), slow_and_differentiable=True)
+        expected_grad = torch.autograd.grad(expected.sum(), img_ref)[0]
+
+        img = base.clone().requires_grad_(True)
+        with default_device("meta"):
+            actual = enhance.equalize_clahe(img, 40.0, (3, 3), slow_and_differentiable=True)
+            actual_grad = torch.autograd.grad(actual.sum(), img)[0]
+
+        assert actual.device == base.device
+        assert actual_grad.device == base.device
+        self.assert_close(actual, expected)
+        self.assert_close(actual_grad, expected_grad)

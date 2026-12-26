@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import warnings
 from abc import ABCMeta, abstractmethod
 from typing import Any, Callable, Dict, Generic, List, Optional, ParamSpec, Type, TypeVar, Union
 
@@ -22,13 +23,15 @@ import torch
 from torch import nn
 
 import kornia.augmentation as K
-from kornia.augmentation.base import _AugmentationBase
+from kornia.augmentation.base import _AugmentationBase, _BasicAugmentationBase
+from kornia.augmentation.utils.box_frames import _BOX_KEYS, _KEYPOINT_KEYS
+from kornia.augmentation.utils.helpers import deepcopy_dict, override_parameters
 from kornia.constants import DataKey
 from kornia.core.utils import is_exporting
 from kornia.geometry.boxes import Boxes
 from kornia.geometry.keypoints import Keypoints
 
-from .params import ParamItem
+from .params import ParamItem, PatchParamItem
 
 DataType = Union[torch.Tensor, List[torch.Tensor], Boxes, Keypoints]
 
@@ -36,6 +39,90 @@ DataType = Union[torch.Tensor, List[torch.Tensor], Boxes, Keypoints]
 SequenceDataType = Union[List[torch.Tensor], List[List[torch.Tensor]], List[Boxes], List[Keypoints]]
 
 T = TypeVar("T")
+
+
+_ALWAYS_SUPPORTED_OPTIONS = frozenset({"resample", "align_corners", "antialias"})
+
+
+class _ImageDraw(ParamItem):
+    """Call-local copy for a matrix that a later image operation will overwrite."""
+
+    original: ParamItem
+    matrix: Optional[torch.Tensor] = None
+
+
+def _remember_repeated_draws(module: nn.Module, param: ParamItem, seen: set[int]) -> ParamItem:
+    # Walk backward, leaving the last occurrence on the normal matrix cache. Its earlier draws need
+    # their image matrices too, since shape and annotation dtype cannot reconstruct a pixel-dependent draw.
+    if type(module) in (K.ImageSequential, K.AugmentationSequential) and isinstance(param.data, list):
+        children = [
+            _remember_repeated_draws(module.get_submodule(child.name), child, seen) for child in reversed(param.data)
+        ]
+        children.reverse()
+        if all(new is old for new, old in zip(children, param.data)):
+            return param
+        draw = _ImageDraw(param.name, children)
+    elif isinstance(module, K.RigidAffineAugmentationBase2D) and not isinstance(module, K.IntensityAugmentationBase2D):
+        if id(module) not in seen:
+            seen.add(id(module))
+            return param
+        draw = _ImageDraw(param.name, param.data)
+    else:
+        return param
+    draw.original = param
+    return draw
+
+
+def _parameter_keys(params: Optional[Union[Dict[str, Any], List[ParamItem], List[PatchParamItem]]]) -> set[str]:
+    if isinstance(params, dict):
+        return set(params)
+    keys: set[str] = set()
+    if params is not None:
+        for param in params:
+            keys = keys | _parameter_keys(param.param.data if isinstance(param, PatchParamItem) else param.data)
+    return keys
+
+
+def _supported_options(
+    module: nn.Module, params: Optional[Union[Dict[str, Any], List[ParamItem], List[PatchParamItem]]]
+) -> set[str]:
+    keys = {"save_kwargs", "data_keys"} | _parameter_keys(params)
+    for child in module.modules():
+        # Only augmentations consume flag overrides; a plain module's own ``flags`` attribute is unrelated.
+        # Rebind with ``|``: Dynamo on torch 2.5 cannot trace set.update() or set.add() with a module's flag keys.
+        if isinstance(child, _BasicAugmentationBase):
+            keys = keys | set(child.flags)
+    return keys
+
+
+def _validate_extra_args(
+    module: nn.Module, extra_args: Optional[Dict[str, Any]], params: Optional[List[ParamItem]]
+) -> Dict[str, Any]:
+    if not extra_args:
+        return {}
+    # Default mask interpolation options remain valid even for a pipeline consisting entirely of flips. The default
+    # mask ``extra_args`` hold only these, so skip walking the pipeline for them on every call.
+    if extra_args.keys() <= _ALWAYS_SUPPORTED_OPTIONS:
+        return dict(extra_args)
+    supported = _supported_options(module, params) | _ALWAYS_SUPPORTED_OPTIONS
+    for key in extra_args:
+        if key not in supported:
+            warnings.warn(
+                f"{type(module).__name__} got an unknown extra_args option '{key}'; it is ignored. "
+                "Passing unknown options is deprecated and will raise TypeError in a future release.",
+                FutureWarning,
+                stacklevel=3,
+            )
+    return {key: value for key, value in extra_args.items() if key in supported}
+
+
+def _filter_child_options(module: nn.Module, extra_args: Optional[Dict[str, Any]], param: ParamItem) -> Dict[str, Any]:
+    # Dispatch invariant: validate at the public container boundary, then filter at every child boundary.
+    # All forward, inverse and matrix traversals use the current ParamItem, never a child's cached state.
+    if not extra_args:
+        return {}
+    supported = _supported_options(module, param.data)
+    return {key: value for key, value in extra_args.items() if key in supported}
 
 
 class SequentialOpsInterface(Generic[T], metaclass=ABCMeta):
@@ -61,8 +148,13 @@ class SequentialOpsInterface(Generic[T], metaclass=ABCMeta):
         return _params
 
     @classmethod
-    def get_transform_matrix(cls, module: nn.Module, param: ParamItem, input: Any) -> torch.Tensor:
+    def get_transform_matrix(
+        cls, module: nn.Module, param: ParamItem, input: Any, extra_args: Optional[Dict[str, Any]] = None
+    ) -> torch.Tensor:
         """Get the matrix recorded by these params, not by the module's most recent image call."""
+        if isinstance(param, _ImageDraw) and param.matrix is not None:
+            return param.matrix
+        extra_args = _filter_child_options(module, extra_args, param)
         params = cls.get_instance_module_param(param)
         # The image call records the params dict it was given, and its values and their versions, next to the matrix
         # it computed. The matrix is reused while the dict holds the same values unedited: the annotations of the same
@@ -95,7 +187,11 @@ class SequentialOpsInterface(Generic[T], metaclass=ABCMeta):
             left, right, top, bottom = padding_size[0].tolist()
             input_shape = (*input_shape[:-2], input_shape[-2] - top - bottom, input_shape[-1] - left - right)
         matrix_input = torch.empty((), device=device, dtype=dtype).expand(input_shape)
-        return module.generate_transformation_matrix(matrix_input, params, module.flags)
+        # Compute from a copy of the params, as the image call does (its ``data_keys`` override copies the dict). Under
+        # export the caller's tensors can be graph constants, and a child that copies one as-is into its matrix, as
+        # ``RandomAffine`` does with ``center``, makes torch 2.9's dynamo ONNX exporter rename that constant and fail.
+        flags = module.flags if extra_args is None else override_parameters(module.flags, extra_args, in_place=False)
+        return module.generate_transformation_matrix(matrix_input, deepcopy_dict(params), flags)
 
     @classmethod
     def get_sequential_module_param(cls, param: ParamItem) -> List[ParamItem]:
@@ -195,9 +291,9 @@ class AugmentationSequentialOps:
             return InputSequentialOps
         if data_key == DataKey.MASK:
             return MaskSequentialOps
-        if data_key in {DataKey.BBOX, DataKey.BBOX_XYWH, DataKey.BBOX_XYXY}:
+        if data_key in _BOX_KEYS:
             return BoxSequentialOps
-        if data_key == DataKey.KEYPOINTS:
+        if data_key in _KEYPOINT_KEYS:
             return KeypointSequentialOps
         if data_key == DataKey.CLASS:
             return ClassSequentialOps
@@ -225,6 +321,18 @@ class AugmentationSequentialOps:
             otherwise a list is returned.
         """
         _data_keys = self.preproc_datakeys(data_keys)
+
+        if type(module) is K.RandomAffine3D and _data_keys == [DataKey.INPUT, DataKey.MASK]:
+            volume, mask = arg
+            if isinstance(volume, torch.Tensor) and isinstance(mask, torch.Tensor):
+                image, labels = module._transform_pair(
+                    volume,
+                    mask,
+                    InputSequentialOps.get_instance_module_param(param),
+                    _filter_child_options(module, extra_args.get(DataKey.INPUT), param),
+                    _filter_child_options(module, extra_args.get(DataKey.MASK), param),
+                )
+                return [image, labels]
 
         if isinstance(module, K.RandomTransplantation):
             # This child reads the mask while drawing params, before the list-mask handler can reject it.
@@ -350,12 +458,20 @@ class InputSequentialOps(SequentialOpsInterface[torch.Tensor]):
         Raises:
             AssertionError: A non-augmentation module receives non-empty params.
         """
-        if extra_args is None:
-            extra_args = {}
+        extra_args = _filter_child_options(module, extra_args, param)
         if isinstance(module, (_AugmentationBase, K.MixAugmentationBaseV2)):
             input = module(input, params=cls.get_instance_module_param(param), data_keys=[DataKey.INPUT], **extra_args)
+            if isinstance(param, _ImageDraw):
+                matrix = module.transform_matrix
+                if matrix is not None:
+                    param.matrix = matrix.clone()
         elif isinstance(module, (K.container.ImageSequentialBase,)):
+            input_dtype = input.dtype
             input = module.transform_inputs(input, params=cls.get_sequential_module_param(param), extra_args=extra_args)
+            if isinstance(param, _ImageDraw) and isinstance(module, K.AugmentationSequential):
+                # Strip temporary matrix snapshots but retain this invocation's replay precision.
+                original = cls.get_sequential_module_param(param.original)
+                module._params = module._record_fisheye_replay_dtypes(module, original, [input_dtype])
         elif isinstance(module, (K.auto.operations.OperationBase,)):
             input = module(input, params=cls.get_instance_module_param(param))
         else:
@@ -382,8 +498,7 @@ class InputSequentialOps(SequentialOpsInterface[torch.Tensor]):
         Raises:
             NotImplementedError: Inverse for 3D geometric ops is not supported.
         """
-        if extra_args is None:
-            extra_args = {}
+        extra_args = _filter_child_options(module, extra_args, param)
         if isinstance(module, K.GeometricAugmentationBase2D):
             input = module.inverse(input, params=cls.get_instance_module_param(param), **extra_args)
         elif isinstance(module, K.MixAugmentationBaseV2):
@@ -482,8 +597,7 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
             param: the corresponding parameters to the module.
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
         """
-        if extra_args is None:
-            extra_args = {}
+        extra_args = _filter_child_options(module, extra_args, param)
 
         if isinstance(module, K.RigidAffineAugmentationBase2D) and not isinstance(
             module, K.IntensityAugmentationBase2D
@@ -555,8 +669,7 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
         Returns:
             One transformed mask per sample, in the same order.
         """
-        if extra_args is None:
-            extra_args = {}
+        extra_args = _filter_child_options(module, extra_args, param)
         if isinstance(module, K.GeometricAugmentationBase3D):
             raise NotImplementedError("3D mask lists are not supported.")
         if isinstance(module, (K.VideoSequential, K.MixAugmentationBaseV2)):
@@ -607,8 +720,7 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
             param: the corresponding parameters to the module.
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
         """
-        if extra_args is None:
-            extra_args = {}
+        extra_args = _filter_child_options(module, extra_args, param)
 
         if isinstance(module, (K.GeometricAugmentationBase2D,)):
             extra_args = cls._mask_extra_args(module, extra_args)
@@ -649,8 +761,7 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
         Returns:
             One inverse-transformed mask per sample, in the same order.
         """
-        if extra_args is None:
-            extra_args = {}
+        extra_args = _filter_child_options(module, extra_args, param)
         if isinstance(module, K.GeometricAugmentationBase2D):
             extra_args = cls._mask_extra_args(module, extra_args)
             transform = module.compute_inverse_transformation(cls.get_transform_matrix(module, param, input))
@@ -702,8 +813,7 @@ class BoxSequentialOps(SequentialOpsInterface[Boxes]):
             param: the corresponding parameters to the module.
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
         """
-        if extra_args is None:
-            extra_args = {}
+        extra_args = _filter_child_options(module, extra_args, param)
         _input = input.clone()
 
         if isinstance(module, K.RigidAffineAugmentationBase2D) and not isinstance(
@@ -754,8 +864,7 @@ class BoxSequentialOps(SequentialOpsInterface[Boxes]):
             param: the corresponding parameters to the module.
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
         """
-        if extra_args is None:
-            extra_args = {}
+        extra_args = _filter_child_options(module, extra_args, param)
         _input = input.clone()
 
         if isinstance(module, (K.GeometricAugmentationBase2D,)):
@@ -800,8 +909,7 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
             param: the corresponding parameters to the module.
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
         """
-        if extra_args is None:
-            extra_args = {}
+        extra_args = _filter_child_options(module, extra_args, param)
         _input = input.clone()
 
         if isinstance(module, K.RigidAffineAugmentationBase2D) and not isinstance(
@@ -825,8 +933,11 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
             # Dispatch to the mix child's own keypoint handler. Unsupported
             # children raise NotImplementedError from apply_transform_keypoint
             # (matching a direct call) instead of silently returning keypoints.
-            out = module.transform_keypoint(_input.data, cls.get_instance_module_param(param), module.flags)
+            out = module._transform_keypoint_in_frame(
+                _input.data, cls.get_instance_module_param(param), module.flags, edge=_input._edge_frame
+            )
             _input = Keypoints(out, raise_if_not_floating_point=False)
+            _input._edge_frame = input._edge_frame
 
         elif isinstance(module, K.IntensityAugmentationBase2D):
             _input = module.transform_keypoints(
@@ -860,12 +971,15 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
         Returns:
             Keypoints after inverse transformation.
         """
-        if extra_args is None:
-            extra_args = {}
+        extra_args = _filter_child_options(module, extra_args, param)
         _input = input.clone()
 
         if isinstance(module, (K.GeometricAugmentationBase2D,)):
-            transform = module.compute_inverse_transformation(cls.get_transform_matrix(module, param, _input))
+            matrix = cls.get_transform_matrix(module, param, _input)
+            if _input._edge_frame:
+                # The inverse helper returns the matrix dtype. Keep the inverse in working precision too.
+                matrix = matrix.to(torch.promote_types(matrix.dtype, _input.dtype))
+            transform = module.compute_inverse_transformation(matrix)
             _input = module.inverse_keypoints(
                 _input, cls.get_instance_module_param(param), module.flags, transform=transform, **extra_args
             )

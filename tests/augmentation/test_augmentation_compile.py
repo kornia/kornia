@@ -25,7 +25,9 @@ import torch
 from torch._dynamo.testing import CompileCounter, CompileCounterWithBackend
 
 import kornia.augmentation as K
+from kornia.core._compat import torch_version_lt
 
+from testing.augmentation.utils import oversized_random_crop_params
 from testing.base import BaseTester, dynamo_is_available
 
 
@@ -86,6 +88,23 @@ class TestAugmentationCompile(BaseTester):
         out_input, out_mask = torch_optimizer(aug, fullgraph=True)(input, mask)
         self.assert_close(out_input, input.flip(-1))
         self.assert_close(out_mask, mask.flip(-1) if keepdim else mask.flip(-1).unsqueeze(1))
+
+    def test_dynamo_sequential_fisheye_categorical_mask_4420(self, device, dtype, torch_optimizer):
+        center = torch.zeros(2, device=device, dtype=dtype)
+        aug = K.AugmentationSequential(
+            K.RandomFisheye(center, center, torch.ones_like(center), p=0.5), data_keys=["input", "mask"]
+        )
+        image = torch.rand(2, 3, 5, 7, device=device, dtype=dtype)
+        mask = torch.arange(2049, 2119, device=device).reshape(2, 1, 5, 7)
+        params = aug.forward_parameters(image.shape)
+        assert params[0].data is not None
+        params[0].data["batch_prob"] = torch.tensor([1.0, 0.0], device=device)
+        expected_image, expected_mask = aug(image, mask, params=params)
+        compiled = torch_optimizer(aug, fullgraph=True)
+        out_image, out_mask = compiled(image, mask, params=params)
+        self.assert_close(out_image, expected_image)
+        self.assert_close(out_mask, expected_mask, atol=0, rtol=0)
+        self.assert_close(out_mask[1], mask[1], atol=0, rtol=0)
 
     def test_dynamo_sequential_bbox(self, device, dtype, torch_optimizer):
         # The 'bbox' key imports through Boxes.from_tensor('vertices_plus'), whose finiteness check is
@@ -156,7 +175,33 @@ class TestAugmentationCompile(BaseTester):
             self.assert_close(actual, expected)
             weights = torch.rand_like(actual)
             actual_grad = torch.autograd.grad(actual, input, weights)[0]
-            if device.type == "cuda" and dtype in (torch.float16, torch.bfloat16):
+            if (
+                device.type == "mps"
+                and torch_version_lt(2, 15, 0)
+                and size == (1, 1)
+                and (resample == "nearest" or (resample == "bilinear" and align_corners))
+            ):
+                # On MPS before torch 2.15, eager interpolate backward can drop the aligned bilinear
+                # gradient or send nearest-exact's to a neighbour. A single output samples exactly
+                # the top-left (aligned bilinear) or centre (nearest-exact) pixel of each crop.
+                expected_grad = torch.zeros_like(input)
+                for i, (x, y, w, h) in enumerate(batch_boxes):
+                    if resample == "nearest":
+                        x, y = x + w // 2, y + h // 2
+                    expected_grad[i, :, y, x] = weights[i, :, 0, 0]
+            elif device.type == "cuda" and resample == "nearest":
+                # CUDA's nearest-exact interpolate backward, which the eager slice crop uses, can send a pixel's
+                # gradient to its neighbour: a crop axis of 12 pixels resized to one reads pixel 6 and sends the
+                # gradient to pixel 5. The gather of the compiled crop routes it to the pixel it read, so compare with
+                # the eager crop on the CPU, in float32 for half dtypes. This is the PyTorch bug
+                # https://github.com/pytorch/pytorch/issues/97135; drop this branch once it is fixed.
+                reference_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+                reference = input.detach().to("cpu", reference_dtype).requires_grad_()
+                cpu_params = {key: value.cpu() if torch.is_tensor(value) else value for key, value in params.items()}
+                expected_grad = torch.autograd.grad(
+                    aug(reference, params=cpu_params), reference, weights.to("cpu", reference_dtype)
+                )[0].to(device, dtype)
+            elif device.type == "cuda" and dtype in (torch.float16, torch.bfloat16):
                 # CUDA half interpolate backward rounds atomic updates. Compare with
                 # float32 accumulation, as in the real-backend replay tests below.
                 reference = input.detach().float().requires_grad_()
@@ -389,7 +434,9 @@ class TestRandomCropCompile(BaseTester):
         input = torch.rand(2, 3, 12, 15, device=device, dtype=dtype, requires_grad=True)
         fn = torch_optimizer(aug)
         for _ in range(3):
-            params = aug.forward_parameters(input.shape)
+            # (19, 23) without pad_if_needed exceeds the 14 x 17 padded canvas, which a forward call rejects (#4414);
+            # its replayed parameters still reach the oversized-crop scaling.
+            params = oversized_random_crop_params(aug, input.shape)
             expected = aug(input, params=params)
             actual = fn(input, params=params)
             self.assert_close(actual, expected)
@@ -466,6 +513,86 @@ class TestContainerCompile(BaseTester):
         assert counter.frame_count == 1
 
     @pytest.mark.skipif(not dynamo_is_available(), reason="no Dynamo on this torch/python pair")
+    @pytest.mark.parametrize(
+        "make_first",
+        [
+            pytest.param(lambda: K.Resize((6, 10)), id="Resize"),
+            pytest.param(lambda: K.Resize(6), id="Resize-side"),
+            pytest.param(lambda: K.LongestMaxSize(10), id="LongestMaxSize"),
+            pytest.param(lambda: K.SmallestMaxSize(6), id="SmallestMaxSize"),
+            pytest.param(lambda: K.CenterCrop((6, 10)), id="CenterCrop"),
+            pytest.param(lambda: K.RandomCrop((6, 10)), id="RandomCrop"),
+            pytest.param(lambda: K.RandomResizedCrop((6, 10)), id="RandomResizedCrop"),
+            pytest.param(lambda: K.PadTo((12, 15)), id="PadTo"),
+        ],
+    )
+    @pytest.mark.parametrize("data_keys", [["input"], ["input", "mask"]], ids=["input", "input-mask"])
+    def test_eager_backend_traces_resizes_and_crops_in_one_graph(self, device, dtype, make_first, data_keys):
+        # The size the second child gets, and the choice between a resized and an untouched mask, were read back from
+        # sampled tensors, which a fullgraph trace cannot do.
+        if "mask" in data_keys and torch_version_lt(2, 15, 0):
+            pytest.skip("Older Dynamo cannot trace the matrix of a mask, rebuilt from the recorded input shape.")
+        torch._dynamo.reset()
+        aug = K.AugmentationSequential(make_first(), K.CenterCrop((4, 5)), data_keys=data_keys)
+        args = (torch.rand(2, 3, 9, 13, device=device, dtype=dtype),) * len(data_keys)
+        params = aug.forward_parameters(args[0].shape)
+        # The second child draws its parameters for the size the first one returns.
+        assert params[1].data["forward_input_shape"].tolist() == list(make_first()(args[0]).shape)
+        expected = aug(*args, params=params)
+        counter = CompileCounter()
+        fn = torch.compile(aug, backend=counter, fullgraph=True)
+        torch.manual_seed(3)
+        sampled = fn(*args)
+        assert counter.frame_count == 1
+        torch.manual_seed(3)
+        eager = aug(*args)
+        actual = fn(*args, params=params)
+        if len(args) == 1:
+            sampled, eager, actual, expected = [sampled], [eager], [actual], [expected]
+        for draw, draw_ref, out, ref in zip(sampled, eager, actual, expected, strict=True):
+            assert draw.shape == (2, 3, 4, 5)
+            self.assert_close(draw, draw_ref)
+            self.assert_close(out, ref)
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason="no Dynamo on this torch/python pair")
+    def test_eager_backend_traces_image_sequential_with_a_crop_in_one_graph(self, device, dtype):
+        torch._dynamo.reset()
+        input = torch.arange(2 * 9 * 13, device=device, dtype=torch.float32).view(2, 1, 9, 13).to(dtype)
+        counter = CompileCounter()
+        fn = torch.compile(
+            K.ImageSequential(K.CenterCrop((7, 9)), K.CenterCrop((3, 5))), backend=counter, fullgraph=True
+        )
+        self.assert_close(fn(input), input[..., 3:6, 4:9], rtol=0, atol=0)
+        assert counter.frame_count == 1
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason="no Dynamo on this torch/python pair")
+    @pytest.mark.skipif(torch_version_lt(2, 15, 0), reason="older Dynamo cannot trace the matrix of a mask")
+    def test_eager_backend_traces_a_padded_mask_in_one_graph(self, device, dtype):
+        torch._dynamo.reset()
+        input = torch.arange(2 * 9 * 13, device=device, dtype=torch.float32).view(2, 1, 9, 13).to(dtype)
+        aug = K.AugmentationSequential(K.PadTo((12, 15)), K.CenterCrop((8, 13)), data_keys=["input", "mask"])
+        counter = CompileCounter()
+        out_input, out_mask = torch.compile(aug, backend=counter, fullgraph=True)(input, input + 1)
+        # PadTo adds zeros at the bottom and right. The window starts at (2, 1) and holds one padded row and column.
+        self.assert_close(out_input, torch.nn.functional.pad(input[..., 2:, 1:], (0, 1, 0, 1)), rtol=0, atol=0)
+        self.assert_close(out_mask, torch.nn.functional.pad(input[..., 2:, 1:] + 1, (0, 1, 0, 1)), rtol=0, atol=0)
+        assert counter.frame_count == 1
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason="no Dynamo on this torch/python pair")
+    def test_eager_backend_traces_mask_container_with_child_flags_in_one_graph(self, device, dtype):
+        # The default mask options are filtered against each child's flags; Normalize has flags, a flip has none.
+        torch._dynamo.reset()
+        aug = K.AugmentationSequential(
+            K.RandomHorizontalFlip(p=1.0), K.Normalize(mean=0.0, std=1.0), data_keys=["input", "mask"]
+        )
+        input = torch.rand(1, 3, 4, 6, device=device, dtype=dtype)
+        counter = CompileCounter()
+        out_input, out_mask = torch.compile(aug, backend=counter, fullgraph=True)(input, input)
+        self.assert_close(out_input, input.flip(-1))
+        self.assert_close(out_mask, input.flip(-1))
+        assert counter.frame_count == 1
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason="no Dynamo on this torch/python pair")
     @pytest.mark.parametrize("mask_batch", [1, 2])
     def test_eager_backend_traces_video_container_with_mask_in_one_graph(self, device, dtype, mask_batch):
         # The video mask checks (#5624) run on every call; Dynamo on torch 2.5.1 cannot trace next() with a default.
@@ -478,6 +605,25 @@ class TestContainerCompile(BaseTester):
         self.assert_close(out_video, video.flip(-1))
         self.assert_close(out_mask, mask.expand(2, -1, -1, -1, -1).flip(-1))
         assert counter.frame_count == 1
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason="no Dynamo on this torch/python pair")
+    @pytest.mark.parametrize("container", [K.ImageSequential, K.AugmentationSequential])
+    def test_eager_backend_traces_replay_without_importing_numpy(self, device, dtype, container, monkeypatch):
+        # As in a fresh process: kornia has not loaded NumPy yet, and Dynamo cannot trace the import. ``params`` is
+        # not a tensor, so the container checks whether it is an array.
+        from kornia.core.external import numpy as lazy_numpy
+
+        torch._dynamo.reset()
+        input = torch.rand(2, 3, 4, 6, device=device, dtype=dtype) / 2
+        aug = container(K.RandomBrightness((1.0, 1.0), p=1.0))
+        params = aug.forward_parameters(input.shape)
+        params[0].data["brightness_factor"][:] = 1.25  # its own draws leave the image as it is
+        monkeypatch.setattr(lazy_numpy, "module", None)
+        counter = CompileCounter()
+        fn = torch.compile(aug, backend=counter, fullgraph=True)
+        self.assert_close(fn(input, params=params), input + 0.25)
+        assert counter.frame_count == 1
+        assert lazy_numpy.module is None
 
     @pytest.mark.skipif(not dynamo_is_available(), reason="no Dynamo on this torch/python pair")
     def test_eager_replay_after_a_traced_image_call_follows_edited_params(self, device, dtype):

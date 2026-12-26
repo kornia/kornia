@@ -35,30 +35,6 @@ from testing.base import BaseTester
 
 
 class TestAffineTransform(BaseTester):
-    @pytest.mark.skip(reason="Unnecessary test")
-    def test_smoke(self, device, dtype):
-        pass
-
-    @pytest.mark.skip(reason="Unnecessary test")
-    def test_cardinality(self, device, dtype):
-        pass
-
-    @pytest.mark.skip(reason="Unnecessary test")
-    def test_exception(self, device, dtype):
-        pass
-
-    @pytest.mark.skip(reason="Unnecessary test")
-    def test_gradcheck(self, device):
-        pass
-
-    @pytest.mark.skip(reason="Unnecessary test")
-    def test_jit(self, device, dtype):
-        pass
-
-    @pytest.mark.skip(reason="Unnecessary test")
-    def test_module(self, device, dtype):
-        pass
-
     def test_distort(self, device, dtype):
         distortion = AffineTransform()
         points = torch.tensor([[1.0, 1.0], [1.0, 5.0], [2.0, 4.0], [3.0, 9.0]], device=device, dtype=dtype)
@@ -158,7 +134,11 @@ class TestBrownConradyTransform(BaseTester):
 
         actual = distortion.distort(params, Vector2(points)).data
 
+        # Point i goes through camera i: each row matches the unbatched call with that camera's parameters.
         assert actual.shape == points.shape
+        for i in range(2):
+            expected = distortion.distort(params[i], Vector2(points[i : i + 1])).data[0]
+            self.assert_close(actual[i], expected)
 
     def test_batched_undistort_preserves_batch_shape(self, device, dtype):
         distortion = BrownConradyTransform()
@@ -181,7 +161,11 @@ class TestBrownConradyTransform(BaseTester):
         distorted = distortion.distort(params, Vector2(normalized)).data
         actual = distortion.undistort(params, Vector2(distorted)).data
 
+        # Point i goes through camera i: each row matches the unbatched call with that camera's parameters.
         assert actual.shape == normalized.shape
+        for i in range(2):
+            expected = distortion.undistort(params[i], Vector2(distorted[i : i + 1])).data[0]
+            self.assert_close(actual[i], expected)
 
     def test_distort_matches_calibration(self, device, dtype):
         distortion = BrownConradyTransform()
@@ -303,3 +287,56 @@ class TestBrownConradyTransform(BaseTester):
         actual = distortion.undistort(params, Vector2(distorted)).data
 
         self.assert_close(actual, expected)
+
+    @pytest.mark.parametrize("height", [2, 4])
+    def test_batched_grid_distort_and_undistort_apply_per_camera(self, device, dtype, height):
+        # Camera b must map points[b] for higher-rank point grids (B, H, W, 2), both when H != B (which
+        # otherwise raises a broadcasting RuntimeError) and when H == B (which otherwise silently broadcasts
+        # the camera axis onto the image row axis).
+        distortion = BrownConradyTransform()
+        params = torch.tensor(
+            [
+                [300.0, 320.0, 160.0, 120.0, 0.01, -0.001, 0.0005, -0.0003, 0.0001, -0.0001, 0.00005, -0.00002],
+                [500.0, 520.0, 260.0, 210.0, 0.02, -0.002, 0.0004, -0.0002, 0.0002, -0.0001, 0.00003, -0.00001],
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        base = torch.tensor([[0.1, 0.2], [-0.2, 0.15], [0.05, -0.1]], device=device, dtype=dtype)
+        points = base.expand(2, height, 3, 2).clone()
+
+        distorted = distortion.distort(params, Vector2(points)).data
+        assert distorted.shape == points.shape
+        undistorted = distortion.undistort(params, Vector2(distorted)).data
+        assert undistorted.shape == points.shape
+
+        for b in range(2):
+            expected_dist = distortion.distort(params[b], Vector2(points[b])).data
+            expected_undist = distortion.undistort(params[b], Vector2(expected_dist)).data
+            self.assert_close(distorted[b], expected_dist)
+            self.assert_close(undistorted[b], expected_undist)
+
+    def test_batched_single_point_distort_and_undistort(self, device, dtype):
+        # A single (2,) point with batched (B, 12) camera parameters projects through each camera to (B, 2),
+        # matching AffineTransform and KannalaBrandtK3Transform.
+        distortion = BrownConradyTransform()
+        params = torch.tensor(
+            [
+                [300.0, 320.0, 160.0, 120.0, 0.01, -0.001, 0.0005, -0.0003, 0.0001, -0.0001, 0.00005, -0.00002],
+                [500.0, 520.0, 260.0, 210.0, 0.02, -0.002, 0.0004, -0.0002, 0.0002, -0.0001, 0.00003, -0.00001],
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        point = torch.tensor([0.1, 0.2], device=device, dtype=dtype)
+
+        distorted = distortion.distort(params, Vector2(point)).data
+        assert distorted.shape == (2, 2)
+        undistorted = distortion.undistort(params, Vector2(distorted)).data
+        assert undistorted.shape == (2, 2)
+
+        for b in range(2):
+            expected_dist = distortion.distort(params[b], Vector2(point)).data
+            expected_undist = distortion.undistort(params[b], Vector2(expected_dist)).data
+            self.assert_close(distorted[b], expected_dist)
+            self.assert_close(undistorted[b], expected_undist)

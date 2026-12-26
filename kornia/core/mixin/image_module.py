@@ -27,8 +27,25 @@ from typing import Any, Callable, List, Literal, Optional, Tuple, Union
 import torch
 
 from kornia.core.external import PILImage as Image
+from kornia.core.external import _require_numpy
 from kornia.core.external import numpy as np
 from kornia.core.utils import is_exporting
+
+
+def _is_numpy_array(arg: Any) -> bool:
+    # Look NumPy up instead of importing it through the lazy loader: an array can exist only once NumPy is
+    # imported, and an import inside a compiled ``forward`` is a graph break (``importlib.import_module``).
+    # A concurrent import may have registered the module without defining ndarray yet.
+    ndarray = getattr(sys.modules.get("numpy"), "ndarray", None)
+    return ndarray is not None and isinstance(arg, ndarray)
+
+
+def _is_pil_image(arg: Any) -> bool:
+    # A PIL image exists only once PIL is imported: look the module up instead of importing it through the lazy
+    # loader, which on an install without the "image" extra raises, asks or installs Pillow for an input that cannot
+    # be a PIL image.
+    pil_module = sys.modules.get("PIL.Image")
+    return pil_module is not None and isinstance(arg, pil_module.Image)
 
 
 def _image_to_float(image: torch.Tensor) -> torch.Tensor:
@@ -91,22 +108,28 @@ def _to_uint8_image(image: torch.Tensor) -> torch.Tensor:
 
 
 class ImageModuleMixIn:
-    """A MixIn that handles image-based operations.
+    """Convert image inputs and outputs between tensors, NumPy and PIL, and show or save outputs.
 
-    This modules accepts multiple input and output data types, provides end-to-end visualization, file saving features.
-    Note that this MixIn fits the classes that return one image tensor only.
+    ``wrapped = obj.convert_input_output(output_type="numpy")(func)`` returns a function that converts the arguments of
+    ``func`` with :meth:`to_tensor`, calls it, and converts its output with :meth:`to_numpy` (``"numpy"``) or
+    :meth:`to_pil` (``"pil"``), or returns it as is (``"pt"``). :class:`ImageModule` and :class:`ImageSequential` apply
+    the same conversions in their call and keep the last output for :meth:`show` and :meth:`save`. File paths,
+    :meth:`save` and :meth:`to_numpy` need NumPy (``kornia[io]``). PIL images, :meth:`to_pil` and :meth:`show`
+    need both NumPy and Pillow (``kornia[image]``).
 
-    Non-tensor inputs are converted by :meth:`to_tensor`: a NumPy array of shape :math:`(H, W)`, :math:`(H, W, C)`
-    or :math:`(B, H, W, C)`, a PIL image or an image path becomes a :math:`(C, H, W)` or :math:`(B, C, H, W)` tensor.
-    An integer image is scaled by the maximum of its dtype (``uint8`` by 255, ``uint16`` by 65535; a signed image keeps
-    its negative values), a ``bool`` image becomes 0 and 1, and a floating image keeps its values. Tensors pass through
-    unchanged. For an :class:`torch.nn.Module` with state, converted inputs use the device of its first parameter (or
-    first buffer when it has no parameters) and the dtype of its first floating parameter or buffer, falling back to
-    the default floating dtype when none exists. A module without state and a standalone mixin keep the CPU and
-    default floating dtype. ``output_type="numpy"`` returns
-    channels-last arrays with the values of the output tensor, so a floating output fed back in converts to the same
-    tensor. ``output_type="pil"``, :meth:`show` and :meth:`save` clamp a floating image to ``[0, 1]`` and round it to
-    8 bits on the CPU, and pass a ``uint8`` image through with its values.
+    Convention:
+        - Non-tensor inputs convert as :meth:`to_tensor` describes; a tensor passes through unchanged.
+        - ``output_type="numpy"`` returns channels-last arrays with the values of the output tensor, so a floating
+          output fed back in converts to a tensor with the same values and layout. The array is detached and on the
+          CPU, and a ``bfloat16`` output becomes ``float32``. The round trip therefore drops the gradient history and,
+          outside a module that moves its inputs to its own device and dtype, an accelerator device or ``bfloat16``.
+        - ``output_type="pil"``, :meth:`show` and :meth:`save` clamp a floating image to :math:`[0, 1]` and round it
+          to 8 bits on the CPU, and pass a ``uint8`` image through with its values.
+
+    See Also:
+        - :class:`ImageModule`: the ``nn.Module`` base class built on this mixin.
+        - :class:`ImageSequential`: the ``nn.Sequential`` built on this mixin.
+
     """
 
     _output_image: Any
@@ -257,19 +280,16 @@ class ImageModuleMixIn:
             return True
         if isinstance(arg, torch.Tensor):
             return True
-        if isinstance(arg, np.ndarray):
+        if _is_numpy_array(arg):
             return True
-        # A PIL image exists only once PIL is imported: look the module up instead of importing it through the lazy
-        # loader, which would raise on an install without the "image" extra for every non-image argument.
-        pil_image = sys.modules.get("PIL.Image")
-        return pil_image is not None and isinstance(arg, pil_image.Image)
+        return _is_pil_image(arg)
 
     def to_tensor(self, x: Any) -> torch.Tensor:
         """Convert input to tensor.
 
-        Supports image path, numpy array, PIL image, and raw tensor. A NumPy array of shape :math:`(H, W)`,
-        :math:`(H, W, C)` or :math:`(B, H, W, C)` becomes :math:`(C, H, W)` or :math:`(B, C, H, W)`, with one channel
-        for :math:`(H, W)`; a PIL image converts like its NumPy array, except that a palette image (mode ``P`` or
+        Supports image path, numpy array, PIL image, and raw tensor. A NumPy array of shape ``(H, W)``,
+        ``(H, W, C)`` or ``(B, H, W, C)`` becomes ``(C, H, W)`` or ``(B, C, H, W)``, with one channel
+        for ``(H, W)``; a PIL image converts like its NumPy array, except that a palette image (mode ``P`` or
         ``PA``) is converted to RGB, or RGBA when it has transparency, first. A path is loaded with
         :func:`kornia.io.load_image` as ``ImageLoadType.UNCHANGED``, which keeps 16-bit data and alpha, except that
         an 8-bit palette PNG converts like its PIL image, to RGB, or RGBA when it has a ``tRNS`` chunk. An integer image
@@ -284,6 +304,11 @@ class ImageModuleMixIn:
 
         Returns:
             Tensor: The converted tensor.
+
+        Raises:
+            TypeError: if ``x`` is none of the supported types.
+            ValueError: if ``x`` is a NumPy array with a negative stride, such as OpenCV's ``img[..., ::-1]``; pass
+                ``img[..., ::-1].copy()``.
 
         """
         if isinstance(x, str):
@@ -300,9 +325,9 @@ class ImageModuleMixIn:
             image = _image_to_float(image)
         elif isinstance(x, torch.Tensor):
             return x
-        elif isinstance(x, np.ndarray):
+        elif _is_numpy_array(x):
             image = _array_to_float_image(x)
-        elif isinstance(x, Image.Image):
+        elif _is_pil_image(x):
             if x.mode in ("P", "PA"):  # palette indices are not intensities
                 x = x.convert("RGBA" if x.mode == "PA" or "transparency" in x.info else "RGB")
             image = _array_to_float_image(np.array(x))
@@ -338,13 +363,14 @@ class ImageModuleMixIn:
     def to_numpy(self, x: Any) -> "np.array":
         """Convert input to numpy array.
 
-        A :math:`(C, H, W)` or :math:`(B, C, H, W)` tensor becomes a channels-last :math:`(H, W, C)` or
-        :math:`(B, H, W, C)` array with the same values, the layout :meth:`to_tensor` accepts, so a floating array
-        converts back to the same tensor. A tensor of any other rank keeps its shape. Every 3-D or 4-D tensor is taken
-        to be an image, so a non-image element of a tuple output, such as a :math:`(B, N, 4)` box tensor, is moved to
-        channels-last too. :class:`~kornia.augmentation.container.AugmentationSequential` knows its outputs: it
-        converts its images and masks only, and rejects ``output_type="numpy"`` / ``"pil"`` when its data keys hold
-        boxes, keypoints or labels. A ``bfloat16`` tensor becomes a ``float32`` array, since NumPy has no ``bfloat16``.
+        A ``(C, H, W)`` or ``(B, C, H, W)`` tensor becomes a channels-last ``(H, W, C)`` or
+        ``(B, H, W, C)`` array with the same values, the layout :meth:`to_tensor` accepts, so a floating array
+        converts back to a tensor with the same values and layout. The array is detached and on the CPU. A tensor of
+        any other rank keeps its shape. Every 3-D or 4-D tensor is taken to be an image, so a non-image element of a
+        tuple output, such as a ``(B, N, 4)`` box tensor, is moved to channels-last too.
+        :class:`~kornia.augmentation.container.AugmentationSequential` knows its outputs: it converts its images and
+        masks only, and rejects ``output_type="numpy"`` / ``"pil"`` when its data keys hold boxes, keypoints or
+        labels. A ``bfloat16`` tensor becomes a ``float32`` array, since NumPy has no ``bfloat16``.
 
         Args:
             x: The input to convert.
@@ -354,6 +380,7 @@ class ImageModuleMixIn:
 
         """
         if isinstance(x, torch.Tensor):
+            _require_numpy()
             x = x.detach().cpu()
             if x.dtype == torch.bfloat16:
                 x = x.float()
@@ -362,9 +389,9 @@ class ImageModuleMixIn:
             elif x.dim() == 4:
                 x = x.permute(0, 2, 3, 1)
             return x.contiguous().numpy()
-        if isinstance(x, np.ndarray):
+        if _is_numpy_array(x):
             return x
-        if isinstance(x, Image.Image):
+        if _is_pil_image(x):
             return np.array(x)
         raise TypeError("Input type not supported")
 
@@ -372,7 +399,7 @@ class ImageModuleMixIn:
         """Convert input to PIL image.
 
         A floating image is clamped to ``[0, 1]`` and rounded to 8 bits on the CPU; a ``uint8`` image keeps its
-        values. A one-channel image becomes a mode ``"L"`` image, and a :math:`(B, C, H, W)` batch a list of images.
+        values. A one-channel image becomes a mode ``"L"`` image, and a ``(B, C, H, W)`` batch a list of images.
         Other integer and ``bool`` images convert only with one channel (PIL modes ``"I"``, ``"I;16"`` and ``"1"``).
 
         Args:
@@ -390,9 +417,9 @@ class ImageModuleMixIn:
             raise NotImplementedError(
                 f"to_pil converts a (C, H, W) or (B, C, H, W) tensor, got a tensor of shape {tuple(x.shape)}."
             )
-        if isinstance(x, np.ndarray):
+        if _is_numpy_array(x):
             raise NotImplementedError("to_pil does not convert NumPy arrays; convert them with to_tensor first.")
-        if isinstance(x, Image.Image):
+        if _is_pil_image(x):
             return x
         raise TypeError("Input type not supported")
 
@@ -404,9 +431,11 @@ class ImageModuleMixIn:
                 "to_pil converts a float or uint8 image, or a one-channel bool, int8, int16, int32, uint16 or uint32 "
                 f"image; got a {image.shape[0]}-channel {image.dtype} tensor."
             )
-        if image.shape[0] == 1:
-            return Image.fromarray(image[0].numpy())
-        return Image.fromarray(image.permute(1, 2, 0).numpy())
+        # Check Pillow first so a bare install gets the extra that provides both dependencies.
+        fromarray = Image.fromarray
+        _require_numpy()
+        pixels = image[0] if image.shape[0] == 1 else image.permute(1, 2, 0)
+        return fromarray(pixels.numpy())
 
     def _detach_tensor(
         self, output_image: Union[torch.Tensor, List[Any], Tuple[Any, ...]]
@@ -444,12 +473,19 @@ class ImageModuleMixIn:
         return output_image
 
     def show(self, n_row: Optional[int] = None, backend: str = "pil", display: bool = True) -> Optional[Any]:
-        """Return PIL images.
+        """Show the last output as a PIL image, a grid of images for a batch, or return that image.
 
         Args:
-            n_row: Number of images displayed in each row of the grid.
-            backend: visualization backend. Only PIL is supported now.
-            display: Whether or not to show the image.
+            n_row: Number of images displayed in each row of the grid. Defaults to ``ceil(sqrt(B))``.
+            backend: visualization backend. Only ``"pil"`` is supported.
+            display: Whether to show the image (``True``) or return it (``False``).
+
+        Returns:
+            ``None`` when ``display`` is ``True``, otherwise the PIL image.
+
+        Raises:
+            ValueError: if no output has been kept yet, the kept output is not a ``(C, H, W)`` or ``(B, C, H, W)``
+                tensor, or ``backend`` is not ``"pil"``.
 
         """
         output_image = self._get_output_image().detach().cpu()
@@ -471,11 +507,18 @@ class ImageModuleMixIn:
         raise ValueError(f"Unsupported backend `{backend}`.")
 
     def save(self, name: Optional[str] = None, n_row: Optional[int] = None) -> None:
-        """Save the output image(s) to a directory.
+        """Write the last output to one image file, as a grid of images for a batch.
 
         Args:
-            name: Directory to save the images.
-            n_row: Number of images displayed in each row of the grid.
+            name: Path of the image file to write, its format given by the extension: ``.jpg``, ``.jpeg``, ``.png``,
+                ``.tif`` or ``.tiff``, in any case. Defaults to ``Kornia-<UTC date and time>.jpg`` in the working
+                directory.
+            n_row: Number of images displayed in each row of the grid. Defaults to ``ceil(sqrt(B))``.
+
+        Raises:
+            ValueError: if no output has been kept yet, or the kept output is not a ``(C, H, W)`` or ``(B, C, H, W)``
+                tensor.
+            BaseError: if ``name`` has another extension, such as ``.bmp``.
 
         """
         output_image = self._get_output_image().detach().cpu()

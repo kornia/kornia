@@ -38,6 +38,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from kornia.core.check import KORNIA_CHECK_SHAPE
+from kornia.core.ops import _copied_literal
 from kornia.core.utils import _l2_normalize
 from kornia.feature.laf import _grid_sample_patches, laf_from_center_scale_ori, laf_is_valid, rotate_laf
 from kornia.feature.scale_space_detector import _check_mask, _resize_mask
@@ -274,7 +275,7 @@ class _SIFTScaleSpaceDetector(nn.Module):
         # allocate a dense (B, D-2, H-2, W-2, 3, 3, 3) tensor in backward.
         depth, height, width = dog.shape[1:]
         center = ((b * depth + s) * height + y) * width + x
-        offsets = torch.tensor(
+        offsets = _copied_literal(
             [ds * height * width + dy * width + dx for ds in (-1, 0, 1) for dy in (-1, 0, 1) for dx in (-1, 0, 1)],
             device=dog.device,
             dtype=torch.long,
@@ -289,23 +290,31 @@ class _SIFTScaleSpaceDetector(nn.Module):
         coords = torch.stack((x, y, s), 1)
         alive = torch.ones_like(s, dtype=torch.bool)
         shifts = dog.new_zeros((s.numel(), 3))
-        lower = coords.new_tensor((5, 5, 1))
-        upper = coords.new_tensor((w - 5, h - 5, d - 1))
-        address_upper = coords.new_tensor((w - 2, h - 2, d - 2))
+        lower = _copied_literal((5, 5, 1), device=coords.device, dtype=coords.dtype)
+        upper = _copied_literal((w - 5, h - 5, d - 1), device=coords.device, dtype=coords.dtype)
+        address_upper = _copied_literal((w - 2, h - 2, d - 2), device=coords.device, dtype=coords.dtype)
         # Columns: x/y/s positive neighbour, negative neighbour, and four mixed-derivative terms.
-        sample_indices = coords.new_tensor((14, 16, 22, 12, 10, 4, 17, 23, 25, 15, 21, 19, 11, 5, 7, 9, 3, 1))
+        sample_indices = _copied_literal(
+            (14, 16, 22, 12, 10, 4, 17, 23, 25, 15, 21, 19, 11, 5, 7, 9, 3, 1),
+            device=coords.device,
+            dtype=coords.dtype,
+        )
         # Each row is a row-major 3x3 matrix. The first is H; the remaining
         # three replace successive columns of H with the right-hand side.
-        matrix_indices = coords.new_tensor(
+        matrix_indices = _copied_literal(
             (
                 (0, 3, 4, 3, 1, 5, 4, 5, 2),
                 (6, 3, 4, 7, 1, 5, 8, 5, 2),
                 (0, 6, 4, 3, 7, 5, 4, 8, 2),
                 (0, 3, 6, 3, 1, 7, 4, 5, 8),
-            )
+            ),
+            device=coords.device,
+            dtype=coords.dtype,
         ).flatten()
-        offsets = coords.new_tensor(
-            [ds * h * w + dy * w + dx for ds in (-1, 0, 1) for dy in (-1, 0, 1) for dx in (-1, 0, 1)]
+        offsets = _copied_literal(
+            [ds * h * w + dy * w + dx for ds in (-1, 0, 1) for dy in (-1, 0, 1) for dx in (-1, 0, 1)],
+            device=coords.device,
+            dtype=coords.dtype,
         )
         for _ in range(5):
             alive = alive & ((coords >= lower) & (coords < upper)).all(1)
@@ -456,10 +465,11 @@ class _SIFTScaleSpaceDetector(nn.Module):
             strict_max = (center > neighbours[:, :13]).all(dim=1) & (center > neighbours[:, 14:]).all(dim=1)
             strict_min = (center < neighbours[:, :13]).all(dim=1) & (center < neighbours[:, 14:]).all(dim=1)
             keep[part] = strict_max | strict_min
-        b, s, y, x = b[keep], s[keep], y[keep], x[keep]
-        if b.numel() == 0:
+        keep_idx = keep.nonzero().flatten()
+        if keep_idx.numel() == 0:
             empty = torch.empty(0, device=dog.device, dtype=torch.long)
             return empty, empty, empty, empty, dog.new_empty(0), dog.new_empty(0), dog.new_empty(0), dog.new_empty(0)
+        b, s, y, x = b[keep_idx], s[keep_idx], y[keep_idx], x[keep_idx]
         if b.numel() <= chunk_size:
             b, s, y, x, sx, sy, ss, good = self._refine(dog, b, s, y, x)
         else:
@@ -485,8 +495,12 @@ class _SIFTScaleSpaceDetector(nn.Module):
         pixel = 0.5 * float(2**octave)
         sigma = 1.6 * torch.exp2((s.to(dog.dtype) + ss) / 3.0) * pixel
         response = contrast.abs() * mask_weight
+        good_idx = good.nonzero().flatten()
+        if good_idx.numel() == 0:
+            empty = torch.empty(0, device=dog.device, dtype=torch.long)
+            return empty, empty, empty, empty, dog.new_empty(0), dog.new_empty(0), dog.new_empty(0), dog.new_empty(0)
         b, s, y, x, response, sigma, sx, sy, sign = (
-            item[good] for item in (b, s, y, x, response, sigma, sx, sy, contrast >= 0)
+            item[good_idx] for item in (b, s, y, x, response, sigma, sx, sy, contrast >= 0)
         )
         key = (((b * depth + s) * height + y) * width + x) * 2 + sign.long()
         order = key.argsort()
@@ -664,7 +678,7 @@ class _SIFTScaleSpaceDescriptor(nn.Module):
         histogram = self._angular_histogram(mag * weight, angle, 36)
         histogram = F.conv1d(
             F.pad(histogram.reshape(-1, 1, 36), (2, 2), mode="circular"),
-            mag.new_tensor([1, 4, 6, 4, 1]).view(1, 1, 5) / 16,
+            _copied_literal([1, 4, 6, 4, 1], device=mag.device, dtype=mag.dtype).view(1, 1, 5) / 16,
         ).squeeze(1)
         index = histogram.argmax(-1)
         left = histogram.gather(1, ((index - 1) % 36).unsqueeze(1)).squeeze(1)
@@ -752,19 +766,32 @@ class _SIFTScaleSpaceDescriptor(nn.Module):
         )
         zero = image[..., :0, :0].sum() + safe[..., :0].sum()
         oriented, descriptors = safe.clone(), torch.zeros(b, n, 128, device=image.device, dtype=work_dtype) + zero
+        num_octaves = len(pyramid)
+        if b > 0 and n > 0 and num_octaves > 0:
+            # One host transfer reports per-(octave, batch) counts so empty octaves skip
+            # without an .any() sync and each active octave runs a single nonzero() across the batch.
+            in_range = valid & (octave_indices >= 0) & (octave_indices < num_octaves)
+            octave_batch_counts = torch.zeros((num_octaves, b), dtype=torch.long, device=image.device)
+            batch_ids = torch.arange(b, device=image.device, dtype=torch.long).unsqueeze(1).expand_as(octave_indices)
+            flat_slots = octave_indices.clamp(0, num_octaves - 1) * b + batch_ids
+            octave_batch_counts.reshape(-1).scatter_add_(0, flat_slots.reshape(-1), in_range.long().reshape(-1))
+            counts_by_octave = octave_batch_counts.tolist()
+        else:
+            counts_by_octave = [[0] * b for _ in range(num_octaves)]
         for octave, octave_images in enumerate(pyramid):
+            batch_counts = counts_by_octave[octave]
+            if not any(batch_counts):
+                continue
             pixel = 0.5 * float(2**octave)
             octave_selected = valid & (octave_indices == octave)
-            if not octave_selected.any():
-                continue
-            used_levels = torch.unique(level_indices[octave_selected], sorted=True)
+            batch_indices, feature_indices = octave_selected.nonzero(as_tuple=True)
+            used_levels = torch.unique(level_indices[batch_indices, feature_indices], sorted=True)
             level_height = octave_images.shape[-2]
             atlas = self._gradient_atlas(octave_images, used_levels, work_dtype)
             # Keep CPU voting temporaries in cache; accelerators benefit from
             # larger chunks that amortize kernel launches and synchronization.
             chunk_size = 128 if image.device.type == "cpu" else 1024
-            for batch in range(b):
-                indices = octave_selected[batch].nonzero().flatten()
+            for batch, indices in enumerate(feature_indices.split(batch_counts)):
                 for start in range(0, indices.numel(), chunk_size):
                     current_indices = indices[start : start + chunk_size]
                     if current_indices.numel() == 0:

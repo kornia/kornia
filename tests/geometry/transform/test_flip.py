@@ -20,13 +20,13 @@ import torch
 
 import kornia
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 class TestVflip(BaseTester):
-    def smoke_test(self, device, dtype):
+    def test_smoke(self):
         f = kornia.geometry.transform.Vflip()
-        repr = "Vflip()"
+        repr = "Vflip"
         assert str(f) == repr
 
     def test_vflip(self, device, dtype):
@@ -53,7 +53,7 @@ class TestVflip(BaseTester):
 
         self.assert_close(f(input), expected)
 
-    @pytest.mark.skip(reason="turn off all jit for a while")
+    @requires_torchscript
     def test_jit(self, device, dtype):
         @torch.jit.script
         def op_script(data: torch.Tensor) -> torch.Tensor:
@@ -93,9 +93,9 @@ class TestVflip(BaseTester):
 
 
 class TestHflip(BaseTester):
-    def smoke_test(self, device, dtype):
+    def test_smoke(self):
         f = kornia.geometry.transform.Hflip()
-        repr = "Hflip()"
+        repr = "Hflip"
         assert str(f) == repr
 
     def test_hflip(self, device, dtype):
@@ -124,7 +124,7 @@ class TestHflip(BaseTester):
 
         self.assert_close(f(input), expected)
 
-    @pytest.mark.skip(reason="turn off all jit for a while")
+    @requires_torchscript
     def test_jit(self, device, dtype):
         @torch.jit.script
         def op_script(data: torch.Tensor) -> torch.Tensor:
@@ -164,9 +164,9 @@ class TestHflip(BaseTester):
 
 
 class TestRot180(BaseTester):
-    def smoke_test(self, device, dtype):
+    def test_smoke(self):
         f = kornia.geometry.transform.Rot180()
-        repr = "Rot180()"
+        repr = "Rot180"
         assert str(f) == repr
 
     def test_rot180(self, device, dtype):
@@ -193,7 +193,7 @@ class TestRot180(BaseTester):
 
         self.assert_close(f(input), expected)
 
-    @pytest.mark.skip(reason="turn off all jit for a while")
+    @requires_torchscript
     def test_jit(self, device, dtype):
         @torch.jit.script
         def op_script(data: torch.Tensor) -> torch.Tensor:

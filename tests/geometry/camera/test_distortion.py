@@ -29,7 +29,19 @@ from kornia.geometry.camera.distortion_kannala_brandt import (
     undistort_points_kannala_brandt,
 )
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
+
+
+def _count_nodes(graph, kind: str) -> int:
+    """Count the nodes of ``kind`` in a TorchScript graph, inside loop bodies and fusion subgraphs too."""
+    count = 0
+    for node in graph.nodes():
+        count += node.kind() == kind
+        for block in node.blocks():
+            count += _count_nodes(block, kind)
+        if node.hasAttribute("Subgraph"):
+            count += _count_nodes(node.g("Subgraph"), kind)
+    return count
 
 
 class TestDistortionAffine(BaseTester):
@@ -55,16 +67,19 @@ class TestDistortionAffine(BaseTester):
         self._test_cardinality_distort_batch(device, dtype, batch_size)
         self._test_cardinality_undistort_batch(device, dtype, batch_size)
 
-    # NOTE: data generated with sophus-rs
     def test_distort_points_roundtrip(self, device, dtype):
+        # Points on the normalized z = 1 plane, as distort_points_affine takes them, mapped to a 640 by 480 image:
+        # (u, v) = (600 x + 319.5, 600 y + 239.5). The coordinates are binary fractions, so every product, pixel and
+        # round-trip value is exact in float16; bfloat16 rounds the pixels within its tolerance. The previous
+        # pixel-scale inputs mapped to pixels up to 383719.5, past float16's 65504.
         points = torch.tensor(
             [
                 [0.0, 0.0],
-                [1.0, 400.0],
-                [320.0, 240.0],
-                [319.5, 239.5],
-                [100.0, 40.0],
-                [639.0, 479.0],
+                [-0.5, -0.375],
+                [0.5, 0.375],
+                [0.25, -0.125],
+                [-0.03125, 0.0625],
+                [-0.53125, -0.390625],
             ],
             device=device,
             dtype=dtype,
@@ -73,17 +88,20 @@ class TestDistortionAffine(BaseTester):
         expected = torch.tensor(
             [
                 [319.5, 239.5],
-                [919.5, 240239.5],
-                [192319.5, 144239.5],
-                [192019.5, 143939.5],
-                [60319.5, 24239.5],
-                [383719.5, 287639.5],
+                [19.5, 14.5],
+                [619.5, 464.5],
+                [469.5, 164.5],
+                [300.75, 277.0],
+                [0.75, 5.125],
             ],
             device=device,
             dtype=dtype,
         )
         points_distorted = distort_points_affine(points, params)
-        self.assert_close(points_distorted, expected)
+        # bfloat16 holds the principal point 319.5 as 320 and rounds 600 x to its 2 px spacing between 256 and 512,
+        # so its pixels are off by up to 1.25 px here: allow one spacing at that scale. float16 is exact.
+        tol = {"atol": 256 * torch.finfo(dtype).eps, "rtol": 0.0} if dtype == torch.bfloat16 else {}
+        self.assert_close(points_distorted, expected, **tol)
         self.assert_close(points, undistort_points_affine(points_distorted, params))
 
     def test_dx_distort_points(self, device, dtype):
@@ -130,6 +148,7 @@ class TestDistortionAffine(BaseTester):
         expected = undistort_points_affine(points, params)
         self.assert_close(actual, expected)
 
+    @requires_torchscript
     def test_jit(self, device, dtype) -> None:
         self._test_jit_distort(device, dtype)
         self._test_jit_undistort(device, dtype)
@@ -166,6 +185,50 @@ class TestDistortionAffine(BaseTester):
         self.assert_close(
             analytic, torch.tensor([[100.0, 0.0], [0.0, 100.0]], device=device, dtype=dtype), atol=0.0, rtol=0.0
         )
+
+    def test_dx_distort_points_batched_points_shared_params_6090(self, device, dtype):
+        # The Jacobian's shape followed the params only, so N points with one set of params returned a single (2, 2).
+        points = torch.rand(5, 2, device=device, dtype=dtype)
+        params = torch.tensor([600.0, 610.0, 319.5, 239.5], device=device, dtype=dtype)
+
+        jacobian = dx_distort_points_affine(points, params)
+
+        assert jacobian.shape == (5, 2, 2)
+        expected = torch.tensor([[600.0, 0.0], [0.0, 610.0]], device=device, dtype=dtype).expand(5, 2, 2)
+        self.assert_close(jacobian, expected, atol=0.0, rtol=0.0)
+        autograd = torch.stack(
+            [torch.autograd.functional.jacobian(lambda q: distort_points_affine(q, params), point) for point in points]
+        )
+        self.assert_close(jacobian, autograd, atol=0.0, rtol=0.0)
+
+    def test_dx_distort_points_broadcasts_points_and_params_6090(self, device, dtype):
+        points = torch.rand(2, 5, 2, device=device, dtype=dtype)
+        params = torch.tensor(
+            [[[600.0, 610.0, 319.5, 239.5]], [[300.0, 310.0, 159.5, 119.5]]], device=device, dtype=dtype
+        )  # (2, 1, 4)
+
+        jacobian = dx_distort_points_affine(points, params)
+
+        assert jacobian.shape == (2, 5, 2, 2)
+        self.assert_close(jacobian[:, :, 0, 0], params[..., 0].expand(2, 5), atol=0.0, rtol=0.0)
+        self.assert_close(jacobian[:, :, 1, 1], params[..., 1].expand(2, 5), atol=0.0, rtol=0.0)
+        assert (jacobian[..., 0, 1] == 0).all()
+        assert (jacobian[..., 1, 0] == 0).all()
+        assert distort_points_affine(points, params).shape[:-1] == jacobian.shape[:-2]
+
+    def test_dx_distort_points_rejects_mismatched_batches_6090(self, device, dtype):
+        # The points' batch used to be ignored, so a params batch that does not match it went unnoticed.
+        points = torch.rand(5, 2, device=device, dtype=dtype)
+        params = torch.rand(3, 4, device=device, dtype=dtype)
+        with pytest.raises(RuntimeError):
+            dx_distort_points_affine(points, params)
+
+    @requires_torchscript
+    def test_dx_distort_points_jit_batched_6090(self, device, dtype):
+        points = torch.rand(5, 2, device=device, dtype=dtype)
+        params = torch.tensor([600.0, 610.0, 319.5, 239.5], device=device, dtype=dtype)
+        op_script = torch.jit.script(dx_distort_points_affine)
+        self.assert_close(op_script(points, params), dx_distort_points_affine(points, params))
 
 
 class TestDistortionKannalaBrandt(BaseTester):
@@ -224,6 +287,13 @@ class TestDistortionKannalaBrandt(BaseTester):
         )
         points_distorted = distort_points_kannala_brandt(points, params)
         self.assert_close(points_distorted, expected)
+        if dtype in (torch.float16, torch.bfloat16):
+            # These rays are 89.8 to 89.9 degrees off axis, where the normalized radius is about 1 / cos^2(theta)
+            # = 1e5 times as sensitive to the ray angle as the distorted pixel is: one half-precision ulp of the
+            # ~2000 px pixel (2 px in float16, 16 px in bfloat16) moves the recovered point by 1 to 200 normalized
+            # units, even with the inverse run in float32. The half-precision round trip is pinned
+            # on well-conditioned points by test_convention_undistort_points_kannala_brandt_round_trip_closes_4308.
+            return
         self.assert_close(points, undistort_points_kannala_brandt(points_distorted, params))
 
     def test_dx_distort_points_kannala_brandt(self, device, dtype) -> None:
@@ -379,13 +449,83 @@ class TestDistortionKannalaBrandt(BaseTester):
         points = torch.tensor([919.5000, 1439.5000], device=device, dtype=dtype)
         params = torch.tensor([600.0, 600.0, 319.5, 239.5, 0.1, 0.2, 0.3, 0.4], device=device, dtype=dtype)
         op_script = torch.jit.script(undistort_points_kannala_brandt)
-        actual = op_script(points, params)
         expected = undistort_points_kannala_brandt(points, params)
-        self.assert_close(actual, expected)
+        # Twice: TorchScript optimizes the graph on the second call. With a constant-count loop it unrolled the ten
+        # Gauss-Newton steps there (24 ``aten::sub`` nodes against the 8 of the inlined scripted graph), and on CUDA its
+        # fuser then hung (#6257). The scripted function is cached across tests, so compare with its inlined graph,
+        # which optimization only shrinks, rather than with the first call.
+        scripted_subs = _count_nodes(op_script.inlined_graph, "aten::sub")
+        for _ in range(2):
+            self.assert_close(op_script(points, params), expected)
+            assert _count_nodes(torch.jit.last_executed_optimized_graph(), "aten::sub") <= scripted_subs
 
+    @requires_torchscript
     def test_jit(self, device, dtype) -> None:
         self._test_jit_distort(device, dtype)
         self._test_jit_undistort(device, dtype)
+
+    @pytest.mark.parametrize("mixed", [False, True])
+    @pytest.mark.applies_to(dtypes=("float16", "bfloat16"), reason="low-precision calibration")
+    def test_undistort_kannala_brandt_rounds_only_at_output(self, device, dtype, mixed):
+        # OpenVINS T265 cam0 calibration. For each rounded input, bisect
+        # F(theta) = ||(pixel-c)/f|| on [0, pi/2] in float64, where F is the
+        # calibrated KB polynomial. The ray uses tan(theta) along the
+        # distorted direction. The radial derivative is sec(theta)^2/F'(theta)
+        # and the tangential one is tan(theta)/F(theta), before dividing by f.
+        params = torch.tensor(
+            [
+                282.01996326,
+                280.71451531,
+                415.95581378,
+                396.66137720,
+                -0.00326900323,
+                0.05405258144,
+                -0.05159409564,
+                0.01074918019,
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        cases = {
+            (torch.float16, False): ((392.0, 696.0), (-0.1421240937, 1.7799998641), (0.0059811478, -0.0007461283)),
+            (torch.float16, True): ((392.1875, 696.3125), (-0.1412346910, 1.7846505118), (0.0059897514, -0.0007442235)),
+            (torch.bfloat16, False): ((80.0, 336.0), (-2.6297535613, -0.4729531277), (0.0322206392, 0.0044185218)),
+            (torch.bfloat16, True): ((80.375, 336.625), (-2.6150111747, -0.4659227811), (0.0318483638, 0.0043168909)),
+        }
+        pixel, ray, jacobian = cases[dtype, mixed]
+        points = torch.tensor([pixel], device=device, dtype=torch.float32 if mixed else dtype, requires_grad=True)
+        actual = undistort_points_kannala_brandt(points, params)
+        assert actual.dtype == points.dtype
+        (gradient,) = torch.autograd.grad(actual[0, 0], points)
+        self.assert_close(actual, points.new_tensor([ray]), atol=0, rtol=1e-5)
+        self.assert_close(gradient, points.new_tensor([jacobian]), atol=0, rtol=1e-5)
+
+    @pytest.mark.applies_to(dtypes=("float64",), reason="float64 pixels with float32 calibration")
+    def test_undistort_kannala_brandt_preserves_float64_points(self, device, dtype):
+        # T265 cam0 calibration and the same independent bisection and derivative as above,
+        # using the float32-rounded calibration and the original float64 pixel.
+        params = torch.tensor(
+            [
+                282.01996326,
+                280.71451531,
+                415.95581378,
+                396.66137720,
+                -0.00326900323,
+                0.05405258144,
+                -0.05159409564,
+                0.01074918019,
+            ],
+            device=device,
+            dtype=torch.float32,
+        )
+        points = torch.tensor([[80.375123456789, 336.625987654321]], device=device, dtype=dtype, requires_grad=True)
+        actual = undistort_points_kannala_brandt(points, params)
+        (gradient,) = torch.autograd.grad(actual[0, 0], points)
+        expected = points.new_tensor([[-2.6152294024704084, -0.47004035779171177]])
+        expected_gradient = points.new_tensor([[0.03187238374544024, 0.0043479352931802915]])
+        # A float32-sized tolerance cannot detect rounding into the calibration dtype.
+        self.assert_close(actual, expected, atol=1e-12, rtol=0.0)
+        self.assert_close(gradient, expected_gradient, atol=1e-12, rtol=0.0)
 
     def test_convention_undistort_points_kannala_brandt_round_trip_closes_4308(self, device, dtype):
         # undistort_points_kannala_brandt is an iterative (Gauss-Newton) inverse, so the round trip closes to the
@@ -420,9 +560,8 @@ class TestDistortionKannalaBrandt(BaseTester):
             torch.tensor([0.5392647981643677, 0.26963239908218384], device=device, dtype=dtype),
         )
 
+    @pytest.mark.applies_to(devices=("cpu",), dtypes=("float16",), reason="CPU float16 near-origin regression")
     def test_convention_nearest_float16_point_is_not_collapsed_4308(self, device, dtype):
-        if device.type != "cpu" or dtype != torch.float16:
-            pytest.skip("CPU float16 near-origin regression")
         params = torch.tensor([100.0, 50.0, 4.0, 3.0, 0.1, 0.01, 0.001, 0.0001], device=device, dtype=dtype)
         point = torch.tensor([4.00390625, 3.0], device=device, dtype=dtype)
         undistorted = undistort_points_kannala_brandt(point, params)

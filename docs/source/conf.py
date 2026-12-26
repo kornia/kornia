@@ -30,6 +30,12 @@ from datetime import UTC, datetime
 import torch.jit.annotations
 from sphinx.util import logging as sphinx_logging
 
+if sys.version_info < (3, 11, 5) and importlib.util.find_spec("soupsieve") is None:
+    raise RuntimeError(
+        "The docs theme needs Soup Sieve. Building from uv.lock requires Python 3.11.5 or later. "
+        "Run `pixi run -e default build-docs` to use a compatible Python version."
+    )
+
 if not hasattr(torch.jit.annotations, "compiler_flag"):
     torch.jit.annotations.compiler_flag = None
 
@@ -110,7 +116,8 @@ spec = importlib.util.spec_from_file_location("generate_export_support", "../gen
 generate_export_support = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(generate_export_support)
 
-# Pre-generate the ONNX / torch.compile / torch.export survey page from the committed snapshot
+# Pre-generate the ONNX / torch.compile / torch.export support page: the promise from testing/conformance_promise.py
+# and the conformance manifests, the survey from the committed snapshot
 generate_export_support.main()
 
 

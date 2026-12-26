@@ -19,12 +19,18 @@ import math
 
 import pytest
 import torch
+from torch import nn
 
 import kornia
 import kornia.geometry.linalg as kgl
-from kornia.core._compat import torch_version_lt
 
-from testing.base import BaseTester
+from testing.base import (
+    DYNAMO_UNAVAILABLE_REASON,
+    BaseTester,
+    dynamo_is_available,
+    requires_torchscript,
+    skip_unsupported_autocast,
+)
 from testing.geometry.create import create_random_homography
 from testing.geometry.linalg import euler_angles_to_rotation_matrix, identity_matrix
 
@@ -59,6 +65,50 @@ class TestTransformPoints(BaseTester):
         with pytest.raises(ValueError, match=r"differ by one unit\. Got torch\.Size\(.*\) and torch\.Size\(\[5, 2\]\)"):
             kgl.transform_points(transform, points)
 
+    @pytest.mark.parametrize("index_dtype", [torch.int64, torch.int32, torch.uint8, torch.bool])
+    def test_integer_points_take_the_transform_dtype(self, index_dtype, device, dtype):
+        # Integer pixel indices (``torch.nonzero``, ``argmax``) move to fractional coordinates: the result takes the
+        # transform's floating dtype instead of being truncated back to the indices' dtype, also when it is empty.
+        shift = torch.tensor([[1.0, 0.0, 0.5], [0.0, 1.0, 1.5], [0.0, 0.0, 1.0]], device=device, dtype=dtype)
+        pixels = torch.tensor([[[0, 0], [1, 1], [0, 1]]], device=device).to(index_dtype)
+        expected = torch.tensor([[[0.5, 1.5], [1.5, 2.5], [0.5, 2.5]]], device=device, dtype=dtype)
+
+        result = kgl.transform_points(shift, pixels)
+
+        assert result.dtype == dtype
+        self.assert_close(result, expected)
+        assert kgl.transform_points(shift, pixels[:, :0]).dtype == dtype
+
+    def test_integer_transform_does_not_truncate_the_points(self, device, dtype):
+        # Python integer literals build an int64 matrix; it is applied in the points' dtype.
+        translate = torch.tensor([[1, 0, 2], [0, 1, 1], [0, 0, 1]], device=device)
+        points = torch.tensor([[[0.5, 1.5], [2.25, 2.75]]], device=device, dtype=dtype)
+        expected = torch.tensor([[[2.5, 2.5], [4.25, 3.75]]], device=device, dtype=dtype)
+
+        result = kgl.transform_points(translate, points)
+
+        assert result.dtype == dtype
+        self.assert_close(result, expected)
+
+    @pytest.mark.applies_to(
+        when=lambda p: not (p["device_name"] == "mps" and p["default_dtype"] == torch.float64),
+        reason="MPS has no float64",
+    )
+    @pytest.mark.parametrize("default_dtype", [torch.float32, torch.float64])
+    def test_integer_operands_take_the_default_dtype(self, default_dtype, device):
+        # w = 2 halves the coordinates, which an integer result would truncate.
+        halve = torch.tensor([[1, 0, 0], [0, 1, 0], [0, 0, 2]], device=device)
+        pixels = torch.tensor([[[3, 4], [1, 7]]], device=device)
+        old_default = torch.get_default_dtype()
+        try:
+            torch.set_default_dtype(default_dtype)
+            result = kgl.transform_points(halve, pixels)
+        finally:
+            torch.set_default_dtype(old_default)
+
+        assert result.dtype == default_dtype
+        self.assert_close(result, pixels.to(default_dtype) / 2)
+
     @pytest.mark.parametrize("num_points", [2, 3])
     def test_unbatched_points_with_transform_batch_raise(self, num_points, device, dtype):
         # (N, D) points have no batch axis, so N == B must hit the batch check like N != B does
@@ -67,6 +117,40 @@ class TestTransformPoints(BaseTester):
         points = torch.zeros(num_points, 3, device=device, dtype=dtype)
         with pytest.raises(ValueError, match="Input batch size must be the same"):
             kgl.transform_points(transform, points)
+
+    @pytest.mark.parametrize(
+        "trans_batch, points_batch, expected",
+        [
+            ((2, 1), (2, 3), [[0, 0, 0], [1, 1, 1]]),  # trailing size-1 axis, as in (B, 1, D+1, D+1) callers
+            ((1, 2), (2, 3), [[0, 0, 0], [1, 1, 1]]),  # leading size-1 axis: matrix b for points[b]
+            ((1, 2), (2, 2), [[0, 0], [1, 1]]),  # the same with C == B
+            ((2, 3), (2, 3), [[0, 1, 2], [3, 4, 5]]),  # matrix batch equal to the points' batch
+            ((2, 1, 3), (2, 3), [[0, 1, 2], [3, 4, 5]]),  # a size-1 axis in the middle
+            ((1, 2), (1, 2), [[0, 1]]),  # equal, size-1 axis included
+        ],
+    )
+    def test_multi_axis_matrix_batch_pairs_with_leading_point_axes_6473(
+        self, trans_batch, points_batch, expected, device, dtype
+    ):
+        # Matrix k translates x by k, so the x of each transformed point is the flat index of its matrix.
+        trans = torch.eye(4, device=device, dtype=dtype).repeat(*trans_batch, 1, 1)
+        trans.view(-1, 4, 4)[:, 0, 3] = torch.arange(trans.view(-1, 4, 4).shape[0], device=device, dtype=dtype)
+        points = torch.zeros(*points_batch, 5, 3, device=device, dtype=dtype)
+        out = kgl.transform_points(trans, points)
+        assert out.shape == points.shape
+        expected_x = torch.tensor(expected, device=device, dtype=dtype)[..., None].expand(*points_batch, 5)
+        self.assert_close(out[..., 0], expected_x, atol=0, rtol=0)
+
+    @pytest.mark.parametrize(
+        "trans_batch, points_batch",
+        [((2, 2), (2, 4)), ((1, 2), (3, 2)), ((2, 2), (2, 3)), ((2, 2), (2, 1, 2)), ((1, 3), (2, 3))],
+    )
+    def test_multi_axis_matrix_batch_that_does_not_line_up_raises_6473(self, trans_batch, points_batch, device, dtype):
+        # These used to pair matrices with point sets by count and return wrong points, or fail inside bmm.
+        trans = torch.eye(4, device=device, dtype=dtype).repeat(*trans_batch, 1, 1)
+        points = torch.zeros(*points_batch, 1, 3, device=device, dtype=dtype)
+        with pytest.raises(ValueError, match="leading batch axes of the points"):
+            kgl.transform_points(trans, points)
 
     @pytest.mark.parametrize("batch_size", [1, 2, 5])
     @pytest.mark.parametrize("num_points", [2, 3, 5])
@@ -93,6 +177,73 @@ class TestTransformPoints(BaseTester):
 
         self.assert_close(actual, expected)
 
+    @pytest.mark.applies_to(
+        dtypes=("bfloat16", "float32", "float64"), reason="a 1e-10 matrix scale underflows to zero in float16"
+    )
+    @pytest.mark.parametrize("matrix_scale", [1.0, 1e-10, -1e-10])
+    def test_projective_matrix_scale_does_not_change_finite_points_6813(self, matrix_scale, device, dtype):
+        # H and s*H represent the same projective map. For (2, 3), H gives the homogeneous point (4, 4, 1.8),
+        # hence (20/9, 20/9). The default absolute eps of convert_points_from_homogeneous used to leave s*H's
+        # numerator undivided when |s*1.8| <= 1e-8, returning (4e-10, 4e-10) for s=1e-10 instead.
+        transform = torch.tensor([[[1.0, 0.0, 2.0], [0.0, 1.0, 1.0], [0.1, 0.2, 1.0]]], device=device, dtype=dtype)
+        points = torch.tensor([[[2.0, 3.0]]], device=device, dtype=dtype)
+        expected = torch.tensor([[[20.0 / 9.0, 20.0 / 9.0]]], device=device, dtype=dtype)
+
+        actual = kgl.transform_points(matrix_scale * transform, points)
+
+        self.assert_close(actual, expected)
+
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"), reason="the projective gradient regression covers standard precision"
+    )
+    @pytest.mark.applies_to(
+        when=lambda p: not (p["device_name"] == "mps" and p["dtype_name"] == "float64"),
+        reason="MPS does not support float64",
+    )
+    @pytest.mark.parametrize("matrix_scale", [1.0, 1e-10, -1e-10])
+    def test_projective_matrix_scale_does_not_change_points_gradient_6813(self, matrix_scale, device, dtype):
+        # For f(x, y) = ((x + 2) + (y + 1)) / (0.1x + 0.2y + 1), evaluated at (2, 3),
+        # df/dx = (1.8 - 0.1 * 8) / 1.8**2 = 25/81 and df/dy = (1.8 - 0.2 * 8) / 1.8**2 = 5/81.
+        transform = torch.tensor([[[1.0, 0.0, 2.0], [0.0, 1.0, 1.0], [0.1, 0.2, 1.0]]], device=device, dtype=dtype)
+        points = torch.tensor([[[2.0, 3.0]]], device=device, dtype=dtype, requires_grad=True)
+        expected = torch.tensor([[[25.0 / 81.0, 5.0 / 81.0]]], device=device, dtype=dtype)
+
+        actual = torch.autograd.grad(kgl.transform_points(matrix_scale * transform, points).sum(), points)[0]
+
+        self.assert_close(actual, expected)
+
+    @pytest.mark.applies_to(
+        devices=("cpu",),
+        dtypes=("float32",),
+        reason="this pins CPU float32 subnormal arithmetic; accelerators may flush subnormals to zero",
+    )
+    def test_subnormal_projective_scale_does_not_overflow_the_reciprocal_6813(self, device, dtype):
+        # At s=1e-40 the homogeneous output is approximately (4e-40, 4e-40, 1.8e-40). Direct division is finite,
+        # but forming 1/w first overflows float32 before it is multiplied by the equally small numerator.
+        transform = torch.tensor([[[1.0, 0.0, 2.0], [0.0, 1.0, 1.0], [0.1, 0.2, 1.0]]], device=device, dtype=dtype)
+        points = torch.tensor([[[2.0, 3.0]]], device=device, dtype=dtype)
+        expected = torch.tensor([[[20.0 / 9.0, 20.0 / 9.0]]], device=device, dtype=dtype)
+
+        actual = kgl.transform_points(1e-40 * transform, points)
+
+        assert torch.isfinite(actual).all()
+        self.assert_close(actual, expected)
+
+    def test_exact_zero_projective_weight_stays_undivided(self, device, dtype):
+        # The scale-invariance fix divides every nonzero w, but preserves the established fallback at infinity:
+        # (2, 3, 1) maps to (4, 4, 0), whose numerator is returned unchanged.
+        transform = torch.tensor(
+            [[[1.0, 0.0, 2.0], [0.0, 1.0, 1.0], [1.0, 0.0, -2.0]]], device=device, dtype=dtype, requires_grad=True
+        )
+        points = torch.tensor([[[2.0, 3.0]]], device=device, dtype=dtype, requires_grad=True)
+
+        actual = kgl.transform_points(transform, points)
+
+        self.assert_close(actual, torch.tensor([[[4.0, 4.0]]], device=device, dtype=dtype), atol=0.0, rtol=0.0)
+        actual.sum().backward()
+        assert torch.isfinite(transform.grad).all()
+        assert torch.isfinite(points.grad).all()
+
     @pytest.mark.parametrize("num_dims", [2, 3])
     def test_transform_points_empty(self, num_dims, device, dtype):
         # No points to transform (e.g. an image chip with no annotations) must return an empty
@@ -117,6 +268,30 @@ class TestTransformPoints(BaseTester):
         assert out.shape == points.shape
         assert out.dtype == dtype
         assert out.shape == kgl.transform_points(single_trans, points).shape
+
+    @pytest.mark.parametrize("num_dims", [2, 3])
+    @pytest.mark.parametrize("num_points", [0, 1, 5])
+    def test_transform_points_incompatible_multi_axis_batch(self, num_dims, num_points, device, dtype):
+        # An incompatible multi-axis matrix batch must raise for an empty point set just as it
+        # does for a non-empty one; the early return for empty points used to skip the batch
+        # validation (kornia#6971).
+        trans = torch.eye(num_dims + 1, device=device, dtype=dtype).expand(2, 3, -1, -1)
+        points = torch.zeros(2, 4, num_points, num_dims, device=device, dtype=dtype)
+
+        with pytest.raises(ValueError, match="must match the leading batch axes"):
+            kgl.transform_points(trans, points)
+
+    @pytest.mark.parametrize("num_dims", [2, 3])
+    def test_transform_points_empty_with_matching_multi_axis_batch(self, num_dims, device, dtype):
+        # Moving the empty return after the batch validation must not reject an empty point set
+        # whose multi-axis transform batch does match (kornia#6971).
+        trans = torch.eye(num_dims + 1, device=device, dtype=dtype).expand(2, 4, -1, -1)
+        points = torch.zeros(2, 4, 0, num_dims, device=device, dtype=dtype)
+
+        out = kgl.transform_points(trans, points)
+
+        assert out.shape == points.shape
+        assert out.dtype == dtype
 
     @pytest.mark.parametrize("points_shape", [(2**16, 1, 2), (1, 2**16, 1, 2)])
     def test_flattened_batch_of_2_pow_16(self, points_shape, device, dtype):
@@ -145,21 +320,254 @@ class TestTransformPoints(BaseTester):
         expected = op(transform, points)
         self.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
 
-    @pytest.mark.parametrize("trans_dtype", [torch.float16, torch.float32, torch.float64])
-    @pytest.mark.parametrize("points_dtype", [torch.float16, torch.float32, torch.float64])
+    @pytest.mark.applies_to(
+        when=lambda p: not (p["device_name"] == "mps" and torch.float64 in (p["trans_dtype"], p["points_dtype"])),
+        reason="MPS does not support float64",
+    )
+    @pytest.mark.parametrize("trans_dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
+    @pytest.mark.parametrize("points_dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
     def test_mixed_dtypes(self, device, trans_dtype, points_dtype):
         # Regression test for https://github.com/kornia/kornia/issues/3705
-        if device.type == "mps" and torch.float64 in (trans_dtype, points_dtype):
-            pytest.skip("MPS does not support float64")
-        if trans_dtype == torch.float16 and device.type == "cpu" and torch_version_lt(2, 2, 0):
-            # transform_points harmonises at the bmm site in the transform's dtype, and CPU
-            # float16 bmm ("bmm" not implemented for 'Half') only landed in PyTorch 2.2.
-            pytest.skip("CPU float16 bmm requires PyTorch 2.2")
         points_src = torch.rand(2, 3, 2, device=device, dtype=points_dtype)
         trans = kornia.core.ops.eye_like(3, points_src).to(trans_dtype)
         out = kgl.transform_points(trans, points_src)
         assert out.dtype == points_dtype
         self.assert_close(out.to(torch.float32), points_src.to(torch.float32), atol=1e-2, rtol=1e-2)
+
+    @pytest.mark.applies_to(
+        when=lambda p: not (p["device_name"] == "mps" and torch.float64 in (p["trans_dtype"], p["points_dtype"])),
+        reason="MPS does not support float64",
+    )
+    @pytest.mark.parametrize(
+        "trans_dtype,points_dtype,expected_xy",
+        [
+            # Computing in trans_01.dtype rounded half intermediates before the projective divide (up to 2 px off
+            # in bfloat16) and narrowed float32/float64 points to half or float32 (up to 1.03 px off in bfloat16
+            # and 1.4e-5 px in float32). Literals were generated in Python float64 from the dtype-rounded inputs:
+            #   h = torch.tensor([[[0.9, -0.4, 50.0], [0.4, 0.9, 20.0], [1e-3, 2e-3, 1.0]]]).to(td).double()[0]
+            #   x, y = torch.tensor([1376.735, 1100.011], dtype=pd).double().tolist()
+            #   w = h[2, 0] * x + h[2, 1] * y + h[2, 2]
+            #   expected = ((h[0, 0] * x + h[0, 1] * y + h[0, 2]) / w, (h[1, 0] * x + h[1, 1] * y + h[1, 2]) / w)
+            (torch.float16, torch.float16, (185.5, 340.75)),
+            (torch.bfloat16, torch.bfloat16, (184.0, 342.0)),
+            (torch.float16, torch.bfloat16, (185.0, 342.0)),
+            (torch.bfloat16, torch.float16, (185.125, 341.0)),
+            (torch.float16, torch.float32, (185.45050048828125, 340.845947265625)),
+            (torch.bfloat16, torch.float32, (185.03053283691406, 340.8948059082031)),
+            (torch.float16, torch.float64, (185.4504971478746, 340.8459457636549)),
+            (torch.bfloat16, torch.float64, (185.03053634993162, 340.8948083234528)),
+            (torch.float32, torch.float64, (185.51499000339055, 341.0064864809644)),
+            # Control: wider matrix already computed in float64 before #6615.
+            (torch.float64, torch.float16, (185.5, 341.0)),
+        ],
+    )
+    def test_promoted_compute_dtype_6615(self, device, trans_dtype, points_dtype, expected_xy):
+        trans = torch.tensor(
+            [[[0.9, -0.4, 50.0], [0.4, 0.9, 20.0], [1e-3, 2e-3, 1.0]]], device=device, dtype=torch.float32
+        ).to(trans_dtype)
+        points = torch.tensor([[[1376.735, 1100.011]]], device=device, dtype=points_dtype)
+        expected = torch.tensor([[list(expected_xy)]], device=device, dtype=points_dtype)
+
+        actual = kgl.transform_points(trans, points)
+
+        assert actual.dtype == points_dtype
+        if points_dtype == torch.float64:
+            self.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
+        elif points_dtype == torch.float32:
+            self.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+        else:
+            self.assert_close(actual, expected, rtol=0.0, atol=0.0)
+
+    @pytest.mark.parametrize("half_dtype", [torch.float16])
+    def test_half_intermediate_overflow_stays_finite_6615(self, device, half_dtype):
+        # Projecting a 3D point given in millimetres with a float16 matrix overflows the homogeneous numerator
+        # (740_000, 410_000) past 65504 when multiplied in float16, even though the projected pixel (740, 410) fits;
+        # the backward pass overflowed to non-finite gradients for the same reason.
+        trans = torch.tensor(
+            [[1000, 0, 640, 0], [0, 1000, 360, 0], [0, 0, 0, 1], [0, 0, 1, 0]],
+            device=device,
+            dtype=half_dtype,
+            requires_grad=True,
+        )
+        points = torch.tensor([[[100, 50, 1000]]], device=device, dtype=half_dtype, requires_grad=True)
+        expected = torch.tensor([[[740.0, 410.0, 1e-3]]], device=device, dtype=half_dtype)
+        # Analytic gradient of (1000*x/z + 640) + (1000*y/z + 360) + 1/z at (100, 50, 1000): (1, 1, -0.150001).
+        expected_points_grad = torch.tensor([[[1.0, 1.0, -0.150001]]], device=device, dtype=half_dtype)
+
+        actual = kgl.transform_points(trans, points)
+
+        assert actual.dtype == half_dtype
+        assert torch.isfinite(actual).all()
+        self.assert_close(actual, expected, rtol=0.0, atol=0.0)
+        actual.sum().backward()
+        assert torch.isfinite(trans.grad).all()
+        assert torch.isfinite(points.grad).all()
+        self.assert_close(points.grad, expected_points_grad, rtol=1e-3, atol=1e-3)
+
+    @pytest.mark.parametrize("half_dtype", [torch.float16])
+    def test_half_matrix_integer_points_do_not_narrow_before_transform_6615(self, device, half_dtype):
+        # In float16, 2049 rounds to 2048 before subtracting 2048; promoting before the product preserves 1.0.
+        trans = torch.tensor([[1.0, 0.0, -2048.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], device=device, dtype=half_dtype)
+        points = torch.tensor([[[2049, 100]]], device=device, dtype=torch.int64)
+        expected = torch.tensor([[[1.0, 100.0]]], device=device, dtype=half_dtype)
+
+        actual = kgl.transform_points(trans, points)
+
+        assert actual.dtype == half_dtype
+        self.assert_close(actual, expected, rtol=0.0, atol=0.0)
+
+    @pytest.mark.parametrize("half_dtype", [torch.float16])
+    def test_integer_matrix_half_points_do_not_narrow_before_transform_6615(self, device, half_dtype):
+        # Casting an int64 matrix to the float16 output dtype before promotion rounded -2049 to -2048.
+        trans = torch.tensor([[1, 0, -2049], [0, 1, 0], [0, 0, 1]], device=device, dtype=torch.int64)
+        points = torch.tensor([[[2048.0, 100.0]]], device=device, dtype=half_dtype)
+        expected = torch.tensor([[[-1.0, 100.0]]], device=device, dtype=half_dtype)
+
+        actual = kgl.transform_points(trans, points)
+
+        assert actual.dtype == half_dtype
+        self.assert_close(actual, expected, rtol=0.0, atol=0.0)
+
+
+class TestTransformPointsAutocast(BaseTester):
+    """A caller's autocast region does not reach the product of transform_points (#6601)."""
+
+    # Exact where in and out of the region run the same arithmetic on one device.
+
+    @staticmethod
+    def _inputs(device, dtype=torch.float32):
+        # A 25-degree homography with a translation, points in a 256 px image.
+        theta = torch.tensor(0.4363)
+        homography = torch.tensor(
+            [[theta.cos(), -theta.sin(), 50.0], [theta.sin(), theta.cos(), 20.0], [1e-3, 2e-3, 1.0]]
+        )[None]
+        points = torch.rand(1, 50, 2, generator=torch.Generator().manual_seed(0)) * 256
+        return homography.to(device=device, dtype=dtype), points.to(device=device, dtype=dtype)
+
+    @pytest.mark.applies_to(
+        when=lambda p: not (p["device_name"] == "mps" and p["input_dtype"] == torch.float64),
+        reason="MPS does not support float64",
+    )
+    @pytest.mark.parametrize("input_dtype", [torch.float32, torch.float64])
+    @pytest.mark.parametrize("autocast_dtype", ["bfloat16", "float16"])
+    def test_region_does_not_change_the_points_6601(self, input_dtype, autocast_dtype, device):
+        # float32 ran the bmm in the autocast dtype and came back in float32, up to 1.36 px off in bfloat16 and 0.18 in
+        # float16. Autocast does not cast float64, so that result never changed.
+        skip_unsupported_autocast(device, autocast_dtype)
+        homography, points = self._inputs(device, input_dtype)
+        expected = kgl.transform_points(homography, points)
+        with torch.autocast(device.type, dtype=getattr(torch, autocast_dtype)):
+            actual = kgl.transform_points(homography, points)
+        assert actual.dtype == input_dtype
+        self.assert_close(actual, expected, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("autocast_dtype", ["bfloat16", "float16"])
+    def test_region_matches_the_literal_6601(self, autocast_dtype, device):
+        skip_unsupported_autocast(device, autocast_dtype)
+        homography = torch.tensor(
+            [[0.9063078, -0.4226183, 50.0], [0.4226183, 0.9063078, 20.0], [1e-3, 2e-3, 1.0]], device=device
+        )[None]
+        points = torch.tensor([[[250.0, 30.0], [10.0, 240.0]]], device=device)
+        # Generated in float64 with plain Python:
+        # for x, y in ((250.0, 30.0), (10.0, 240.0)):
+        #     w = 1e-3 * x + 2e-3 * y + 1.0
+        #     print((0.9063078 * x - 0.4226183 * y + 50.0) / w, (0.4226183 * x + 0.9063078 * y + 20.0) / w)
+        expected = torch.tensor([[[201.4492, 116.6747], [-28.4331, 162.2416]]], device=device)
+        with torch.autocast(device.type, dtype=getattr(torch, autocast_dtype)):
+            actual = kgl.transform_points(homography, points)
+        self.assert_close(actual, expected, rtol=0, atol=1e-3)
+
+    @pytest.mark.applies_to(
+        when=lambda p: not (p["device_name"] == "mps" and torch.float64 in (p["matrix_dtype"], p["points_dtype"])),
+        reason="MPS does not support float64",
+    )
+    @pytest.mark.parametrize(
+        "matrix_dtype,points_dtype",
+        [(torch.float32, "half"), ("half", torch.float32), ("half", torch.float64), (torch.float64, "half")],
+    )
+    @pytest.mark.parametrize("autocast_dtype", ["bfloat16", "float16"])
+    def test_mixed_dtypes_match_the_call_outside_the_region_6601(
+        self, matrix_dtype, points_dtype, autocast_dtype, device
+    ):
+        # The ``to`` before the product already gives both operands one promoted dtype (at least float32), so the
+        # guard needs no reconciliation, unlike the warps of #6573: a mix that autocast ran still runs.
+        skip_unsupported_autocast(device, autocast_dtype)
+        half = getattr(torch, autocast_dtype)
+        homography, points = self._inputs(device)
+        homography = homography.to(half if matrix_dtype == "half" else matrix_dtype)
+        points = points.to(half if points_dtype == "half" else points_dtype)
+        expected = kgl.transform_points(homography, points)
+        with torch.autocast(device.type, dtype=half):
+            actual = kgl.transform_points(homography, points)
+        assert actual.dtype == points.dtype
+        # Both the product and the perspective divide now run in at least float32, so a half matrix agrees in and out
+        # of an autocast region on every backend.
+        self.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_region_does_not_change_the_gradient_6601(self, device):
+        skip_unsupported_autocast(device, "bfloat16")
+        homography, points = self._inputs(device)
+
+        def gradients(enabled):
+            matrix, inputs = homography.clone().requires_grad_(), points.clone().requires_grad_()
+            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=enabled):
+                loss = kgl.transform_points(matrix, inputs).sum()
+            loss.backward()
+            return matrix.grad, inputs.grad
+
+        for actual, expected in zip(gradients(True), gradients(False)):
+            self.assert_close(actual, expected, rtol=0, atol=0)
+
+    @requires_torchscript
+    def test_trace_in_a_region_with_a_parameter_6601(self, device):
+        # A trace taken in the region recorded the half-precision casts, which stayed in the graph after the region.
+        skip_unsupported_autocast(device, "bfloat16")
+        homography, points = self._inputs(device)
+
+        class Warp(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.homography = nn.Parameter(homography.clone())
+
+            def forward(self, inputs):
+                return kgl.transform_points(self.homography, inputs)
+
+        module = Warp().to(device)
+        expected = module(points)
+        with torch.autocast(device.type, dtype=torch.bfloat16, cache_enabled=False):
+            traced = torch.jit.trace(module, (points,), check_trace=False)
+        self.assert_close(traced(points), expected, rtol=1e-3, atol=1e-3)
+        # A half-precision trace would not move with the parameter either, so check that it still does.
+        with torch.no_grad():
+            traced.homography[0, 0, 2] += 1.0
+            module.homography[0, 0, 2] += 1.0
+        self.assert_close(traced(points), module(points), rtol=1e-3, atol=1e-3)
+
+    @requires_torchscript
+    def test_still_scriptable_6601(self, device, dtype):
+        # TorchScript has no context managers, so a scripted call skips the autocast guard; it must keep scripting.
+        homography, points = self._inputs(device, dtype)
+        scripted = torch.jit.script(kgl.transform_points)
+        self.assert_close(scripted(homography, points), kgl.transform_points(homography, points))
+
+    @pytest.mark.applies_to(
+        when=lambda p: p["optimizer_backend"] != "jit",
+        reason="a scripted call keeps the caller's precision; test_still_scriptable_6601 covers TorchScript",
+    )
+    @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+    @pytest.mark.parametrize("autocast_dtype", ["bfloat16", "float16"])
+    def test_dynamo_in_a_region_6601(self, autocast_dtype, device, torch_optimizer, optimizer_backend):
+        skip_unsupported_autocast(device, autocast_dtype)
+        if device.type == "mps":
+            pytest.skip("under torch.compile on MPS, a nested autocast(enabled=False) has no effect (#6601)")
+        homography, points = self._inputs(device)
+        op = torch_optimizer(kgl.transform_points)
+        expected = kgl.transform_points(homography, points)
+        with torch.autocast(device.type, dtype=getattr(torch, autocast_dtype)):
+            actual = op(homography, points)
+        assert actual.dtype == torch.float32
+        self.assert_close(actual, expected, rtol=1e-3, atol=1e-3)
+        self.assert_close(op(homography, points), expected, rtol=1e-3, atol=1e-3)
 
 
 class TestComposeTransforms(BaseTester):
@@ -435,9 +843,8 @@ class TestPointsLinesDistances(BaseTester):
         distances = kgl.point_line_distance(pts, lines)
         assert distances.shape == (B, T, N)
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS does not support float64")
     def test_functional(self, device):
-        if device.type == "mps":
-            pytest.skip("MPS does not support float64")
         pts = torch.tensor([1.0, 0], device=device, dtype=torch.float64).view(1, 1, 2).tile(1, 6, 1)
         lines = torch.tensor(
             [[0.0, 1.0, 0.0], [0.0, 1.0, 1.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0]],
@@ -501,10 +908,12 @@ class TestEuclideanDistance(BaseTester):
         (grad,) = torch.autograd.grad(dst.sum(), pt1)
         assert (grad == 0).all(), grad
 
+    @pytest.mark.applies_to(
+        when=lambda p: p["dist"] ** 2 >= torch.finfo(getattr(torch, p["dtype_name"])).tiny,
+        reason="the squared distance is subnormal in the dtype",
+    )
     @pytest.mark.parametrize("dist", [1e-4, 1e-3, 1e-2, 1.0])
     def test_distance_is_exact(self, device, dtype, dist):
-        if dist**2 < torch.finfo(dtype).tiny:
-            pytest.skip(f"the squared distance {dist**2:g} is subnormal in {dtype}")
         pt1 = torch.zeros(3, device=device, dtype=dtype)
         pt2 = torch.tensor([dist, 0.0, 0.0], device=device, dtype=dtype)
         # relative tolerance only: the default half tolerances would absorb the former bias of up to 1e-3
@@ -535,9 +944,6 @@ class TestEuclideanDistance(BaseTester):
         op = kgl.euclidean_distance
         op_optimized = torch_optimizer(op)
         self.assert_close(op(pt1, pt2), op_optimized(pt1, pt2))
-
-    def test_module(self, device, dtype):
-        pass
 
 
 # Two rigid, non-commuting transforms (T01 T02 != T02 T01 by 0.854), neither the identity nor a pure translation.

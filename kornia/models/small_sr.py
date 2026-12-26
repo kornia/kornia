@@ -15,14 +15,21 @@
 # limitations under the License.
 #
 
+import os
+
 import torch
 from torch import nn
 
 from kornia.color.ycbcr import RgbToYcbcr, YcbcrToRgb
-from kornia.config import kornia_config
-from kornia.onnx.download import CachedDownloader
+from kornia.core.download import _checkpoint_urls, load_state_dict_from_url
+from kornia.core.safetensors import load_safetensors
 
-url = "https://s3.amazonaws.com/pytorch/test_data/export/superres_epoch100-44c6958e.pth"
+urls = _checkpoint_urls(
+    "small_sr",
+    "superres_epoch100-44c6958e.pth",
+    "https://s3.amazonaws.com/pytorch/test_data/export/superres_epoch100-44c6958e.pth",
+)
+url = urls[0]
 
 
 class SmallSRNet(nn.Module):
@@ -32,6 +39,10 @@ class SmallSRNet(nn.Module):
     "Real-Time Single Image and Video Super-Resolution Using an Efficient Sub-Pixel Convolutional Neural Network"
     - Shi et al for increasing the resolution of an image by an upscale factor.
     Taken from https://pytorch.org/tutorials/advanced/super_resolution_with_onnxruntime.html.
+
+    The pretrained weights are that tutorial's, trained for ``upscale_factor=3``; with ``pretrained=True`` any other
+    factor raises a size-mismatch :class:`RuntimeError`. Through :class:`~kornia.contrib.SmallSRBuilder` every input
+    is first resized to 224 x 224, so the output there is ``224 * upscale_factor`` square.
     """
 
     def __init__(self, upscale_factor: int, inplace: bool = False, pretrained: bool = True) -> None:
@@ -45,24 +56,37 @@ class SmallSRNet(nn.Module):
         self.pixel_shuffle = nn.PixelShuffle(upscale_factor)
 
         if pretrained:
-            self.load_from_file(url)
+            self.load_state_dict(load_state_dict_from_url(urls, map_location=torch.device("cpu")))
+            self.eval()
         else:
             with torch.no_grad():
                 weight_init(self)
 
     def load_from_file(self, path_file: str) -> None:
-        """Load pretrained super-resolution weights from the model cache.
+        """Load pretrained super-resolution weights and switch the module to evaluation mode.
 
         Args:
-            path_file: Checkpoint URL or path passed to the cached downloader.
-                The downloaded state dictionary is loaded strictly and the
-                module is switched to evaluation mode.
+            path_file: path of a local checkpoint file, or a URL accepted by
+                :func:`kornia.core.download.load_state_dict_from_url`. A string naming an existing file (a leading
+                ``~`` is expanded) is read with :func:`~kornia.core.load_safetensors` for ``.safetensors`` or
+                :func:`torch.load` with ``weights_only=True`` otherwise. A URL (a string with
+                ``://``) goes through the torch hub cache. The state dictionary is loaded strictly.
+
+        Raises:
+            FileNotFoundError: If ``path_file`` is neither an existing file nor a URL.
         """
-        # use torch.hub to load pretrained model
-        model_path = CachedDownloader.download_to_cache(
-            path_file, "small_sr.pth", download=True, suffix=".pth", cache_dir=kornia_config.hub_onnx_dir
-        )
-        pretrained_dict = torch.load(model_path, map_location=torch.device("cpu"), weights_only=True)
+        local = os.path.expanduser(path_file)
+        if os.path.isfile(local):
+            if local.endswith(".safetensors"):
+                pretrained_dict = load_safetensors(local)
+            else:
+                with open(local, "rb") as f:
+                    pretrained_dict = torch.load(f, map_location=torch.device("cpu"), weights_only=True)
+        elif "://" not in str(path_file):
+            # Not a URL either: name the missing file instead of load_state_dict_from_url's "not a URL" error.
+            raise FileNotFoundError(f"No checkpoint file at {local!r}.")
+        else:
+            pretrained_dict = load_state_dict_from_url(path_file, map_location=torch.device("cpu"))
         self.load_state_dict(pretrained_dict, strict=True)
         self.eval()
 
@@ -70,7 +94,7 @@ class SmallSRNet(nn.Module):
         """Super-resolve a single-channel image tensor.
 
         Args:
-            x: Luminance image tensor with shape :math:`(B, 1, H, W)`, where
+            x: Luminance image tensor with shape ``(B, 1, H, W)``, where
                 :math:`B` is batch size, :math:`H` is height, and :math:`W` is
                 width.
 
@@ -115,7 +139,7 @@ class SmallSRNetWrapper(nn.Module):
         """Apply RGB super-resolution through a luminance-only SR model.
 
         Args:
-            input: RGB image tensor with shape :math:`(B, 3, H, W)`.
+            input: RGB image tensor with shape ``(B, 3, H, W)``.
 
         Returns:
             RGB tensor upscaled by ``self.upscale_factor``. The Y channel is

@@ -15,6 +15,22 @@
 # limitations under the License.
 #
 
+"""Read and write point clouds as ASCII or binary PLY files of x, y, z vertices.
+
+The writers store one ``vertex`` per row of a channels-last ``(*, 3)`` tensor, with only the ``double`` properties
+``x``, ``y`` and ``z``. The readers parse the PLY header, read the ``x``, ``y`` and ``z`` of the ``vertex`` element
+whatever their scalar type, skip other vertex properties such as normals and colours and other elements such as
+faces (each reader says which ``list`` properties it rejects), and return a float32 ``(N, 3)`` tensor on the CPU.
+Every function takes a ``str`` or ``os.PathLike[str]`` ending in ``.ply``.
+
+Which function to use:
+
+- A text file: :func:`save_pointcloud_ply` writes one, :func:`load_pointcloud_ply` reads one.
+- A binary file: :func:`save_pointcloud_ply_binary` writes one in little-endian float64, 24 bytes per point, and
+  :func:`load_pointcloud_ply_binary` reads one in either byte order and with any PLY scalar type.
+- The points of a depth map, to write: :func:`~kornia.geometry.depth.depth_to_3d_v2` returns them channels-last.
+"""
+
 from __future__ import annotations
 
 import array
@@ -26,6 +42,9 @@ from typing import BinaryIO, Dict, List, NamedTuple, Optional, Tuple
 
 import torch
 
+from kornia.core.external import _require_numpy
+from kornia.core.external import numpy as np
+
 __all__ = [
     "load_pointcloud_ply",
     "load_pointcloud_ply_binary",
@@ -35,7 +54,13 @@ __all__ = [
 
 
 def save_pointcloud_ply(filename: str | os.PathLike[str], pointcloud: torch.Tensor) -> None:
-    r"""Save to disk a pointcloud in ASCII PLY format.
+    r"""Write a point cloud to an ASCII PLY file as double-precision x, y, z vertices.
+
+    ``save_pointcloud_ply(filename, pointcloud)`` writes the points of a channels-last tensor ``(*, 3)`` with at least
+    two dimensions, on any device, to a text PLY file, replacing any existing file, and returns ``None``. The file
+    holds the coordinates only: no normals, colours or faces. Read it back with :func:`load_pointcloud_ply`, which
+    returns float32, so float64 coordinates come back rounded to float32; for a binary file, use
+    :func:`save_pointcloud_ply_binary` instead.
 
     Convention:
         - The file holds one ``vertex`` per row of ``pointcloud.reshape(-1, 3)``, in order and with none dropped,
@@ -49,8 +74,18 @@ def save_pointcloud_ply(filename: str | os.PathLike[str], pointcloud: torch.Tens
 
     Args:
         filename: path of the ``.ply`` file to write, a ``str`` or ``os.PathLike[str]``.
-        pointcloud: tensor of shape :math:`(*, 3)` with at least two dimensions, where the last dimension is the
+        pointcloud: tensor of shape ``(*, 3)`` with at least two dimensions, where the last dimension is the
           point :math:`(X, Y, Z)`.
+
+    Raises:
+        TypeError: if ``filename`` is not a ``str`` or ``os.PathLike[str]`` ending in ``.ply``, if ``pointcloud`` is
+            not a tensor, or if it has fewer than two dimensions or a last dimension other than 3.
+
+    See Also:
+        - :func:`load_pointcloud_ply`: reads the file back, as a float32 ``(N, 3)`` tensor.
+        - :func:`save_pointcloud_ply_binary`: writes the same vertices as little-endian float64 instead of text.
+        - :func:`~kornia.geometry.depth.depth_to_3d_v2`: returns the channels-last ``(*, H, W, 3)`` points of a
+          depth map, ready to write.
     """
     filename = os.fspath(filename)
     if not (isinstance(filename, str) and filename.lower().endswith(".ply")):
@@ -93,14 +128,28 @@ def save_pointcloud_ply(filename: str | os.PathLike[str], pointcloud: torch.Tens
 
 
 def save_pointcloud_ply_binary(filename: str | os.PathLike[str], pointcloud: torch.Tensor) -> None:
-    r"""Save to disk a pointcloud in binary PLY format.
+    r"""Write a point cloud to a little-endian binary PLY file as float64 x, y, z vertices.
+
+    ``save_pointcloud_ply_binary(filename, pointcloud)`` writes the points of a channels-last tensor ``(*, 3)`` with
+    at least two dimensions, on any device, to a ``binary_little_endian`` PLY file, 24 bytes per point,
+    replacing any existing file, and returns ``None``. Read it back with :func:`load_pointcloud_ply_binary`; for a
+    text file, use :func:`save_pointcloud_ply` instead.
 
     See the Convention block on :func:`save_pointcloud_ply`; the payload is little-endian float64.
 
     Args:
         filename: path of the ``.ply`` file to write, a ``str`` or ``os.PathLike[str]``.
-        pointcloud: tensor of shape :math:`(*, 3)` with at least two dimensions, where the last dimension is the
+        pointcloud: tensor of shape ``(*, 3)`` with at least two dimensions, where the last dimension is the
           point :math:`(X, Y, Z)`.
+
+    Raises:
+        ImportError: if the point cloud is nonempty and NumPy is missing. Install ``kornia[io]``.
+        TypeError: if ``filename`` is not a ``str`` or ``os.PathLike[str]`` ending in ``.ply``, if ``pointcloud`` is
+            not a tensor, or if it has fewer than two dimensions or a last dimension other than 3.
+
+    See Also:
+        - :func:`load_pointcloud_ply_binary`: reads the file back, as a float32 ``(N, 3)`` tensor.
+        - :func:`save_pointcloud_ply`: writes the same vertices as text instead.
     """
     filename = os.fspath(filename)
     if not (isinstance(filename, str) and filename.lower().endswith(".ply")):
@@ -117,6 +166,14 @@ def save_pointcloud_ply_binary(filename: str | os.PathLike[str], pointcloud: tor
     xyz = pointcloud.reshape(-1, 3)
     num_points = xyz.shape[0]
 
+    # Finish the NumPy conversion before truncating the file. PyTorch can lack NumPy support
+    # even with NumPy installed if it was installed after PyTorch initialized.
+    payload = None
+    if num_points > 0:
+        _require_numpy()
+        arr = xyz.detach().cpu().to(torch.float64).contiguous()
+        payload = arr.numpy(force=True).astype("<f8", copy=False)
+
     with open(filename, "wb") as f:
         # Write PLY header : Binary version
         header = [
@@ -131,19 +188,9 @@ def save_pointcloud_ply_binary(filename: str | os.PathLike[str], pointcloud: tor
         ]
         f.writelines(s.encode("utf-8") for s in header)
 
-        if num_points > 0:
-            # Move to CPU, convert to float64 for matching 'double' in header
-            arr = xyz.detach().cpu().to(torch.float64).reshape(-1)
-
-            # Convert to array.array for efficient byte-level handling
-            data_array = array.array("d", arr.tolist())
-
-            # Ensure little-endian
-            if sys.byteorder == "big":
-                data_array.byteswap()
-
-            # Write binary data in a single operation for I/O efficiency
-            f.write(data_array.tobytes())
+        if payload is not None:
+            # Write the contiguous float64 storage without another full payload bytes object.
+            f.write(memoryview(payload).cast("B"))
 
 
 class _PlyElement(NamedTuple):
@@ -281,7 +328,12 @@ def _check_ply_filename(filename: str) -> None:
 
 
 def load_pointcloud_ply(filename: str | os.PathLike[str], header_size: Optional[int] = None) -> torch.Tensor:
-    r"""Load from disk a pointcloud in ASCII PLY format.
+    r"""Read the x, y, z vertices of an ASCII PLY file into a float32 ``(N, 3)`` tensor.
+
+    ``points = load_pointcloud_ply(filename)`` reads an ASCII PLY file and returns the ``x``, ``y`` and ``z`` of its
+    ``N`` vertices as a float32 ``(N, 3)`` tensor on the CPU, so a float64 cloud written by
+    :func:`save_pointcloud_ply` comes back rounded to float32. For a binary PLY file, use
+    :func:`load_pointcloud_ply_binary` instead.
 
     The header is parsed up to ``end_header``; the number of points comes from the
     ``element vertex N`` declaration and the coordinates from the ``x``, ``y`` and ``z``
@@ -291,11 +343,23 @@ def load_pointcloud_ply(filename: str | os.PathLike[str], header_size: Optional[
 
     Args:
         filename: path of an existing ``.ply`` file, a ``str`` or ``os.PathLike[str]``.
-        header_size: deprecated and ignored; the header is parsed instead of skipped.
+        header_size: deprecated and ignored, with a ``DeprecationWarning`` when given; the header is parsed instead
+            of skipped.
 
     Return:
-        tensor containing the loaded points with shape :math:`(N, 3)` in ``float32``, where
+        tensor containing the loaded points with shape ``(N, 3)`` in ``float32``, where
         :math:`N` is the declared vertex count.
+
+    Raises:
+        TypeError: if ``filename`` is not a ``str`` or ``os.PathLike[str]`` ending in ``.ply``.
+        ValueError: if the file does not exist or does not start with a well-formed PLY header; if it is a binary
+            PLY file; if it has no ``vertex`` element, no ``x``, ``y`` or ``z`` vertex property, or a ``list`` vertex
+            property; or if the payload ends early, a vertex has fewer values than declared properties, or a
+            coordinate is not a number.
+
+    See Also:
+        - :func:`save_pointcloud_ply`: writes the ASCII files this function reads.
+        - :func:`load_pointcloud_ply_binary`: reads a binary PLY file, little- or big-endian.
     """
     filename = os.fspath(filename)
     _check_ply_filename(filename)
@@ -337,11 +401,16 @@ def load_pointcloud_ply(filename: str | os.PathLike[str], header_size: Optional[
             except ValueError as exc:
                 raise ValueError(f"PLY file {filename!r} has a non-numeric coordinate on vertex {row}: {exc}.") from exc
 
-    return torch.tensor(points, dtype=torch.float32).reshape(-1, 3)
+    return torch.tensor(points, dtype=torch.float32, device="cpu").reshape(-1, 3)
 
 
 def load_pointcloud_ply_binary(filename: str | os.PathLike[str], header_size: Optional[int] = None) -> torch.Tensor:
-    r"""Load from disk a pointcloud in binary PLY format.
+    r"""Read the x, y, z vertices of a big- or little-endian binary PLY file as ``(N, 3)``.
+
+    ``points = load_pointcloud_ply_binary(filename)`` reads a ``binary_little_endian`` or ``binary_big_endian`` PLY
+    file and returns the ``x``, ``y`` and ``z`` of its ``N`` vertices as a float32 ``(N, 3)`` tensor on the CPU, so a
+    float64 cloud written by :func:`save_pointcloud_ply_binary` comes back rounded to float32. For an ASCII PLY file,
+    use :func:`load_pointcloud_ply` instead.
 
     The header is parsed up to ``end_header``; the number of points comes from the
     ``element vertex N`` declaration and the coordinates from the ``x``, ``y`` and ``z``
@@ -353,11 +422,24 @@ def load_pointcloud_ply_binary(filename: str | os.PathLike[str], header_size: Op
 
     Args:
         filename: path of an existing ``.ply`` file, a ``str`` or ``os.PathLike[str]``.
-        header_size: deprecated and ignored; the header is parsed instead of skipped.
+        header_size: deprecated and ignored, with a ``DeprecationWarning`` when given; the header is parsed instead
+            of skipped.
 
     Return:
-        tensor containing the loaded points with shape :math:`(N, 3)` in ``float32``, where
+        tensor containing the loaded points with shape ``(N, 3)`` in ``float32``, where
         :math:`N` is the declared vertex count.
+
+    Raises:
+        ImportError: if the vertex layout needs NumPy and it is missing. Install ``kornia[io]``.
+        TypeError: if ``filename`` is not a ``str`` or ``os.PathLike[str]`` ending in ``.ply``.
+        ValueError: if the file does not exist or does not start with a well-formed PLY header; if it is an ASCII
+            PLY file; if it has no ``vertex`` element or no ``x``, ``y`` or ``z`` vertex property; if a ``list``
+            property is among the vertex properties or in an element before them; or if fewer bytes follow the
+            header than the vertices need.
+
+    See Also:
+        - :func:`save_pointcloud_ply_binary`: writes the little-endian files this function reads.
+        - :func:`load_pointcloud_ply`: reads an ASCII PLY file.
     """
     filename = os.fspath(filename)
     _check_ply_filename(filename)
@@ -396,7 +478,7 @@ def load_pointcloud_ply_binary(filename: str | os.PathLike[str], header_size: Op
             )
 
     if vertex.count == 0:
-        return torch.empty((0, 3), dtype=torch.float32)
+        return torch.empty((0, 3), dtype=torch.float32, device="cpu")
 
     scalar_types = {scalar_type for _, scalar_type in vertex.properties}
     if len(scalar_types) == 1:
@@ -410,6 +492,13 @@ def load_pointcloud_ply_binary(filename: str | os.PathLike[str], header_size: Op
             # Advanced indexing already copies out of the buffer, so the result never aliases ``values``.
             return table[:, list(xyz)].to(torch.float32)
 
-    # Mixed layout (or an unsigned type torch cannot hold): unpack row by row.
-    rows = struct.iter_unpack(vertex_format, data)
-    return torch.tensor([[row[i] for i in xyz] for row in rows], dtype=torch.float32)
+    # Read mixed layouts in bulk, including interleaved colours and unsigned
+    # coordinates, instead of building Python objects for every property/row.
+    layout = np.dtype([(f"p{i}", endian + code) for i, code in enumerate(vertex_format[1:])])
+    table = np.frombuffer(data, dtype=layout, count=vertex.count)
+    points = np.empty((vertex.count, 3), dtype=np.float32)
+    # Match torch's conversion to float32 for double values outside its range.
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        for column, index in enumerate(xyz):
+            points[:, column] = table[f"p{index}"]
+    return torch.from_numpy(points)

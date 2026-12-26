@@ -24,9 +24,10 @@ from testing.base import BaseTester
 
 
 class TestMobileViT(BaseTester):
-    @pytest.mark.parametrize("B", [1, 2])
+    # The modes differ in widths and expansion only, and the batch passes through every mode's unfolding alike: each
+    # batch size runs with some mode rather than with every one.
+    @pytest.mark.parametrize(("mode", "B"), [("xxs", 2), ("xs", 1), ("s", 2)])
     @pytest.mark.parametrize("image_size", [(128, 128)])
-    @pytest.mark.parametrize("mode", ["xxs", "xs", "s"])
     @pytest.mark.parametrize("patch_size", [(2, 2)])
     def test_smoke(self, device, dtype, B, image_size, mode, patch_size):
         ih, iw = image_size
@@ -38,3 +39,8 @@ class TestMobileViT(BaseTester):
         out = mvit(img)
         assert isinstance(out, torch.Tensor)
         assert out.shape == (B, channel[mode], 4, 4)
+
+    @pytest.mark.device_agnostic
+    def test_unknown_mode_raises(self):
+        with pytest.raises(ValueError, match="'xxs', 'xs' or 's'"):
+            MobileViT(mode="m")

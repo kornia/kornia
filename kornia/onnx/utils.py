@@ -15,6 +15,17 @@
 # limitations under the License.
 #
 
+"""Load ONNX models and configs without a session, and edit a ``ModelProto`` in place.
+
+Which function or class to use:
+
+- An ``onnx.ModelProto`` from a local file, a URL or an ``hf://`` name, a JSON config from a local file or an
+  HTTP(S) URL, or the file paths of the Hugging Face repository: :class:`ONNXLoader`.
+- The ``source``, ``version`` and other metadata entries of a model: :func:`add_metadata`.
+- The input and output names of a model, such as the ``"input"`` and ``"output"`` that
+  :class:`~kornia.onnx.sequential.ONNXSequential` connects: :func:`io_name_conversion`.
+"""
+
 from __future__ import annotations
 
 import hashlib
@@ -24,7 +35,7 @@ import os
 import posixpath
 import pprint
 import urllib.error
-from typing import Any, Optional
+from typing import Any, Optional, Union
 from urllib.parse import quote, urlsplit, urlunsplit
 from urllib.request import urlopen
 
@@ -93,21 +104,110 @@ def _check_keywords(method: str, kwargs: dict[str, Any]) -> None:
             raise TypeError(f"{method}() got an unexpected keyword argument {key!r}")
 
 
+def _path_text(method: str, value: Any) -> str:
+    """Return the text of ``value``, a ``str`` or an :class:`os.PathLike` naming a ``str`` path.
+
+    Anything else raises ``TypeError``. ``bytes`` are not a path here: ONNX Runtime reads ``bytes`` as a serialized
+    model, so the message names the call for that.
+    """
+    text = os.fspath(value) if isinstance(value, os.PathLike) else value
+    if isinstance(text, str):
+        return text
+    hint = " For a serialized model, pass onnx.load_model_from_string(data)." if isinstance(text, bytes) else ""
+    raise TypeError(f"{method} takes a str or an os.PathLike, got {type(value).__name__}.{hint}")
+
+
 def _onnx_data_name(name: str) -> str:
     """Return the name of the ``.onnx_data`` weights stored beside the model ``name``, with or without ``.onnx``."""
     return (name[: -len(".onnx")] if name.endswith(".onnx") else name) + ".onnx_data"
 
 
+def _cached_file_hint(file_path: str) -> str:
+    """Return what to do when the cached file ``file_path`` does not load."""
+    return (
+        f"If the cached file `{file_path}` is damaged, or was replaced by hand, pass force_download=True to download "
+        "it again, or delete the file."
+    )
+
+
+def _load_cached_onnx(file_path: str) -> onnx.ModelProto:
+    """Load the ONNX model cached at ``file_path``; the error for a file that does not load names the way out.
+
+    The error is raised as it is, so a caller that catches ``google.protobuf.message.DecodeError`` still does; the
+    hint is a note on it (:meth:`BaseException.add_note`), which a traceback prints.
+    """
+    try:
+        return onnx.load(file_path)
+    except MemoryError:  # a file too large to load is not a damaged one
+        raise
+    except Exception as exc:
+        exc.add_note(_cached_file_hint(file_path))
+        raise
+
+
+def _load_cached_json(file_path: str) -> Any:
+    """Load the JSON cached at ``file_path``; the error for a file that does not parse names the way out.
+
+    The error is raised as it is, so a caller that catches ``json.JSONDecodeError`` still does; the hint is a note on
+    it (:meth:`BaseException.add_note`), which a traceback prints.
+    """
+    try:
+        with open(file_path, "rb") as f:  # json.load detects UTF-8, -16 or -32 in bytes, whatever the locale
+            return json.load(f)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:  # both are ValueErrors
+        exc.add_note(_cached_file_hint(file_path))
+        raise
+
+
 class ONNXLoader(CachedDownloader):
-    """Manages ONNX models, handling local caching, downloading from Hugging Face, and loading models."""
+    """Load an ONNX model as a ``ModelProto`` or a JSON config as a ``dict``, without a session.
+
+    ``model = ONNXLoader.load_model(name)`` takes a local file path, an HTTP(S) URL, or an ``hf://<folder>/<name>``
+    name of the `kornia/ONNX_models <https://huggingface.co/kornia/ONNX_models>`_ repository and returns the
+    ``onnx.ModelProto``; ``config = ONNXLoader.load_config(url)`` returns a JSON file as a ``dict``. A download is
+    cached, and later calls use the cached file as it is unless ``force_download=True``. :meth:`list_operators` and
+    :meth:`list_models` print the repository's file paths; an ``hf://`` name is ``hf://`` and the path without
+    ``.onnx``.
+
+    See Also:
+        - :class:`~kornia.onnx.download.CachedDownloader`: the parent class, which caches any HTTP(S) file under a
+          name the caller gives, without loading it.
+        - :class:`~kornia.onnx.module.ONNXModule`: a model loaded the same way and run by an ONNX Runtime session.
+
+    Example:
+        .. code-block:: python
+
+            import os
+
+            from kornia.config import kornia_config
+            from kornia.onnx.utils import ONNXLoader
+
+            # downloaded on the first call into <torch.hub.get_dir()>/kornia/onnx_models/operators/
+            model = ONNXLoader.load_model("hf://operators/kornia.color.gray.GrayscaleToRgb")
+            # the same file from the cache; download=False raises ValueError if it is not cached
+            model = ONNXLoader.load_model("hf://operators/kornia.color.gray.GrayscaleToRgb", download=False)
+            # a local file, by its path
+            path = os.path.join(kornia_config.hub_onnx_dir, "operators", "kornia.color.gray.GrayscaleToRgb.onnx")
+            model = ONNXLoader.load_model(path)
+
+    """
 
     @classmethod
-    def load_config(cls, url: str, download: bool = True, **kwargs: Any) -> dict[str, Any]:
-        """Load JSON config from the specified URL.
+    def load_config(
+        cls, url: Union[str, os.PathLike], download: bool = True, *, force_download: bool = False, **kwargs: Any
+    ) -> dict[str, Any]:
+        """Load JSON config from the specified URL or local file.
+
+        A config that is in the cache is used as it is, however old: pass ``force_download=True`` to fetch it again.
 
         Args:
-            url: The URL of the preprocessor config to load.
-            download: If True, the config will be downloaded if it's not already in the local cache.
+            url: The HTTP(S) URL of the preprocessor config to load, or the path of a local JSON file, which is read
+                as it is: a ``str``, or an :class:`os.PathLike`, which always names a local file. A local path may
+                start with ``~``.
+            download: If True, the config will be downloaded if it's not already in the local cache. A local file
+                is read either way.
+            force_download: If True, fetch an HTTP(S) config again and replace the cached file, even when it is
+                cached. Needs ``download=True``. It has no effect on a local file. Defaults to False.
             kwargs: Keyword arguments of ``CachedDownloader.download_to_cache``. Only ``cache_dir`` applies: the root
                 the config is stored under, at ``<scheme>/<host>/<directories of the URL's path>/<file name>``, with a
                 ``%3F<hash>`` directory before the file name when the URL has a query, as for ``load_model``. ``None``
@@ -117,28 +217,49 @@ class ONNXLoader(CachedDownloader):
         Returns:
             dict[str, Any]: The loaded preprocessor config.
 
+        Raises:
+            RuntimeError: If ``url`` is neither an HTTP(S) URL nor an existing local file.
+            TypeError: If ``url`` is not a ``str`` or an :class:`os.PathLike`; ``bytes`` raise it too.
+
         """
         _check_keywords("ONNXLoader.load_config", kwargs)
-        if url.startswith(("http:", "https:")):
+        local = isinstance(url, os.PathLike)  # a path object names a local file, whatever its text
+        url = _path_text("ONNXLoader.load_config", url)
+        if not local and url.startswith(("http:", "https:")):
             kwargs["cache_dir"] = kwargs.get("cache_dir") or None  # "" is the default directory, as for load_model
-            file_path = cls.download_to_cache(url, _url_cache_name(url), download=download, suffix=".json", **kwargs)
-            with open(file_path) as f:
+            file_path = cls.download_to_cache(
+                url, _url_cache_name(url), download=download, suffix=".json", force_download=force_download, **kwargs
+            )
+            return _load_cached_json(file_path)
+
+        path = os.path.expanduser(url)
+        if os.path.isfile(path):
+            with open(path, "rb") as f:  # json.load decodes UTF-8, -16 or -32 bytes, whatever the locale
                 return json.load(f)
 
-        if not download:
-            raise RuntimeError(f"File `{url}` not found. You may set `download=True`.")
-
-        raise RuntimeError(f"File `{url}` not found.")
+        raise RuntimeError(
+            f"`{url}` is neither an HTTP(S) URL nor an existing local file: ONNXLoader.load_config reads only those."
+        )
 
     @classmethod
-    def load_model(cls, model_name: str, download: bool = True, with_data: bool = False, **kwargs) -> onnx.ModelProto:
-        """Load an ONNX model from the local cache or downloads it from Hugging Face if necessary.
+    def load_model(
+        cls,
+        model_name: Union[str, os.PathLike],
+        download: bool = True,
+        with_data: bool = False,
+        *,
+        force_download: bool = False,
+        **kwargs,
+    ) -> onnx.ModelProto:
+        """Load an ONNX model as an ``onnx.ModelProto`` from a local file, a URL or an ``hf://`` name.
+
+        A model that is in the cache is used as it is, however old, and a cached file that does not load fails every
+        time: pass ``force_download=True`` to fetch it again, or delete the file.
 
         Args:
-            model_name: The name of the ONNX model or operator. For Hugging Face-hosted models,
-                use the format 'hf://model_name'. Valid `model_name` can be found on
-                https://huggingface.co/kornia/ONNX_models.
-                Or a URL to the ONNX model.
+            model_name: A local file path, an HTTP(S) URL, or an ``hf://<folder>/<name>`` name of the
+                `kornia/ONNX_models <https://huggingface.co/kornia/ONNX_models>`_ repository. A ``str`` can be any
+                of those; an :class:`os.PathLike` always names a local file. A local path may start with ``~``.
             download: If True, the model will be downloaded from Hugging Face if it's not already in the local cache.
             cache_dir: The root of the cache. An ``hf://`` model is stored under it at the path of its name after
                 the folder (``<cache_dir>/a/b.onnx`` for ``hf://models/a/b``): the kornia/ONNX_models names are fully
@@ -153,14 +274,27 @@ class ONNXLoader(CachedDownloader):
                 neither can a directory with a reserved name (``con``); on a case-insensitive file system, URLs that
                 differ only in letter case share a file.
             with_data: If True, the model will be loaded with its `.onnx_data` weights, stored beside the model.
+            force_download: If True, fetch the model, and its `.onnx_data` weights with ``with_data``, again and
+                replace the cached files, even when they are cached. A file is replaced only once its download is
+                complete, so a download that fails leaves the cached one as it was. The model is replaced before the
+                weights are fetched: if the weights then fail to download, the cache holds the new model with the old
+                weights, so call again with ``force_download=True`` before loading it. Needs ``download=True``. It has
+                no effect on a model given as a path to a local file, which is never downloaded. Defaults to False.
             **kwargs: Only ``cache_dir``; any other keyword raises ``TypeError``, whatever ``model_name`` is.
 
         Returns:
             onnx.ModelProto: The loaded ONNX model.
 
+        Raises:
+            TypeError: If ``model_name`` is not a ``str`` or an :class:`os.PathLike`; ``bytes`` raise it too.
+            ValueError: If a local file does not exist, or ``download=False`` and the model is not cached; the
+                ValueErrors of :meth:`~kornia.onnx.download.CachedDownloader.download_to_cache` as well.
+
         """
         _check_keywords("ONNXLoader.load_model", kwargs)
-        if model_name.startswith("hf://"):
+        local = isinstance(model_name, os.PathLike)  # a path object names a local file, whatever its text
+        model_name = _path_text("ONNXLoader.load_model", model_name)
+        if not local and model_name.startswith("hf://"):
             model_name = model_name[len("hf://") :]
             url = f"https://huggingface.co/kornia/ONNX_models/resolve/main/{model_name}.onnx"
             if kwargs.get("cache_dir"):
@@ -168,24 +302,38 @@ class ONNXLoader(CachedDownloader):
             else:
                 kwargs["cache_dir"] = kornia_config.hub_onnx_dir
                 name = model_name  # "<folder>/<a>/<b>": the folder is checked as the other components are
-            file_path = cls.download_to_cache(url, name, download=download, suffix=".onnx", **kwargs)
+            file_path = cls.download_to_cache(
+                url, name, download=download, suffix=".onnx", force_download=force_download, **kwargs
+            )
             if with_data:
                 url_data = f"https://huggingface.co/kornia/ONNX_models/resolve/main/{model_name}.onnx_data"
-                cls.download_to_cache(url_data, name, download=download, suffix=".onnx_data", **kwargs)
-            return onnx.load(file_path)
+                cls.download_to_cache(
+                    url_data, name, download=download, suffix=".onnx_data", force_download=force_download, **kwargs
+                )
+            return _load_cached_onnx(file_path)
 
-        if model_name.startswith(("http://", "https://")):
+        if not local and model_name.startswith(("http://", "https://")):
             name = _url_cache_name(model_name)
             kwargs["cache_dir"] = kwargs.get("cache_dir") or kornia_config.hub_onnx_dir  # "" is the default too
-            file_path = cls.download_to_cache(model_name, name, download=download, suffix=".onnx", **kwargs)
+            file_path = cls.download_to_cache(
+                model_name, name, download=download, suffix=".onnx", force_download=force_download, **kwargs
+            )
             if with_data:
                 parts = urlsplit(model_name)
                 url_data = urlunsplit(parts._replace(path=_onnx_data_name(parts.path)))
-                cls.download_to_cache(url_data, _onnx_data_name(name), download=download, suffix=".onnx_data", **kwargs)
-            return onnx.load(file_path)
+                cls.download_to_cache(
+                    url_data,
+                    _onnx_data_name(name),
+                    download=download,
+                    suffix=".onnx_data",
+                    force_download=force_download,
+                    **kwargs,
+                )
+            return _load_cached_onnx(file_path)
 
-        if os.path.exists(model_name):
-            return onnx.load(model_name)
+        path = os.path.expanduser(model_name)
+        if os.path.exists(path):
+            return onnx.load(path)
 
         raise ValueError(f"File {model_name} not found")
 
@@ -208,7 +356,7 @@ class ONNXLoader(CachedDownloader):
 
     @classmethod
     def list_operators(cls) -> None:
-        """List all available ONNX operators in the 'operators' folder of the Hugging Face repository."""
+        """Print, without returning them, the file paths in the ``operators`` folder of the Hugging Face repository."""
         repo_contents = cls._fetch_repo_contents("operators")
 
         # Filter for operators in the 'operators' directory
@@ -218,7 +366,7 @@ class ONNXLoader(CachedDownloader):
 
     @classmethod
     def list_models(cls) -> None:
-        """List all available ONNX models in the 'models' folder of the Hugging Face repository."""
+        """Print, without returning them, the file paths in the ``models`` folder of the Hugging Face repository."""
         repo_contents = cls._fetch_repo_contents("models")
 
         # Filter for models in the 'models' directory
@@ -231,11 +379,23 @@ def io_name_conversion(
     onnx_model: onnx.ModelProto,
     io_name_mapping: dict[str, str],
 ) -> onnx.ModelProto:
-    """Convert the input and output names of an ONNX model to 'input' and 'output'.
+    """Rename the inputs and outputs of an ONNX model in place, as ``io_name_mapping`` maps them.
+
+    ``model = io_name_conversion(model, {"pixel_values": "input", "predicted_depth": "output"})`` renames the graph
+    inputs and outputs and the node inputs and outputs named in the mapping. The mapping above gives the names
+    :class:`~kornia.onnx.sequential.ONNXSequential` connects without ``io_maps``.
+    Initializers, ``value_info`` and subgraphs (``If`` branches, ``Loop`` bodies) are not renamed, so do not map an
+    initializer's name.
 
     Args:
-        onnx_model: The ONNX model to convert.
+        onnx_model: The ONNX model to rename.
         io_name_mapping: A dictionary mapping the original input and output names to the new ones.
+
+    Returns:
+        The same ``onnx_model`` object, renamed.
+
+    See Also:
+        - :class:`~kornia.onnx.sequential.ONNXSequential`: its ``io_maps`` connect any names, without renaming.
 
     """
     # Convert I/O nodes
@@ -268,22 +428,23 @@ def add_metadata(
     onnx_model: onnx.ModelProto,
     additional_metadata: Optional[list[tuple[str, str]]] = None,
 ) -> onnx.ModelProto:
-    """Add metadata to an ONNX model.
+    """Write ``source``, ``version`` and other metadata entries into an ONNX model, in place.
 
-    The metadata includes the source library (set to "kornia"), the version of kornia,
-    and any additional metadata provided as a list of key-value pairs. A key that is already
-    present in the model (or earlier in the list) is overwritten rather than repeated, since
-    ``onnx.checker.check_model`` rejects duplicate keys. Duplicate keys already in the model, as
-    earlier kornia versions wrote them, are merged into one entry with the last value, the one
-    onnxruntime reads.
+    ``model = add_metadata(model, [("key", "value")])`` sets ``source`` to ``"kornia"``, ``version`` to
+    ``kornia.__version__``, then each given pair. A key that is already present in the model (or earlier in the
+    list) is overwritten rather than repeated, so a given ``("source", ...)`` replaces ``"kornia"``. Duplicate keys
+    already in the model are merged into one entry with the last value.
 
     Args:
         onnx_model: The ONNX model to add metadata to.
-        additional_metadata: A list of tuples, where each tuple contains a key and a value
-            for the additional metadata to add to the ONNX model. Values are stored as strings.
+        additional_metadata: A list of ``(key, value)`` tuples to add. Values are stored as strings, ``str(value)``.
 
     Returns:
-        The ONNX model with the added metadata.
+        ``onnx_model`` itself, with the added metadata.
+
+    See Also:
+        - :meth:`~kornia.onnx.module.ONNXModule.add_metadata`: the same edit on the graph a module wraps.
+        - :meth:`~kornia.onnx.sequential.ONNXSequential.add_metadata`: the same edit on a merged graph.
 
     """
     if additional_metadata is None:

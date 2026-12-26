@@ -26,10 +26,17 @@ from kornia.augmentation.utils import (
     _transform_output_shape,
     _validate_input_dtype,
 )
+from kornia.augmentation.utils.box_frames import _BOX_KEYS, _KEYPOINT_KEYS, _warn_about_frames
 from kornia.augmentation.utils.helpers import _boxes_to_padded_tensor
 from kornia.constants import DataKey, DType
 from kornia.core.check import KORNIA_UNWRAP
+from kornia.core.utils import _to_device_nonblocking
 from kornia.geometry.boxes import Boxes
+
+# Standalone Mosaic documented [0, W] clipping before the frame-named keys. Preserve that reading for
+# existing callers, including the unchecked xywh import that preserves skipped zero-width rows.
+# The four frame-named box keys have identical meanings inside and outside a container.
+_STANDALONE_MODES = {DataKey.BBOX: "vertices", DataKey.BBOX_XYXY: "xyxy", DataKey.BBOX_XYWH: "xywh"}
 
 
 def _export_boxes(box: Boxes, mode: str, box_input: Any) -> torch.Tensor:
@@ -40,10 +47,12 @@ def _export_boxes(box: Boxes, mode: str, box_input: Any) -> torch.Tensor:
 
 
 class MixAugmentationBaseV2(_BasicAugmentationBase):
-    r"""MixAugmentationBase base class for customized mix augmentation implementations.
+    r"""Build a custom augmentation that mixes samples through data-key handlers.
 
-    For any augmentation, the implementation of "generate_parameters" and "apply_transform" are required.
-    "apply_transform" will need to handle the probabilities internally.
+    ``output = MyAugmentation(...)(input)`` combines batch samples or rearranges image content once a subclass
+    implements ``apply_transform`` and provides parameter generation, either through ``_param_generator`` or
+    by overriding ``generate_parameters``. Implement the additional data-key handlers that the operation supports;
+    the Convention block below describes how each handler uses the probability gate.
 
     Args:
         p: probability for applying an augmentation. This param controls the augmentation probabilities
@@ -53,8 +62,8 @@ class MixAugmentationBaseV2(_BasicAugmentationBase):
         same_on_batch: apply the same transformation across the batch.
         keepdim: whether to keep the output shape the same as input ``True`` or broadcast it
           to the batch form ``False``.
-        data_keys: the input type sequential for applying augmentations.
-            Accepts "input", "image", "mask", "bbox", "bbox_xyxy", "bbox_xywh", "keypoints", "class", "label".
+        data_keys: input kinds in positional order, from :class:`~kornia.constants.DataKey`.
+            The concrete class determines which keys it supports.
 
     Convention:
         - Sampling, replay, and serialization follow the augmentation-wide contracts in
@@ -69,23 +78,25 @@ class MixAugmentationBaseV2(_BasicAugmentationBase):
           sampled; the two transplantation classes, and any mix child of
           :class:`~kornia.augmentation.container.AugmentationSequential`, raise it after the parameters are drawn.
           The concrete class blocks state the supported non-image keys.
+        - Custom keypoint handlers receive pixel-centre coordinates. For ``keypoints_edge``, both entry points
+          subtract half a pixel before calling the handler and add it back to its result.
         - ``batch_prob`` gates the result: a selected image is mixed and an unselected image keeps its input
           values, except where a concrete class changes the output size (see
           :class:`~kornia.augmentation.RandomMosaic`); the transplantation classes read ``acceptor_indices``
-          instead. The box handlers use the same gate. The class-label
-          handlers of :class:`~kornia.augmentation.RandomMixUpV2` and :class:`~kornia.augmentation.RandomCutMixV2`
-          ignore ``batch_prob``; their sampled gate is batch-wide, but a ``params`` whose ``batch_prob`` selects
-          only some rows labels the unselected, unchanged rows as mixed
-          (`#4775 <https://github.com/kornia/kornia/issues/4775>`_).
+          instead. The box and class-label handlers use the same gate: an unselected row's label describes an
+          unmixed image (its own class twice, with lambda 0).
+
+    See Also:
+        - :class:`AugmentationBase2D`: base class for single-image 2D augmentations.
 
     """
 
     def _validate_data_key(self, key: DataKey) -> None:
         # Check the handler without executing a transform or requiring subclasses to declare support twice.
-        if key in (DataKey.BBOX, DataKey.BBOX_XYXY, DataKey.BBOX_XYWH):
+        if key in _BOX_KEYS:
             if type(self).apply_transform_boxes is MixAugmentationBaseV2.apply_transform_boxes:
                 raise NotImplementedError
-        elif key == DataKey.KEYPOINTS:
+        elif key in _KEYPOINT_KEYS:
             if type(self).apply_transform_keypoint is MixAugmentationBaseV2.apply_transform_keypoint:
                 raise NotImplementedError
         elif key == DataKey.CLASS:
@@ -157,7 +168,9 @@ class MixAugmentationBaseV2(_BasicAugmentationBase):
         applied_post = self.apply_non_transform(applied, params, flags)
 
         if applied_post.shape == non_applied.shape and applied_post.shape[0] == to_apply.shape[0]:
-            to_apply_expanded = to_apply.view(-1, *([1] * (applied_post.dim() - 1))).to(applied_post.device)
+            to_apply_expanded = _to_device_nonblocking(
+                to_apply.view(-1, *([1] * (applied_post.dim() - 1))), applied_post.device
+            )
             output = torch.where(to_apply_expanded, applied_post, non_applied)
         else:
             # Shape-changing mix augmentations (e.g. RandomMosaic when ``output_size``
@@ -188,7 +201,7 @@ class MixAugmentationBaseV2(_BasicAugmentationBase):
         if isinstance(input, torch.Tensor):
             if not (len(input.shape) == 4 and input.shape[2:] == torch.Size([4, 2])):
                 raise RuntimeError(f"Only BxNx4x2 torch.Tensor is supported. Got {input.shape}.")
-            input = Boxes(input, False, mode="vertices_plus")
+            input = Boxes(input, False, mode="vertices")
         batch_prob = params["batch_prob"]
         to_apply = torch.atleast_1d(batch_prob > 0.5)
         output = input
@@ -211,18 +224,38 @@ class MixAugmentationBaseV2(_BasicAugmentationBase):
             output = self.apply_transform_keypoint(input, params, flags)
         return output
 
+    def _transform_keypoint_in_frame(
+        self, input: torch.Tensor, params: Dict[str, torch.Tensor], flags: Dict[str, Any], *, edge: bool
+    ) -> torch.Tensor:
+        # Existing mix handlers operate on pixel centres and have no matrix to convert.
+        if not edge:
+            return self.transform_keypoint(input, params, flags)
+        points = input.to(torch.promote_types(input.dtype, torch.float32))
+        output = self.transform_keypoint(points - 0.5, params, flags) + 0.5
+        return output.to(input.dtype) if input.is_floating_point() else output
+
     def transform_class(
         self, input: torch.Tensor, params: Dict[str, torch.Tensor], flags: Dict[str, Any]
     ) -> torch.Tensor:
         self._validate_data_key(DataKey.CLASS)
         batch_prob = params["batch_prob"]
         to_apply = torch.atleast_1d(batch_prob > 0.5)
-        output = input
-        if sum(to_apply) != len(to_apply):
-            output = self.apply_non_transform_class(input, params, flags)
-        if sum(to_apply) != 0:
-            output = self.apply_transform_class(input, params, flags)
-        return output
+        if sum(to_apply) == len(to_apply):
+            return self.apply_transform_class(input, params, flags)
+        if sum(to_apply) == 0:
+            return self.apply_non_transform_class(input, params, flags)
+
+        applied = self.apply_transform_class(input, params, flags)
+        non_applied = self.apply_non_transform_class(input, params, flags)
+        if applied.dim() < 2 or applied.shape != non_applied.shape:
+            # Not one row per sample in both handlers (e.g. a subclass returning one label per sample): keep the
+            # transformed labels, as ``transform_input`` keeps the transformed images when it cannot blend.
+            return applied
+
+        # The batch axis is -2 for both RandomMixUpV2 (B, 3) and RandomCutMixV2 (num_mix, B, 3).
+        view_shape = [1] * (applied.dim() - 2) + [-1, 1]
+        mask = _to_device_nonblocking(to_apply.view(*view_shape), applied.device)
+        return torch.where(mask, applied, non_applied)
 
     def apply_non_transform_mask(
         self, input: torch.Tensor, params: Dict[str, torch.Tensor], flags: Dict[str, Any]
@@ -271,6 +304,7 @@ class MixAugmentationBaseV2(_BasicAugmentationBase):
 
         for key in keys:
             self._validate_data_key(key)
+        _warn_about_frames(keys)
 
         if params is None:
             in_tensor_idx: int = keys.index(DataKey.INPUT)
@@ -298,20 +332,20 @@ class MixAugmentationBaseV2(_BasicAugmentationBase):
                 output = self.transform_input(_input, self._params, self.flags)
             elif dcate == DataKey.MASK:
                 output = self.transform_mask(_input, self._params, self.flags)
-            elif dcate == DataKey.BBOX:
-                box = Boxes.from_tensor(_input, mode="vertices", validate_boxes=False)
+            elif dcate in _BOX_KEYS:
+                if dcate in _STANDALONE_MODES:
+                    mode = _STANDALONE_MODES[dcate]
+                    box = Boxes.from_tensor(_input, mode=mode, validate_boxes=False)
+                else:
+                    spec = _BOX_KEYS[dcate]
+                    mode = spec.mode
+                    box = spec.import_boxes(_input)
                 box = self.transform_boxes(box, self._params, self.flags)
-                output = _export_boxes(box, "vertices", _input)
-            elif dcate == DataKey.BBOX_XYXY:
-                box = Boxes.from_tensor(_input, mode="xyxy", validate_boxes=False)
-                box = self.transform_boxes(box, self._params, self.flags)
-                output = _export_boxes(box, "xyxy", _input)
-            elif dcate == DataKey.BBOX_XYWH:
-                box = Boxes.from_tensor(_input, mode="xywh", validate_boxes=False)
-                box = self.transform_boxes(box, self._params, self.flags)
-                output = _export_boxes(box, "xywh", _input)
-            elif dcate == DataKey.KEYPOINTS:
-                output = self.transform_keypoint(_input, self._params, self.flags)
+                output = _export_boxes(box, mode, _input)
+            elif dcate in _KEYPOINT_KEYS:
+                output = self._transform_keypoint_in_frame(
+                    _input, self._params, self.flags, edge=dcate == DataKey.KEYPOINTS_EDGE
+                )
             elif dcate == DataKey.CLASS:
                 output = self.transform_class(_input, self._params, self.flags)
             else:

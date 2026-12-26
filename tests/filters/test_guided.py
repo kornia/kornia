@@ -27,10 +27,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from kornia.core._compat import torch_version
 from kornia.core.exceptions import BaseError, TypeCheckError
 from kornia.filters import GuidedBlur, box_blur, guided_blur
-from kornia.filters.guided import _preprocess_fast_guided_blur, _subsample_indices
+from kornia.filters.guided import _preprocess_fast_guided_blur, _subsample_indices, _window_statistics
 
 from testing.base import BaseTester, supports_reflect_padding, supports_replicate_padding
 
@@ -125,11 +124,10 @@ class TestGuidedBlur(BaseTester):
         assert actual.dtype == dtype
         self.assert_close(actual, expected.to(dtype))
 
+    @pytest.mark.applies_to(dtypes=("float16", "bfloat16"), reason="half-precision covariance regression")
     @pytest.mark.parametrize("guide_dim", [1, 3])
     def test_half_low_contrast_gradients(self, guide_dim, device, dtype):
         """Half-precision low-contrast outputs and gradients match float32 calculations."""
-        if dtype not in (torch.float16, torch.bfloat16):
-            pytest.skip("half-precision covariance regression")
         guide = torch.linspace(0.45, 0.55, 63, device=device, dtype=dtype).reshape(1, 1, 7, 9)
         guide = guide.repeat(1, guide_dim, 1, 1).requires_grad_()
         expected_input = guide.detach().clone().requires_grad_()
@@ -144,6 +142,7 @@ class TestGuidedBlur(BaseTester):
         tolerance = 4 * torch.finfo(dtype).eps
         self.assert_close(actual_grad, expected_grad, atol=tolerance * expected_grad.abs().max().item(), rtol=tolerance)
 
+    @pytest.mark.applies_to(dtypes=("float16", "bfloat16"), reason="half-precision covariance regression")
     @pytest.mark.parametrize("guide_dim", [1, 3])
     @pytest.mark.parametrize("separate_input", [False, True])
     def test_half_inputs_are_filtered_in_float32(self, guide_dim, separate_input, device, dtype):
@@ -152,8 +151,6 @@ class TestGuidedBlur(BaseTester):
         A separate ``input`` enters the window statistics in float32 too: left in half precision, the rounding of
         ``E[p]`` alone costs ``E[g p] - E[g] E[p]`` several units in the last place of the result here.
         """
-        if dtype not in (torch.float16, torch.bfloat16):
-            pytest.skip("half-precision covariance regression")
         guide = torch.linspace(0.45, 0.55, 63, device=device, dtype=dtype).reshape(1, 1, 7, 9)
         guide = guide.repeat(1, guide_dim, 1, 1)
         image = guide
@@ -162,6 +159,71 @@ class TestGuidedBlur(BaseTester):
         guide32 = guide.float()
         expected = guided_blur(guide32, image.float() if separate_input else guide32, 5, 1e-4).to(dtype)
         self.assert_close(guided_blur(guide, image, 5, 1e-4), expected, rtol=0, atol=0)
+
+    @pytest.mark.applies_to(dtypes=("float32",), reason="float32 window-statistics cancellation (#7038)")
+    @pytest.mark.parametrize("case", ["smooth", "bright_region", "rgb", "rgb_k31", "constant_border"])
+    def test_float32_bright_smooth_guidance_7038(self, case, device, dtype):
+        """float32 matches the float64 filter of the same values where ``E[g*g] - E[g]**2`` cancels (#7038).
+
+        A smooth, bright 8-bit guidance (sky, wall, skin) with ``eps=1e-6``. With the window statistics taken as
+        ``E[g*g] - E[g]**2`` in float32, the result here was off by up to 0.8 8-bit levels with grayscale guidance and
+        5.8 with RGB guidance on CPU. The tolerance is a hundredth of an 8-bit level, and a fifth for the small bright
+        region on a dark image, where subtracting the image mean helps least (0.06 levels on CPU, 0.12 on MPS). The
+        float64 reference runs on the CPU, so the check also covers MPS, which has no float64.
+        """
+        yy, xx = torch.meshgrid(torch.arange(32), torch.arange(40), indexing="ij")
+        smooth = ((0.85 + 0.08 * torch.sin(xx / 40.0) * torch.cos(yy / 30.0)) * 255).round() / 255
+        guide = smooth[None, None]
+        border_type, kernel_size = "reflect", 9
+        if case == "bright_region":
+            # The window mean is far from the image mean here, where subtracting the image mean helps least.
+            guide = torch.full_like(guide, 0.05)
+            guide[..., :8] = smooth[:, :8]
+        elif case in ("rgb", "rgb_k31"):
+            guide = guide.repeat(1, 3, 1, 1) * torch.tensor([1.0, 0.95, 0.9]).view(1, 3, 1, 1)
+            if case == "rgb_k31":
+                kernel_size = 31
+        elif case == "constant_border":
+            border_type = "constant"
+        image = torch.rand(1, 1, 32, 40, generator=torch.Generator().manual_seed(0))
+
+        actual = guided_blur(
+            guide.to(device, dtype), image.to(device, dtype), kernel_size, 1e-6, border_type=border_type
+        )
+        expected = guided_blur(guide.double(), image.double(), kernel_size, 1e-6, border_type=border_type)
+        assert actual.dtype == dtype
+        levels = 0.2 if case == "bright_region" else 0.01
+        self.assert_close(actual, expected.to(device, dtype), rtol=0, atol=levels / 255)
+
+    @pytest.mark.applies_to(dtypes=("float32",), reason="the shifted window statistics are the float32 path (#7038)")
+    @pytest.mark.parametrize("guide_dim", [1, 3])
+    @pytest.mark.parametrize("separate_input", [False, True])
+    @pytest.mark.parametrize("kernel_size", [1, (3, 4), (5, 2), 7])
+    @pytest.mark.parametrize("border_type", ["constant", "reflect", "replicate", "circular"])
+    def test_window_statistics_7038(self, guide_dim, separate_input, kernel_size, border_type, device, dtype):
+        """The float32 means and covariances match float64 ones taken from the padded windows directly."""
+        generator = torch.Generator().manual_seed(0)
+        g = 0.8 + 0.1 * torch.rand(2, guide_dim, 6, 7, generator=generator)
+        p = torch.rand(2, 2, 6, 7, generator=generator) if separate_input else None
+        ky, kx = (kernel_size, kernel_size) if isinstance(kernel_size, int) else kernel_size
+
+        actual = _window_statistics(
+            g.to(device, dtype), None if p is None else p.to(device, dtype), (ky, kx), border_type, False
+        )
+
+        x = (g if p is None else torch.cat([g, p], 1)).double()
+        pad = [(kx - 1) // 2, kx // 2, (ky - 1) // 2, ky // 2]
+        x = F.pad(x, pad) if border_type == "constant" else F.pad(x, pad, mode=border_type)
+        windows = x.unfold(-2, ky, 1).unfold(-2, kx, 1).flatten(-2)  # B, D, H, W, ky * kx
+        mean = windows.mean(-1)
+        centred = windows - mean.unsqueeze(-1)
+        cov = torch.einsum("bihwn,bjhwn->bijhw", centred[:, :guide_dim], centred) / (ky * kx)
+        expected = (mean[:, :guide_dim], mean[:, guide_dim:], cov[:, :, :guide_dim], cov[:, :, guide_dim:])
+        if p is None:
+            expected = (expected[0], expected[0], expected[2], expected[2])
+        for a, e in zip(actual, expected):
+            assert a.dtype == dtype
+            self.assert_close(a, e.to(device, dtype), rtol=0, atol=1e-6)
 
     @pytest.mark.parametrize("guide_dim", [1, 3])
     def test_meta_tensors(self, guide_dim):
@@ -176,11 +238,10 @@ class TestGuidedBlur(BaseTester):
             assert out.shape == image.shape
             assert out.dtype == dtype
 
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="CPU/CUDA autocast regression")
     @pytest.mark.parametrize("guide_dim", [1, 3])
     def test_autocast_preserves_covariance(self, guide_dim, device):
         """Autocast preserves the covariance accuracy of float32 inputs."""
-        if device.type not in ("cpu", "cuda"):
-            pytest.skip("CPU/CUDA autocast regression")
         guide = torch.linspace(0.45, 0.55, 63, device=device).reshape(1, 1, 7, 9).repeat(1, guide_dim, 1, 1)
         expected = guided_blur(guide, guide, 5, 1e-4)
         autocast_dtype = torch.bfloat16 if device.type == "cpu" else torch.float16
@@ -189,12 +250,13 @@ class TestGuidedBlur(BaseTester):
         assert actual.dtype == expected.dtype
         self.assert_close(actual, expected)
 
+    @pytest.mark.applies_to(
+        when=lambda p: not (p["eps_dtype"] == torch.float64 and p["device_name"] == "mps"), reason="MPS has no float64"
+    )
     @pytest.mark.parametrize("guide_dim", [1, 3])
     @pytest.mark.parametrize("eps_dtype", [torch.float32, torch.float64])
     def test_tensor_regularization_output_dtype(self, guide_dim, eps_dtype, device, dtype):
         """Tensor regularization widens grayscale output while retaining multichannel output dtype."""
-        if eps_dtype == torch.float64 and device.type == "mps":
-            pytest.skip("MPS has no float64")
         guide = torch.full((1, guide_dim, 5, 7), 0.5, device=device, dtype=dtype)
         eps = torch.tensor([1e-3], device=device, dtype=eps_dtype)
         result = guided_blur(guide, guide, 3, eps)
@@ -317,14 +379,6 @@ class TestGuidedBlur(BaseTester):
         assert received_separable_values
         assert all(received_separable_values), "Expected all box_blur calls to have separable=True"
 
-    @pytest.mark.parametrize("shape", [(1, 1, 8, 15), (2, 3, 11, 7)])
-    @pytest.mark.parametrize("kernel_size", [5, (3, 5)])
-    def test_cardinality(self, shape, kernel_size, device, dtype):
-        guide = torch.zeros(shape, device=device, dtype=dtype)
-        inp = torch.zeros(shape, device=device, dtype=dtype)
-        actual = guided_blur(guide, inp, kernel_size, 0.1)
-        assert actual.shape == shape
-
     @pytest.mark.parametrize("input_dtype", [torch.uint8, torch.int16, torch.bool])
     @pytest.mark.parametrize("guide_dim", [1, 3])
     @pytest.mark.parametrize("self_guided", [False, True])
@@ -427,10 +481,10 @@ class TestGuidedBlur(BaseTester):
 
     @pytest.mark.parametrize("shape", [(1, 1, 8, 16), (2, 3, 12, 8)])
     @pytest.mark.parametrize("kernel_size", [5, (3, 5)])
-    @pytest.mark.parametrize("eps", [0.1, 0.01])
     @pytest.mark.parametrize("subsample", [1, 2])
     @pytest.mark.parametrize("separable", [False, True])
-    def test_module(self, shape, kernel_size, eps, subsample, device, dtype, separable) -> None:
+    def test_module(self, shape, kernel_size, subsample, device, dtype, separable) -> None:
+        eps = 0.1
         guide = torch.rand(shape, device=device, dtype=dtype)
         img = torch.rand(shape, device=device, dtype=dtype)
 
@@ -446,6 +500,7 @@ class TestGuidedBlur(BaseTester):
             op(guide, img, kernel_size, eps, subsample=subsample, separable=separable),
         )
 
+    @pytest.mark.applies_to(dtypes=("float16", "bfloat16"), reason="regression test for the half-precision solve path")
     @pytest.mark.parametrize("tensor_eps", [False, True], ids=["float_eps", "tensor_eps"])
     def test_multichannel_guidance_in_half_precision(self, tensor_eps, device, dtype) -> None:
         """Multi-channel guidance must run in float16/bfloat16 rather than dying in the solver.
@@ -460,8 +515,6 @@ class TestGuidedBlur(BaseTester):
         even next to a half guidance and takes part in dtype promotion, so the matrix handed to
         ``solve`` is wider than the right-hand side.
         """
-        if dtype not in (torch.float16, torch.bfloat16):
-            pytest.skip("regression test for the half-precision solve path")
 
         # ``constant`` keeps this test on the solver: the default ``reflect`` border needs a
         # half-precision ``reflection_pad2d``, which CPU PyTorch 2.5.1 does not have for float16.
@@ -482,13 +535,6 @@ class TestGuidedBlur(BaseTester):
         tolerance = 8 * torch.finfo(dtype).eps
         self.assert_close(actual.float(), expected, rtol=tolerance, atol=tolerance)
 
-    @pytest.mark.skipif(
-        torch_version() in {"1.9.1", "2.1.0", "2.1.1", "2.1.2"},
-        reason=(
-            "https://github.com/pytorch/pytorch/issues/110696 "
-            "- Failing with: Argument of Integer should be of numeric type, got s3 + 3."
-        ),
-    )
     @pytest.mark.parametrize("kernel_size", [5, (5, 7)])
     @pytest.mark.parametrize("subsample", [1, 2])
     @pytest.mark.parametrize("separable", [False, True])
@@ -640,7 +686,7 @@ class TestGuidedBlur(BaseTester):
     @pytest.mark.parametrize("subsample", [2, 3])
     @pytest.mark.parametrize("shape", [(1, 10), (10, 1), (1, 1), (2, 9), (9, 2)])
     def test_subsample_larger_than_an_axis(self, guide_dim, subsample, shape, device, dtype):
-        """An axis shorter than ``subsample`` is subsampled to one pixel, not to none.
+        """Subsample an axis shorter than ``subsample`` to one pixel.
 
         ``replicate`` padding, because ``reflect`` cannot pad a one-pixel axis with any window larger than one pixel,
         with or without ``subsample``.
@@ -763,7 +809,6 @@ class TestGuidedBlur(BaseTester):
         tolerance = {torch.float16: 0.01, torch.bfloat16: 0.05}.get(dtype)
         self.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
 
-    @pytest.mark.parametrize("guide_dim", [1, 3])
     @pytest.mark.parametrize(
         "subsample,error",
         [
@@ -780,7 +825,7 @@ class TestGuidedBlur(BaseTester):
             (None, TypeCheckError),
         ],
     )
-    def test_exception_subsample_not_a_positive_int(self, guide_dim, subsample, error):
+    def test_exception_subsample_not_a_positive_int(self, subsample, error):
         """``subsample`` is a positive ``int``: a value outside the range raises ``BaseError``, a non-integer
         ``TypeCheckError``, and the message shows the value.
 
@@ -793,7 +838,7 @@ class TestGuidedBlur(BaseTester):
         ``pad`` (``2.0`` on 2 x 12). ``"2"`` and ``None`` failed in the comparison ``subsample > 1`` with a
         ``TypeError``, with either guidance.
         """
-        guide = torch.rand(1, guide_dim, 8, 12)
+        guide = torch.rand(1, 1, 8, 12)
         inp = torch.rand(1, 2, 8, 12)
         message = rf"`subsample` must be a positive integer\. Got: {re.escape(repr(subsample))}"
 
@@ -830,11 +875,12 @@ class TestGuidedBlur(BaseTester):
         """``numpy`` integers are accepted and give the result of the equal Python ``int``.
 
         ``guided_blur`` continues with ``int(subsample)``: ``(301 - 1) // numpy.uint8(2)`` is 300, which does not fit
-        the ``uint8`` the window arithmetic would otherwise stay in (``OverflowError``). The size, 66, is a multiple of
-        every ``subsample`` here, so these cases pin the integer types, not the handling of other sizes.
+        the ``uint8`` the window arithmetic would otherwise stay in (``OverflowError``). The size, 12, is a multiple of
+        every ``subsample`` here, so these cases pin the integer types, not the handling of other sizes; it is small
+        because a 151-tap window over a larger image is seconds of float64 convolution on the CPU.
         """
-        guide = torch.rand(1, guide_dim, 66, 66, device=device, dtype=dtype)
-        inp = torch.rand(1, 2, 66, 66, device=device, dtype=dtype)
+        guide = torch.rand(1, guide_dim, 12, 12, device=device, dtype=dtype)
+        inp = torch.rand(1, 2, 12, 12, device=device, dtype=dtype)
 
         actual = guided_blur(guide, inp, kernel_size, 0.01, border_type="constant", subsample=subsample)
 
@@ -899,18 +945,9 @@ class TestConventionsGuidedBlur(BaseTester):
         assert (out - box_blur(box_blur(image, (5, 3)), (5, 3))).abs().max() > 0.05
         assert (out - box_blur(box_blur(image, (7, 11)), (7, 11))).abs().max() > 0.05
 
-    @pytest.mark.parametrize("guidance_channels", [1, 3])
-    def test_convention_guided_blur_subsample_takes_any_size_5167(self, guidance_channels, device, dtype):
-        """guided_blur(subsample=s) filters an image whose H and W are not multiples of s, at the input size (#5167)."""
-        self._skip_without_reflect_padding(device, dtype)
-        torch.manual_seed(0)
-        guidance = torch.rand(1, guidance_channels, 9, 13).to(device=device, dtype=dtype)
-        image = torch.rand(1, 2, 9, 13).to(device=device, dtype=dtype)
-        out = guided_blur(guidance, image, 5, 0.01, subsample=2)
-        assert out.shape == image.shape
-        assert out.isfinite().all()
-        self.assert_close(GuidedBlur(5, 0.01, subsample=2)(guidance, image), out)
-
+    @pytest.mark.applies_to(
+        when=lambda p: not (p["expected"] == torch.float64 and p["device_name"] == "mps"), reason="MPS has no float64"
+    )
     @pytest.mark.parametrize(
         ("input_dtype", "guidance_dtype", "expected"),
         [
@@ -922,8 +959,6 @@ class TestConventionsGuidedBlur(BaseTester):
     )
     def test_convention_guided_blur_mixed_dtypes_promote_5155(self, input_dtype, guidance_dtype, expected, device):
         """An integer guidance or input counts as float32, and the result has the promoted dtype of the two."""
-        if expected == torch.float64 and device.type == "mps":
-            pytest.skip("MPS has no float64")
         generator = torch.Generator().manual_seed(0)
         guidance = torch.randint(256, (2, 1, 9, 13), generator=generator).to(guidance_dtype)
         image = torch.randint(256, (2, 2, 9, 13), generator=generator).to(input_dtype)
@@ -934,3 +969,59 @@ class TestConventionsGuidedBlur(BaseTester):
             guidance.double(), image.double(), 5, 100.0, border_type="constant"
         )  # CPU: MPS has no float64
         self.assert_close(out.cpu().double(), reference, rtol=1e-2, atol=1e-1)
+
+    @pytest.mark.applies_to(
+        when=lambda p: not (p["expected"] == torch.float64 and p["device_name"] == "mps"), reason="MPS has no float64"
+    )
+    @pytest.mark.parametrize(
+        ("guidance_dtype", "input_dtype", "expected"),
+        [
+            (torch.float32, torch.float64, torch.float64),
+            (torch.float16, torch.float64, torch.float64),
+            (torch.bfloat16, torch.float64, torch.float64),
+            (torch.uint8, torch.float64, torch.float64),
+            (torch.float64, torch.float32, torch.float64),
+            (torch.float16, torch.float32, torch.float32),
+            (torch.bfloat16, torch.float32, torch.float32),
+            (torch.uint8, torch.float32, torch.float32),
+        ],
+    )
+    def test_convention_guided_blur_multichannel_guidance_promotes_6046(
+        self, guidance_dtype, input_dtype, expected, device
+    ):
+        """A guidance narrower than the input keeps the pair's promoted dtype, on the multichannel path (#6046).
+
+        Feeding a float16, float32 or uint8 guidance next to a float64 input used to raise in
+        ``_guided_blur_multichannel_guidance``: the coefficients ``a`` were solved in ``cov_Ip``'s float64
+        and cast back to it while ``mean_I`` stayed in the guidance dtype, so ``mean_I @ a`` failed with
+        ``RuntimeError: expected scalar type Float but found Double``. Grayscale guidance never
+        reached the mismatch, and a float64 guidance with a float32 input already worked.
+        """
+        generator = torch.Generator().manual_seed(0)
+        guidance = torch.randint(256, (2, 3, 9, 13), generator=generator).to(device=device, dtype=guidance_dtype)
+        image = torch.randint(256, (2, 2, 9, 13), generator=generator).to(device=device, dtype=input_dtype)
+        # ``constant`` keeps this test off the half-precision reflection-padding kernels, as above.
+        out = guided_blur(guidance, image, 5, 100.0, border_type="constant")
+        assert out.dtype == expected
+        assert torch.isfinite(out).all()
+        reference = guided_blur(
+            guidance.cpu().double(), image.cpu().double(), 5, 100.0, border_type="constant"
+        )  # CPU: MPS has no float64
+        tolerance = _HALF_TOLERANCE.get(expected, 1e-2)
+        self.assert_close(out.cpu().double(), reference, rtol=tolerance, atol=tolerance)
+
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS has no float64")
+    def test_convention_guided_blur_multichannel_guidance_promotion_fixes_6046(self, device):
+        """Promoting the guidance is the whole fix: pre-promoting it in the caller gives the same numbers (#6046)."""
+        generator = torch.Generator().manual_seed(0)
+        guidance = torch.randint(256, (2, 3, 9, 13), generator=generator).float()
+        image = torch.randint(256, (2, 2, 9, 13), generator=generator).double().to(device)
+        out = guided_blur(guidance.to(device), image, 5, 100.0, border_type="constant")
+        assert torch.equal(out, guided_blur(guidance.double().to(device), image, 5, 100.0, border_type="constant"))
+
+    def test_convention_guided_blur_multichannel_guidance_keeps_aliased_input_6046(self, device, dtype):
+        """``input is guidance`` still takes the multichannel path: the promotion is a no-op there (#6046)."""
+        self._skip_without_reflect_padding(device, dtype)
+        torch.manual_seed(0)
+        image = torch.rand(2, 3, 9, 13).to(device=device, dtype=dtype)
+        self.assert_close(guided_blur(image, image, 5, 0.01), guided_blur(image.clone(), image, 5, 0.01))

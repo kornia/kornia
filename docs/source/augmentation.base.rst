@@ -51,8 +51,53 @@ Kornia augmentations generally follow a `sample-apply` routine.
   matrix of the call's parameters to the mask, box and keypoint handlers of geometric children and of custom
   `RigidAffineAugmentationBase2D` subclasses, recomputing it from replayed ``params`` that the child did not last
   apply to an image or that were edited since. An in-place edit made inside ``torch.inference_mode`` is not seen,
-  because inference tensors have no version counter; replace the value instead. Non-rigid coordinate transforms
-  are not supplied automatically (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
+  because inference tensors have no version counter; replace the value instead.
+  `RandomElasticTransform`, `RandomThinPlateSpline` and `RandomFisheye` have no matrix, so a forward call through
+  a pipeline that contains one refuses keypoint and box data keys. The container does not call the box and
+  keypoint handlers of a custom child that subclasses `AugmentationBase2D` directly, so those keys come back
+  unchanged; subclass `GeometricAugmentationBase2D` to move them
+  (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
+
+.. _augmentation-empty-batches:
+
+Empty image batches
+-------------------
+
+An empty batch has ``B = 0``: ``(0, C, H, W)`` for images or ``(0, C, D, H, W)`` for volumes.
+Its output keeps the zero batch dimension and has the configured output geometry. Crops and resizes return
+their configured spatial size even at ``p=0``: there are no samples to skip. For a nonempty batch, a gate
+that skips the whole batch keeps the input canvas instead.
+
+This does not bypass crop-size checks. For example, ``RandomCrop((9, 10), p=0)`` raises ``ValueError``
+for an empty ``(0, 3, 8, 10)`` input because the crop exceeds the input canvas. Setting
+``pad_if_needed=True`` pads the canvas so that this crop fits.
+
+.. code-block:: python
+
+   import torch
+   import kornia.augmentation as K
+
+   images = torch.empty(0, 3, 8, 10)
+   crop = K.RandomCrop((4, 6), p=0.0)
+   cropped = crop(images)                     # shape (0, 3, 4, 6)
+   replay = crop(images, params=crop._params)  # the same empty output shape
+
+The additional contracts are:
+
+- **Masks:** supported image/mask pipelines keep the empty mask on the image's output canvas, including after
+  a shape-changing crop or resize.
+- **Mix labels:** ``RandomMixUpV2`` returns class data of shape ``(0, 3)``; ``RandomCutMixV2`` keeps its mix axis,
+  giving ``(num_mix, 0, 3)``. Transplantation takes its driving label mask along with the empty image, and its
+  recorded ``forward_input_shape`` describes that mask.
+- **Dissolving:** ``RandomDissolving`` skips diffusion inference for an empty image batch. Construction still has
+  its normal model and optional-dependency requirements.
+- **Containers:** image, augmentation, video and patch sequences preserve the zero batch dimension.
+- **Inverse:** an empty 2D geometric inverse restores the recorded spatial size when
+  ``forward_input_shape`` is available. This is not a guarantee for every container:
+  ``PatchSequential.inverse`` returns its input unchanged for intensity-only pipelines, so pixels removed
+  by ``padding="valid"`` are not restored. For example, a 5-by-5 input on a 2-by-2 patch grid remains
+  4-by-4 after the forward and inverse calls. Geometric patch pipelines raise ``NotImplementedError``
+  on inverse.
 
 Custom Augmentation Classes
 ---------------------------
@@ -100,7 +145,7 @@ value in `apply_transform`:
            super().__init__(p=p, same_on_batch=same_on_batch, keepdim=keepdim)
            # A PlainUniformGenerator sampler is a 4-tuple ``(range, name, center, bound)``:
            # sample a value inside ``range`` and expose it as ``params[name]``. ``center`` and
-           # ``bound`` (``None`` here) are optional constraints for centred/bounded ranges.
+           # ``bound`` (``None`` here) are optional constraints for centered/bounded ranges.
            self._param_generator = rg.PlainUniformGenerator((add_range, "add", None, None))
 
        def apply_transform(
@@ -208,10 +253,12 @@ Some Further Notes
 
 Probabilities
 ^^^^^^^^^^^^^
-:class:`AugmentationBase2D` states the ``p`` / ``p_batch`` model. A concrete constructor can map its public ``p``
-to either gate: `RandomMixUpV2` gates the batch and `RandomJigsaw` individual samples
-(`#4425 <https://github.com/kornia/kornia/issues/4425>`_). When ``0 < p_batch < 1``, the base draws the batch
-Bernoulli before the per-sample gate; endpoints skip that draw, and ``p=1.0, p_batch=0.0`` selects no sample.
+:class:`AugmentationBase2D` states the ``p`` / ``p_batch`` model. Every augmentation honours ``p_batch``, and it can
+be set as an attribute (``aug.p_batch = 0.5``). Only `RandomHorizontalFlip`, `RandomVerticalFlip`,
+`RandomTransplantation` and `RandomTransplantation3D` also take it in the constructor. A concrete constructor can map
+its public ``p`` to either gate: `RandomMixUpV2` gates the batch and `RandomJigsaw` individual samples. When
+``0 < p_batch < 1``, the base draws the batch Bernoulli before the per-sample gate; endpoints skip that draw, and
+``p=1.0, p_batch=0.0`` selects no sample.
 
 With static ``p=1.0, p_batch=1.0`` every sample is transformed: a ``batch_prob`` put into ``params`` is not consulted
 by the image, the transformation matrix, the labels or ``inverse``, in eager and compiled runs alike
@@ -236,3 +283,19 @@ Serialization
   its magnitude mapping is picklable; the built-in mappings are.
 - :class:`AugmentationBase2D` covers the range buffers in ``state_dict()``, and
   :class:`RigidAffineAugmentationBase2D` what a lazily built matrix keeps.
+
+Keyword overrides
+^^^^^^^^^^^^^^^^^
+
+Augmentation calls and inverses accept keyword overrides for their existing sampled parameters and flags.
+Unknown names emit ``FutureWarning`` and are ignored; they will raise ``TypeError`` in a future release. ``save_kwargs=True`` records
+parameter overrides in ``_params``; flags remain call-local and must be passed again when replaying parameters.
+Container ``extra_args`` are checked against the options supported by any descendant and forwarded only to
+children that support them. The default mask options ``resample``, ``align_corners`` and ``antialias`` are
+also accepted for pipelines without interpolation. Unknown container options emit the same warning.
+:class:`~kornia.augmentation.AugmentationSequential` checks the options of a data key only in calls that pass that
+data key. A forward call always keeps the ``INPUT`` options, since its matrix collection reads them.
+
+Validation does not expand which overrides a method consumes: matrix recomputation continues to consume
+flag overrides only, and policy image operations retain their existing override behavior. Shared options
+are filtered at each nested child boundary for forward, inverse and matrix traversal alike.

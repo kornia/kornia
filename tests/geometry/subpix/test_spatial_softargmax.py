@@ -31,7 +31,11 @@ from kornia.geometry.subpix.spatial_soft_argmax import (
     conv_quad_interp3d,
 )
 
-from testing.base import BaseTester
+from testing.base import BaseTester, deterministic_algorithms_on_cuda, host_synchronizations
+
+# A logit that saturates the softmax to an exact one-hot in every dtype (exp(-1e4) is 0 even in float64) and, unlike
+# 1e16, is finite in float16, where an infinite logit turns the softmax into nan.
+_PEAK = 1e4
 
 
 class TestStridedSubpixel(BaseTester):
@@ -62,10 +66,9 @@ class TestStridedSubpixel(BaseTester):
         for result, reference in zip(actual, expected):
             self.assert_close(result, reference, atol=0, rtol=0)
 
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="MPS does not support float64")
     @pytest.mark.parametrize("operation", ["conv_soft_argmax2d", "conv_soft_argmax3d"])
     def test_channels_last_gradient(self, device, operation):
-        if device.type == "mps":
-            pytest.skip("MPS does not support float64")
         shape = (2, 3, 5, 7) if operation.endswith("2d") else (2, 3, 5, 6, 7)
         sample = torch.arange(math.prod(shape), device=device, dtype=torch.float64).sin().reshape(shape)
         reference = sample.clone().requires_grad_()
@@ -166,6 +169,12 @@ class TestSpatialSoftArgmax2d(BaseTester):
         m = kornia.geometry.subpix.SpatialSoftArgmax2d()
         assert m(sample).shape == (2, 1, 2)
 
+    def test_repr(self) -> None:
+        # The repr dropped the opening parenthesis: "SpatialSoftArgmax2dtemperature=1.0, ...)".
+        assert repr(kornia.geometry.subpix.SpatialSoftArgmax2d()) == (
+            "SpatialSoftArgmax2d(temperature=1.0, normalized_coordinates=True)"
+        )
+
     @pytest.mark.parametrize("shape", [(0, 3, 4, 5), (2, 0, 4, 5)])
     def test_empty_batch_or_channels(self, device, dtype, shape):
         sample = torch.rand(shape, device=device, dtype=dtype)
@@ -175,7 +184,7 @@ class TestSpatialSoftArgmax2d(BaseTester):
 
     def test_top_left_normalized(self, device, dtype):
         sample = torch.zeros(1, 1, 2, 3, device=device, dtype=dtype)
-        sample[..., 0, 0] = 1e16
+        sample[..., 0, 0] = _PEAK
 
         coord = kornia.geometry.subpix.spatial_soft_argmax2d(sample, normalized_coordinates=True)
         self.assert_close(coord[..., 0].item(), -1.0, atol=1e-4, rtol=1e-4)
@@ -183,7 +192,7 @@ class TestSpatialSoftArgmax2d(BaseTester):
 
     def test_top_left(self, device, dtype):
         sample = torch.zeros(1, 1, 2, 3, device=device, dtype=dtype)
-        sample[..., 0, 0] = 1e16
+        sample[..., 0, 0] = _PEAK
 
         coord = kornia.geometry.subpix.spatial_soft_argmax2d(sample, normalized_coordinates=False)
         self.assert_close(coord[..., 0].item(), 0.0, atol=1e-4, rtol=1e-4)
@@ -191,7 +200,7 @@ class TestSpatialSoftArgmax2d(BaseTester):
 
     def test_bottom_right_normalized(self, device, dtype):
         sample = torch.zeros(1, 1, 2, 3, device=device, dtype=dtype)
-        sample[..., -1, -1] = 1e16
+        sample[..., -1, -1] = _PEAK
 
         coord = kornia.geometry.subpix.spatial_soft_argmax2d(sample, normalized_coordinates=True)
         self.assert_close(coord[..., 0].item(), 1.0, atol=1e-4, rtol=1e-4)
@@ -199,7 +208,7 @@ class TestSpatialSoftArgmax2d(BaseTester):
 
     def test_bottom_right(self, device, dtype):
         sample = torch.zeros(1, 1, 2, 3, device=device, dtype=dtype)
-        sample[..., -1, -1] = 1e16
+        sample[..., -1, -1] = _PEAK
 
         coord = kornia.geometry.subpix.spatial_soft_argmax2d(sample, normalized_coordinates=False)
         self.assert_close(coord[..., 0].item(), 2.0, atol=1e-4, rtol=1e-4)
@@ -207,10 +216,10 @@ class TestSpatialSoftArgmax2d(BaseTester):
 
     def test_batch2_n2(self, device, dtype):
         sample = torch.zeros(2, 2, 2, 3, device=device, dtype=dtype)
-        sample[0, 0, 0, 0] = 1e16  # top-left
-        sample[0, 1, 0, -1] = 1e16  # top-right
-        sample[1, 0, -1, 0] = 1e16  # bottom-left
-        sample[1, 1, -1, -1] = 1e16  # bottom-right
+        sample[0, 0, 0, 0] = _PEAK  # top-left
+        sample[0, 1, 0, -1] = _PEAK  # top-right
+        sample[1, 0, -1, 0] = _PEAK  # bottom-left
+        sample[1, 1, -1, -1] = _PEAK  # bottom-right
 
         coord = kornia.geometry.subpix.spatial_soft_argmax2d(sample)
         self.assert_close(coord[0, 0, 0].item(), -1.0, atol=1e-4, rtol=1e-4)  # top-left
@@ -577,12 +586,11 @@ class TestConvSoftArgmax3d(BaseTester):
         gradient = torch.autograd.grad([output.sum() for output in outputs], data)[0]
         assert gradient.shape == data.shape
 
+    @pytest.mark.applies_to(dtypes=("float32",), reason="The ONNX export is checked once, in float32")
     @pytest.mark.device_agnostic
     @pytest.mark.parametrize("op_name", ["function", "module"])
     @pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
     def test_legacy_onnx_export_matches_eager(self, dtype, op_name, dynamic):
-        if dtype != torch.float32:
-            pytest.skip("The ONNX export is checked once, in float32")
         pytest.importorskip("onnx")
         ort = pytest.importorskip("onnxruntime")
 
@@ -636,6 +644,17 @@ class TestConvSoftArgmax3d(BaseTester):
         coords, val = m(sample)
         assert coords.shape == (1, 1, 3, 3, 3, 3)
         assert val.shape == (1, 1, 3, 3, 3)
+
+    @pytest.mark.parametrize("stride", [1, 2])
+    def test_int_stride_matches_tuple_stride(self, device: torch.device, dtype: torch.dtype, stride: int) -> None:
+        # An int stride raised TypeError in _unfold3d, which unpacks the stride; the 2D form accepts an int.
+        sample = torch.rand(1, 1, 4, 5, 6, device=device, dtype=dtype)
+
+        expected = kornia.geometry.subpix.conv_soft_argmax3d(sample, (3, 3, 3), (stride,) * 3, (1, 1, 1))
+        actual = kornia.geometry.subpix.conv_soft_argmax3d(sample, (3, 3, 3), stride, (1, 1, 1))
+
+        self.assert_close(actual[0], expected[0])
+        self.assert_close(actual[1], expected[1])
 
     def test_gradcheck(self, device):
         sample = torch.rand(1, 2, 3, 5, 5, device=device, dtype=torch.float64)
@@ -847,7 +866,8 @@ class TestConvQuadInterp3dModule(BaseTester):
     def test_gradcheck(self, device):
         sample = torch.rand(1, 1, 3, 5, 5, device=device, dtype=torch.float64)
         sample[0, 0, 1, 2, 2] += 20.0
-        self.gradcheck(kornia.geometry.ConvQuadInterp3d(), (sample), atol=1e-3, rtol=1e-3)
+        # nondet_tol: CUDA's backward accumulates with atomics, so repeated backward passes differ by roundoff.
+        self.gradcheck(kornia.geometry.ConvQuadInterp3d(), (sample), atol=1e-3, rtol=1e-3, nondet_tol=1e-8)
 
     def test_diag(self, device, dtype):
         sample = torch.tensor(
@@ -992,8 +1012,14 @@ class TestConvQuadInterp3dModule(BaseTester):
             dtype=dtype,
         )
         coords, val = softargmax(sample)
-        self.assert_close(val, expected_val, atol=1e-4, rtol=1e-4)
-        self.assert_close(coords, expected_coord, atol=1e-4, rtol=1e-4)
+        if dtype in (torch.float16, torch.bfloat16):
+            # The blurred values (< 1) and the 4-digit expected literals each round by eps / 2 relative, and the
+            # refined peak by one more: within the default half-precision tolerances.
+            self.assert_close(val, expected_val)
+            self.assert_close(coords, expected_coord)
+        else:
+            self.assert_close(val, expected_val, atol=1e-4, rtol=1e-4)
+            self.assert_close(coords, expected_coord, atol=1e-4, rtol=1e-4)
 
 
 class TestConvQuadInterp3d(BaseTester):
@@ -1025,6 +1051,7 @@ class TestConvQuadInterp3d(BaseTester):
             (sample,),
             atol=1e-3,
             rtol=1e-3,
+            nondet_tol=1e-8,  # CUDA's backward accumulates with atomics, so repeated passes differ by roundoff
         )
 
     def test_dynamo(self, device, dtype, torch_optimizer):
@@ -1116,9 +1143,13 @@ class TestConvQuadInterp3d(BaseTester):
         converged = n_iters == 2
         expected = torch.tensor(peak if converged else candidate, device=device, dtype=dtype)
         self.assert_close(coord[0, 0, :, 2, 2, 5], expected, atol=1e-4, rtol=1e-4)
-        # a rejected point keeps the input value at its NMS voxel; the converged one reads the peak value 0
+        # a rejected point keeps the input value at its NMS voxel; the converged one reads the peak value 0. That 0
+        # is the sum of terms of about 0.42 = 0.65**2, so a half dtype gets it to one rounding of those terms: CUDA
+        # returns 0.0015 in bfloat16 and -0.00024 in float16, where the CPU and MPS on torch 2.14 happen to cancel
+        # exactly. The rejected point's value is read, not summed, so it keeps the tight tolerance.
         expected_val = torch.zeros((), device=device, dtype=dtype) if converged else sample[0, 0, 2, 2, 5]
-        self.assert_close(val[0, 0, 2, 2, 5], expected_val, atol=1e-4, rtol=1e-4)
+        loose = converged and dtype in (torch.float16, torch.bfloat16)
+        self.assert_close(val[0, 0, 2, 2, 5], expected_val, **({} if loose else {"atol": 1e-4, "rtol": 1e-4}))
 
     @pytest.mark.parametrize("op", ["conv_quad_interp3d", "iterative_quad_interp3d"])
     @pytest.mark.parametrize("amplitude", [1.0, 1e-2, 1e-3])
@@ -1155,7 +1186,7 @@ class TestAdaptiveQuadInterp3d(BaseTester):
             assert coords.shape == (1, 1, 3, 3, 8, 8)
             assert vals.shape == (1, 1, 3, 8, 8)
 
-    def test_invalid_mode(self, device, dtype):
+    def test_invalid_mode(self):
         with pytest.raises(ValueError, match="mode must be one of"):
             kornia.geometry.subpix.AdaptiveQuadInterp3d(mode="bogus")
 
@@ -1237,12 +1268,13 @@ class TestAdaptiveQuadInterp3d(BaseTester):
 
 
 class TestPackedQuadraticFit(BaseTester):
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"), reason="Packed quadratic fit is dispatched only for float32/float64"
+    )
     @pytest.mark.parametrize("count", [0, 17])
     def test_cramer_reference(self, device, dtype, count):
         from kornia.geometry.subpix import spatial_soft_argmax as subpix
 
-        if dtype not in (torch.float32, torch.float64):
-            pytest.skip("Packed quadratic fit is dispatched only for float32/float64")
         # Transposed input exercises the strided columns used by the patch gather.
         system = torch.randn(count, 9, device=device, dtype=dtype).T.detach().requires_grad_()
         if count:
@@ -1265,11 +1297,12 @@ class TestPackedQuadraticFit(BaseTester):
         grad_ref = torch.autograd.grad(sum((v * weights.cpu()).sum() for v in expected[:3]), cpu)[0]
         self.assert_close(grad.cpu(), grad_ref)
 
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"), reason="Packed quadratic fit is dispatched only for float32/float64"
+    )
     def test_cramer_keeps_input_shape(self, device, dtype):
         from kornia.geometry.subpix import spatial_soft_argmax as subpix
 
-        if dtype not in (torch.float32, torch.float64):
-            pytest.skip("Packed quadratic fit is dispatched only for float32/float64")
         # The packed CUDA solve indexes a single batch dimension. A wider caller
         # must keep its shape and its values rather than be flattened on CUDA only.
         torch.manual_seed(0)
@@ -1281,13 +1314,14 @@ class TestPackedQuadraticFit(BaseTester):
             assert got.shape == (2, 5)
             self.assert_close(got.reshape(-1), want, atol=0, rtol=0)
 
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"), reason="Packed quadratic fit is dispatched only for float32/float64"
+    )
     @pytest.mark.parametrize("solver", ["_solve_cramer_sym3x3", "_solve_cramer_sym3x3_cuda"])
     @pytest.mark.parametrize("amplitude", [1e-3, 1.0, 1e3])
     def test_cramer_relative_floor_5065(self, device, dtype, solver, amplitude):
         from kornia.geometry.subpix import spatial_soft_argmax as subpix
 
-        if dtype not in (torch.float32, torch.float64):
-            pytest.skip("Packed quadratic fit is dispatched only for float32/float64")
         # Rows are (dxx, dyy, dss, dxy, dxs, dys). A fit is singular when |det| <= 1e-7 * m**3, with m the largest
         # Hessian magnitude, so each row keeps its status at every amplitude. The first row sits a decade above that
         # floor and the second a decade below. Each later singular row has its unique largest entry in a different
@@ -1309,12 +1343,113 @@ class TestPackedQuadraticFit(BaseTester):
         solved = getattr(subpix, solver)(*system)[3]
         assert solved.tolist() == [True] + [False] * 8
 
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"), reason="Packed quadratic fit is dispatched only for float32/float64"
+    )
+    @pytest.mark.applies_to(
+        when=lambda p: not ((p["solver"] == "_solve_cramer_sym3x3_cuda") and (p["device_name"] not in ("cpu", "cuda"))),
+        reason="the packed solve runs on CUDA only; CPU checks it bit for bit against the scalar one",
+    )
+    @pytest.mark.parametrize("solver", ["_solve_cramer_sym3x3", "_solve_cramer_sym3x3_cuda"])
+    def test_cramer_backward_of_a_tiny_system_is_finite(self, device, dtype, solver):
+        from kornia.geometry.subpix import spatial_soft_argmax as subpix
+
+        # On a flat float32 image the Hessian entries of a BlobHessian response are rounding noise of about 1e-15.
+        # Their determinants reach float32's smallest subnormal, 1.4e-45, and the relative floor 1e-7 * m**3
+        # underflows to 0: the shifts were inaccurate, and the backward of num / det, (num / det) / det, was inf. The
+        # first rows sit just above the floor; the rest are well conditioned. The solve scales the system by a power
+        # of two first, so the same system scaled by 2**-50 gives the same shifts and mask bit for bit and gradients
+        # 2**50 times larger.
+        generator = torch.Generator().manual_seed(0)
+        system = torch.randn(9, 64, generator=generator)
+        system[:3] -= 4.0
+        system[:, :4] = 0.0
+        system[0:2, :4] = -1.0
+        system[2, :4] = torch.tensor([-2e-7, -4e-7, -1e-6, -1e-5])
+        system[6:, :4] = 1.0
+        system = system.to(device, dtype).requires_grad_()
+        tiny = (system.detach() * 2.0**-50).requires_grad_()
+        expected = getattr(subpix, solver)(*system)
+        actual = getattr(subpix, solver)(*tiny)
+        assert bool(expected[3].all())
+        for got, want in zip(actual, expected):
+            self.assert_close(got, want, atol=0, rtol=0)
+        weights = torch.linspace(0.1, 0.9, 64, device=device, dtype=dtype)
+        # On CUDA the packed solve's repeated-index `index_select` backward accumulates with atomics in no fixed
+        # order, so two backward passes differ in the last bits; deterministic algorithms give both one order.
+        with deterministic_algorithms_on_cuda(device):
+            grad = torch.autograd.grad(sum((v * weights).sum() for v in actual[:3]), tiny)[0]
+            grad_ref = torch.autograd.grad(sum((v * weights).sum() for v in expected[:3]), system)[0]
+        assert bool(torch.isfinite(grad).all())
+        self.assert_close(grad, grad_ref * 2.0**50, atol=0, rtol=0)
+
+    @pytest.mark.applies_to(dtypes=("float32",), reason="float32 only: there a scaled-down determinant underflows")
+    @pytest.mark.applies_to(
+        when=lambda p: not ((p["solver"] == "_solve_cramer_sym3x3_cuda") and (p["device_name"] not in ("cpu", "cuda"))),
+        reason="the packed solve runs on CUDA only; CPU checks it bit for bit against the scalar one",
+    )
+    @pytest.mark.parametrize("solver", ["_solve_cramer_sym3x3", "_solve_cramer_sym3x3_cuda"])
+    @pytest.mark.parametrize("power", [64, 100, 120])
+    def test_cramer_large_right_hand_side_is_not_rescaled(self, device, dtype, solver, power):
+        from kornia.geometry.subpix import spatial_soft_argmax as subpix
+
+        # A well-conditioned Hessian of order 1 needs no scaling. A large right-hand side must not scale it down:
+        # 2**-57 would take det = 1e-6 to 2**-171 * 1e-6, which underflows to 0 and rejects a solvable system.
+        system = torch.tensor([1.0, 1.0, 1e-6, 0.0, 0.0, 0.0, 2.0**power, 0.0, 0.0], device=device, dtype=dtype)
+        sx, sy, ss, solved = getattr(subpix, solver)(*system[:, None])
+        assert bool(solved.all())
+        self.assert_close(sx, system[6:7], atol=0, rtol=0)
+        assert torch.stack([sy, ss]).eq(0).all()
+
+    @pytest.mark.applies_to(
+        when=lambda p: not ((p["solver"] == "_solve_cramer_sym3x3_cuda") and (p["solve_dtype"] != torch.float32)),
+        reason="the packed solve is dispatched only for float32/float64",
+    )
+    @pytest.mark.applies_to(
+        when=lambda p: not ((p["solver"] == "_solve_cramer_sym3x3_cuda") and (p["device_name"] not in ("cpu", "cuda"))),
+        reason="the packed solve runs on CUDA only; CPU checks it bit for bit against the scalar one",
+    )
+    @pytest.mark.applies_to(
+        when=lambda p: not ((p["solve_dtype"] == torch.float16) and (p["device_name"] == "mps")),
+        reason="checked on CPU and CUDA",
+    )
+    @pytest.mark.parametrize("solver", ["_solve_cramer_sym3x3", "_solve_cramer_sym3x3_cuda"])
+    @pytest.mark.parametrize(
+        ("system", "solve_dtype"),
+        [
+            # A tiny Hessian next to a large finite right-hand side: scaling H to about 1 would take r0 = 2**70 to
+            # 2**130, inf in float32, so the factor is capped by the right-hand side.
+            ((0.0, 2.0**-60, 2.0**-60, 0.0, 0.0, 0.0, 2.0**70, 0.0, 0.0), torch.float32),
+            # Singular in float16: on the scaled system the numerator is -2**19, beyond float16's range, where the
+            # unscaled one rounded to 0, so an unsolved shift is returned as 0.
+            ((0.0, 2.0**-19, 2.0**-19, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0), torch.float16),
+            # A subnormal Hessian: its exponent, -133, is clamped to -126, or the factor 2**133 would be inf in float32
+            # and the backward of the scaling NaN.
+            ((1e-40, 1e-40, 0.0, 0.0, 0.0, 0.0, 1e-40, 0.0, 0.0), torch.float32),
+        ],
+        ids=["large-rhs-float32", "singular-float16", "subnormal-hessian-float32"],
+    )
+    def test_cramer_unsolved_system_is_zero_with_a_finite_backward(self, device, system, solve_dtype, solver):
+        from kornia.geometry.subpix import spatial_soft_argmax as subpix
+
+        entries = [torch.tensor([v], device=device, dtype=solve_dtype, requires_grad=True) for v in system]
+        sx, sy, ss, solved = getattr(subpix, solver)(*entries)
+        assert not bool(solved.any())
+        assert torch.stack([sx, sy, ss]).eq(0).all()
+        # The callers form gradient * shift for every row before they keep the solved ones (``gds_u`` in
+        # conv_quad_interp3d): a non-finite unsolved shift would turn the zero gradient of the dropped row into NaN.
+        gradient = torch.ones(1, device=device, dtype=solve_dtype, requires_grad=True)
+        kept = torch.where(solved, gradient * sx, torch.zeros_like(sx))
+        grads = torch.autograd.grad(kept.sum() + sy.sum() + ss.sum(), [*entries, gradient])
+        assert all(bool(torch.isfinite(g).all()) for g in grads)
+
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"), reason="Packed quadratic fit is dispatched only for float32/float64"
+    )
     @pytest.mark.parametrize("count", [0, 19])
     def test_patch_derivatives(self, device, dtype, count):
         from kornia.geometry.subpix import spatial_soft_argmax as subpix
 
-        if dtype not in (torch.float32, torch.float64):
-            pytest.skip("Packed quadratic fit is dispatched only for float32/float64")
         patch = torch.randn(27, count, device=device, dtype=dtype).T.detach().requires_grad_()
         actual = subpix._quadratic_derivatives3d(patch)
         expected = (
@@ -1336,12 +1471,15 @@ class TestPackedQuadraticFit(BaseTester):
         grad_ref = torch.autograd.grad(loss_ref, patch)[0]
         self.assert_close(grad, grad_ref)
 
+    @pytest.mark.applies_to(
+        devices=("cuda",),
+        dtypes=("float32", "float64"),
+        reason="Compare the packed CUDA path against the scalar CPU path",
+    )
     @pytest.mark.parametrize("op_name", ["conv_quad_interp3d", "iterative_quad_interp3d"])
     @pytest.mark.parametrize("n_iters", [1, 5])
     @pytest.mark.parametrize("allow_scale_steps", [False, True])
     def test_public_cuda_reference(self, device, dtype, op_name, n_iters, allow_scale_steps):
-        if device.type != "cuda" or dtype not in (torch.float32, torch.float64):
-            pytest.skip("Compare the packed CUDA path against the scalar CPU path")
         from kornia.geometry.subpix import spatial_soft_argmax as subpix
 
         op = getattr(subpix, op_name)
@@ -1355,6 +1493,14 @@ class TestPackedQuadraticFit(BaseTester):
         grad = torch.autograd.grad(sum(t.square().mean() for t in actual), cuda_sample)[0]
         grad_ref = torch.autograd.grad(sum(t.square().mean() for t in expected), sample)[0]
         self.assert_close(grad.cpu(), grad_ref)
+
+    @pytest.mark.applies_to(devices=("cuda",), reason="Host synchronization is observable on CUDA only.")
+    @pytest.mark.parametrize("op_name, waits", [("conv_quad_interp3d", 2), ("iterative_quad_interp3d", 1)])
+    @pytest.mark.parametrize("default_device", ["cpu", "cuda"])
+    def test_waits_for_the_device_only_to_list_voxels(self, device, dtype, op_name, waits, default_device):
+        sample = torch.rand(1, 1, 5, 16, 16, device=device, dtype=dtype)
+        with torch.device(default_device):
+            assert host_synchronizations(getattr(kornia.geometry.subpix, op_name), sample) == waits
 
 
 def _bump3d(device, dtype):

@@ -23,13 +23,20 @@ import torch
 from kornia.augmentation import random_generator as rg
 from kornia.augmentation._3d.geometric.base import GeometricAugmentationBase3D
 from kornia.constants import Resample
-from kornia.geometry.transform.imgwarp import get_affine_matrix3d, warp_affine3d
+from kornia.core.check import _check_async
+from kornia.core.utils import _to_device_nonblocking, _torch_grid_sample
+from kornia.geometry.transform.imgwarp import (
+    _pad_one_pixel_axes,
+    _warp_affine3d_with_grid,
+    get_affine_matrix3d,
+    warp_affine3d,
+)
 
 
 class RandomAffine3D(GeometricAugmentationBase3D):
-    r"""Apply affine transformation 3D volumes (5D torch.Tensor).
+    r"""Warp volumes by a random 3D affine transformation, applied per sample with probability ``p`` (default 0.5).
 
-    The transformation is computed so that the center is kept invariant.
+    ``output = RandomAffine3D(degrees, ...)(input)`` warps volumes of shape ``(B, C, D, H, W)`` about their center.
 
     Args:
         degrees: Range of yaw (x-axis), pitch (y-axis), roll (z-axis) to select from. The three
@@ -62,12 +69,13 @@ class RandomAffine3D(GeometricAugmentationBase3D):
         resample: resample mode from "nearest" (0) or "bilinear" (1).
         same_on_batch: apply the same transformation across the batch.
         align_corners: interpolation flag.
+        p: probability of applying the transformation to each sample.
         keepdim: whether to keep the output shape the same as input (True) or broadcast it
           to the batch form (False). Default: False.
 
     Shape:
-        - Input: :math:`(C, D, H, W)` or :math:`(B, C, D, H, W)`
-        - Output: :math:`(B, C, D, H, W)`
+        - Input: ``(C, D, H, W)`` or ``(B, C, D, H, W)``
+        - Output: ``(B, C, D, H, W)``
 
     Note:
         Input torch.Tensor must be float and normalized into [0, 1] for the best differentiability support.
@@ -85,6 +93,13 @@ class RandomAffine3D(GeometricAugmentationBase3D):
         - a two-value ``scale=(a, b)`` is isotropic: one factor per sample is drawn from ``[a, b]`` and applied
           to all three axes, as the 2D :class:`~kornia.augmentation.RandomAffine` does. The three-pair form
           ``((a, b), (c, d), (e, f))`` draws each axis independently.
+        - in :class:`~kornia.augmentation.container.AugmentationSequential` with ``data_keys=["input", "mask"]``,
+          a categorical mask of shape ``(B, 1, D, H, W)`` follows the volume's sampling grid with nearest
+          interpolation. Replaying the pair with ``params=`` uses the same per-sample decisions.
+
+    See Also:
+        - :class:`RandomRotation3D`: samples a 3D rotation without translation, scale or shear.
+        - :class:`RandomAffine`: applies the corresponding transform to 2D images.
 
     Examples:
         >>> import torch
@@ -177,8 +192,9 @@ class RandomAffine3D(GeometricAugmentationBase3D):
             params["syz"] * deg2rad_factor,
             params["szx"] * deg2rad_factor,
             params["szy"] * deg2rad_factor,
-        ).to(input)
-        return transform
+        )
+        # Built from the CPU parameters, then moved once without waiting for the queued kernels.
+        return _to_device_nonblocking(transform, input.device, input.dtype)
 
     def apply_transform(
         self,
@@ -197,3 +213,47 @@ class RandomAffine3D(GeometricAugmentationBase3D):
             flags["resample"].name.lower(),
             align_corners=flags["align_corners"],
         )
+
+    def _transform_pair(
+        self,
+        input: torch.Tensor,
+        mask: torch.Tensor,
+        params: Dict[str, torch.Tensor],
+        image_args: Dict[str, Any],
+        mask_args: Dict[str, Any],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Sample a volume and its categorical mask at the same voxel coordinates."""
+        if input.ndim != 5 or mask.shape != (input.shape[0], 1, *input.shape[-3:]) or mask.device != input.device:
+            raise ValueError("A volume mask must have shape (B, 1, D, H, W) matching the volume on the same device.")
+        self.validate_tensor(input)
+        align = image_args.get("align_corners", self.flags["align_corners"])
+        if (
+            Resample.get(mask_args.get("resample", Resample.NEAREST)) != Resample.NEAREST
+            or mask_args.get("align_corners") not in (None, align)
+            or mask_args.keys() - {"resample", "align_corners"}
+        ):
+            raise ValueError("A categorical volume mask uses nearest sampling and the volume's affine parameters.")
+
+        # Recomputing the matrix from float32 mask data misses the rounding of a half-precision image.
+        params, flags = self._process_kwargs_to_params_and_flags(params, self.flags, **image_args)
+        matrix = self.generate_transformation_matrix(input, params, flags)
+        volume, grid = _warp_affine3d_with_grid(
+            input, matrix[:, :3], input.shape[-3:], flags["resample"].name.lower(), "zeros", align
+        )
+        labels = mask
+        if grid is not None:
+            source = mask.to(grid.dtype)
+            # An earlier child can narrow the volume after the container checked the labels.
+            if mask.dtype == torch.float64 and grid.dtype == torch.float32:
+                _check_async((source == mask).all(), "Volume mask labels must be exactly representable in float32.")
+            if align:
+                source = _pad_one_pixel_axes(source, "zeros")
+            labels = _torch_grid_sample(source, grid, mode="nearest", align_corners=align).to(mask.dtype)
+            # Release the three-coordinate grid before allocating the blended volume.
+            del grid, source
+        if self.p != 1.0 or self.p_batch != 1.0:
+            gate = self._gate(params)
+            volume = self._blend_by_prob(volume, input, gate)
+            labels = self._blend_by_prob(labels, mask, gate)
+        self._commit_state(transform_matrix=matrix)
+        return volume, labels

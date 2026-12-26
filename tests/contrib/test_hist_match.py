@@ -20,7 +20,7 @@ import torch
 
 import kornia
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 inf = float("inf")
 
@@ -71,7 +71,10 @@ class TestHistMatch(BaseTester):
             dtype=dtype,
         )
         assert exp.shape == out.shape
-        self.assert_close(out, exp, rtol=1e-4, atol=1e-4)
+        # A half call equals the float32 match of its rounded inputs, rounded once: within an eps of these float32
+        # values (0.67 eps in bfloat16), the dtype's default tolerance.
+        tol = {} if dtype in (torch.float16, torch.bfloat16) else {"rtol": 1e-4, "atol": 1e-4}
+        self.assert_close(out, exp, **tol)
 
     def test_histmatch_stays_in_template_range(self, device, dtype):
         # The lowest source quantile (1/4) is below the template's (3/4): it maps to the template minimum, as np.interp
@@ -115,10 +118,9 @@ class TestHistMatch(BaseTester):
         assert out.isfinite().all()
         self.assert_close(out, exp)
 
+    @pytest.mark.applies_to(dtypes=("float64",), reason="float64 only")
     def test_histmatch_float64_keeps_template_values(self, device, dtype):
         # A float64 source is matched in float64: float32 would round the template value 1 + 2**-40 to 1.
-        if dtype != torch.float64:
-            pytest.skip("float64 only")
         src = torch.tensor([0.0, 1.0], device=device, dtype=dtype)
         dst = torch.tensor([1.0, 1.0 + 2**-40], device=device, dtype=dtype)
         assert torch.equal(kornia.contrib.histogram_matching(src, dst), dst)
@@ -135,13 +137,6 @@ class TestHistMatch(BaseTester):
         assert out.min() >= dst.min()
         assert out.max() <= dst.max()
         self.assert_close(out, kornia.contrib.histogram_matching(src.float(), dst.float()))
-
-    @pytest.mark.skip(reason="not differentiable now.")
-    def test_grad(self, device):
-        B, C, H, W = 1, 3, 32, 32
-        src = torch.rand(B, C, H, W, device=device, dtype=torch.float64, requires_grad=True)
-        dst = torch.rand(B, C, H, W, device=device, dtype=torch.float64, requires_grad=True)
-        self.gradcheck(kornia.contrib.histogram_matching, (src, dst))
 
     def test_interp_is_exact_at_its_knots(self, device, dtype):
         xp = torch.tensor([0.0, 0.1, 0.35, 0.7, 1.0], device=device, dtype=dtype)
@@ -280,13 +275,15 @@ class TestHistMatch(BaseTester):
         )
         assert out.tolist() == [0.0, 30.0]
 
+    @pytest.mark.applies_to(
+        when=lambda p: not (p["device_name"] == "mps" and p["complex_dtype"] == torch.complex128),
+        reason="MPS has no float64",
+    )
     @pytest.mark.parametrize("complex_dtype", [torch.complex64, torch.complex128])
     def test_interp_complex_fp(self, complex_dtype, device):
         # The real and imaginary parts are interpolated separately, as np.interp does:
         # np.interp([0, 0.5, 1, 1.5], [0, 1], [1+2j, 3+4j]) gives [1+2j, 2+3j, 3+4j, 3+4j]; kornia extrapolates the
         # last point to 4+5j.
-        if device.type == "mps" and complex_dtype == torch.complex128:
-            pytest.skip("MPS has no float64")
         real_dtype = torch.float32 if complex_dtype == torch.complex64 else torch.float64
         x = torch.tensor([0.0, 0.5, 1.0, 1.5], device=device, dtype=real_dtype)
         xp = torch.tensor([0.0, 1.0], device=device, dtype=real_dtype)
@@ -311,9 +308,8 @@ class TestHistMatch(BaseTester):
         kornia.contrib.interp(x, xp, 3 * xp).sum().backward()
         assert x.grad.tolist() == [3.0, 3.0, 3.0, 3.0]
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS has no float64")
     def test_interp_gradcheck(self, device):
-        if device.type == "mps":
-            pytest.skip("MPS has no float64")
         xp = torch.tensor([0.0, 1.0, 2.0, 3.0], device=device, dtype=torch.float64)
         x = torch.tensor([0.3, 1.7, 2.2, 3.4], device=device, dtype=torch.float64, requires_grad=True)
         fp = torch.tensor([1.0, -2.0, 5.0, 4.0], device=device, dtype=torch.float64, requires_grad=True)
@@ -328,14 +324,16 @@ class TestHistMatch(BaseTester):
         expected = torch.tensor([-big, -big / 2, 0.0, big / 2, big], device=device, dtype=float_dtype)
         self.assert_close(out, expected)
 
+    @pytest.mark.applies_to(
+        when=lambda p: not (p["device_name"] == "mps" and p["float_dtype"] == torch.float64),
+        reason="MPS has no float64",
+    )
     @pytest.mark.parametrize(
         ("float_dtype", "big"), [(torch.float64, 1e308), (torch.float32, 3e38), (torch.float16, 40000.0)]
     )
     def test_interp_gradient_is_the_slope_when_the_difference_overflows(self, float_dtype, big, device):
         # f1 - f0 = 2 * big overflows, but the slope 2 * big / 4 = big / 2 is representable, at the knots too. The
         # formulas the overflow branch replaces used to multiply their zero gradient by the infinite difference: nan.
-        if device.type == "mps" and float_dtype == torch.float64:
-            pytest.skip("MPS has no float64")
         x = torch.tensor([0.0, 1.0, 2.0, 3.0, 4.0], device=device, dtype=float_dtype, requires_grad=True)
         xp = torch.tensor([0.0, 4.0], device=device, dtype=float_dtype)
         out = kornia.contrib.interp(x, xp, torch.tensor([-big, big], device=device, dtype=float_dtype))
@@ -352,6 +350,7 @@ class TestHistMatch(BaseTester):
         )
         assert out.tolist() == [float("inf")]
 
+    @requires_torchscript
     def test_jit_script(self, device, dtype):
         # A recursive interp (for the complex parts) made both public functions unscriptable, also for real inputs.
         interp_script = torch.jit.script(kornia.contrib.interp)
@@ -392,14 +391,128 @@ class TestHistMatch(BaseTester):
         expected = torch.tensor([[6.0, 5.0], [-2.0, -6.0]], device=device, dtype=dtype)
         self.assert_close(kornia.contrib.interp(x, xp, fp), expected)
 
-    def test_wart_interp_integer_x_with_half_fp_overflows_5967(self, device):
-        # The weight is formed in float16 from integer differences above 65504. x = 100000 gives NaN where the right
-        # value is 1.0; x = 60000 overflows only the segment width and gives a silent 0.0 where the right value is 0.6.
-        x = torch.tensor([100000, 60000], device=device)
+    @pytest.mark.parametrize(
+        ("dtype_", "xp", "big"),
+        [
+            (torch.float16, [0.0, 4.0], 40000.0),
+            (torch.float16, [-2.71875, 0.0012], 40000.0),  # a spacing float16 holds only approximately
+            (torch.bfloat16, [0.0, 3.0], 3e38),
+        ],
+    )
+    def test_half_overflow_segment_matches_float64(self, dtype_, xp, big, device):
+        # f1 - f0 = 2 * big overflows the half dtype while both ends are finite. Over 481 points of the segment and 10 %
+        # beyond it, the extrapolated ones included, every value equals the float64 result rounded to the dtype.
+        # Reference: fp0 + (fp1 - fp0) * (x - xp0) / (xp1 - xp0) evaluated in float64 on the half inputs. (Not every
+        # point of every segment is: float32 intermediates round a few near-ties the other way, by one ulp.)
+        xp = torch.tensor(xp, dtype=dtype_)
+        fp = torch.tensor([-big, big], dtype=dtype_)
+        span = float(xp[1] - xp[0])
+        x = torch.linspace(float(xp[0]) - 0.1 * span, float(xp[1]) + 0.1 * span, 481, dtype=torch.float64).to(dtype_)
+        xp64, fp64 = xp.double(), fp.double()
+        expected = (fp64[0] + (fp64[1] - fp64[0]) * (x.double() - xp64[0]) / (xp64[1] - xp64[0])).to(dtype_)
+        out = kornia.contrib.interp(x.to(device), xp.to(device), fp.to(device))
+        assert out.dtype == dtype_
+        assert torch.equal(out.cpu(), expected)
+
+    def test_half_overflow_segment_is_exact_at_its_knots_for_inexact_spacing(self, device):
+        # float16 rounds the spacing 4.349121 to 4.347656, which used to make the knot weights sum to 1.0003 and the
+        # first knot -inf.
+        xp = torch.tensor([-4.71875, -0.36962890625], device=device, dtype=torch.float16)
+        fp = torch.tensor([-65504.0, 42240.0], device=device, dtype=torch.float16)
+        assert torch.equal(kornia.contrib.interp(xp, xp, fp), fp)
+
+    def test_half_overflow_segments_are_exact_at_their_knots(self, device):
+        g = torch.Generator().manual_seed(0)
+        for _ in range(300):
+            xp = torch.sort(torch.randn(2, generator=g) * 3).values.to(torch.float16)
+            sign = 1.0 if torch.rand(1, generator=g) < 0.5 else -1.0
+            fp = (sign * torch.tensor([-1.0, 1.0]) * (33000 + 32000 * torch.rand(2, generator=g))).to(torch.float16)
+            if xp[0] == xp[1]:
+                continue
+            assert torch.equal(kornia.contrib.interp(xp.to(device), xp.to(device), fp.to(device)), fp.to(device))
+
+    def test_half_coordinates_with_a_difference_above_65504(self, device):
+        # 60000 - (-60000) overflows float16; the weights are formed in float32.
+        x = torch.tensor([0.0, -30000.0, 30000.0], device=device, dtype=torch.float16)
+        xp = torch.tensor([-60000.0, 60000.0], device=device, dtype=torch.float16)
+        fp = torch.tensor([0.0, 2.0], device=device, dtype=torch.float16)
+        # fp0 + (fp1 - fp0) * (x - xp0) / (xp1 - xp0): (1, 0.5, 1.5), exact in float16 for these x
+        expected = torch.tensor([1.0, 0.5, 1.5], dtype=torch.float16)
+        assert torch.equal(kornia.contrib.interp(x, xp, fp).cpu(), expected)
+
+    @pytest.mark.parametrize(
+        ("x", "x_dtype", "xp", "xp_dtype", "fp_dtype", "expected"),
+        [
+            # 3001 is not a float16 number (it rounds to 3000): an integer x rounded onto the float16 grid gave fp[0]
+            (3001, torch.int64, [3000, 3010], torch.float16, torch.float16, -32000.0),
+            # 2999 rounds to 3000 in float16: an integer xp rounded onto the float16 grid gave fp[0] at x = 3000
+            (3000, torch.float16, [2999, 3009], torch.int64, torch.float16, -32000.0),
+            # bfloat16 keeps 8 bits: 3001 and 3009 would round to 3008, merging the knots
+            (3008, torch.bfloat16, [3001, 3009], torch.int64, torch.bfloat16, 29952.0),
+        ],
+    )
+    def test_integer_coordinates_mixed_with_half_coordinates_are_not_rounded_to_half(
+        self, x, x_dtype, xp, xp_dtype, fp_dtype, expected, device
+    ):
+        # Expected: fp0 + (fp1 - fp0) * (x - xp0) / (xp1 - xp0) in float64 on the fp_dtype ends, rounded to fp_dtype:
+        # -40000 + 80000 / 10 in float16, and -39936 + 79872 * 7 / 8 in bfloat16 (where 40000 is 39936).
+        fp = torch.tensor([-40000.0, 40000.0], device=device, dtype=fp_dtype)
+        out = kornia.contrib.interp(
+            torch.tensor([x], device=device, dtype=x_dtype), torch.tensor(xp, device=device, dtype=xp_dtype), fp
+        )
+        assert out.dtype == fp_dtype
+        assert out.cpu().tolist() == [expected]
+
+    @pytest.mark.parametrize("dtype_", [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize(
+        ("x", "xp", "expected"),
+        [
+            # Each expected value is fp0 + (fp1 - fp0) * (x - xp0) / (xp1 - xp0) in float64 with fp = [0, 2], rounded to
+            # the dtype.
+            (100000, [0, 200000], 1.0),  # x - xp0 = 100000 used to overflow float16 to inf: NaN
+            (60000, [0, 200000], 0.6),  # the spacing 200000 used to overflow to inf, so the weight was a silent 0
+            (1000, [0, 200000], 0.01),  # the same silent 0
+            (100000, [0, 10], 20000.0),  # x - xp0 = 100000 used to overflow to inf
+        ],
+    )
+    def test_integer_coordinates_with_half_fp(self, x, xp, expected, dtype_, device):
+        out = kornia.contrib.interp(
+            torch.tensor([x], device=device),
+            torch.tensor(xp, device=device),
+            torch.tensor([0.0, 2.0], device=device, dtype=dtype_),
+        )
+        assert out.dtype == dtype_
+        assert torch.equal(out.cpu(), torch.tensor([expected], dtype=torch.float64).to(dtype_))
+
+    def test_integer_coordinates_with_half_fp_are_interpolated_in_float32(self, device):
+        # The weight and the interpolation are computed in float32 and rounded once: xp = [0, 10, 25], fp = [0, 3, -7]
+        # at x = -4 is -1.2 -> float16 -1.2001953125 (the weight rounded to float16 first gave -1.19921875).
+        out = kornia.contrib.interp(
+            torch.tensor([-4], device=device),
+            torch.tensor([0, 10, 25], device=device),
+            torch.tensor([0.0, 3.0, -7.0], device=device, dtype=torch.float16),
+        )
+        assert out.cpu().tolist() == [-1.2001953125]
+
+    @pytest.mark.parametrize(("dtype_", "big"), [(torch.float16, 40000.0), (torch.bfloat16, 3e38)])
+    def test_integer_coordinates_with_half_fp_far_from_zero(self, dtype_, big, device):
+        # The offsets are subtracted in int64: as float32 the 2**40 offset swallows them and every value is -big. The
+        # bfloat16 segment also overflows the dtype, so it goes through the overflow branch.
+        x = torch.tensor([2**40, 2**40 + 1, 2**40 + 3, 2**40 + 4], device=device)
+        xp = torch.tensor([2**40, 2**40 + 4], device=device)
+        fp = torch.tensor([-big, big], device=device, dtype=dtype_)
+        # halves of a half-precision number are exact
+        expected = torch.tensor([-big, -big / 2, big / 2, big], dtype=dtype_)
+        assert torch.equal(kornia.contrib.interp(x, xp, fp).cpu(), expected)
+
+    def test_interp_integer_coordinates_with_half_fp_are_exact_at_knots_and_give_the_weights_as_fp_gradient(
+        self, device
+    ):
+        x = torch.tensor([0, 100000, 200000], device=device)
         xp = torch.tensor([0, 200000], device=device)
-        out = kornia.contrib.interp(x, xp, torch.tensor([0.0, 2.0], device=device, dtype=torch.float16))
-        assert out.dtype == torch.float16
-        assert torch.isnan(out[0])
-        assert out[1].item() == 0.0
-        reference = kornia.contrib.interp(x, xp, torch.tensor([0.0, 2.0], device=device))
-        self.assert_close(reference, torch.tensor([1.0, 0.6], device=device))
+        fp = torch.tensor([-40000.0, 40000.0], device=device, dtype=torch.float16, requires_grad=True)
+        out = kornia.contrib.interp(x, xp, fp)
+        assert out.tolist() == [-40000.0, 0.0, 40000.0]
+        out.sum().backward()
+        # weights (1, .5, 0) and (0, .5, 1) summed
+        assert fp.grad.tolist() == [1.5, 1.5]

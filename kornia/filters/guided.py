@@ -18,21 +18,24 @@
 from __future__ import annotations
 
 from numbers import Integral
+from typing import Optional
 
 import torch
 from torch import nn
-from torch.nn.functional import interpolate
+from torch.nn.functional import avg_pool2d, interpolate
 
 from kornia.core.check import KORNIA_CHECK, KORNIA_CHECK_IS_TENSOR, KORNIA_CHECK_SHAPE, KORNIA_CHECK_TYPE
 
 from .blur import box_blur
-from .filter import _to_floating
+from .filter import _pad, _to_floating
 from .kernels import _unpack_2d_ks
 
 
 def _check_subsample(subsample: int) -> None:
-    msg = f"`subsample` must be a positive integer. Got: {subsample!r}"
-    KORNIA_CHECK_TYPE(subsample, Integral, f"{msg} ({type(subsample).__name__})")
+    def msg() -> str:
+        return f"`subsample` must be a positive integer. Got: {subsample!r}"
+
+    KORNIA_CHECK_TYPE(subsample, Integral, lambda: f"{msg()} ({type(subsample).__name__})")
     # ``bool`` is an ``int``, and ``subsample=True`` would otherwise run as 1.
     KORNIA_CHECK(not isinstance(subsample, bool) and subsample >= 1, msg)
 
@@ -68,6 +71,73 @@ def _preprocess_fast_guided_blur(
     return guidance_sub, input_sub, (ky, kx)
 
 
+def _window_statistics(
+    g: torch.Tensor,
+    p: Optional[torch.Tensor],
+    kernel_size: tuple[int, int],
+    border_type: str,
+    separable: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return the window means of ``g`` and ``p`` and the covariances of ``g`` with ``g`` and with ``p``.
+
+    ``g`` is ``(B, C_g, H, W)`` and ``p`` is ``(B, C_i, H, W)``, or ``None`` when the input is the guidance. The means
+    are ``(B, C_g, H, W)`` and ``(B, C_i, H, W)``, the covariances ``(B, C_g, C_g, H, W)`` and ``(B, C_g, C_i, H, W)``.
+
+    In float32, ``E[g*g] - E[g]**2`` loses the local variance of a smooth, bright guidance to cancellation: its error
+    is about ``1e-7 * E[g]**2``, which ``eps=1e-6`` no longer hides (#7038). The float32 path therefore subtracts each
+    channel's mean over the padded image before taking the products, which makes the error about
+    ``1e-7 * (E[g] - mean)**2``: small where a window is close to the image mean, and above the unshifted error where
+    a window is far below it. Every window mean is two 1D passes, so each sum adds ``kx`` or ``ky`` values instead of
+    ``kx * ky``. It stays in float32 on every device, MPS included. Other dtypes keep the box-filter means of the
+    products.
+    """
+    n_g = g.shape[1]
+    if g.dtype != torch.float32:
+        mean_g = box_blur(g, kernel_size, border_type, separable=separable)
+        corr_gg = box_blur(
+            (g.unsqueeze(2) * g.unsqueeze(1)).flatten(1, 2), kernel_size, border_type, separable=separable
+        )
+        cov_gg = torch.addcmul(corr_gg.unflatten(1, (n_g, n_g)), mean_g.unsqueeze(2), mean_g.unsqueeze(1), value=-1)
+        if p is None:
+            return mean_g, mean_g, cov_gg, cov_gg
+        mean_p = box_blur(p, kernel_size, border_type, separable=separable)
+        corr_gp = box_blur(
+            (g.unsqueeze(2) * p.unsqueeze(1)).flatten(1, 2), kernel_size, border_type, separable=separable
+        )
+        cov_gp = torch.addcmul(
+            corr_gp.unflatten(1, (n_g, p.shape[1])), mean_g.unsqueeze(2), mean_p.unsqueeze(1), value=-1
+        )
+        return mean_g, mean_p, cov_gg, cov_gp
+
+    border = str(border_type).lower()
+    KORNIA_CHECK(
+        border in ("constant", "reflect", "replicate", "circular"),
+        f"Invalid border, {border_type}. Expected one of constant, reflect, replicate, circular",
+    )
+    ky, kx = kernel_size
+
+    def window_mean(t: torch.Tensor) -> torch.Tensor:
+        return avg_pool2d(avg_pool2d(t, (1, kx), stride=1), (ky, 1), stride=1)
+
+    # Pad first, with :func:`box_blur`'s padding and anchor, so the windows are the same and a constant border stays
+    # a true zero. The shift is a constant per channel, so the covariances do not depend on it, and it only has to be
+    # near the mean: NaN and inf pixels count as zero in it, so they stay in the windows that contain them. A finite
+    # pixel many orders above the rest still moves the shift, and costs precision in its whole channel.
+    # ``nan_to_num`` and ``mean`` are used instead of ``nanmean``, which the TorchScript ONNX exporter does not have.
+    x = _pad(g if p is None else torch.cat([g, p], 1), [(kx - 1) // 2, kx // 2, (ky - 1) // 2, ky // 2], border)
+    shift = x.detach().nan_to_num(0.0, 0.0, 0.0).mean((-2, -1), keepdim=True)
+    # A sum of very large values can overflow. One operation, where ``isfinite`` alone launches several kernels on CUDA.
+    shift = shift.nan_to_num(0.0, 0.0, 0.0)
+    x = x - shift
+    mean = window_mean(x)
+    corr = window_mean((x[:, :n_g].unsqueeze(2) * x.unsqueeze(1)).flatten(1, 2)).unflatten(1, (n_g, x.shape[1]))
+    cov = torch.addcmul(corr, mean[:, :n_g].unsqueeze(2), mean.unsqueeze(1), value=-1)
+    mean = mean + shift
+    if p is None:
+        return mean, mean, cov, cov
+    return mean[:, :n_g], mean[:, n_g:], cov[:, :, :n_g], cov[:, :, n_g:]
+
+
 def _guided_blur_grayscale_guidance(
     guidance: torch.Tensor,
     input: torch.Tensor,
@@ -78,20 +148,16 @@ def _guided_blur_grayscale_guidance(
     separable: bool = False,
 ) -> torch.Tensor:
     guidance_sub, input_sub, kernel_size = _preprocess_fast_guided_blur(guidance, input, kernel_size, subsample)
-
-    mean_I = box_blur(guidance_sub, kernel_size, border_type, separable=separable)
-    corr_I = box_blur(guidance_sub.square(), kernel_size, border_type, separable=separable)
-    # Fuse the multiply/subtract to avoid an image-sized intermediate.
-    var_I = torch.addcmul(corr_I, mean_I, mean_I, value=-1)
-
-    if input is guidance:
-        mean_p = mean_I
-        cov_Ip = var_I
-
-    else:
-        mean_p = box_blur(input_sub, kernel_size, border_type, separable=separable)
-        corr_Ip = box_blur(guidance_sub * input_sub, kernel_size, border_type, separable=separable)
-        cov_Ip = torch.addcmul(corr_Ip, mean_I, mean_p, value=-1)
+    dtype = torch.promote_types(guidance.dtype, input.dtype)
+    mean_I, mean_p, var_I, cov_Ip = _window_statistics(
+        guidance_sub.to(dtype),
+        None if input is guidance else input_sub.to(dtype),
+        kernel_size,
+        border_type,
+        separable,
+    )
+    mean_I, var_I, cov_Ip = mean_I.to(guidance.dtype), var_I[:, 0].to(guidance.dtype), cov_Ip[:, 0]
+    mean_p = mean_p.to(input.dtype)
 
     if isinstance(eps, torch.Tensor):
         eps = eps.view(-1, 1, 1, 1)  # N -> NCHW
@@ -119,26 +185,22 @@ def _guided_blur_multichannel_guidance(
     subsample: int = 1,
     separable: bool = False,
 ) -> torch.Tensor:
+    # One compute dtype for the whole path: ``mean_I @ a`` needs ``mean_I`` in the dtype ``a`` is solved in, so a
+    # guidance narrower than ``input`` (float16, float32 or uint8 next to float64) is promoted to the pair's dtype.
+    # ``Tensor.to`` is a no-op when the dtypes already match, so every other pair is unaffected.
+    guidance = guidance.to(torch.promote_types(guidance.dtype, input.dtype))
     guidance_sub, input_sub, kernel_size = _preprocess_fast_guided_blur(guidance, input, kernel_size, subsample)
-    B, C, H, W = guidance_sub.shape
+    B, C = guidance_sub.shape[:2]
     # The input channel count is spelled out instead of inferred with ``-1``: an empty batch has no elements, so
     # ``reshape``/``view`` cannot infer that size and raise (#4429).
     C_in = input.shape[1]
 
-    mean_I = box_blur(guidance_sub, kernel_size, border_type, separable=separable).permute(0, 2, 3, 1)
-    II = (guidance_sub.unsqueeze(1) * guidance_sub.unsqueeze(2)).flatten(1, 2)
-    corr_I = box_blur(II, kernel_size, border_type, separable=separable).permute(0, 2, 3, 1)
-    var_I = torch.addcmul(corr_I.reshape(B, H, W, C, C), mean_I.unsqueeze(-2), mean_I.unsqueeze(-1), value=-1)
-
-    if guidance is input:
-        mean_p = mean_I
-        cov_Ip = var_I
-
-    else:
-        mean_p = box_blur(input_sub, kernel_size, border_type, separable=separable).permute(0, 2, 3, 1)
-        Ip = (input_sub.unsqueeze(1) * guidance_sub.unsqueeze(2)).flatten(1, 2)
-        corr_Ip = box_blur(Ip, kernel_size, border_type, separable=separable).permute(0, 2, 3, 1)
-        cov_Ip = torch.addcmul(corr_Ip.reshape(B, H, W, C, C_in), mean_p.unsqueeze(-2), mean_I.unsqueeze(-1), value=-1)
+    mean_I, mean_p, var_I, cov_Ip = _window_statistics(
+        guidance_sub, None if guidance is input else input_sub, kernel_size, border_type, separable
+    )
+    # B, H, W, C (means) and B, H, W, C, C_in (covariances)
+    mean_I, mean_p = mean_I.permute(0, 2, 3, 1), mean_p.permute(0, 2, 3, 1)
+    var_I, cov_Ip = var_I.permute(0, 3, 4, 1, 2), cov_Ip.permute(0, 3, 4, 1, 2)
 
     if isinstance(eps, torch.Tensor):
         _eps = torch.eye(C, device=guidance.device, dtype=guidance.dtype).view(1, 1, 1, C, C) * eps.view(-1, 1, 1, 1, 1)
@@ -182,12 +244,13 @@ def guided_blur(
     subsample: int = 1,
     separable: bool = False,
 ) -> torch.Tensor:
-    r"""Blur a torch.Tensor using a Guided filter.
+    r"""Smooth an image with a guided filter, which follows the edges of a guidance image.
+
+    ``out = guided_blur(guidance, input, kernel_size, eps)`` smooths a ``(B, C_i, H, W)`` ``input`` along the edges of a
+    ``(B, C_g, H, W)`` ``guidance`` by fitting a local linear model :cite:`he2010guided`. ``subsample`` above 1 selects
+    the fast guided filter :cite:`he2015fast`. Pass the same tensor twice to smooth an image along its own edges.
 
     .. image:: _static/img/guided_blur.png
-
-    The operator is an edge-preserving image smoothing filter. See :cite:`he2010guided`
-    and :cite:`he2015fast` for details. Guidance and input can have different number of channels.
 
     Convention:
         - ``guidance`` comes first and ``input`` second, the opposite of
@@ -207,34 +270,39 @@ def guided_blur(
           the coefficients are solved in float32 as well (in float64 with a float64 tensor ``eps``). Autocast is
           disabled inside the filter, so a float32 call in an autocast region returns float32. The result has the
           dtype of the rule above.
+        - float32 window statistics (the local means, variances and covariances) are taken after subtracting each
+          channel's mean over the padded image, with every window mean as two 1D passes. ``E[g*g] - E[g]**2`` on the
+          raw values loses the local variance of a smooth, bright guidance to cancellation at small ``eps`` (#7038).
+          This stays in float32 on every device, MPS included, so the statistics can differ from the box-filter form
+          in the last bits. The float32 error that remains grows with the distance between a window's mean and the
+          image mean, so pass float64 where a very small ``eps`` has to hold across regions of very different
+          brightness. float64 statistics keep the box-filter form.
 
-    Arguments:
-        guidance: the guidance torch.Tensor with shape :math:`(B,C_g,H,W)`.
-        input: the input torch.Tensor with shape :math:`(B,C_i,H,W)`.
-        kernel_size: the size of the kernel.
-        eps: regularization parameter. Smaller values preserve more edges.
-        border_type: the padding mode to be applied before convolving.
-          The expected modes are: ``'constant'``, ``'reflect'``,
-          ``'replicate'`` or ``'circular'``. Default: ``'reflect'``.
-        subsample: subsampling factor for Fast Guided filtering, a positive integer (a ``bool`` is rejected).
-          Guidance and input are subsampled by nearest neighbour to ``max(H // subsample, 1)`` rows and
-          ``max(W // subsample, 1)`` columns: every ``subsample``-th pixel when ``H`` is a multiple of ``subsample``
-          (likewise ``W``), and otherwise, for row ``i``, the pixel nearest to
-          ``(i + 0.5) * H / rows - subsample / 2`` (a tie rounds up), which keeps the subsampled grid aligned with the
-          bilinear upsample of the coefficient maps as it is on a multiple; a single pixel, the first, on an axis
-          shorter than ``subsample``. ``H`` and ``W`` need not be multiples of it: the coefficient maps are resized
-          back to the size of the input. Default: 1 (no subsampling)
-        separable: use two one-dimensional box-filter passes, reducing work for
-          large windows. Default: False
+    Args:
+        guidance: image whose edges are kept, with shape ``(B, C_g, H, W)``.
+        input: image to smooth, with shape ``(B, C_i, H, W)``.
+        kernel_size: window ``(kH, kW)`` in pixels, or one integer for both.
+        eps: regularization of the local variance; smaller values keep more edges.
+        border_type: padding mode, ``'constant'``, ``'reflect'``, ``'replicate'`` or ``'circular'``.
+        subsample: subsampling factor of the fast guided filter, a positive integer; ``1`` means none. Guidance and
+          input are subsampled by nearest neighbour and the coefficient maps resized back to the input's size, so ``H``
+          and ``W`` need not be multiples of it.
+        separable: ``True`` applies the window means as two 1D passes, which saves work for large windows.
 
     Returns:
-        the blurred torch.Tensor with same shape as `input` :math:`(B, C_i, H, W)`.
+        the smoothed image with shape ``(B, C_i, H, W)``.
 
     Raises:
         TypeCheckError: if ``subsample`` is not an integer (NumPy integers are accepted).
         BaseError: if ``subsample`` is not positive, or is a ``bool``.
 
-    Examples:
+    See Also:
+        - :class:`GuidedBlur`: the module form.
+        - :func:`joint_bilateral_blur`: another filter that follows a guidance image, with sigmas in place of
+          ``eps``, and ``input`` first.
+        - :func:`bilateral_blur`: weights each neighbour by its distance and colour instead of fitting a linear model.
+
+    Example:
         >>> guidance = torch.rand(2, 3, 5, 5)
         >>> input = torch.rand(2, 4, 5, 5)
         >>> output = guided_blur(guidance, input, 3, 0.1)
@@ -291,43 +359,34 @@ def guided_blur(
 
 
 class GuidedBlur(nn.Module):
-    r"""Blur a torch.Tensor using a Guided filter.
+    r"""Smooth an image with a stored guided filter (module form).
 
-    The operator is an edge-preserving image smoothing filter. See :cite:`he2010guided`
-    and :cite:`he2015fast` for details. Guidance and input can have different number of channels.
+    ``blur = GuidedBlur(kernel_size, eps)`` stores its arguments, and ``out = blur(guidance, input)`` is
+    :func:`guided_blur` on a ``(B, C_g, H, W)`` guidance and a ``(B, C_i, H, W)`` image.
 
     Convention:
         See the Convention block on :func:`~kornia.filters.guided_blur`.
 
-    Arguments:
-        kernel_size: the size of the kernel.
-        eps: regularization parameter. Smaller values preserve more edges.
-        border_type: the padding mode to be applied before convolving.
-          The expected modes are: ``'constant'``, ``'reflect'``,
-          ``'replicate'`` or ``'circular'``. Default: ``'reflect'``.
-        subsample: subsampling factor for Fast Guided filtering, a positive integer (a ``bool`` is rejected).
-          Guidance and input are subsampled by nearest neighbour to ``max(H // subsample, 1)`` rows and
-          ``max(W // subsample, 1)`` columns: every ``subsample``-th pixel when ``H`` is a multiple of ``subsample``
-          (likewise ``W``), and otherwise, for row ``i``, the pixel nearest to
-          ``(i + 0.5) * H / rows - subsample / 2`` (a tie rounds up), which keeps the subsampled grid aligned with the
-          bilinear upsample of the coefficient maps as it is on a multiple; a single pixel, the first, on an axis
-          shorter than ``subsample``. ``H`` and ``W`` need not be multiples of it: the coefficient maps are resized
-          back to the size of the input. Default: 1 (no subsampling)
-        separable: use two one-dimensional box-filter passes, reducing work for
-          large windows. Default: False
-
-    Returns:
-        the blurred input torch.Tensor.
+    Args:
+        kernel_size: window ``(kH, kW)`` in pixels, or one integer for both.
+        eps: regularization of the local variance, as in :func:`guided_blur`.
+        border_type: padding mode, as in :func:`guided_blur`.
+        subsample: subsampling factor of the fast guided filter, a positive integer; ``1`` means none.
+        separable: ``True`` applies the window means as two 1D passes.
 
     Raises:
         TypeCheckError: if ``subsample`` is not an integer (NumPy integers are accepted).
         BaseError: if ``subsample`` is not positive, or is a ``bool``. Both are raised by the constructor.
 
     Shape:
-        - Input: :math:`(B, C_g, H, W)`, :math:`(B, C_i, H, W)`
-        - Output: :math:`(B, C_i, H, W)`
+        - Input: ``(B, C_g, H, W)``, ``(B, C_i, H, W)``
+        - Output: ``(B, C_i, H, W)``
 
-    Examples:
+    See Also:
+        - :func:`guided_blur`: the one-call form.
+        - :class:`JointBilateralBlur`: another filter that follows a guidance image, with the input first.
+
+    Example:
         >>> guidance = torch.rand(2, 3, 5, 5)
         >>> input = torch.rand(2, 4, 5, 5)
         >>> blur = GuidedBlur(3, 0.1)
@@ -373,17 +432,17 @@ class GuidedBlur(nn.Module):
         in the filtered result.
 
         Args:
-            guidance: Guidance tensor with shape :math:`(B, C_g, H, W)`, where
+            guidance: Guidance tensor with shape ``(B, C_g, H, W)``, where
                 :math:`B` is the batch size, :math:`C_g` is the number of
                 guidance channels, :math:`H` is the height, and :math:`W` is
                 the width.
-            input: Tensor to filter with shape :math:`(B, C_i, H, W)`, where
+            input: Tensor to filter with shape ``(B, C_i, H, W)``, where
                 :math:`C_i` is the number of channels in the signal being
                 smoothed. Its batch and spatial dimensions must equal those
                 of ``guidance``.
 
         Returns:
-            Tensor with shape :math:`(B, C_i, H, W)` containing the
+            Tensor with shape ``(B, C_i, H, W)`` containing the
             edge-aware filtered version of ``input``.
         """
         return guided_blur(

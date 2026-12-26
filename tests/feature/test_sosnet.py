@@ -20,24 +20,19 @@ import torch
 
 from kornia.feature import SOSNet
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available
+from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, requires_torchscript
 
 
 class TestSOSNet(BaseTester):
-    def test_shape(self, device):
-        inp = torch.ones(1, 1, 32, 32, device=device)
-        sosnet = SOSNet(pretrained=False).to(device)
-        sosnet.eval()  # batchnorm with size 1 is not allowed in train mode
-        out = sosnet(inp)
-        assert out.shape == (1, 128)
+    def test_empty_batch(self, device, dtype):
+        # A batch of zero patches returns an empty descriptor batch, in the dtype a non-empty call returns.
+        model = SOSNet(pretrained=False).to(device, dtype).eval()
+        one = model(torch.ones(1, 1, 32, 32, device=device, dtype=dtype))
+        out = model(torch.zeros(0, 1, 32, 32, device=device, dtype=dtype))
+        assert out.shape == (0, one.shape[1])
+        assert out.dtype == one.dtype
+        assert out.device == one.device
 
-    def test_shape_batch(self, device):
-        inp = torch.ones(16, 1, 32, 32, device=device)
-        sosnet = SOSNet(pretrained=False).to(device).eval()
-        out = sosnet(inp)
-        assert out.shape == (16, 128)
-
-    @pytest.mark.skip("jacobian not well computed")
     def test_gradcheck(self, device):
         patches = torch.rand(2, 1, 32, 32, device=device, dtype=torch.float64)
         sosnet = SOSNet(pretrained=False).to(patches.device, patches.dtype).eval()
@@ -81,6 +76,7 @@ class TestSOSNet(BaseTester):
         compiled = torch.compile(model, fullgraph=True)
         self.assert_close(compiled(patches), expected)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         B, C, H, W = 2, 1, 32, 32
         # `torch.ones` drives a randomly initialised SOSNet to exactly zero (a ReLU collapse), which made
