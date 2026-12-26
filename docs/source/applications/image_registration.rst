@@ -23,6 +23,21 @@ automatically align two images by direct optimization, leveraging PyTorch autogr
     registrator = ImageRegistrator("similarity")
     homo = registrator.register(img_src, img_dst)  # (1, 3, 3) transform that warps img_src onto img_dst
 
+Tuning ``lr`` for rotation
+--------------------------
+
+``ImageRegistrator`` optimizes each transform parameter in its own units. For the ``'rotation'`` and
+``'similarity'`` models the rotation angle is in degrees, while the scale and shift are of order 1, so one Adam
+step moves the angle by about ``lr`` degrees (and the scale and shift by about ``lr`` in their own units). With
+the default ``lr=1e-3`` and ``tolerance=1e-4`` a pyramid level can stop before the angle has moved and a small
+rotation is barely recovered. ``lr`` is the step for every optimized parameter, so raising it also changes the
+scale and shift steps in ``'similarity'``; set ``tolerance=0`` if the level stops early:
+
+.. code:: python
+
+    registrator = ImageRegistrator("rotation", lr=1e-2, tolerance=0.0)
+    registrator = ImageRegistrator("similarity", lr=1e-2, tolerance=0.0)
+
 Then, if you want to perform a more sophisticated process:
 
 .. literalinclude:: ../_static/image_registration.py

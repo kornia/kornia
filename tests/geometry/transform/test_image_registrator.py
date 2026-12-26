@@ -32,6 +32,25 @@ from testing.base import BaseTester, supports_bilinear_2d_grid_sample_backward, 
 from testing.casts import dict_to
 
 
+def _rotated_blob_scene(
+    height: int, width: int, degrees: float, device: torch.device, dtype: torch.dtype
+) -> torch.Tensor:
+    """Smooth analytic blobs, so the fixture needs no seed; sampled at R^-1 (x - c) + c."""
+    ys, xs = torch.meshgrid(
+        torch.arange(height, dtype=torch.float64), torch.arange(width, dtype=torch.float64), indexing="ij"
+    )
+    cx, cy, a = (width - 1) / 2, (height - 1) / 2, math.radians(degrees)
+    xr = math.cos(a) * (xs - cx) - math.sin(a) * (ys - cy) + cx
+    yr = math.sin(a) * (xs - cx) + math.cos(a) * (ys - cy) + cy
+    img = torch.zeros(height, width, dtype=torch.float64)
+    for bx, by, s, amp in [(0.3, 0.3, 0.12, 1.0), (0.7, 0.35, 0.1, 0.8), (0.45, 0.72, 0.09, 0.9)]:
+        img = img + amp * torch.exp(
+            -(((xr - bx * width) / (s * width)) ** 2 + ((yr - by * height) / (s * height)) ** 2) / 2
+        )
+    return img[None, None].to(dtype).to(device)
+
+
+
 class TestSimilarity(BaseTester):
     def test_smoke(self, device, dtype):
         expected = torch.eye(3, device=device, dtype=dtype)[None]
@@ -350,23 +369,30 @@ class TestImageRegistrator(BaseTester):
         if not supports_bilinear_2d_grid_sample_backward(device, sampled):
             pytest.skip(f"torch has no {sampled} bilinear grid_sample kernel with backward on {device.type}")
 
-        def scene(degrees: float) -> torch.Tensor:
-            # smooth analytic blobs, so the fixture needs no seed; sampled at R^-1 (x - c) + c
-            ys, xs = torch.meshgrid(
-                torch.arange(height, dtype=torch.float64), torch.arange(width, dtype=torch.float64), indexing="ij"
-            )
-            cx, cy, a = (width - 1) / 2, (height - 1) / 2, math.radians(degrees)
-            xr = math.cos(a) * (xs - cx) - math.sin(a) * (ys - cy) + cx
-            yr = math.sin(a) * (xs - cx) + math.cos(a) * (ys - cy) + cy
-            img = torch.zeros(height, width, dtype=torch.float64)
-            for bx, by, s, amp in [(0.3, 0.3, 0.12, 1.0), (0.7, 0.35, 0.1, 0.8), (0.45, 0.72, 0.09, 0.9)]:
-                img = img + amp * torch.exp(
-                    -(((xr - bx * width) / (s * width)) ** 2 + ((yr - by * height) / (s * height)) ** 2) / 2
-                )
-            return img[None, None].to(dtype).to(device)
-
         ir = ImageRegistrator("rotation", lr=0.1, num_iterations=60, pyramid_levels=1, tolerance=0.0).to(device, dtype)
-        ir.register(scene(0.0), scene(6.0))
+        ir.register(
+            _rotated_blob_scene(height, width, 0.0, device, dtype),
+            _rotated_blob_scene(height, width, 6.0, device, dtype),
+        )
+        assert abs(ir.model.rot.item() + 6.0) < 0.05
+
+    @pytest.mark.parametrize("model_type", ["rotation", "similarity"])
+    def test_tuning_lr_for_rotation_7130(self, device, dtype, model_type):
+        # #7130: a small rotation barely moves with the defaults: rot is in degrees (an Adam step is about lr degrees)
+        # and the default tolerance stops a level before the angle has moved. Raising lr and setting tolerance=0
+        # recovers it with the existing controls; this pins the documented tuning example.
+        height, width = 32, 48
+        sampled = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype  # the dtype register() samples
+        if not supports_bilinear_2d_grid_sample_backward(device, sampled):
+            pytest.skip(f"torch has no {sampled} bilinear grid_sample kernel with backward on {device.type}")
+        if not supports_reflect_padding(device, sampled):
+            pytest.skip(f"torch has no {sampled} reflection padding kernel on {device.type}")
+
+        ir = ImageRegistrator(model_type, lr=1e-2, tolerance=0.0).to(device, dtype)
+        ir.register(
+            _rotated_blob_scene(height, width, 0.0, device, dtype),
+            _rotated_blob_scene(height, width, 6.0, device, dtype),
+        )
         assert abs(ir.model.rot.item() + 6.0) < 0.05
 
     def test_different_shapes_message_6454(self, device, dtype):
