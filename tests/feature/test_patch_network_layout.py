@@ -177,6 +177,9 @@ class TestPatchConvLayout(BaseTester):
         # helper picks for the device. A single-channel input is contiguous in both layouts, so the channel stride
         # tells them apart.
         assert supplied
+        if name == "HyNet":
+            # The layer7 loop calls the helper too, even if the entry call is missing.
+            assert supplied[0].shape[1:] == (1, 32, 32)
         for x in supplied:
             assert (x.stride(1) == 1) == channels_last, tuple(x.stride())
             # A layer receives that very tensor: dropping the helper's result fails wherever it converts, also where the
