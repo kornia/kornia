@@ -181,7 +181,8 @@ class TestLazyMatrixState(BaseTester):
         expected_output = eager(input, params=params)
         matrix = augmentation.transform_matrix
         assert matrix is not None
-        assert matrix.dtype == dtype
+        expected_dtype = torch.promote_types(dtype, torch.float32) if name == "resized_crop" else dtype
+        assert matrix.dtype == expected_dtype
         assert matrix.device == input.device
         self.assert_close(output, expected_output)
         self.assert_close(matrix, eager.transform_matrix)
@@ -343,7 +344,8 @@ class TestLazyMatrixState(BaseTester):
         flip(torch.rand(3, 1, 5, 7, device=device, dtype=dtype))
         crop = augmentation[1]
         flip_10 = torch.tensor([[-1.0, 0.0, 9.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], device=device, dtype=dtype)
-        self.assert_close(augmentation.transform_matrix, crop.transform_matrix @ flip_10.expand(2, 3, 3))
+        chained = crop.transform_matrix @ flip_10.to(crop.transform_matrix.dtype).expand(2, 3, 3)
+        self.assert_close(augmentation.transform_matrix, chained)
         self.assert_close(flip.transform_matrix[:, 0, 2], torch.full((3,), 6.0, device=device, dtype=dtype))
 
     @pytest.mark.parametrize("serializer", ["pickle", "deepcopy", "torch"])

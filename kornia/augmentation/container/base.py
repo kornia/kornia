@@ -187,6 +187,11 @@ def _chain_transform_matrices(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     of different half and float32 dtypes, which autocast would have reconciled, meet in float32.
     """
     a, b = _reconcile_under_autocast(a, b)
+    # A half flip matrix and a float32 crop matrix meet in float32, as the docstring says.
+    if a.dtype != b.dtype:
+        dtype = torch.promote_types(a.dtype, b.dtype)
+        a = a.to(dtype=dtype)
+        b = b.to(dtype=dtype)
     with _autocast_disabled(a.device.type):
         return a @ b
 

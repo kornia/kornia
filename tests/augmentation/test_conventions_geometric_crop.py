@@ -52,6 +52,147 @@ class TestGeometricCropConventions(BaseTester):
         nearest = K.CenterCrop((4, 4), resample="nearest", align_corners=False, cropping_mode="resample")
         self.assert_close(nearest(x), expected)
 
+    @staticmethod
+    def _wide_image_and_its_center(device, dtype):
+        # A 3x3 window of a 517-wide image starts at 257 (2049 of 4101 for float16), the first integer
+        # bfloat16 (float16) cannot hold. Each pixel holds a value the half types keep exactly.
+        n, start = (4101, 2049) if dtype == torch.float16 else (517, 257)
+        index = (torch.arange(n, device=device) % 7).to(dtype)
+        image = (8 * index[:, None] + index).view(1, 1, n, n)
+        return image, image[..., start : start + 3, start : start + 3], start
+
+    @pytest.mark.parametrize("cropping_mode", ["slice", "resample"])
+    def test_center_crop_of_a_wide_half_image_starts_at_its_offset(self, cropping_mode, device, dtype):
+        # Casting the crop corners to bfloat16 moved the resample window from column 257 to 256, and the
+        # recorded translation from -257 to -256. Slice pixels were already right; the matrix was not.
+        image, expected, start = self._wide_image_and_its_center(device, dtype)
+        crop = K.CenterCrop((3, 3), cropping_mode=cropping_mode, resample="nearest")
+        out = crop(image)
+        assert out.dtype == dtype
+        self.assert_close(out, expected)
+        matrix_dtype = torch.promote_types(dtype, torch.float32)
+        assert crop.transform_matrix.dtype == matrix_dtype
+        self.assert_close(
+            crop.transform_matrix[0, :2, 2],
+            torch.tensor([-start, -start], device=device, dtype=matrix_dtype),
+        )
+        restored = crop.inverse(out)
+        self.assert_close(restored[..., start : start + 3, start : start + 3], expected)
+
+    @pytest.mark.parametrize("flip_dim", [-1, -2])
+    @pytest.mark.parametrize("autocast", [False, True])
+    def test_flip_before_center_crop_keeps_exact_translation(self, flip_dim, autocast, device, dtype):
+        width, start = (4106, 2049) if dtype == torch.float16 else (522, 257)
+        image = torch.zeros((1, 1, 8, width), device=device, dtype=dtype)
+        image[..., start] = 1
+        expected = image[..., :8].clone()
+        expected[..., -1] = 1
+        flip_cls = K.RandomHorizontalFlip if flip_dim == -1 else K.RandomVerticalFlip
+        if flip_dim == -2:
+            image, expected = image.transpose(-1, -2), expected.transpose(-1, -2)
+        seq = K.AugmentationSequential(
+            flip_cls(p=1.0), K.CenterCrop((8, 8), cropping_mode="resample", resample="nearest")
+        )
+        autocast_dtype = torch.bfloat16 if device.type == "cpu" else torch.float16
+        with torch.autocast(device.type, dtype=autocast_dtype, enabled=autocast):
+            out = seq(image)
+            cached = seq.transform_matrix
+            recomputed = seq.get_transformation_matrix(image, params=seq._params, recompute=True)
+
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        matrix_dtype = torch.promote_types(dtype, torch.float32)
+        matrix = torch.eye(3, device=device, dtype=matrix_dtype).unsqueeze(0)
+        axis = 0 if flip_dim == -1 else 1
+        matrix[0, axis, axis] = -1
+        matrix[0, axis, 2] = width - 1 - start
+        torch.testing.assert_close(cached, matrix, rtol=0, atol=0)
+        torch.testing.assert_close(recomputed, matrix, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("flip_dim", [-1, -2])
+    @pytest.mark.parametrize("autocast", [False, True])
+    def test_flip_after_size_change_keeps_exact_matrix(self, flip_dim, autocast, device, dtype):
+        # A size change before the flip can push the canvas over the exact-offset limit even when the input
+        # itself is below it. The flip must decide on the canvas it receives, cached and recomputed alike.
+        canvas = 2058 if dtype == torch.float16 else 258
+        width = canvas - 34
+        start = canvas // 2
+        image = torch.zeros((1, 1, 8, width), device=device, dtype=dtype)
+        image[..., start] = 1
+        expected = torch.zeros((1, 1, 8, 8), device=device, dtype=dtype)
+        flip_cls = K.RandomHorizontalFlip if flip_dim == -1 else K.RandomVerticalFlip
+        if flip_dim == -1:
+            pad_size = (8, canvas)
+            expected[..., 3] = 1
+        else:
+            image = image.transpose(-1, -2)
+            pad_size = (canvas, 8)
+            expected[..., 3, :] = 1
+        seq = K.AugmentationSequential(
+            K.PadTo(pad_size),
+            flip_cls(p=1.0),
+            K.CenterCrop((8, 8), cropping_mode="resample", resample="nearest"),
+        )
+        autocast_dtype = torch.bfloat16 if device.type == "cpu" else torch.float16
+        with torch.autocast(device.type, dtype=autocast_dtype, enabled=autocast):
+            out = seq(image)
+            cached = seq.transform_matrix
+            recomputed = seq.get_transformation_matrix(image, params=seq._params, recompute=True)
+
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        matrix_dtype = torch.promote_types(dtype, torch.float32)
+        matrix = torch.eye(3, device=device, dtype=matrix_dtype).unsqueeze(0)
+        axis = 0 if flip_dim == -1 else 1
+        matrix[0, axis, axis] = -1
+        matrix[0, axis, 2] = canvas - 1 - (canvas - 8) // 2
+        torch.testing.assert_close(cached, matrix, rtol=0, atol=0)
+        torch.testing.assert_close(recomputed, matrix, rtol=0, atol=0)
+
+    def test_random_crop_of_a_wide_half_image_starts_at_its_offset(self, device, dtype):
+        image, _, _ = self._wide_image_and_its_center(device, dtype)
+        crop = K.RandomCrop((3, 3), cropping_mode="resample", resample="nearest")
+        torch.manual_seed(5)
+        out = crop(image)
+        left, top = (int(v) for v in crop._params["src"][0, 0].tolist())
+        expected = image[..., top : top + 3, left : left + 3]
+        assert out.dtype == dtype
+        self.assert_close(out, expected)
+        restored = crop.inverse(out)
+        self.assert_close(restored[..., top : top + 3, left : left + 3], expected)
+
+    @pytest.mark.parametrize("cropping_mode", ["slice", "resample"])
+    def test_random_crop_padding_offset_keeps_unrepresentable_half_padding(self, cropping_mode, device, dtype):
+        # Casting left padding 257 to bfloat16 records 256, so a 3x3 slice of the original window stored
+        # translation -1 instead of 0. CPU autocast rounds the same float32 product.
+        image = torch.arange(9, device=device, dtype=dtype).reshape(1, 1, 3, 3)
+        crop = K.RandomCrop((3, 3), padding=(257, 0, 0, 0), cropping_mode=cropping_mode, resample="nearest", p=1.0)
+        params = crop.forward_parameters(image.shape)
+        matrix_dtype = torch.promote_types(dtype, torch.float32)
+        # Keep 257 in a dtype that can hold it: a bfloat16 ``src`` would start the slice at 256.
+        params["src"] = torch.tensor([[[257, 0], [259, 0], [259, 2], [257, 2]]], device=device, dtype=matrix_dtype)
+        expected_translation = torch.zeros(2, device=device, dtype=matrix_dtype)
+
+        def _assert_replay() -> None:
+            out = crop(image, params=params)
+            self.assert_close(out, image)
+            self.assert_close(crop.transform_matrix[0, :2, 2], expected_translation)
+            self.assert_close(crop.inverse(out), image)
+
+        _assert_replay()
+        autocast_dtype = torch.bfloat16 if device.type == "cpu" else torch.float16
+        with torch.autocast(device.type, dtype=autocast_dtype):
+            _assert_replay()
+
+    def test_random_resized_crop_of_a_wide_half_image_matches_float32(self, device, dtype):
+        image, _, _ = self._wide_image_and_its_center(device, dtype)
+        half = K.RandomResizedCrop((16, 16), cropping_mode="resample", resample="nearest")
+        full = K.RandomResizedCrop((16, 16), cropping_mode="resample", resample="nearest")
+        torch.manual_seed(13)
+        out = half(image)
+        torch.manual_seed(13)
+        expected = full(image.float()).to(dtype)
+        assert out.dtype == dtype
+        self.assert_close(out, expected)
+
     @pytest.mark.parametrize("size", [(1, 3), (3, 1), (1, 1)])
     def test_convention_crop2d_accepts_a_size_one_axis_4751(self, size, device, dtype):
         # A crop is a translation. Solving the perspective system from the box vertices instead returned a
@@ -152,7 +293,9 @@ class TestGeometricCropConventions(BaseTester):
         boxes = image.new_tensor([[[[1, 1], [2, 1], [2, 2], [1, 2]]]])
         output, out_points, out_boxes = seq(image, points, boxes, params=params)
         # The matrix includes padding and applies directly to original coordinates (#4801).
-        self.assert_close(crop.transform_matrix, image.new_tensor([[[1, 0, 1], [0, 1, 1], [0, 0, 1]]]))
+        self.assert_close(
+            crop.transform_matrix, image.new_tensor([[[1, 0, 1], [0, 1, 1], [0, 0, 1]]]).to(crop.transform_matrix.dtype)
+        )
         self.assert_close(out_points, image.new_tensor([[[3, 3]]]))
         self.assert_close(out_boxes, boxes + 1)
         expected = [[0, 0, 0, 0], [0, 0, 1, 2], [0, 3, 4, 5], [0, 6, 7, 8]]
@@ -170,7 +313,9 @@ class TestGeometricCropConventions(BaseTester):
         boxes = image.new_tensor([[[[1, 1], [2, 1], [2, 2], [1, 2]]]])
         output, out_points, out_boxes = seq(image, points, boxes, params=params)
         expected = image.new_tensor([[0, 0, 0, 0], [0, 0, 0, 1], [0, 0, 3, 4], [0, 0, 6, 7]]).reshape(1, 1, 4, 4) / 8
-        self.assert_close(crop.transform_matrix, image.new_tensor([[[1, 0, 2], [0, 1, 1], [0, 0, 1]]]))
+        self.assert_close(
+            crop.transform_matrix, image.new_tensor([[[1, 0, 2], [0, 1, 1], [0, 0, 1]]]).to(crop.transform_matrix.dtype)
+        )
         self.assert_close(output, expected)
         self.assert_close(out_points, image.new_tensor([[[4, 3]]]))
         self.assert_close(out_boxes, boxes + image.new_tensor([2, 1]))
@@ -196,7 +341,9 @@ class TestGeometricCropConventions(BaseTester):
         params["src"] = image.new_tensor([[[0, 0], [3, 0], [3, 3], [0, 3]]])
         crop.flags["padding"] = 0
         output = crop(image, params=params)
-        self.assert_close(crop.transform_matrix, image.new_tensor([[[1, 0, 1], [0, 1, 1], [0, 0, 1]]]))
+        self.assert_close(
+            crop.transform_matrix, image.new_tensor([[[1, 0, 1], [0, 1, 1], [0, 0, 1]]]).to(crop.transform_matrix.dtype)
+        )
         expected = image.new_tensor([[[[0, 0, 0, 0], [0, 0, 1, 2], [0, 3, 4, 5], [0, 6, 7, 8]]]]) / 8
         self.assert_close(output, expected)
 
@@ -213,7 +360,9 @@ class TestGeometricCropConventions(BaseTester):
         # The canvas is recomputed from the module's own padding; the matrix must follow the pixels even when the
         # call overrides the padding flag (#4801).
         output = crop(image, params=params, **override)
-        self.assert_close(crop.transform_matrix, image.new_tensor([[[1, 0, 1], [0, 1, 1], [0, 0, 1]]]))
+        self.assert_close(
+            crop.transform_matrix, image.new_tensor([[[1, 0, 1], [0, 1, 1], [0, 0, 1]]]).to(crop.transform_matrix.dtype)
+        )
         expected = image.new_tensor([[[[0, 0, 0, 0], [0, 0, 1, 2], [0, 3, 4, 5], [0, 6, 7, 8]]]]) / 8
         self.assert_close(output, expected)
 
@@ -237,8 +386,9 @@ class TestGeometricCropConventions(BaseTester):
         point = (3.0, 3.7) if mode == "slice" else (2.4, 3.6)
         box_x = (2.0, 3.0) if mode == "slice" else (1.6, 2.4)
         box_y = (2.5, 3.7) if mode == "slice" else (2.4, 3.6)
-        self.assert_close(seq.transform_matrix[..., 0, 0], image.new_tensor([scale_w]))
-        self.assert_close(seq.transform_matrix[..., 1, 1], image.new_tensor([6 / 5]))
+        matrix_dtype = seq.transform_matrix.dtype
+        self.assert_close(seq.transform_matrix[..., 0, 0], torch.tensor([scale_w], device=device, dtype=matrix_dtype))
+        self.assert_close(seq.transform_matrix[..., 1, 1], torch.tensor([6 / 5], device=device, dtype=matrix_dtype))
         self.assert_close(out_points, image.new_tensor([[point]]))
         self.assert_close(
             out_boxes,
@@ -332,7 +482,11 @@ class TestGeometricCropConventions(BaseTester):
         shift_y = (scale_h - 1) / 2 if mode == "slice" else 0.0
         self.assert_close(
             crop.transform_matrix,
-            image.new_tensor([[[scale_w, 0, shift_x - left], [0, scale_h, shift_y - top], [0, 0, 1]]]),
+            torch.tensor(
+                [[[scale_w, 0, shift_x - left], [0, scale_h, shift_y - top], [0, 0, 1]]],
+                device=device,
+                dtype=crop.transform_matrix.dtype,
+            ),
         )
         # Explicit ramp rows distinguish the slice resize from the mis-scaled, zero-padded warp.
         rows = {
@@ -597,8 +751,8 @@ class TestGeometricCropConventions(BaseTester):
         output, points = seq(image, image.new_tensor([[[2.0, 1.0]]]))
         assert output[0, 0].argmax().item() == 2 * 6 + 3
         self.assert_close(points, image.new_tensor([[[3.0, 2.0]]]))
-        mapped = seq.transform_matrix[0] @ image.new_tensor([2.0, 1.0, 1.0])
-        self.assert_close(mapped[:2], points[0, 0], rtol=0, atol=0)
+        mapped = seq.transform_matrix[0] @ image.new_tensor([2.0, 1.0, 1.0]).to(seq.transform_matrix.dtype)
+        self.assert_close(mapped[:2].to(points.dtype), points[0, 0], rtol=0, atol=0)
 
     @pytest.mark.parametrize("mode", ["slice", "resample"])
     def test_convention_random_crop_pad_if_needed_matrix_includes_padding_4801(self, device, dtype, mode):
@@ -612,8 +766,8 @@ class TestGeometricCropConventions(BaseTester):
         output, points = seq(image, image.new_tensor([[[1.0, 2.0]]]))
         row, col = divmod(output[0, 0].argmax().item(), 9)
         self.assert_close(points, image.new_tensor([[[col, row]]]))  # the keypoint follows the pixel
-        via_matrix = seq.transform_matrix[0] @ image.new_tensor([1.0, 2.0, 1.0])
-        self.assert_close(points[0, 0], via_matrix[:2], rtol=0, atol=0)
+        via_matrix = seq.transform_matrix[0] @ image.new_tensor([1.0, 2.0, 1.0]).to(seq.transform_matrix.dtype)
+        self.assert_close(points[0, 0], via_matrix[:2].to(points.dtype), rtol=0, atol=0)
 
     @pytest.mark.device_agnostic
     def test_convention_interpolate_matrix_follows_sampled_grid_4804(self):

@@ -139,8 +139,13 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                                     If `rigid`, transformation matrix will be computed silently and the non-rigid
                                     modules will trigger errors.
                                     If `skip`, transformation matrix will be totally ignored.
-                                    In a caller's autocast region `.transform_matrix` keeps the input's dtype, and
-                                    float32 input is computed in float32.
+                                    In a caller's autocast region `.transform_matrix` keeps the input's dtype for
+                                    float32 and float64 input. A float16 or bfloat16 input is float32 when a crop
+                                    records its matrix, or when a horizontal or vertical flip's offset on the
+                                    canvas it receives (width - 1 or height - 1, after any earlier size
+                                    change) is not exact in that dtype: above 256 for bfloat16, 2048 for
+                                    float16. Inside a `torch.compile` region, a half-precision input uses
+                                    float32 for the flip matrix.
                                     The validator also accepts `silence`, an alias that behaves
                                     like `silent`; any other value raises ``ValueError``.
 

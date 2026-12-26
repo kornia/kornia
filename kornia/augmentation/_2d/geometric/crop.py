@@ -26,7 +26,7 @@ from kornia.augmentation._2d.geometric.base import GeometricAugmentationBase2D
 from kornia.augmentation.base import _mixed_gate_shape_error
 from kornia.augmentation.utils.helpers import _constant_tensor, _pad_with_fill
 from kornia.constants import Resample
-from kornia.core.utils import _to_device_nonblocking, is_compiling, is_exporting
+from kornia.core.utils import _samples_half_in_float32, _to_device_nonblocking, is_compiling, is_exporting
 from kornia.geometry.boxes import Boxes
 from kornia.geometry.keypoints import Keypoints
 from kornia.geometry.transform import crop_by_indices, crop_by_transform_mat
@@ -227,12 +227,14 @@ class RandomCrop(GeometricAugmentationBase2D):
 
         return input
 
-    def _padding_offset(self, input: torch.Tensor, params: Dict[str, torch.Tensor]) -> torch.Tensor:
+    def _padding_offset(self, input: torch.Tensor, params: Dict[str, torch.Tensor], dtype: torch.dtype) -> torch.Tensor:
         padding = params.get("padding_size")
         if is_exporting() or not isinstance(padding, torch.Tensor):
             # Recompute the canvas from the module flags, as ``precrop_padding`` does for the pixels.
             padding = _constant_tensor(tuple(self.compute_padding(tuple(input.shape))), dtype=torch.long)[None]
-        return _to_device_nonblocking(padding[:, ::2], input.device, input.dtype)
+        # Integer padding can sit past what a half dtype holds (257 in bfloat16). Convert it to the crop
+        # matrix dtype, which stays float32 on a half image.
+        return _to_device_nonblocking(padding[:, ::2], input.device, dtype)
 
     def compute_transformation(
         self, input: torch.Tensor, params: Dict[str, torch.Tensor], flags: Dict[str, Any]
@@ -241,9 +243,12 @@ class RandomCrop(GeometricAugmentationBase2D):
         # each of its small operations costs a kernel launch, 1.0 ms in all at any batch size against 0.16 ms (#4531).
         transform = _to_device_nonblocking(self._compute_crop_transformation(input, params, flags), input.device)
         # Column vectors: M = crop @ padding, including the existing oversized-crop scale. The padding term stays on
-        # the input's device, where ``apply_transform`` removes it again: under autocast both products round alike.
-        offset = self._padding_offset(input, params)
-        transform[:, :2, 2] += (transform[:, :2, :2] @ offset[..., None]).squeeze(-1)
+        # the input's device, where ``apply_transform`` removes it again. Autocast would round a float32 product of
+        # 257 to 256, so both products stay in the matrix dtype.
+        offset = self._padding_offset(input, params, transform.dtype)
+        device_type = "cpu" if transform.device.type == "meta" else transform.device.type
+        with torch.autocast(device_type=device_type, enabled=False):
+            transform[:, :2, 2] += (transform[:, :2, :2] @ offset[..., None]).squeeze(-1)
         return transform
 
     def _compute_crop_transformation(
@@ -253,8 +258,10 @@ class RandomCrop(GeometricAugmentationBase2D):
             # Parameters on another device, such as a replay of MPS parameters on a float64 CPU input, are moved to
             # the input's device as before.
             device = params["src"].device if params["src"].device.type == "cpu" else input.device
-            src = _to_device_nonblocking(params["src"], device, input.dtype)
-            dst = _to_device_nonblocking(params["dst"], device, input.dtype)
+            # Half corners cannot hold a start past 256 (bfloat16) or 2048 (float16), so the matrix stays float32.
+            coord_dtype = torch.promote_types(input.dtype, torch.float32)
+            src = _to_device_nonblocking(params["src"], device, coord_dtype)
+            dst = _to_device_nonblocking(params["dst"], device, coord_dtype)
             transform = _crop_translation(src, dst)
 
             # Scale against the canvas represented by the effective replay parameters.
@@ -349,7 +356,7 @@ class RandomCrop(GeometricAugmentationBase2D):
             padding_size = params["padding_size"].unique(dim=0).cpu().squeeze().tolist()
         if flags["cropping_mode"] == "resample" and isinstance(transform, torch.Tensor):
             # Pixels are padded below; sample with the padded-canvas crop matrix.
-            offset = self._padding_offset(input, params).to(transform)
+            offset = self._padding_offset(input, params, transform.dtype)
             if not (self.p == 1.0 and self.p_batch == 1.0):
                 # Only selected matrices include padding. Keep skipped rows as identity.
                 applied = _to_device_nonblocking(
@@ -358,7 +365,9 @@ class RandomCrop(GeometricAugmentationBase2D):
                 applied = applied if applied.shape[0] == transform.shape[0] else applied.any()
                 offset = offset * applied.reshape(-1, 1)
             transform = transform.clone()
-            transform[:, :2, 2] -= (transform[:, :2, :2] @ offset[..., None]).squeeze(-1)
+            device_type = "cpu" if transform.device.type == "meta" else transform.device.type
+            with torch.autocast(device_type=device_type, enabled=False):
+                transform[:, :2, 2] -= (transform[:, :2, :2] @ offset[..., None]).squeeze(-1)
         input = self.precrop_padding(input, padding_size, flags)
 
         flags = self.flags if flags is None else flags
@@ -375,6 +384,10 @@ class RandomCrop(GeometricAugmentationBase2D):
             else:
                 padding_mode = flags["padding_mode"]
 
+            # crop_by_transform_mat casts the matrix to the image dtype, which would round the float32 crop again.
+            out_dtype = input.dtype
+            if _samples_half_in_float32(input):
+                input = input.float()
             return crop_by_transform_mat(
                 input,
                 transform[:, :2, :],
@@ -382,7 +395,7 @@ class RandomCrop(GeometricAugmentationBase2D):
                 mode=flags["resample"].name.lower(),
                 padding_mode=padding_mode,
                 align_corners=flags["align_corners"],
-            )
+            ).to(out_dtype)
         if flags["cropping_mode"] == "slice":  # uses advanced slicing to crop
             if is_compiling():
                 return _compiled_slice_resize(input, params["src"], flags["size"], "bilinear", None)
@@ -409,6 +422,9 @@ class RandomCrop(GeometricAugmentationBase2D):
             padding_mode = "reflection"
         else:
             padding_mode = flags["padding_mode"]
+        out_dtype = input.dtype
+        if _samples_half_in_float32(input):
+            input = input.float()
         return crop_by_transform_mat(
             input,
             transform[:, :2, :],
@@ -416,7 +432,7 @@ class RandomCrop(GeometricAugmentationBase2D):
             flags["resample"].name.lower(),
             padding_mode=padding_mode,
             align_corners=flags["align_corners"],
-        )
+        ).to(out_dtype)
 
     def inverse_inputs(
         self,
