@@ -993,9 +993,11 @@ class TestBbox3D(BaseTester):
 
 
 class TestNMS(BaseTester):
-    def test_no_boxes_returns_indices_on_the_boxes_device(self, device, dtype):
-        # The scores are on another device, so an empty result taken from their order would follow them.
-        boxes = torch.empty(0, 4, device="meta", dtype=dtype)
+    @pytest.mark.parametrize("boxes_device", ["cpu", "meta"])
+    def test_no_boxes_returns_indices_on_the_boxes_device(self, boxes_device, device, dtype):
+        # The result must not follow the scores to their device. With the scores on an accelerator, indexing CPU boxes
+        # with the order of the scores also raises.
+        boxes = torch.empty(0, 4, device=boxes_device, dtype=dtype)
         out = nms(boxes, torch.empty(0, device=device, dtype=dtype), 0.5)
         assert out.device == boxes.device
         assert out.dtype == torch.long

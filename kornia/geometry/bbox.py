@@ -1008,6 +1008,9 @@ def nms(boxes: torch.Tensor, scores: torch.Tensor, iou_threshold: float) -> torc
     elif boxes.dtype in (torch.uint8, torch.int8, torch.int16, torch.int32):
         boxes = boxes.to(torch.int64)
 
+    if boxes.shape[0] == 0:  # before indexing, which can fail when the scores are on another device
+        return boxes.new_empty((0,), dtype=torch.long)
+
     _, order = scores.sort(descending=True)
     boxes = boxes.detach()[order]
 
@@ -1045,7 +1048,4 @@ def nms(boxes: torch.Tensor, scores: torch.Tensor, iou_threshold: float) -> torc
         order, boxes = order[remaining], boxes[remaining]
         block_size = min(2 * block_size, max_block_size)
 
-    if len(keep) > 0:
-        return torch.cat(keep)
-
-    return boxes.new_empty((0,), dtype=torch.long)
+    return torch.cat(keep)
