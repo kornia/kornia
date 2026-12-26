@@ -4032,8 +4032,10 @@ class TestAugmentationSequentialReplay:
             aug(torch.rand(3, 1, 4, 8, 8, device=device, dtype=dtype), torch.tensor([0, 1, 2], device=device))
             aug(torch.tensor([0, 1], device=device), params=saved_params, data_keys=["class"])
             assert aug.transform_matrix.shape == (2, 4, 4)
+            assert aug.transform_matrix.dtype == torch.float32
             # Class-only replay supplies integer tensors with no floating reference, so it rebuilds in float32.
-            assert_close(aug.transform_matrix, expected_matrix.float())
+            compare_dtype = dtype if dtype in (torch.float16, torch.bfloat16) else torch.float32
+            assert_close(aug.transform_matrix.to(compare_dtype), expected_matrix.to(compare_dtype))
 
     @pytest.mark.parametrize("pattern", ["shared_direct", "shared_nested", "repeated_container"])
     def test_annotation_replay_repeated_child_matrix(self, pattern, device, dtype):
@@ -4080,24 +4082,29 @@ class TestAugmentationSequentialReplay:
         assert_close(replayed_kp, expected_kp)
         assert_close(replay_matrix, aug.transform_matrix)
 
-    def test_annotation_replay_matrix_reference_and_extra_args(self, device, dtype):
-        image = torch.rand(2, 3, 16, 16, device=device, dtype=dtype)
-        kp = torch.rand(2, 4, 2, device=device, dtype=dtype) * 10.0
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="MPS does not support float64")
+    def test_annotation_replay_matrix_float64_reference(self, device, dtype):
+        image = torch.rand(2, 3, 16, 16, device=device, dtype=torch.float64)
+        kp = torch.rand(2, 4, 2, device=device, dtype=torch.float64) * 10.0
         labels = torch.tensor([0, 1], device=device)
 
         # Label before keypoints keeps float64 precision on the replay matrix.
         mixed_keys = K.AugmentationSequential(K.RandomAffine(20.0, p=1.0), data_keys=["input", "class", "keypoints"])
-        mixed_keys(image.double(), labels, kp.double())
+        mixed_keys(image, labels, kp)
         saved = mixed_keys._params
         expected = mixed_keys.transform_matrix.clone()
         mixed_keys(
-            torch.rand(3, 3, 16, 16, device=device, dtype=dtype).double(),
+            torch.rand(3, 3, 16, 16, device=device, dtype=torch.float64),
             torch.tensor([0, 1, 2], device=device),
-            torch.rand(3, 4, 2, device=device, dtype=dtype).double(),
+            torch.rand(3, 4, 2, device=device, dtype=torch.float64),
         )
-        mixed_keys(labels, kp.double(), params=saved, data_keys=["class", "keypoints"])
+        mixed_keys(labels, kp, params=saved, data_keys=["class", "keypoints"])
         assert mixed_keys.transform_matrix.dtype == torch.float64
         assert_close(mixed_keys.transform_matrix, expected)
+
+    def test_annotation_replay_matrix_reference_and_extra_args(self, device, dtype):
+        image = torch.rand(2, 3, 16, 16, device=device, dtype=dtype)
+        kp = torch.rand(2, 4, 2, device=device, dtype=dtype) * 10.0
 
         mask_seq = K.AugmentationSequential(K.RandomAffine(20.0, p=1.0), data_keys=["input", "mask"])
         mask_seq(torch.rand(0, 3, 16, 16, device=device, dtype=dtype), [])
