@@ -22,6 +22,7 @@ import torch
 from kornia.augmentation._2d.base import AugmentationBase2D
 from kornia.augmentation.utils import override_parameters
 from kornia.augmentation.utils.param_validation import _range_bound
+from kornia.augmentation.utils.random import _generator_kwargs, _with_generator
 from kornia.constants import Resample, SamplePadding
 from kornia.core.ops import _constant_tensor
 from kornia.core.utils import _samples_half_in_float32, _to_device_nonblocking
@@ -178,8 +179,22 @@ class RandomGridDistortion(AugmentationBase2D):
         sample_b = 1 if self.same_on_batch else B
         span = high - low
 
-        steps_x = 1.0 + low + span * torch.rand(sample_b, num_steps, device=self.device, dtype=self.dtype)
-        steps_y = 1.0 + low + span * torch.rand(sample_b, num_steps, device=self.device, dtype=self.dtype)
+        steps_x = (
+            1.0
+            + low
+            + span
+            * torch.rand(
+                sample_b, num_steps, device=self.device, dtype=self.dtype, **_generator_kwargs(self._generator)
+            )
+        )
+        steps_y = (
+            1.0
+            + low
+            + span
+            * torch.rand(
+                sample_b, num_steps, device=self.device, dtype=self.dtype, **_generator_kwargs(self._generator)
+            )
+        )
         if self.same_on_batch and B != 1:
             steps_x = steps_x.expand(B, num_steps)
             steps_y = steps_y.expand(B, num_steps)
@@ -188,8 +203,14 @@ class RandomGridDistortion(AugmentationBase2D):
     def generate_parameters(self, shape: Tuple[int, ...]) -> Dict[str, torch.Tensor]:
         return self._generate_parameters_for_flags(shape, self.flags)
 
+    @_with_generator
     def forward(
-        self, input: torch.Tensor, params: Optional[Dict[str, torch.Tensor]] = None, **kwargs: Any
+        self,
+        input: torch.Tensor,
+        params: Optional[Dict[str, torch.Tensor]] = None,
+        *,
+        generator: torch.Generator | None = None,
+        **kwargs: Any,
     ) -> torch.Tensor:
         if params is None and ("num_steps" in kwargs or "distort_limit" in kwargs):
             in_tensor = self.transform_tensor(self.__unpack_input__(input))

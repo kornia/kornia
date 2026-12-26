@@ -30,6 +30,7 @@ from kornia.augmentation._3d.base import AugmentationBase3D, RigidAffineAugmenta
 from kornia.augmentation.base import _AugmentationBase
 from kornia.augmentation.utils.box_frames import _BOX_KEYS, _KEYPOINT_KEYS, _box_key, _warn_about_frames
 from kornia.augmentation.utils.helpers import _boxes_to_padded_tensor, _raise_input_rank_error, _video_boxes
+from kornia.augmentation.utils.random import _with_generator
 from kornia.constants import DataKey, Resample
 from kornia.core.check import _check_async
 from kornia.core.external import PILImage as Image
@@ -1015,11 +1016,13 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             return "(" + ", ".join(videos[0].data_format) + ")"
         return _VOLUME_BATCH_SHAPES
 
+    @_with_generator
     def forward(
         self,
         *args: Union[DataType, Dict[str, DataType]],
         params: Optional[List[ParamItem]] = None,
         data_keys: Optional[Union[List[str], List[int], List[DataKey]]] = None,
+        generator: torch.Generator | None = None,
     ) -> Union[DataType, List[DataType], Dict[str, DataType]]:
         """Compute multiple tensors simultaneously according to ``self.data_keys``.
 
