@@ -161,8 +161,12 @@ class TestSOLD2_detector(BaseTester):
     def test_loads_weights_with_a_descriptor_head_and_detects_as_sold2(self, device, dtype, monkeypatch):
         # the pretrained checkpoint, and state dicts saved from a detector that built the head, carry the head's weights
         torch.manual_seed(0)
-        sold2 = SOLD2(pretrained=False).to(device, dtype).eval()
-        detector = SOLD2_detector(pretrained=False).to(device, dtype).eval()
+        # Overlapping blocks accumulate into the same pixels. On MPS, even identical raw heatmaps can then
+        # differ by a last bit after refinement and pick different endpoints. Keep both refinements enabled.
+        config = DetectorCfg()
+        config.line_detector_cfg.heatmap_refine_cfg.overlap_ratio = 0.0
+        sold2 = SOLD2(pretrained=False, config=config).to(device, dtype).eval()
+        detector = SOLD2_detector(pretrained=False, config=config).to(device, dtype).eval()
         weights = sold2.model.state_dict()
         detector.model.load_state_dict(weights)
         assert any(key.startswith("descriptor_decoder.") for key in weights)  # the caller's dict is left as it was
