@@ -27,6 +27,7 @@ from kornia.core.utils import (
     _at_least_float32,
     _autocast_disabled,
     _caller_autocast_on,
+    _det_perm_closed_form,
     _needs_derivatives,
     _reconcile_under_autocast,
     _right_singular_vector,
@@ -302,7 +303,20 @@ def _five_point_candidates(design: torch.Tensor) -> Tuple[torch.Tensor, torch.Te
     pivots = lu.diagonal(dim1=-2, dim2=-1).abs()
     rank_deficient = (info > 0) | (pivots.amin(-1) <= 1e3 * torch.finfo(A.dtype).eps * pivots.amax(-1))
     A = torch.where(rank_deficient[:, None, None], torch.eye(5, 9, device=A.device, dtype=A.dtype), A)
-    candidates, valid = _nister_candidates(_null_space_householder(A), design.dtype)
+    # For sideways translation and roll a, y2 = sin(a) x1 + cos(a) y1. The corresponding E has five leading
+    # zeros, so every Householder reflector fixes it. Its coordinates in the null basis are (1, -sin(a), -cos(a), 0)
+    # up to scale, outside Nister's parametrization x X + y Y + z Z + W (#7091). An unconditional rotation
+    # loses accuracy on general motions. Rotate X and W only for nearly dependent columns (y2, x1, y1).
+    # The Gram determinant is quadratic in the residual. A relative cutoff of sqrt(eps) covers residuals of
+    # order 1e-4, including float32 rounding and small perturbations where the unrotated solve still loses E.
+    # One solve per batch. For 256 float64 samples, CPU time was 6.2 ms against 6.0 ms without this check and mix.
+    columns = A.detach()[..., 5:8]
+    det, scale = _det_perm_closed_form(columns.mT @ columns)
+    dependent = det.abs() <= torch.finfo(A.dtype).eps ** 0.5 * scale
+    basis = _null_space_householder(A)
+    mix = A.new_tensor([[0.8, 0.0, 0.0, 0.6], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [-0.6, 0.0, 0.0, 0.8]])
+    basis = torch.where(dependent[:, None, None], basis @ mix, basis)
+    candidates, valid = _nister_candidates(basis, design.dtype)
     valid = valid & ~rank_deficient[:, None]
     return torch.where(valid[..., None, None], candidates, torch.full_like(candidates, float("nan"))), valid
 
