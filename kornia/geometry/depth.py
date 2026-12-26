@@ -963,10 +963,14 @@ def depth_from_disparity(
           :func:`warp_frame_depth`, whereas an ``inf`` depth would turn into ``NaN`` in
           :func:`depth_to_3d` wherever a ray component is zero. The far depth is a
           placeholder, not a measurement: mask ``disparity > 0`` to tell matched pixels apart.
-        - in float16 the ``1e-8`` rounds to ``0`` and the far depth would overflow anyway, so a zero disparity
-          gives ``inf``. A float32 far depth turns back into ``inf`` wherever the warp casts it to float16, as a
-          float16 pose or float16 autocast does, so run the whole warp (depth, image, pose and camera matrix) in
-          float32, outside float16 autocast, when zero disparities flow into it.
+        - in float16 the far depth of a zero disparity still overflows to ``inf`` for normal camera scales.
+          When any input tensor is ``float16``, the multiplication and division run in at least ``float32``
+          (the promoted output dtype if wider) and cast back to the promoted output dtype, so a large
+          intermediate ``baseline * focal`` product (such as millimetre-scale baselines) does not overflow
+          the forward depth or its gradients when the final result fits in the output dtype. A float32 far
+          depth turns back into ``inf`` wherever the warp casts it to float16, as a float16 pose or float16
+          autocast does, so run the whole warp (depth, image, pose and camera matrix) in float32, outside
+          float16 autocast, when zero disparities flow into it.
         - ``baseline`` and ``focal`` are each a scalar (Python number, 0-d or ``(1,)`` tensor) shared by the
           whole disparity, or a ``(B,)`` tensor paired with ``disparity[b]``, which then needs a leading
           batch axis of size ``B`` (otherwise ``ShapeError``). The two may mix.
@@ -1009,5 +1013,27 @@ def depth_from_disparity(
 
     baseline = _per_sample_camera_parameter(baseline, disparity)
     focal = _per_sample_camera_parameter(focal, disparity)
+
+    # Promote float16 inputs to at least float32 so intermediate ``baseline * focal`` products
+    # (e.g. mm-scale baselines) and backward ``1 / disparity**2`` terms do not overflow float16
+    # when the final depth and gradients are representable in the output dtype.
+    has_float16 = (
+        disparity.dtype == torch.float16
+        or (isinstance(baseline, torch.Tensor) and baseline.dtype == torch.float16)
+        or (isinstance(focal, torch.Tensor) and focal.dtype == torch.float16)
+    )
+    if has_float16:
+        out_dtype = (
+            disparity.dtype if (disparity.is_floating_point() or disparity.is_complex()) else torch.get_default_dtype()
+        )
+        if isinstance(baseline, torch.Tensor):
+            out_dtype = torch.promote_types(out_dtype, baseline.dtype)
+        if isinstance(focal, torch.Tensor):
+            out_dtype = torch.promote_types(out_dtype, focal.dtype)
+        work_dtype = torch.float32 if out_dtype == torch.float16 else out_dtype
+        work_disparity = disparity.to(work_dtype)
+        work_baseline = baseline.to(work_dtype) if isinstance(baseline, torch.Tensor) else baseline
+        work_focal = focal.to(work_dtype) if isinstance(focal, torch.Tensor) else focal
+        return (work_baseline * work_focal / (work_disparity + 1e-8)).to(out_dtype)
 
     return baseline * focal / (disparity + 1e-8)

@@ -1680,6 +1680,57 @@ class TestDepthFromDisparity(BaseTester):
             self.assert_close(compiled(disparity, baseline, 100.0), depth_from_disparity(disparity, baseline, 100.0))
         assert counter.frame_count == 1
 
+    @pytest.mark.parametrize(
+        "disparity_dtype,param_dtype",
+        [
+            (torch.float16, torch.float16),
+            (torch.float32, torch.float16),
+            (torch.float64, torch.float16),
+            (torch.float16, None),
+        ],
+    )
+    def test_float16_intermediate_product_no_overflow_7071(self, device, disparity_dtype, param_dtype):
+        # kornia#7071: mm-scale stereo parameters (120 mm * 700 px = 84000 > float16 max 65504) must not
+        # overflow forward depth (840 mm) or backward gradients (-8.4, 7.0, 1.2) when float16 inputs are used.
+        if device.type == "mps" and disparity_dtype == torch.float64:
+            pytest.skip("MPS does not support float64")
+
+        disparity = torch.tensor([[[[100.0]]]], device=device, dtype=disparity_dtype, requires_grad=True)
+        if param_dtype is None:
+            depth = depth_from_disparity(disparity, 120.0, 700.0)
+            expected_dtype = disparity_dtype
+            grads = torch.autograd.grad(depth.sum(), (disparity,))
+        else:
+            baseline = torch.tensor([120.0], device=device, dtype=param_dtype, requires_grad=True)
+            focal = torch.tensor([700.0], device=device, dtype=param_dtype, requires_grad=True)
+            depth = depth_from_disparity(disparity, baseline, focal)
+            expected_dtype = torch.promote_types(disparity_dtype, param_dtype)
+            grads = torch.autograd.grad(depth.sum(), (disparity, baseline, focal))
+
+        assert depth.dtype == expected_dtype
+        assert torch.isfinite(depth).all()
+        self.assert_close(depth, torch.tensor([[[[840.0]]]], device=device, dtype=expected_dtype))
+
+        assert all(torch.isfinite(grad).all() for grad in grads)
+        self.assert_close(grads[0], torch.tensor([[[[-8.4]]]], device=device, dtype=disparity_dtype))
+        if param_dtype is not None:
+            self.assert_close(grads[1], torch.tensor([7.0], device=device, dtype=param_dtype))
+            self.assert_close(grads[2], torch.tensor([1.2], device=device, dtype=param_dtype))
+
+    def test_float16_single_tensor_param_with_python_scalar_no_overflow_7071(self, device):
+        # kornia#7071: a single float16 tensor parameter multiplied by a Python float overflows float16 before
+        # dividing by a float32 disparity unless intermediate arithmetic is promoted.
+        disparity = torch.tensor([[[[100.0]]]], device=device, dtype=torch.float32, requires_grad=True)
+        baseline = torch.tensor([120.0], device=device, dtype=torch.float16, requires_grad=True)
+        depth = depth_from_disparity(disparity, baseline, 700.0)
+        grad_disparity, grad_baseline = torch.autograd.grad(depth.sum(), (disparity, baseline))
+
+        assert depth.dtype == torch.float32
+        assert torch.isfinite(depth).all()
+        self.assert_close(depth, torch.tensor([[[[840.0]]]], device=device, dtype=torch.float32))
+        self.assert_close(grad_disparity, torch.tensor([[[[-8.4]]]], device=device, dtype=torch.float32))
+        self.assert_close(grad_baseline, torch.tensor([7.0], device=device, dtype=torch.float16))
+
 
 class TestDepthFromPlaneEquation(BaseTester):
     def test_smoke(self, device, dtype):
