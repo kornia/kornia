@@ -353,9 +353,9 @@ class VisionTransformer(nn.Module):
             variant: ViT model variant e.g. ``vit_b/16``.
             pretrained: whether to load pre-trained AugReg weights.
             kwargs: other keyword arguments that will be passed to :func:`kornia.models.vit.VisionTransformer`.
-                ``patch_size``, ``embed_dim``, ``depth`` and ``num_heads`` replace the values of the variant. Keep the
-                variant's values with ``pretrained=True``: the weights do not fit another architecture, and another
-                ``num_heads`` loads without an error because it changes no parameter shape.
+                ``patch_size``, ``embed_dim``, ``depth`` and ``num_heads`` replace the values of the variant when
+                ``pretrained=False``. With ``pretrained=True`` they are ignored and the variant's values are used,
+                because the weights only fit that architecture.
 
         Returns:
             The respective ViT model, in evaluation mode when ``pretrained=True`` loads weights and in training mode
@@ -376,8 +376,10 @@ class VisionTransformer(nn.Module):
             "vit_l": {"embed_dim": 1024, "depth": 24, "num_heads": 16},
             "vit_h": {"embed_dim": 1280, "depth": 32, "num_heads": 16},
         }[model_type]
-        # The variant only fills the arguments the caller leaves out.
-        model = VisionTransformer(**{**model_config, "patch_size": patch_size, **kwargs})
+        model_config["patch_size"] = patch_size
+        # The checkpoint defines the architecture of a pretrained model. Another num_heads would load without an error
+        # and change the output. Without weights, the variant only fills the arguments the caller leaves out.
+        model = VisionTransformer(**({**kwargs, **model_config} if pretrained else {**model_config, **kwargs}))
 
         if pretrained:
             url = _get_weight_url(variant)
