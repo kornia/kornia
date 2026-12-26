@@ -51,6 +51,22 @@ def _equal_params(left, right):
         assert left == right
 
 
+_REGISTRATION_PATHS = [
+    "append",
+    "replace",
+    "setattr",
+    "add_module",
+    "fresh",
+    "register_module",
+    "set_submodule",
+    "insert_end",
+    "insert_start",
+    "insert_negative",
+    "extend",
+    "iadd",
+]
+
+
 def _register_late_child(seq, registration, child):
     if registration == "append":
         seq.append(child)
@@ -58,8 +74,24 @@ def _register_late_child(seq, registration, child):
         seq[0] = child
     elif registration == "setattr":
         setattr(seq, next(iter(seq._modules)), child)
-    else:
+    elif registration == "add_module":
         seq.add_module(next(iter(seq._modules)), child)
+    elif registration == "fresh":
+        seq.aug = child
+    elif registration == "register_module":
+        seq.register_module("aug", child)
+    elif registration == "set_submodule":
+        seq.set_submodule("aug", child)
+    elif registration == "insert_end":
+        seq.insert(len(seq), child)
+    elif registration == "insert_start":
+        seq.insert(0, child)
+    elif registration == "insert_negative":
+        seq.insert(-1, child)
+    elif registration == "extend":
+        seq.extend([child])
+    elif registration == "iadd":
+        seq += torch.nn.Sequential(child)
 
 
 _CASES = [case for case in AUG_CASES if case.kind in ("2d", "3d", "mix") and case.name in K.__all__]
@@ -228,7 +260,7 @@ class TestExplicitGenerator(BaseTester):
         assert all(m._generator is None for m in seq.modules() if hasattr(m, "_generator"))
 
     @pytest.mark.parametrize("container", [K.ImageSequential, K.AugmentationSequential])
-    @pytest.mark.parametrize("registration", ["append", "replace", "setattr", "add_module"])
+    @pytest.mark.parametrize("registration", _REGISTRATION_PATHS)
     @pytest.mark.parametrize("nested", [False, True])
     def test_child_added_after_set_generator_inherits_container_stream(
         self, container, registration, nested, device, dtype
@@ -252,13 +284,20 @@ class TestExplicitGenerator(BaseTester):
         assert not torch.equal(state, stream.get_state())
         reference = K.RandomAffine(90.0, p=1.0)
         reference = K.ImageSequential(reference) if nested else reference
-        children = [K.RandomHorizontalFlip(p=0.5), reference] if registration == "append" else [reference]
+        flip = K.RandomHorizontalFlip(p=0.5)
+        if registration in ("replace", "setattr", "add_module"):
+            children = [reference]
+        elif registration in ("insert_start", "insert_negative"):
+            children = [reference, flip]
+        else:
+            children = [flip, reference]
         expected_seq = container(*children).set_generator(torch.Generator().manual_seed(23))
         self.assert_close(actual, expected_seq(image), rtol=0, atol=0)
 
     @pytest.mark.parametrize("container", [K.ImageSequential, K.AugmentationSequential])
-    @pytest.mark.parametrize("registration", ["append", "replace", "setattr", "add_module"])
-    def test_rejected_late_child_does_not_change_container_membership(self, container, registration):
+    @pytest.mark.parametrize("registration", _REGISTRATION_PATHS)
+    @pytest.mark.parametrize("unsupported", ["opted_out", "policy", "wrapped_policy"])
+    def test_rejected_late_child_does_not_change_container_membership(self, container, registration, unsupported):
         """A rejected child leaves the previous sequence, generators and membership intact."""
 
         class OptedOut(K.RandomAffine):
@@ -267,17 +306,258 @@ class TestExplicitGenerator(BaseTester):
         original = K.RandomHorizontalFlip(p=1.0)
         stream = torch.Generator().manual_seed(3)
         seq = container(original).set_generator(stream)
-        rejected = K.ImageSequential(OptedOut(45.0))
+        from kornia.augmentation.auto import RandAugment
+
+        if unsupported == "opted_out":
+            rejected = K.ImageSequential(OptedOut(45.0))
+            match = "OptedOut"
+        elif unsupported == "policy":
+            rejected = RandAugment(n=1, m=5)
+            match = "RandAugment"
+        else:
+            rejected = torch.nn.Sequential(RandAugment(n=1, m=5))
+            match = "RandAugment"
         name = next(iter(seq._modules))
         state = stream.get_state().clone()
-        with pytest.raises(NotImplementedError, match="OptedOut"):
+        with pytest.raises(NotImplementedError, match=match):
             _register_late_child(seq, registration, rejected)
         assert list(seq._modules) == [name]
         assert seq[0] is original
         assert original._generator is stream
-        assert rejected._generator is None
-        assert rejected[0]._generator is None
+        assert all(m._generator is None for m in rejected.modules() if hasattr(m, "_generator"))
         assert torch.equal(state, stream.get_state())
+
+    def test_late_plain_wrapper_inherits_stream(self, device, dtype):
+        """A plain PyTorch wrapper can contain a built-in child that samples on forward."""
+        stream = torch.Generator().manual_seed(7)
+        seq = K.ImageSequential(K.RandomHorizontalFlip(p=1.0)).set_generator(stream)
+        child = K.RandomAffine(30.0, p=1.0)
+        seq.aug = torch.nn.Sequential(child)
+        assert child._generator is stream
+        before, state = torch.random.get_rng_state(), stream.get_state()
+        seq(torch.ones(2, 1, 8, 8, device=device, dtype=dtype))
+        assert torch.equal(before, torch.random.get_rng_state())
+        assert not torch.equal(state, stream.get_state())
+
+    def test_rejected_attribute_registration_restores_buffer(self):
+        """Replacing a non-persistent buffer with a rejected child restores the buffer."""
+        from kornia.augmentation.auto import RandAugment
+
+        seq = K.ImageSequential(K.RandomHorizontalFlip(p=1.0)).set_generator(torch.Generator())
+        buffer = torch.tensor(1.0)
+        seq.register_buffer("slot", buffer, persistent=False)
+        with pytest.raises(NotImplementedError, match="RandAugment"):
+            seq.slot = RandAugment(n=1, m=5)
+        assert seq.slot is buffer
+        assert "slot" not in seq._modules
+        assert "slot" not in seq.state_dict()
+
+    def test_registration_keeps_existing_child_override_and_insert_order(self):
+        """Only the incoming subtree is rebound, even when inserted before existing names."""
+        first, second = K.RandomHorizontalFlip(p=1.0), K.RandomVerticalFlip(p=1.0)
+        stream = torch.Generator().manual_seed(7)
+        seq = K.ImageSequential(first, second).set_generator(stream)
+        override = torch.Generator().manual_seed(19)
+        first.set_generator(override)
+        names = list(seq._modules)
+        child = K.RandomAffine(30.0, p=1.0)
+        seq.insert(1, child)
+        assert list(seq) == [first, child, second]
+        assert [name for name in seq._modules if name in names] == names
+        assert first._generator is override
+        assert second._generator is stream
+        assert child._generator is stream
+
+    def test_insert_unbound_preserves_named_order(self):
+        """Insertion of an unbound sequence also preserves the existing children and their streams."""
+        first, second = K.RandomHorizontalFlip(p=1.0), K.RandomVerticalFlip(p=1.0)
+        seq = K.ImageSequential(first, second)
+        names = list(seq._modules)
+        independent = torch.Generator().manual_seed(19)
+        child = K.RandomAffine(30.0, p=1.0).set_generator(independent)
+        assert seq.insert(-1, child) is seq
+        assert list(seq) == [first, child, second]
+        assert [name for name in seq._modules if name in names] == names
+        assert child._generator is independent
+        with pytest.raises(IndexError):
+            seq.insert(4, K.RandomAffine(30.0))
+        with pytest.raises(TypeError):
+            seq.insert(0.5, K.RandomAffine(30.0))
+        assert list(seq) == [first, child, second]
+
+    def test_late_custom_set_generator_override_rejection_rolls_back(self):
+        """A custom augmentation's own stream setter still runs and rolls back on rejection."""
+
+        class Rejecting(K.RandomAffine):
+            def set_generator(self, generator):
+                super().set_generator(generator)
+                raise NotImplementedError("custom rejection")
+
+        seq = K.ImageSequential(K.RandomHorizontalFlip(p=1.0)).set_generator(torch.Generator())
+        original = seq[0]
+        child = Rejecting(30.0)
+        with pytest.raises(NotImplementedError, match="custom rejection"):
+            seq[0] = child
+        assert seq[0] is original
+        assert child._generator is None
+        assert child._param_generator._generator is None
+
+    @pytest.mark.parametrize("registration", ["fresh", "append", "insert_end", "replace"])
+    def test_registration_hook_binds_actual_child(self, registration):
+        """PyTorch registration hooks can substitute a different module for the proposed child."""
+        from torch.nn.modules.module import register_module_module_registration_hook
+
+        stream = torch.Generator().manual_seed(7)
+        seq = K.ImageSequential(K.RandomHorizontalFlip(p=1.0)).set_generator(stream)
+        child, substitute = K.RandomAffine(30.0), K.RandomAffine(60.0)
+        with register_module_module_registration_hook(
+            lambda parent, name, module: substitute if parent is seq and module is child else None
+        ):
+            _register_late_child(seq, registration, child)
+        assert substitute in list(seq)
+        assert substitute._generator is stream
+        assert child._generator is None
+
+    def test_registration_hook_rejected_substitute_restores_membership(self):
+        from torch.nn.modules.module import register_module_module_registration_hook
+
+        from kornia.augmentation.auto import RandAugment
+
+        stream = torch.Generator().manual_seed(7)
+        seq = K.ImageSequential(K.RandomHorizontalFlip(p=1.0)).set_generator(stream)
+        original = seq[0]
+        child, rejected = K.RandomAffine(30.0), RandAugment(n=1, m=5)
+        with (
+            register_module_module_registration_hook(
+                lambda parent, name, module: rejected if parent is seq and module is child else None
+            ),
+            pytest.raises(NotImplementedError, match="RandAugment"),
+        ):
+            seq[0] = child
+        assert len(seq) == 1
+        assert seq[0] is original
+        assert child._generator is None
+
+    def test_nested_set_submodule_uses_inner_container_stream(self):
+        inner = K.ImageSequential(K.RandomHorizontalFlip(p=1.0))
+        outer = K.ImageSequential(inner).set_generator(torch.Generator().manual_seed(7))
+        override = torch.Generator().manual_seed(19)
+        inner.set_generator(override)
+        replacement = K.RandomAffine(30.0, p=1.0)
+        outer.set_submodule(f"{next(iter(outer._modules))}.fresh", replacement)
+        assert replacement._generator is override
+        assert replacement._param_generator._generator is override
+
+    @pytest.mark.parametrize("container", [K.ImageSequential, K.AugmentationSequential])
+    @pytest.mark.parametrize("replacement", [False, True])
+    @pytest.mark.parametrize("inner_stream", ["outer", "override", "unbound"])
+    def test_deep_set_submodule_through_plain_wrapper(self, container, replacement, inner_stream, device, dtype):
+        """A public nested registration inherits the closest Kornia ancestor's stream, if any."""
+        old = K.RandomHorizontalFlip(p=1.0)
+        plain = torch.nn.Sequential(torch.nn.Sequential(old))
+        inner = K.ImageSequential(plain)
+        outer = container(inner).set_generator(torch.Generator().manual_seed(7))
+        if inner_stream == "override":
+            inner.set_generator(torch.Generator().manual_seed(19))
+        elif inner_stream == "unbound":
+            inner.set_generator(None)
+        stream = inner._generator
+        prefix = f"{next(iter(outer._modules))}.{next(iter(inner._modules))}.0"
+        child = K.RandomAffine(30.0, p=1.0)
+        outer.set_submodule(f"{prefix}.{'0' if replacement else 'fresh'}", child)
+        assert child._generator is stream
+        assert child._param_generator._generator is stream
+        if stream is not None:
+            before, state = torch.random.get_rng_state().clone(), stream.get_state().clone()
+            outer(torch.ones(2, 1, 8, 8, device=device, dtype=dtype))
+            assert torch.equal(before, torch.random.get_rng_state())
+            assert not torch.equal(state, stream.get_state())
+        if not replacement:
+            assert plain[0][0] is old
+            assert old._generator is stream
+
+    @pytest.mark.parametrize("container", [K.ImageSequential, K.AugmentationSequential])
+    @pytest.mark.parametrize("replacement", [False, True])
+    @pytest.mark.parametrize("via_hook", [False, True])
+    def test_deep_set_submodule_rejects_unsupported_without_mutation(self, container, replacement, via_hook):
+        from torch.nn.modules.module import register_module_module_registration_hook
+
+        from kornia.augmentation.auto import RandAugment
+
+        old = K.RandomHorizontalFlip(p=1.0)
+        leaf = torch.nn.Sequential(old)
+        seq = container(torch.nn.Sequential(leaf)).set_generator(torch.Generator().manual_seed(7))
+        stream = seq._generator
+        prefix = f"{next(iter(seq._modules))}.0"
+        target = f"{prefix}.{'0' if replacement else 'fresh'}"
+        rejected = RandAugment(n=1, m=5)
+        proposed = K.RandomAffine(30.0) if via_hook else rejected
+        state, global_state = stream.get_state().clone(), torch.random.get_rng_state().clone()
+        with (
+            register_module_module_registration_hook(
+                lambda parent, name, module: rejected if via_hook and parent is leaf and module is proposed else None
+            ),
+            pytest.raises(NotImplementedError, match="RandAugment"),
+        ):
+            seq.set_submodule(target, proposed)
+        assert list(leaf._modules) == ["0"]
+        assert leaf[0] is old
+        assert old._generator is stream
+        assert torch.equal(state, stream.get_state())
+        assert torch.equal(global_state, torch.random.get_rng_state())
+        if via_hook:
+            assert proposed._generator is None
+
+    def test_deep_set_submodule_binds_hook_substitution(self):
+        from torch.nn.modules.module import register_module_module_registration_hook
+
+        leaf = torch.nn.Sequential(K.RandomHorizontalFlip(p=1.0))
+        stream = torch.Generator().manual_seed(7)
+        seq = K.ImageSequential(leaf).set_generator(stream)
+        child, substitute = K.RandomAffine(30.0), K.RandomAffine(60.0)
+        target = f"{next(iter(seq._modules))}.fresh"
+        with register_module_module_registration_hook(
+            lambda parent, name, module: substitute if parent is leaf and module is child else None
+        ):
+            seq.set_submodule(target, child)
+        assert leaf.fresh is substitute
+        assert substitute._generator is stream
+        assert substitute._param_generator._generator is stream
+        assert child._generator is None
+
+    def test_deep_set_submodule_preserves_pytorch_validation(self):
+        import inspect
+
+        leaf = torch.nn.Sequential(K.RandomHorizontalFlip(p=1.0))
+        seq = K.ImageSequential(leaf).set_generator(torch.Generator().manual_seed(7))
+        prefix = next(iter(seq._modules))
+        original = leaf[0]
+        child = K.RandomAffine(30.0)
+        with pytest.raises(AttributeError):
+            seq.set_submodule(f"{prefix}.missing.child", child)
+        if "strict" in inspect.signature(torch.nn.Module.set_submodule).parameters:
+            with pytest.raises(AttributeError):
+                seq.set_submodule(f"{prefix}.fresh", child, strict=True)
+            assert not hasattr(leaf, "fresh")
+            assert child._generator is None
+            seq.set_submodule(f"{prefix}.0", child, strict=True)
+            assert leaf[0] is child
+            assert child._generator is seq._generator
+        else:
+            assert leaf[0] is original
+
+    def test_direct_plain_wrapper_mutation_requires_stream_rebind(self):
+        """Ordinary torch containers cannot notify Kornia of their own direct attribute writes."""
+        leaf = torch.nn.Sequential(K.RandomHorizontalFlip(p=1.0))
+        stream = torch.Generator().manual_seed(7)
+        seq = K.ImageSequential(leaf).set_generator(stream)
+        child = K.RandomAffine(30.0, p=1.0)
+        leaf.aug = child
+        seq.set_generator(stream)
+        before, state = torch.random.get_rng_state().clone(), stream.get_state().clone()
+        seq(torch.ones(2, 1, 8, 8))
+        assert torch.equal(before, torch.random.get_rng_state())
+        assert not torch.equal(state, stream.get_state())
 
     @pytest.mark.parametrize("serialization", ["deepcopy", "pickle", "torch"])
     @pytest.mark.parametrize("nested", [False, True])

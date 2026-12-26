@@ -46,19 +46,14 @@ class _GeneratorMixin(torch.nn.Module):
         save and restore their state explicitly with ``get_state``/``set_state``.
         Auto-augmentation policies, model presets and RandomDissolving are not supported here.
         Custom modules must explicitly thread ``self._generator`` into their draws.
+        New children registered through Kornia sequential containers inherit the nearest owning stream,
+        including dotted ``set_submodule`` paths through plain PyTorch wrappers. After changing a
+        plain wrapper's children directly on the wrapper, call ``set_generator`` again on its containing
+        Kornia module; the wrapper itself does not propagate streams.
         """
         if generator is not None and not isinstance(generator, torch.Generator):
             raise TypeError(f"Expected torch.Generator or None. Got {type(generator)}.")
-        modules = [m for m in self.modules() if isinstance(m, _GeneratorMixin)]
-        if generator is not None:
-            for module in self.modules():
-                name = type(module).__module__
-                if name.startswith(("kornia.augmentation.auto.", "kornia.augmentation.presets.")) or (
-                    isinstance(module, _GeneratorMixin) and not module._supports_explicit_generator
-                ):
-                    raise NotImplementedError(f"Explicit generators are not supported by {type(module).__name__}.")
-        for module in modules:
-            module._generator = generator
+        _set_generator_on_tree(self, generator)
         return self
 
     @contextmanager
@@ -70,6 +65,21 @@ class _GeneratorMixin(torch.nn.Module):
         finally:
             for module, old in previous:
                 module._generator = old
+
+
+def _set_generator_on_tree(root: torch.nn.Module, generator: torch.Generator | None) -> None:
+    """Validate an entire subtree before changing any stream, including plain module wrappers."""
+    modules = list(root.modules())
+    if generator is not None:
+        for module in modules:
+            name = type(module).__module__
+            if name.startswith(("kornia.augmentation.auto.", "kornia.augmentation.presets.")) or (
+                isinstance(module, _GeneratorMixin) and not module._supports_explicit_generator
+            ):
+                raise NotImplementedError(f"Explicit generators are not supported by {type(module).__name__}.")
+    for module in modules:
+        if isinstance(module, _GeneratorMixin):
+            module._generator = generator
 
 
 def _generator_kwargs(generator: torch.Generator | None) -> dict[str, torch.Generator]:
