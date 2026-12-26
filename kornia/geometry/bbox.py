@@ -915,14 +915,6 @@ def transform_bbox(
     return transformed_boxes
 
 
-# The number of boxes ``nms`` compares at once: the first block is small, and each next one doubles up to the maximum.
-# The first boxes often suppress most of the others, so a small first block saves work and memory when there are many
-# overlapping boxes. Larger blocks then wait for the device less often. Comparing a block with the remaining boxes holds
-# up to ``block size * N`` values.
-_NMS_FIRST_BLOCK_SIZE = 16
-_NMS_MAX_BLOCK_SIZE = 128
-
-
 def _iou_above(boxes1: torch.Tensor, boxes2: torch.Tensor, iou_threshold: float) -> torch.Tensor:
     """Return the ``(N, M)`` mask of ``(N, 4)`` and ``(M, 4)`` xyxy box pairs with an IoU above the threshold."""
     ax1, ay1, ax2, ay2 = boxes1[:, None].unbind(-1)
@@ -1022,8 +1014,14 @@ def nms(boxes: torch.Tensor, scores: torch.Tensor, iou_threshold: float) -> torc
     # Which boxes are kept depends on the boxes kept before them, so testing one kept box at a time makes the host wait
     # for the device at every step. Take the highest-scored remaining boxes in blocks instead: compare a block with
     # itself on the device, pick its kept boxes on the host, then drop everything they suppress in one step.
+    #
+    # The first boxes often suppress most of the others, so a small first block saves work and memory when there are
+    # many overlapping boxes. Each next block doubles, up to a maximum, to wait for the device less often. Comparing a
+    # block with the remaining boxes holds up to ``block_size * N`` values. The sizes are local because TorchScript
+    # cannot read a global int.
     keep = []
-    block_size = _NMS_FIRST_BLOCK_SIZE
+    block_size = 16
+    max_block_size = 128
     while order.shape[0] > 0:
         if order.shape[0] == 1:  # nothing is left to compare it with
             keep.append(order)
@@ -1045,6 +1043,6 @@ def nms(boxes: torch.Tensor, scores: torch.Tensor, iou_threshold: float) -> torc
         order = order[block_size:]
         remaining = torch.where(~_iou_above(block[kept], boxes, iou_threshold).any(0))[0]
         order, boxes = order[remaining], boxes[remaining]
-        block_size = min(2 * block_size, _NMS_MAX_BLOCK_SIZE)
+        block_size = min(2 * block_size, max_block_size)
 
     return torch.cat(keep) if keep else order

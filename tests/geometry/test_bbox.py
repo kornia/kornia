@@ -1129,6 +1129,15 @@ class TestNMS(BaseTester):
         expected = torch.arange(200, device=device)
         self.assert_close(nms(boxes, scores, 0.5), expected, atol=0, rtol=0)
 
+    @requires_torchscript
+    def test_jit(self, device, dtype):
+        # FaceDetector scripts, and calls nms. The boxes take several blocks.
+        x1 = torch.arange(60, device=device, dtype=dtype)
+        boxes = torch.stack([x1, x1, x1 + 4, x1 + 4], -1)
+        scores = torch.arange(60, 0, -1, device=device, dtype=torch.float32)
+        actual = torch.jit.script(nms)(boxes, scores, 0.3)
+        self.assert_close(actual, nms(boxes, scores, 0.3), atol=0, rtol=0)
+
     @pytest.mark.applies_to(devices=("cuda",), reason="Host synchronization is observable on CUDA only.")
     @pytest.mark.parametrize("default_device", ["cpu", "cuda"])
     def test_waits_for_the_device_per_block_not_per_box(self, device, dtype, default_device):
