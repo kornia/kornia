@@ -77,6 +77,33 @@ def _remember_repeated_draws(module: nn.Module, param: ParamItem, seen: set[int]
     return draw
 
 
+class _PointWarpDraw(ParamItem):
+    """Call-local copy of a point warp's draw with the image's overrides for that warp."""
+
+    image_args: Dict[str, Any]
+
+
+def _with_image_args(module: nn.Module, param: ParamItem, image_args: Optional[Dict[str, Any]]) -> ParamItem:
+    # A matrix hands the image's overrides to the annotations of a rigid child. A point warp has no matrix, so its
+    # draw carries them, down through nested containers whose other children must not see them.
+    if isinstance(module, _POINT_WARPS):
+        draw = _PointWarpDraw(param.name, param.data)
+        draw.image_args = _filter_child_options(module, image_args, param)
+        return draw
+    if isinstance(module, K.auto.operations.OperationBase):
+        # A policy operation runs its image without overrides.
+        return _with_image_args(module.op, param, None)
+    if (
+        isinstance(module, K.container.ImageSequentialBase)
+        and not isinstance(module, K.PatchSequential)
+        and isinstance(param.data, list)
+    ):
+        children = [_with_image_args(module.get_submodule(child.name), child, image_args) for child in param.data]
+        if any(new is not old for new, old in zip(children, param.data)):
+            return ParamItem(param.name, children)
+    return param
+
+
 def _parameter_keys(params: Optional[Union[Dict[str, Any], List[ParamItem], List[PatchParamItem]]]) -> set[str]:
     if isinstance(params, dict):
         return set(params)
@@ -372,6 +399,9 @@ class AugmentationSequentialOps:
             extra_arg = extra_args.get(dcate, {})
             if dcate.name == "MASK" and isinstance(inp, list):
                 outputs[index] = MaskSequentialOps.transform_list(inp, module, param=param, extra_args=extra_arg)
+            elif dcate in _BOX_KEYS or dcate in _KEYPOINT_KEYS:
+                draw = _with_image_args(module, param, extra_args.get(DataKey.INPUT))
+                outputs[index] = op.transform(inp, module, param=draw, extra_args=extra_arg)
             else:
                 outputs[index] = op.transform(inp, module, param=param, extra_args=extra_arg)
         if len(outputs) == 1 and isinstance(outputs, (list, tuple)):
@@ -817,7 +847,9 @@ class BoxSequentialOps(SequentialOpsInterface[Boxes]):
             param: the corresponding parameters to the module.
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
         """
-        extra_args = _filter_child_options(module, extra_args, param)
+        extra_args = (
+            param.image_args if isinstance(param, _PointWarpDraw) else _filter_child_options(module, extra_args, param)
+        )
         _input = input.clone()
 
         if isinstance(module, K.RigidAffineAugmentationBase2D) and not isinstance(
@@ -913,7 +945,9 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
             param: the corresponding parameters to the module.
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
         """
-        extra_args = _filter_child_options(module, extra_args, param)
+        extra_args = (
+            param.image_args if isinstance(param, _PointWarpDraw) else _filter_child_options(module, extra_args, param)
+        )
         _input = input.clone()
 
         if isinstance(module, K.RigidAffineAugmentationBase2D) and not isinstance(

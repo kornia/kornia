@@ -551,16 +551,19 @@ class TestContainerCompile(BaseTester):
         assert out_mask.shape == (2, 1, 8, 8)
         assert out_keypoints.shape == keypoints.shape
 
-    @pytest.mark.parametrize("p", [1.0, 0.5])
+    @pytest.mark.parametrize("p, alpha", [(1.0, None), (0.5, None), (0.5, (1.0, 0.25))])
     def test_dynamo_sequential_elastic_keypoints_and_boxes_4420(
-        self, p, device, dtype, torch_optimizer, optimizer_backend
+        self, p, alpha, device, dtype, torch_optimizer, optimizer_backend
     ):
         # The point solver has a fixed step count and no host read, so the whole call stays in one graph.
         if optimizer_backend == "jit":
             pytest.skip("the container does not script")
+        from kornia.constants import DataKey
+
         aug = K.AugmentationSequential(
             K.RandomElasticTransform(kernel_size=(3, 3), alpha=(0.5, 0.5), p=p),
             data_keys=["input", "keypoints", "bbox_xyxy", "bbox_xywh"],
+            extra_args=None if alpha is None else {DataKey.INPUT: {"alpha": alpha}},
         )
         image = torch.rand(2, 3, 16, 16, device=device, dtype=dtype)
         keypoints = torch.tensor([[[1.0, 2.0], [5.0, 6.0]]], device=device, dtype=dtype).expand(2, -1, -1).clone()
