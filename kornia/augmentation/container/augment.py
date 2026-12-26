@@ -47,6 +47,7 @@ from .ops import (
     AugmentationSequentialOps,
     DataType,
     InputSequentialOps,
+    _copy_mosaic_params,
     _filter_child_options,
     _MaskList,
     _remember_repeated_draws,
@@ -1067,6 +1068,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     # A 4D tensor is ambiguous next to 3D augmentations: (C, D, H, W) or a 2D batch.
                     _raise_input_rank_error(inp.shape, _VOLUME_BATCH_SHAPES)
 
+            fresh = params is None
             if params is None:
                 # image data must exist if params is not provided.
                 if DataKey.INPUT in original_data_keys:
@@ -1090,7 +1092,9 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 if key in present
             }
             outputs: Union[torch.Tensor, List[DataType]] = in_args
-            for param in params:
+            has_image = DataKey.INPUT in original_data_keys and not is_exporting()
+            call_params = _copy_mosaic_params(self, params, fresh) if has_image else params
+            for param in call_params:
                 module = self.get_submodule(param.name)
                 if (
                     type(module) in (ImageSequential, AugmentationSequential)

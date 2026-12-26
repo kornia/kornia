@@ -19,9 +19,11 @@ import copy
 
 import pytest
 import torch
+from torch import nn
 
 from kornia.augmentation import (
     AugmentationSequential,
+    ImageSequential,
     PatchMix,
     RandomAffine,
     RandomCutMixV2,
@@ -842,6 +844,142 @@ class TestRandomMosaic(BaseTester):
 
         torch.testing.assert_close(output[0], boxes[0])
         torch.testing.assert_close(output[2], boxes[2])
+
+    @pytest.mark.parametrize("sequential", [False, True])
+    @pytest.mark.parametrize("gate", [(0.0, 0.0), (0.0, 1.0)])
+    @pytest.mark.parametrize("data_key", ["bbox_xyxy_edge", "bbox_xyxy_index"])
+    def test_unselected_boxes_are_cropped_with_their_image(self, data_key, gate, sequential, device, dtype):
+        # An 8x8 image is cropped to its top-left 4x6 window: one box is inside, one is cut and two are outside.
+        image = torch.rand(2, 1, 8, 8, device=device, dtype=dtype)
+        shift = 0.5 if data_key == "bbox_xyxy_index" else 0.0
+        boxes = [[1.0, 1.0, 3.0, 3.0], [2.0, 2.0, 8.0, 8.0], [6.0, 0.0, 8.0, 2.0], [0.0, 5.0, 2.0, 7.0]]
+        boxes = torch.tensor([boxes] * 2, device=device, dtype=dtype) - shift
+        expected = torch.tensor([[1.0, 1.0, 3.0, 3.0], [2.0, 2.0, 6.0, 4.0]], device=device, dtype=dtype) - shift
+        original = boxes.clone()
+
+        aug = RandomMosaic((4, 6), p=1.0, data_keys=["input", data_key])
+        if sequential:
+            aug = AugmentationSequential(RandomMosaic((4, 6), p=1.0), data_keys=["input", data_key])
+        _, selected = aug(image, boxes)
+        params = aug._params
+        data = params[0].data if sequential else params
+        data["batch_prob"] = data["batch_prob"].new_tensor(gate)
+        out_image, out_boxes = aug(image, boxes, params=params)
+
+        self.assert_close(out_image[0], image[0, :, :4, :6])
+        self.assert_close(out_boxes[0, :2], expected)
+        assert torch.equal(out_boxes[0, 2:], torch.zeros_like(out_boxes[0, 2:]))
+        if gate[1]:  # the selected sample is the same whether or not its tiles come from a selected one
+            self.assert_close(out_boxes[1], selected[1])
+        self.assert_close(boxes, original)
+
+    @pytest.mark.parametrize("output_size", [None, (8, 8), (12, 10)])
+    def test_unselected_boxes_are_unchanged_without_a_crop(self, output_size, device, dtype):
+        image = torch.rand(2, 1, 8, 8, device=device, dtype=dtype)
+        boxes = torch.tensor([[[-1.0, 2.0, 5.0, 9.0]]] * 2, device=device, dtype=dtype)
+        aug = RandomMosaic(output_size, p=0.0, min_bbox_size=100.0, data_keys=["input", "bbox_xyxy_edge"])
+        self.assert_close(aug(image, boxes)[1], boxes)
+
+    @pytest.mark.parametrize("sequential", [False, True])
+    @pytest.mark.parametrize("image_first", [False, True])
+    @pytest.mark.parametrize("drawn, replayed", [(8, 6), (6, 8)])
+    def test_replay_on_another_image_size_follows_the_image(
+        self, drawn, replayed, image_first, sequential, device, dtype
+    ):
+        # The 6x6 image is returned as it is, and the 8x8 image is cropped to 6x6, whatever size the draw was made for.
+        image = torch.rand(1, 1, 8, 8, device=device, dtype=dtype)
+        boxes = torch.tensor([[[1.0, 1.0, 3.0, 3.0], [2.0, 2.0, 8.0, 8.0]]], device=device, dtype=dtype)
+        kept = boxes
+        cropped = torch.tensor([[[0.0, 0.0, 0.0, 0.0], [2.0, 2.0, 6.0, 6.0]]], device=device, dtype=dtype)
+        keys = ["input", "bbox_xyxy_edge"] if image_first else ["bbox_xyxy_edge", "input"]
+
+        def run(size, params=None):
+            pair = (image[..., :size, :size], boxes)
+            out = aug(*(pair if image_first else pair[::-1]), params=params, data_keys=keys)
+            return out[keys.index("bbox_xyxy_edge")]
+
+        aug = RandomMosaic((6, 6), p=0.0, min_bbox_size=5.0)
+        if sequential:
+            aug = AugmentationSequential(aug)
+        expected = {6: kept, 8: cropped}
+        self.assert_close(run(drawn), expected[drawn])
+        params = aug._params
+        self.assert_close(run(replayed, params), expected[replayed])
+        # The replay leaves the recorded size alone, which the boxes follow when there is no image.
+        boxes_only = aug(boxes, params=params, data_keys=["bbox_xyxy_edge"])
+        self.assert_close(boxes_only, expected[drawn])
+
+    @pytest.mark.parametrize("sequential", [False, True])
+    def test_failed_replay_leaves_the_recorded_size(self, sequential, device, dtype):
+        boxes = torch.tensor([[[2.0, 2.0, 8.0, 8.0]]], device=device, dtype=dtype)
+        aug = RandomMosaic((6, 6), p=0.0, data_keys=["input", "bbox_xyxy_edge"])
+        if sequential:
+            aug = AugmentationSequential(aug, data_keys=["input", "bbox_xyxy_edge"])
+        params = aug.forward_parameters(torch.Size([1, 1, 8, 8]))
+        with pytest.raises(TypeError):
+            aug(torch.zeros(1, 1, 6, 6, device=device, dtype=torch.uint8), boxes, params=params)
+        out = aug(boxes, params=params, data_keys=["bbox_xyxy_edge"])
+        self.assert_close(out, torch.tensor([[[2.0, 2.0, 6.0, 6.0]]], device=device, dtype=dtype))
+
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("size", [8, 10, 16])
+    def test_selected_boxes_cover_their_object_after_a_module_that_resizes(self, size, nested, device, dtype):
+        # The object is white on black, so the boxes are right when they cover exactly the white pixels.
+        image = torch.zeros(1, 1, 10, 10, device=device, dtype=dtype)
+        image[..., 3:7, 2:8] = 1.0
+        boxes = torch.tensor([[[2.0, 3.0, 8.0, 7.0]]], device=device, dtype=dtype)
+        # Pad or crop at the far edges only, which keeps the coordinates.
+        resize = nn.ZeroPad2d((0, size - 10, 0, size - 10))
+        children = [resize, RandomMosaic((9, 9), p=1.0)]
+        if nested:
+            children = [ImageSequential(*children)]
+        aug = AugmentationSequential(*children, data_keys=["input", "bbox_xyxy_edge"])
+        for _ in range(5):
+            out_image, out_boxes = aug(image, boxes)
+            covered = torch.zeros_like(out_image)
+            for x1, y1, x2, y2 in out_boxes[0].round().long().tolist():
+                covered[..., y1:y2, x1:x2] = 1.0
+            self.assert_close(covered, out_image)
+
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("size, resized", [(8, 4), (4, 8)])
+    def test_unselected_boxes_after_a_module_that_resizes(self, size, resized, nested, device, dtype):
+        # The container draws the parameters for the size before the plain module.
+        image = torch.rand(1, 1, size, size, device=device, dtype=dtype)
+        boxes = torch.tensor([[[2.0, 2.0, 8.0, 8.0]]], device=device, dtype=dtype)
+        children = [nn.Upsample(size=(resized, resized)), RandomMosaic((6, 6), p=0.0)]
+        if nested:
+            children = [ImageSequential(*children)]
+        aug = AugmentationSequential(*children, data_keys=["input", "bbox_xyxy_edge"])
+        end = 6.0 if resized == 8 else 8.0
+        expected = torch.tensor([[[2.0, 2.0, end, end]]], device=device, dtype=dtype)
+
+        out_image, out_boxes = aug(image, boxes)
+        assert out_image.shape[-2:] == (6, 6)
+        self.assert_close(out_boxes, expected)
+        self.assert_close(aug(boxes, params=aug._params, data_keys=["bbox_xyxy_edge"]), expected)
+
+    @pytest.mark.parametrize("sequential", [False, True])
+    @pytest.mark.parametrize(
+        "size, expected",
+        [(8, [[1.0, 1.0, 3.0, 3.0], [4.0, 4.0, 6.0, 6.0]]), (6, [[1.0, 1.0, 3.0, 3.0], [4.0, 4.0, 8.0, 8.0]])],
+    )
+    def test_replay_of_unselected_boxes_alone_uses_the_recorded_size(self, size, expected, sequential, device, dtype):
+        image = torch.rand(1, 1, size, size, device=device, dtype=dtype)
+        boxes = torch.tensor([[[1.0, 1.0, 3.0, 3.0], [4.0, 4.0, 8.0, 8.0]]], device=device, dtype=dtype)
+        aug = RandomMosaic((6, 6), p=0.0, data_keys=["input", "bbox_xyxy_edge"])
+        if sequential:
+            aug = AugmentationSequential(RandomMosaic((6, 6), p=0.0), data_keys=["input", "bbox_xyxy_edge"])
+        params = aug.forward_parameters(image.shape)
+        out = aug(boxes, params=params, data_keys=["bbox_xyxy_edge"])
+        self.assert_close(out, torch.tensor([expected], device=device, dtype=dtype))
+
+    def test_min_bbox_size_applies_to_cropped_unselected_boxes(self, device, dtype):
+        image = torch.rand(1, 1, 8, 8, device=device, dtype=dtype)
+        boxes = torch.tensor([[[3.0, 0.0, 8.0, 4.0], [0.0, 0.0, 3.0, 3.0]]], device=device, dtype=dtype)
+        aug = RandomMosaic((4, 4), p=0.0, min_bbox_size=5.0, data_keys=["input", "bbox_xyxy_edge"])
+        expected = torch.tensor([[[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 3.0, 3.0]]], device=device, dtype=dtype)
+        self.assert_close(aug(image, boxes)[1], expected)
 
     @pytest.mark.parametrize("sequential", [False, True])
     @pytest.mark.parametrize("gate", [(1.0, 1.0, 1.0, 1.0), (1.0, 0.0, 1.0, 0.0)])

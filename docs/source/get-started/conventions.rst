@@ -634,7 +634,7 @@ Augmentations
   - Standalone ``RandomMosaic`` keeps the historical edge frame for bare keys.
     Use ``"bbox_xyxy_edge"`` or ``"bbox_edge"`` to keep that frame when moving the
     operation into a container. Both entry points agree on the four frame-named
-    box keys. Selected tensor boxes with zero width or height after clipping
+    box keys. Clipped tensor boxes with zero width or height
     export as zeros, even if they already had zero extent inside the window.
   - :class:`~kornia.augmentation.BoxFrameWarning` warns once per bare key and
     separately about mixed frames. Keep mixed keys when the inputs really do

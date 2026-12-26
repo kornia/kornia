@@ -75,10 +75,12 @@ class RandomMosaic(MixAugmentationBaseV2):
         - Both ``cropping_mode`` values take an ``output_size`` window of the composed canvas at the drawn corner,
           without rescaling; where the window passes the canvas edge it is zero. With an explicit ``output_size`` an
           unselected sample is zero-padded or cropped to that size rather than returned unchanged. The boxes of a
-          selected sample are translated with their tiles and clipped to the output window in their frame.
+          selected sample are translated with their tiles and clipped to the output window in their frame. When
+          ``output_size`` is smaller than the input in either dimension, the boxes of an unselected sample are
+          clipped to that window in the same way, and ``min_bbox_size`` applies to them too.
           Edge coordinates span ``[0, W_out] x [0, H_out]``. Pixel-centre coordinates span
-          ``[-0.5, W_out - 0.5] x [-0.5, H_out - 0.5]``. Selected tensor boxes with zero width or height
-          after clipping export as all-zero rows, even when they already had zero extent inside the window.
+          ``[-0.5, W_out - 0.5] x [-0.5, H_out - 0.5]``. Clipped tensor boxes with zero width or height
+          export as all-zero rows, even when they already had zero extent inside the window.
           They stay empty through later transforms in the same pipeline.
         - Use ``"bbox_xyxy_edge"`` or ``"bbox_edge"`` for edge coordinates and ``"bbox_xyxy_index"`` or
           ``"bbox_index"`` for pixel-centre coordinates. The bare ``"bbox_xyxy"`` and ``"bbox"`` tensor keys
@@ -86,12 +88,15 @@ class RandomMosaic(MixAugmentationBaseV2):
           pixel centres inside :class:`~kornia.augmentation.container.AugmentationSequential`.
         - A tensor box input comes back as one dense tensor. When the gate selects any sample, every row holds
           ``N * mosaic_grid[0] * mosaic_grid[1]`` boxes for ``N`` input boxes per sample: a selected row holds its
-          mosaic boxes, and an unselected row holds its own ``N`` boxes unchanged followed by all-zero padding rows
+          mosaic boxes, and an unselected row holds its own ``N`` boxes followed by all-zero padding rows
           (``[0, 0, 0, 0]`` in ``"bbox_xyxy"`` and ``"bbox_xywh"``, four ``(0, 0)`` vertices in ``"bbox"``), which
-          have zero area. When the gate selects no sample the boxes are returned unchanged with their ``N`` rows.
+          have zero area. When the gate selects no sample the boxes are returned with their ``N`` rows.
+        - The boxes of an unselected sample are unchanged unless ``output_size`` crops its image, as above.
+        - With an explicit ``output_size``, boxes passed together with an image follow the size of that image, also when
+          the parameters were recorded for another size. Boxes passed without an image follow the recorded size.
         - A list box input comes back as a list with one tensor per sample, from a direct call and from
           :class:`~kornia.augmentation.container.AugmentationSequential` alike, whatever the gate selects. An
-          unselected sample's tensor is its own boxes unchanged, with no padding rows. A selected sample's tensor
+          unselected sample's tensor is its own boxes, with no padding rows. A selected sample's tensor
           holds the boxes of each tile's source image, with no padding rows.
         - In either form, a selected sample's box that falls below ``min_bbox_size`` is zeroed by
           :meth:`~kornia.geometry.boxes.Boxes.filter_boxes_by_area`. It exports as exact zeros in every box
@@ -150,6 +155,76 @@ class RandomMosaic(MixAugmentationBaseV2):
             "cropping_mode": cropping_mode,
         }
 
+    def forward(
+        self,
+        *input: torch.Tensor,
+        params: Optional[Dict[str, torch.Tensor]] = None,
+        data_keys: Optional[List[Union[str, int, DataKey]]] = None,
+    ) -> Union[torch.Tensor, List[torch.Tensor]]:
+        if params is not None:
+            keys = self.data_keys if data_keys is None else [DataKey.get(key) for key in data_keys]
+            if DataKey.INPUT in keys:
+                params = self._params_for_image(params, input[keys.index(DataKey.INPUT)])
+        return super().forward(*input, params=params, data_keys=data_keys)
+
+    def _params_for_image(self, params: Dict[str, torch.Tensor], image: torch.Tensor) -> Dict[str, torch.Tensor]:
+        """Return params whose ``batch_shapes`` hold the size of ``image``, without changing the given ones.
+
+        The image can have another size than the params record: in a replay, or after a module that resizes it in a
+        container. The tiles and the crop of an unselected sample follow the image, so its boxes need that size.
+        """
+        batch_shapes = params.get("batch_shapes")
+        if (
+            self.flags["output_size"] is None  # The recorded size is then the output size too.
+            or batch_shapes is None
+            or len(batch_shapes) == 0
+            or image.dim() < 2
+            or is_exporting()
+            or batch_shapes[0, -2:].tolist() == list(image.shape[-2:])
+        ):
+            return params
+        batch_shapes = batch_shapes.clone()
+        batch_shapes[:, -2] = image.shape[-2]
+        batch_shapes[:, -1] = image.shape[-1]
+        return {**params, "batch_shapes": batch_shapes}
+
+    def transform_boxes(
+        self, input: Union[torch.Tensor, Boxes], params: Dict[str, torch.Tensor], flags: Dict[str, Any]
+    ) -> Boxes:
+        output = super().transform_boxes(input, params, flags)
+        output_size = flags["output_size"]
+        if output_size is None or len(params["batch_prob"]) == 0 or bool((params["batch_prob"] > 0.5).all()):
+            return output
+        height, width = params["batch_shapes"][0, -2:].tolist()
+        if output_size[0] < height or output_size[1] < width:
+            # ``apply_non_transform`` crops the unselected images to ``output_size``, so their boxes are cropped too.
+            # It has to come last, since the selected samples take tiles from the unselected ones. The selected boxes
+            # are already clipped and stay as they are.
+            output = output.clone()
+            self._clip_to_window(output, params, flags)
+        return output
+
+    def _clip_to_window(self, boxes: Boxes, params: Dict[str, torch.Tensor], flags: Dict[str, Any]) -> None:
+        """Clip boxes to the output window in place, dropping the empty ones and those below ``min_bbox_size``."""
+        # ``params["dst"]`` holds inclusive crop-window corners, so its far corner is the last pixel of the output.
+        # The window is that region in the frame of the boxes (#6710): ``[0, last + 1]`` for exclusive boxes, in the
+        # edge frame, and ``[-1/2, last + 1/2]`` for the pixel-centre storage of the bare and ``_index`` tensor keys.
+        # The bounds are derived before the cast to the box dtype: a 258-pixel bfloat16 output has the edge 258 but not
+        # the centre 257.
+        window_end = torch.as_tensor(params["dst"], device=boxes.device)[0, 2]
+        if boxes._index_frame:
+            window_end = window_end + 0.5
+        elif not boxes._inclusive:  # A legacy pickle still ends at the last pixel centre.
+            window_end = window_end + 1
+        window_end = window_end.to(boxes.dtype)[None]
+        window_start = torch.full_like(window_end, -0.5 if boxes._index_frame else 0.0)
+        boxes.clamp(window_start, window_end, inplace=True)
+        # Coincident endpoints span one pixel only in legacy pickles. For continuous regions, remove
+        # zero extents even if already present before clipping, so a later rotation cannot give them area.
+        if not boxes._inclusive or boxes._index_frame:
+            boxes._drop_empty()
+        boxes.filter_boxes_by_area(flags["min_bbox_size"], inplace=True)
+
     @torch.no_grad()
     def apply_transform_boxes(self, input: Boxes, params: Dict[str, torch.Tensor], flags: Dict[str, Any]) -> Boxes:
         to_apply = params["batch_prob"] > 0.5
@@ -157,18 +232,6 @@ class RandomMosaic(MixAugmentationBaseV2):
         # Boxes is BxNx4x2 only.
         batch_shapes = torch.as_tensor(params["batch_shapes"], device=input.device, dtype=input.dtype)
         offset = torch.zeros((len(to_apply), 2), device=input.device, dtype=input.dtype)  # Bx2
-        # ``params["dst"]`` holds inclusive crop-window corners, so its far corner is the last pixel of the output.
-        # The window is that region in the frame of the boxes (#6710): ``[0, last + 1]`` for exclusive boxes, in the
-        # edge frame, and ``[-1/2, last + 1/2]`` for the pixel-centre storage of the bare and ``_index`` tensor keys.
-        # The bounds are derived before the cast to the box dtype: a 258-pixel bfloat16 output has the edge 258 but not
-        # the centre 257.
-        offset_end = torch.as_tensor(params["dst"], device=input.device)[0, 2]
-        if input._index_frame:
-            offset_end = offset_end + 0.5
-        elif not input._inclusive:  # A legacy pickle still ends at the last pixel centre.
-            offset_end = offset_end + 1
-        offset_end = offset_end.to(input.dtype).repeat(input.data.shape[0], 1)
-        window_start = -0.5 if input._index_frame else 0.0
         idx = torch.arange(0, input.data.shape[0], device=input.device, dtype=torch.long)[to_apply]
 
         num_boxes = input.data.shape[1]
@@ -194,12 +257,7 @@ class RandomMosaic(MixAugmentationBaseV2):
                 else:
                     KORNIA_UNWRAP(maybe_out_boxes, Boxes).merge(_box, inplace=True)
         out_boxes: Boxes = KORNIA_UNWRAP(maybe_out_boxes, Boxes)
-        out_boxes.clamp(offset + window_start, offset_end, inplace=True)
-        # Coincident endpoints span one pixel only in legacy pickles. For continuous regions, remove
-        # zero extents even if already present before clipping, so a later rotation cannot give them area.
-        if not out_boxes._inclusive or out_boxes._index_frame:
-            out_boxes._drop_empty()
-        out_boxes.filter_boxes_by_area(flags["min_bbox_size"], inplace=True)
+        self._clip_to_window(out_boxes, params, flags)
 
         if not bool(to_apply.all()):
             # An unselected sample keeps its own boxes unchanged, followed by padding up to the mosaic box count.
