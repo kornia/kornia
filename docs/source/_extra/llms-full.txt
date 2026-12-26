@@ -2,7 +2,7 @@
 
 > Kornia is a differentiable computer vision library for PyTorch. Classic CV operations (color, filtering, geometric transforms, camera/epipolar geometry, augmentation) are implemented as batched, GPU-ready, autograd-friendly tensor operations. Everything is `torch.Tensor` in, `torch.Tensor` out; OpenCV is not a dependency.
 
-Install: `pip install kornia`. Kornia 0.10.0 requires Python ≥ 3.11 and PyTorch ≥ 2.5.1; its other runtime dependencies are NumPy ≥ 1.21 and `kornia_rs` ≥ 0.2.0 (image I/O). `RANSAC(compile=True)` needs PyTorch ≥ 2.14. What exports to ONNX and compiles in one graph: <https://kornia.readthedocs.io/en/latest/get-started/export-support.html>. Half precision and devices: <https://kornia.readthedocs.io/en/latest/get-started/precision.html>.
+Install: `pip install kornia`. Kornia 0.10.0 requires Python ≥ 3.11, PyTorch ≥ 2.5.1 and `kornia_rs` ≥ 0.2.0. Install `kornia[io]` for NumPy ≥ 1.21, image files, array conversion and binary PLY, or `kornia[image]` for Pillow as well. `RANSAC(compile=True)` needs PyTorch ≥ 2.14. What exports to ONNX and compiles in one graph: <https://kornia.readthedocs.io/en/latest/get-started/export-support.html>. Half precision and devices: <https://kornia.readthedocs.io/en/latest/get-started/precision.html>.
 
 ## When to use Kornia
 
@@ -39,12 +39,11 @@ Kornia pays off where a hand-written version gets long or fragile, or where the 
 - **Compiles and exports.** Nearly all probed operator configurations run under `torch.compile` and match eager,
   and over 1,000 export to ONNX; the result for every operator is on the
   [export support page](https://kornia.readthedocs.io/en/latest/get-started/export-support.html).
-- **Fast where it is designed to be: batched tensors on a GPU.** In the published 0.10.0 flagship benchmarks
-  (RTX 4090, batch 32), many filters, warps, feature-matching steps and image metrics run about 10× to 70× faster in
-  eager mode than per-image OpenCV or scikit-image on the CPU, and `torch.compile` takes several of them past 100×.
-  On the small overlap with torchvision on the same GPU, eager Kornia is slower; compiled Kornia is faster for hue,
-  color jitter and Gaussian blur and still slower for flips, crops and brightness. OpenCV wins single-image `uint8` CPU
-  work. Results vary with hardware and workload; every number, win and loss is published on the
+- **Batched GPU performance.** In the 0.10.0 benchmarks (`7c7ec7bb3`, RTX 4090, batch 32), eager
+  `warp_perspective` ran 11× faster and `remap` 64× faster than per-image OpenCV on the i7-14700K.
+  With `torch.compile`, `remap` reached 114× the OpenCV throughput. On the same GPU, eager Kornia was
+  faster than torchvision for normalization and slower for Gaussian blur. Compiling Kornia reversed the
+  Gaussian blur result. Results vary by hardware and workload. See the full comparison on the
   [performance page](https://kornia.readthedocs.io/en/latest/get-started/performance.html).
 
 These operators run on the input's device with no NumPy round trip, and most are differentiable; robust estimation
@@ -226,54 +225,30 @@ The result block below lists, per machine, only each suite's fastest and slowest
 - Result set: kornia 0.10.0, committed in `benchmarks/results/0.10.0/` (per-machine
   snapshots, the newest of each suite; reproduce with `python benchmarks/<dir>/<script>.py
   --contribute benchmarks/results`, the script each suite maps to in `benchmarks/README.md`).
-- augmentation on apple-m1-pro/cpu (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall opencv RandomGrayscale@8 at 104130 img/s; slowest kornia op ColorJiggle@1 at 290 img/s.
-- augmentation on apple-m1-pro/mps (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall opencv RandomGrayscale@8 at 104013 img/s; slowest kornia op ColorJiggle@1 at 216 img/s.
-- augmentation on i7-14700k-rtx-4090/cpu (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall opencv RandomHorizontalFlip@1 at 269917 img/s; slowest kornia op ColorJiggle@32 at 413 img/s.
-- augmentation on i7-14700k-rtx-4090/cuda (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall torchvision v2 RandomHorizontalFlip@32 at 1807923 img/s; slowest kornia op RandomPerspective@1 at 523 img/s.
-- color on apple-m1-pro/cpu (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall opencv (stacked) rgb_to_grayscale@32 at 281769 img/s; slowest kornia op rgb_to_lab@1 at 681 img/s.
-- color on apple-m1-pro/mps (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall opencv (stacked) rgb_to_grayscale@32 at 294744 img/s; slowest kornia op rgb_to_lab@1 at 735 img/s.
-- color on i7-14700k-rtx-4090/cpu (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall opencv (stacked) rgb_to_grayscale@32 at 258999 img/s; slowest kornia op rgb_to_lab@8 at 765 img/s.
-- color on i7-14700k-rtx-4090/cuda (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall torchvision v2 rgb_to_grayscale@32 at 1078462 img/s; slowest kornia op hsv_to_rgb@1 at 3229 img/s.
-- contrib on apple-m1-pro/cpu (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall kornia-rs connected_components_union_find@1 at 15926 img/s; slowest kornia op distance_transform@1 at 63 img/s.
-- contrib on apple-m1-pro/mps (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall kornia-rs connected_components_union_find@1 at 13271 img/s; slowest kornia op connected_components_union_find@1 at 130 img/s.
-- contrib on i7-14700k-rtx-4090/cpu (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall opencv connected_components_union_find@1 at 33386 img/s; slowest kornia op distance_transform@32 at 154 img/s.
-- contrib on i7-14700k-rtx-4090/cuda (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall opencv connected_components_union_find@1 at 38974 img/s; slowest kornia op connected_components_union_find@1 at 637 img/s.
-- enhance on apple-m1-pro/cpu (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall kornia (compiled) normalize@32 at 64565 img/s; slowest kornia op adjust_hue@1 at 386 img/s.
-- enhance on apple-m1-pro/mps (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall kornia (compiled) normalize@32 at 51162 img/s; slowest kornia op equalize_clahe@32 at 123 img/s.
-- enhance on i7-14700k-rtx-4090/cpu (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall kornia (compiled) normalize@8 at 91711 img/s; slowest kornia op equalize_clahe@32 at 334 img/s.
-- enhance on i7-14700k-rtx-4090/cuda (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall torchvision v2 adjust_gamma@32 at 1925090 img/s; slowest kornia op equalize_clahe@1 at 854 img/s.
-- feature on apple-m1-pro/cpu (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall opencv harris_response@1 at 4373 items/s; slowest kornia op SIFTFeature@1 at 12 items/s.
-- feature on apple-m1-pro/mps (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall kornia (compiled) gftt_response@32 at 12930 items/s; slowest kornia op SIFTFeature@32 at 22 items/s.
-- feature on i7-14700k-rtx-4090/cpu (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall opencv harris_response@8 at 4625 items/s; slowest kornia op SIFTFeature@1 at 20 items/s.
-- feature on i7-14700k-rtx-4090/cuda (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall kornia (compiled) gftt_response@32 at 152575 items/s; slowest kornia op SIFTFeature@8 at 36 items/s.
-- feature-laf-ops on apple-m1-pro/cpu (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall kornia (compiled) laf_is_inside_image@1,n_lafs=20000 at 227592235 LAFs/s; slowest kornia op extract_patches_from_pyramid@1,n_lafs=2000 at 38868 LAFs/s.
-- feature-laf-ops on apple-m1-pro/mps (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall kornia (compiled) laf_is_inside_image@1,n_lafs=20000 at 77109670 LAFs/s; slowest kornia op extract_patches_from_pyramid@1,n_lafs=2000 at 107897 LAFs/s.
-- feature-laf-ops on i7-14700k-rtx-4090/cpu (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall kornia (compiled) laf_is_inside_image@1,n_lafs=20000 at 1062835019 LAFs/s; slowest kornia op extract_patches_from_pyramid@8,n_lafs=2000 at 78739 LAFs/s.
-- feature-laf-ops on i7-14700k-rtx-4090/cuda (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall kornia (compiled) laf_is_inside_image@1,n_lafs=20000 at 710818342 LAFs/s; slowest kornia op extract_patches_from_pyramid@1,n_lafs=2000 at 1315138 LAFs/s.
-- filters on apple-m1-pro/cpu (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall kornia-rs gaussian_blur2d@1 at 30240 img/s; slowest kornia op bilateral_blur@32 at 144 img/s.
-- filters on apple-m1-pro/mps (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall kornia (compiled) box_blur_separable@32 at 36896 img/s; slowest kornia op median_blur@1 at 59 img/s.
-- filters on i7-14700k-rtx-4090/cpu (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall opencv gaussian_blur2d@8 at 50393 img/s; slowest kornia op median_blur@32 at 86 img/s.
-- filters on i7-14700k-rtx-4090/cuda (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall kornia (compiled) laplacian@32 at 401914 img/s; slowest kornia op canny@1 at 501 img/s.
-- geometry on apple-m1-pro/cpu (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall kornia (compiled) get_perspective_transform@32 at 1250781 items/s; slowest kornia op warp_perspective@1 at 901 items/s.
-- geometry on apple-m1-pro/mps (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall opencv get_perspective_transform@8 at 838014 items/s; slowest kornia op rotate_shared@1 at 764 items/s.
-- geometry on i7-14700k-rtx-4090/cpu (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall opencv get_perspective_transform@32 at 1087830 items/s; slowest kornia op remap@32 at 1596 items/s.
-- geometry on i7-14700k-rtx-4090/cuda (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall kornia (eager) resize@32 at 1352231 items/s; slowest kornia op rotate_shared@1 at 611 items/s.
-- io on apple-m1-pro/cpu (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall torchvision load_jpeg@1 at 4557 img/s; slowest kornia op load_png@32 at 1133 img/s.
-- io on apple-m1-pro/mps (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall opencv load_jpeg@1 at 4194 img/s; slowest kornia op load_png@32 at 840 img/s.
-- io on i7-14700k-rtx-4090/cpu (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall opencv load_jpeg@1 at 6833 img/s; slowest kornia op load_png@32 at 2554 img/s.
-- io on i7-14700k-rtx-4090/cuda (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall opencv load_jpeg@1 at 6477 img/s; slowest kornia op load_png@32 at 2214 img/s.
-- losses on apple-m1-pro/cpu (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall kornia (eager) total_variation@32 at 3505 img/s; slowest kornia op ssim_loss@32 at 24 img/s.
-- losses on apple-m1-pro/mps (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall kornia (compiled) binary_focal_loss_with_logits@32 at 23869 img/s; slowest kornia op dice_loss@8 at 199 img/s.
-- losses on i7-14700k-rtx-4090/cpu (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall kornia (compiled) total_variation@8 at 7903 img/s; slowest kornia op ssim_loss@32 at 81 img/s.
-- losses on i7-14700k-rtx-4090/cuda (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall kornia (compiled) binary_focal_loss_with_logits@32 at 122738 img/s; slowest kornia op ssim_loss@1 at 386 img/s.
-- metrics on apple-m1-pro/cpu (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall kornia (eager) psnr@32 at 34121 img/s; slowest kornia op ssim@32 at 31 img/s.
-- metrics on apple-m1-pro/mps (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall kornia (eager) psnr@32 at 48271 img/s; slowest kornia op ssim@1 at 366 img/s.
-- metrics on i7-14700k-rtx-4090/cpu (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall kornia (compiled) psnr@8 at 68326 img/s; slowest kornia op ssim@32 at 319 img/s.
-- metrics on i7-14700k-rtx-4090/cuda (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall kornia (compiled) psnr@32 at 566261 img/s; slowest kornia op ssim@1 at 996 img/s.
-- morphology on apple-m1-pro/cpu (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall opencv erosion@32 at 24304 img/s; slowest kornia op gradient@1 at 297 img/s.
-- morphology on apple-m1-pro/mps (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall opencv dilation@32 at 24248 img/s; slowest kornia op gradient@1 at 242 img/s.
-- morphology on i7-14700k-rtx-4090/cpu (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall opencv dilation@1 at 67075 img/s; slowest kornia op gradient@32 at 225 img/s.
-- morphology on i7-14700k-rtx-4090/cuda (kornia 0.10.0 @ 209eec00f, 2026-12-23): fastest overall kornia (compiled) erosion@32 at 170712 img/s; slowest kornia op gradient@1 at 5516 img/s.
+- augmentation on i7-14700k-rtx-4090/cpu (kornia 0.10.0 @ 7c7ec7bb3, 2026-12-26): fastest overall opencv RandomHorizontalFlip@1 at 259398 img/s; slowest kornia op ColorJiggle@32 at 359 img/s.
+- augmentation on i7-14700k-rtx-4090/cuda (kornia 0.10.0 @ 7c7ec7bb3, 2026-12-26): fastest overall torchvision v2 RandomHorizontalFlip@32 at 1666694 img/s; slowest kornia op RandomPerspective@1 at 512 img/s.
+- color on i7-14700k-rtx-4090/cpu (kornia 0.10.0 @ 7c7ec7bb3, 2026-12-26): fastest overall opencv (stacked) rgb_to_grayscale@32 at 246194 img/s; slowest kornia op rgb_to_lab@8 at 677 img/s.
+- color on i7-14700k-rtx-4090/cuda (kornia 0.10.0 @ 7c7ec7bb3, 2026-12-26): fastest overall torchvision v2 rgb_to_grayscale@32 at 1085664 img/s; slowest kornia op hsv_to_rgb@1 at 2936 img/s.
+- contrib on i7-14700k-rtx-4090/cpu (kornia 0.10.0 @ 7c7ec7bb3, 2026-12-26): fastest overall opencv connected_components_union_find@1 at 32958 img/s; slowest kornia op distance_transform@32 at 149 img/s.
+- contrib on i7-14700k-rtx-4090/cuda (kornia 0.10.0 @ 7c7ec7bb3, 2026-12-26): fastest overall kornia (compiled) distance_transform@32 at 40338 img/s; slowest kornia op connected_components_union_find@1 at 578 img/s.
+- enhance on i7-14700k-rtx-4090/cpu (kornia 0.10.0 @ 7c7ec7bb3, 2026-12-26): fastest overall kornia (compiled) normalize@8 at 94349 img/s; slowest kornia op equalize_clahe@32 at 306 img/s.
+- enhance on i7-14700k-rtx-4090/cuda (kornia 0.10.0 @ 7c7ec7bb3, 2026-12-26): fastest overall torchvision v2 adjust_gamma@32 at 1780355 img/s; slowest kornia op equalize_clahe@1 at 680 img/s.
+- feature on i7-14700k-rtx-4090/cpu (kornia 0.10.0 @ 7c7ec7bb3, 2026-12-26): fastest overall opencv harris_response@1 at 4640 items/s; slowest kornia op SIFTFeature@1 at 18 items/s.
+- feature on i7-14700k-rtx-4090/cuda (kornia 0.10.0 @ 7c7ec7bb3, 2026-12-26): fastest overall kornia (compiled) harris_response@32 at 154210 items/s; slowest kornia op SIFTFeature@32 at 39 items/s.
+- feature-laf-ops on i7-14700k-rtx-4090/cpu (kornia 0.10.0 @ 7c7ec7bb3, 2026-12-26): fastest overall kornia (compiled) laf_is_inside_image@1,n_lafs=20000 at 997450865 LAFs/s; slowest kornia op extract_patches_from_pyramid@8,n_lafs=2000 at 76062 LAFs/s.
+- feature-laf-ops on i7-14700k-rtx-4090/cuda (kornia 0.10.0 @ 7c7ec7bb3, 2026-12-26): fastest overall kornia (compiled) laf_is_inside_image@1,n_lafs=20000 at 699018037 LAFs/s; slowest kornia op extract_patches_from_pyramid@1,n_lafs=2000 at 1253400 LAFs/s.
+- filters on i7-14700k-rtx-4090/cpu (kornia 0.10.0 @ 7c7ec7bb3, 2026-12-26): fastest overall opencv gaussian_blur2d@8 at 47528 img/s; slowest kornia op median_blur@32 at 83 img/s.
+- filters on i7-14700k-rtx-4090/cuda (kornia 0.10.0 @ 7c7ec7bb3, 2026-12-26): fastest overall kornia (compiled) box_blur_separable@32 at 405050 img/s; slowest kornia op canny@1 at 474 img/s.
+- geometry on i7-14700k-rtx-4090/cpu (kornia 0.10.0 @ 7c7ec7bb3, 2026-12-26): fastest overall opencv get_perspective_transform@32 at 1014528 items/s; slowest kornia op remap@32 at 1533 items/s.
+- geometry on i7-14700k-rtx-4090/cuda (kornia 0.10.0 @ 7c7ec7bb3, 2026-12-26): fastest overall kornia (eager) resize@32 at 1301753 items/s; slowest kornia op rotate_shared@1 at 757 items/s.
+- io on i7-14700k-rtx-4090/cpu (kornia 0.10.0 @ 7c7ec7bb3, 2026-12-26): fastest overall opencv load_jpeg@1 at 6241 img/s; slowest kornia op load_png@32 at 2382 img/s.
+- io on i7-14700k-rtx-4090/cuda (kornia 0.10.0 @ 7c7ec7bb3, 2026-12-26): fastest overall opencv load_jpeg@1 at 6273 img/s; slowest kornia op load_png@32 at 2024 img/s.
+- losses on i7-14700k-rtx-4090/cpu (kornia 0.10.0 @ 7c7ec7bb3, 2026-12-26): fastest overall kornia (compiled) total_variation@8 at 7356 img/s; slowest kornia op ssim_loss@32 at 74 img/s.
+- losses on i7-14700k-rtx-4090/cuda (kornia 0.10.0 @ 7c7ec7bb3, 2026-12-26): fastest overall kornia (compiled) total_variation@32 at 111930 img/s; slowest kornia op ssim_loss@1 at 486 img/s.
+- metrics on i7-14700k-rtx-4090/cpu (kornia 0.10.0 @ 7c7ec7bb3, 2026-12-26): fastest overall kornia (compiled) psnr@8 at 64984 img/s; slowest kornia op ssim@32 at 298 img/s.
+- metrics on i7-14700k-rtx-4090/cuda (kornia 0.10.0 @ 7c7ec7bb3, 2026-12-26): fastest overall kornia (eager) psnr@32 at 497795 img/s; slowest kornia op ssim@1 at 974 img/s.
+- morphology on i7-14700k-rtx-4090/cpu (kornia 0.10.0 @ 7c7ec7bb3, 2026-12-26): fastest overall opencv erosion@1 at 54997 img/s; slowest kornia op gradient@32 at 212 img/s.
+- morphology on i7-14700k-rtx-4090/cuda (kornia 0.10.0 @ 7c7ec7bb3, 2026-12-26): fastest overall kornia (compiled) erosion@32 at 166210 img/s; slowest kornia op opening@1 at 5121 img/s.
 <!-- BENCH:END -->
 
 ## Links
