@@ -365,6 +365,26 @@ class TestRandomCutMixV2(BaseTester):
         )
         self.assert_close(out_label[0, :, 2], torch.tensor([0.5, 0.5], device=device, dtype=label_dtype))
 
+    @pytest.mark.parametrize("use_correct_lambda, expected", [(True, 0.75), (False, 0.25)])
+    def test_cutmix_lambda_with_float16_image_shape(self, device, dtype, use_correct_lambda, expected):
+        # A float16 cut_size also makes image_shape float16. Each side fits, but 256 * 256 overflows.
+        aug = RandomCutMixV2(
+            cut_size=torch.tensor([0.75, 0.75], dtype=torch.float16),
+            data_keys=["input", "class"],
+            use_correct_lambda=use_correct_lambda,
+        )
+        image = torch.zeros(2, 1, 256, 256, device=device, dtype=dtype)
+        image[1] = 1
+        params = aug.forward_parameters(image.shape)
+        params["mix_pairs"] = torch.tensor([[1, 0]])
+
+        mixed, labels = aug(image, torch.arange(2, device=device), params=params)
+
+        # The swapped 128 x 128 patches cover exactly a quarter of each image, wherever they land.
+        changed = (mixed != image).float().mean(dim=(1, 2, 3))
+        self.assert_close(changed, torch.full_like(changed, 0.25))
+        self.assert_close(labels[0, :, 2], labels.new_full((2,), expected))
+
     def test_full_image_cut_pastes_the_whole_partner_4730(self, device, dtype):
         # kornia#4730: a full-image cut used to start at -1, so the box sat one pixel outside the image and the
         # last row and column kept the original pixels while lambda reported a full cut.
