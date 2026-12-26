@@ -76,7 +76,6 @@ _CALL_STATE = (
     "_lazy_matrix_args",
     "_transform_matrix_params",
     "_transform_matrix_params_snapshot",
-    "_transform_matrix_gate_override",
     "_transform_matrices",
     "input_dtype",
     "mask_dtype",
@@ -362,7 +361,7 @@ class TestONNXExportMixin(BaseTester):
         self.assert_close(output, torch.cat([dark, (dark + 0.6).flip(-1)]))
         self.assert_close(moved, expected)
         self.assert_close(seq(points, params=params, data_keys=["keypoints"]), expected)
-        before = flip._transform_matrix_gate_override
+        before = flip._transform_matrix_params_snapshot
 
         # Export the same child on 4 x 4 dummies without an INPUT gate override.
         model = ImageSequential().to_onnx(save=False, model=flip, output_shape=[2, 3, 4, 4], **self._STATIC, **exporter)
@@ -372,7 +371,7 @@ class TestONNXExportMixin(BaseTester):
 
         self.assert_close(seq(points, params=params, data_keys=["keypoints"]), expected)
         self.assert_close(seq.inverse(moved, params=params, data_keys=["keypoints"]), points)
-        assert flip._transform_matrix_gate_override is before
+        assert flip._transform_matrix_params_snapshot is before
         assert params[0].data["batch_prob"].tolist() == [0, 0]
 
     @pytest.mark.parametrize("exporter", _EXPORTERS)

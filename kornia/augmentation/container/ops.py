@@ -28,7 +28,7 @@ from kornia.augmentation.utils.box_frames import _BOX_KEYS, _KEYPOINT_KEYS
 from kornia.augmentation.utils.helpers import deepcopy_dict, override_parameters
 from kornia.constants import DataKey
 from kornia.core.ops import _constant_tensor
-from kornia.core.utils import is_exporting
+from kornia.core.utils import is_compiling, is_exporting
 from kornia.geometry.boxes import Boxes
 from kornia.geometry.keypoints import Keypoints
 
@@ -57,24 +57,42 @@ class _TPSFrameState:
     """Call-local realized TPS canvases, published only after the enclosing call succeeds."""
 
     def __init__(self) -> None:
-        self.frames: Dict[int, tuple[Dict[str, Any], torch.Tensor]] = {}
-        self.saved: Dict[int, tuple[Dict[str, Any], Dict[str, Any]]] = {}
+        self.frames: list[tuple[Dict[str, Any], torch.Tensor, tuple[int, ...]]] = []
+        self.saved: list[tuple[Dict[str, Any], Dict[str, Any]]] = []
 
-    def record(self, params: Dict[str, Any], frame: torch.Tensor) -> None:
-        self.frames[id(params)] = (params, frame)
+    @staticmethod
+    def _same_draw(previous: Dict[str, Any], params: Dict[str, Any]) -> bool:
+        if is_compiling():
+            # Older Dynamo cannot compare the identity of traced dictionaries. The source tensors distinguish
+            # normal sampled draws, and remain the same objects across the image and annotation dispatches.
+            return all(previous[key] is params[key] for key in ("src", "dst", "forward_input_shape", "batch_prob"))
+        return previous is params
+
+    def record(self, params: Dict[str, Any], frame: torch.Tensor, shape: tuple[int, ...]) -> None:
+        # Compare dictionary identity directly; older Dynamo cannot take id() of a traced dictionary.
+        for index, (previous, _, previous_shape) in enumerate(self.frames):
+            if self._same_draw(previous, params):
+                if previous_shape != shape:
+                    # A single saved dictionary cannot represent different realized canvases on replay.
+                    raise ValueError("TPS draws on different canvases require distinct parameter dictionaries.")
+                self.frames[index] = (params, frame, shape)
+                return
+        self.frames.append((params, frame, shape))
 
     def record_saved(self, params: Dict[str, Any], overrides: Dict[str, Any]) -> None:
         if overrides:
-            self.saved[id(params)] = (params, overrides)
+            self.saved.append((params, overrides))
 
     def frame(self, params: Dict[str, Any]) -> Optional[torch.Tensor]:
-        entry = self.frames.get(id(params))
-        return None if entry is None else entry[1]
+        for previous, frame, _ in self.frames:
+            if self._same_draw(previous, params):
+                return frame
+        return None
 
     def publish(self) -> None:
-        for params, frame in self.frames.values():
+        for params, frame, _ in self.frames:
             params["forward_input_shape"] = frame
-        for params, overrides in self.saved.values():
+        for params, overrides in self.saved:
             params.update(overrides)
 
 
@@ -90,7 +108,7 @@ class _ImageDraw(ParamItem):
 
     original: ParamItem
     matrix: Optional[torch.Tensor] = None
-    matrix_gate: Optional[torch.Tensor] = None
+    matrix_params_snapshot: Optional[tuple[tuple[str, Any, int, Optional[torch.Tensor]], ...]] = None
 
 
 def _remember_repeated_draws(module: nn.Module, param: ParamItem, seen: set[int]) -> ParamItem:
@@ -186,19 +204,23 @@ def _filter_child_options(module: nn.Module, extra_args: Optional[Dict[str, Any]
                 **{
                     key: value
                     for key, value in image_options.options.items()
-                    if key in supported and key != "forward_input_shape"
+                    if key in _TPS_CONTROL_KEYS and key in supported
                 },
             }
         # The realized canvas has one owner: the image dispatch records it for this call.
         filtered.pop("forward_input_shape", None)
     elif image_options is not None:
-        if (
-            isinstance(module, (K.RigidAffineAugmentationBase2D, K.RigidAffineAugmentationBase3D))
-            and not isinstance(module, K.IntensityAugmentationBase2D)
-            and "batch_prob" in image_options.options
-            and "batch_prob" in supported
+        if isinstance(module, (K.RigidAffineAugmentationBase2D, K.RigidAffineAugmentationBase3D)) and not isinstance(
+            module, K.IntensityAugmentationBase2D
         ):
-            filtered["batch_prob"] = image_options.options["batch_prob"]
+            # Share the actual image parameter draw by default. Mask-specific overrides were removed from the
+            # carrier at dispatch; explicit per-key coordinate overrides remain supported.
+            parameter_keys = _parameter_keys(param.data)
+            for key, value in image_options.options.items():
+                if key in parameter_keys and key != "forward_input_shape":
+                    filtered.setdefault(key, value)
+            if "batch_prob" in image_options.options and "batch_prob" in parameter_keys:
+                filtered["batch_prob"] = image_options.options["batch_prob"]
         if isinstance(module, K.container.ImageSequentialBase) or any(
             isinstance(child, K.RandomThinPlateSpline) for child in module.modules()
         ):
@@ -268,7 +290,7 @@ def _stage_tps_image_params(
     # The realized frame and saved parameter overrides are published only on success.
     realized = _constant_tensor(input.shape, device=frame.device, dtype=frame.dtype)
     if state is not None:
-        state.record(params, realized)
+        state.record(params, realized, tuple(input.shape))
         if extra_args.get("save_kwargs", False):
             state.record_saved(params, {key: value for key, value in extra_args.items() if key in params})
     return {**params, "forward_input_shape": realized}
@@ -318,26 +340,24 @@ class SequentialOpsInterface(Generic[T], metaclass=ABCMeta):
         extra_args = _filter_child_options(module, extra_args, param)
         params = cls.get_instance_module_param(param)
         overrides = {key: value for key, value in extra_args.items() if key in params}
-        # Repeated occurrences retain their image matrices for this call, subject to the same effective-gate
-        # contract as the ordinary cache. A mask with an independently supplied gate must not reuse a skipped draw.
+        effective_params = {**params, **overrides} if overrides else params
+        # Repeated occurrences use the same full effective-draw check as the ordinary matrix cache.
         if (
             isinstance(param, _ImageDraw)
             and param.matrix is not None
-            and not any(key != "batch_prob" for key in overrides)
-            and param.matrix_gate is overrides.get("batch_prob", params["batch_prob"])
+            and module._snapshot_matches_params(param.matrix_params_snapshot, effective_params)
         ):
             return param.matrix
         # The image call records the params dict it was given, and its values and their versions, next to the matrix
         # it computed. The matrix is reused while the dict holds the same values unedited: the annotations of the same
         # draw share it, and a replay after a caller replaced or edited a value is recomputed from the values.
-        # Reuse the matrix for the same effective image gate; recompute a different replay from its parameters.
+        # Reuse the matrix for the same effective image draw; recompute a different replay from its parameters.
         matches = getattr(module, "_matrix_matches_params", None)
         if not is_exporting() and matches is not None and matches(params, overrides):
             transform = getattr(module, "transform_matrix", None)
             if transform is not None:
                 return transform
 
-        effective_params = {**params, **overrides} if overrides else params
         forward_input_shape = effective_params.get("forward_input_shape")
         if forward_input_shape is None:
             raise ValueError("`forward_input_shape` is required to replay geometric annotations without an image.")
@@ -350,6 +370,10 @@ class SequentialOpsInterface(Generic[T], metaclass=ABCMeta):
         device = reference.device if reference is not None else forward_input_shape.device
         dtype = reference.dtype if reference is not None and torch.is_floating_point(reference) else torch.float32
         input_shape = tuple(forward_input_shape.tolist())
+        if is_compiling() and isinstance(module, K.RigidAffineAugmentationBase2D):
+            # A replay's per-sample draw supplies a static batch dimension; extracting it from the
+            # shape tensor creates an unbacked symbol that cannot be compared to the matrix batch.
+            input_shape = (effective_params["batch_prob"].numel(), *input_shape[1:])
         padding_size = effective_params.get("padding_size")
         if (
             not is_exporting()
@@ -412,6 +436,36 @@ class SequentialOpsInterface(Generic[T], metaclass=ABCMeta):
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
         """
         raise NotImplementedError
+
+
+def _saved_draws(param: ParamItem) -> list[tuple[Dict[str, Any], Dict[str, Any]]]:
+    """Snapshot parameter dictionaries for a label call that explicitly saves overrides."""
+    if isinstance(param.data, dict):
+        return [(param.data, dict(param.data))]
+    if isinstance(param.data, list):
+        items: list[tuple[Dict[str, Any], Dict[str, Any]]] = []
+        for child in param.data:
+            item = child.param if isinstance(child, PatchParamItem) else child
+            items.extend(_saved_draws(item))
+        return items
+    return []
+
+
+def _defer_label_saves(
+    saved: list[tuple[Dict[str, Any], Dict[str, Any]]], pending: list[tuple[Dict[str, Any], Dict[str, Any]]]
+) -> None:
+    """Restore the input draw for subsequent keys, retaining successful parameter overrides for publication."""
+    for params, before in saved:
+        overrides = {key: value for key, value in params.items() if key not in before or value is not before[key]}
+        if overrides:
+            pending.append((params, overrides))
+        params.clear()
+        params.update(before)
+
+
+def _publish_label_saves(pending: list[tuple[Dict[str, Any], Dict[str, Any]]]) -> None:
+    for params, overrides in pending:
+        params.update(overrides)
 
 
 class AugmentationSequentialOps:
@@ -480,6 +534,7 @@ class AugmentationSequentialOps:
         extra_args: Dict[DataKey, Dict[str, Any]],
         data_keys: Optional[Union[List[str], List[int], List[DataKey]]] = None,
         _tps_state: Optional[_TPSFrameState] = None,
+        _label_saves: Optional[list[tuple[Dict[str, Any], Dict[str, Any]]]] = None,
     ) -> Union[DataType, SequenceDataType]:
         """Apply one module to all inputs according to their data keys.
 
@@ -537,15 +592,14 @@ class AugmentationSequentialOps:
 
         input_options = extra_args.get(DataKey.INPUT, {})
         has_tps = any(isinstance(child, K.RandomThinPlateSpline) for child in module.modules())
-        image_options: Dict[str, Any] = {}
-        if "batch_prob" in input_options:
-            image_options["batch_prob"] = input_options["batch_prob"]
+        image_options = {key: value for key, value in input_options.items() if key in _parameter_keys(param.data)}
         if has_tps:
             for key in _TPS_CONTROL_KEYS:
                 if key in input_options:
                     image_options[key] = input_options[key]
         carrier = _TPSImageOptions(image_options, state=_tps_state) if has_tps or image_options else None
         outputs = list(arg)
+        pending_saves: list[tuple[Dict[str, Any], Dict[str, Any]]] = [] if _label_saves is None else _label_saves
         for index in order:
             inp, dcate = arg[index], _data_keys[index]
             op = self._get_op(dcate)
@@ -553,13 +607,29 @@ class AugmentationSequentialOps:
             if carrier is not None and (
                 (op is InputSequentialOps and has_tps)
                 or (op in (BoxSequentialOps, KeypointSequentialOps) and (has_tps or image_options))
+                or (op is MaskSequentialOps and image_options)
             ):
-                # Carry image controls through nested containers without applying TPS src/dst to sibling transforms.
-                extra_arg = {**extra_arg, _TPS_IMAGE_OPTIONS: carrier}
-            if dcate.name == "MASK" and isinstance(inp, list):
-                outputs[index] = MaskSequentialOps.transform_list(inp, module, param=param, extra_args=extra_arg)
-            else:
-                outputs[index] = op.transform(inp, module, param=param, extra_args=extra_arg)
+                # Masks can explicitly override their own geometry. Otherwise carry the image draw through nesting.
+                selected = (
+                    _TPSImageOptions({key: value for key, value in image_options.items() if key not in extra_arg})
+                    if op is MaskSequentialOps
+                    else carrier
+                )
+                extra_arg = {**extra_arg, _TPS_IMAGE_OPTIONS: selected}
+            saved = (
+                _saved_draws(param)
+                if len(arg) > 1 and op is not InputSequentialOps and extra_arg.get("save_kwargs", False)
+                else []
+            )
+            try:
+                if dcate.name == "MASK" and isinstance(inp, list):
+                    outputs[index] = MaskSequentialOps.transform_list(inp, module, param=param, extra_args=extra_arg)
+                else:
+                    outputs[index] = op.transform(inp, module, param=param, extra_args=extra_arg)
+            finally:
+                _defer_label_saves(saved, pending_saves)
+        if _label_saves is None:
+            _publish_label_saves(pending_saves)
         if len(outputs) == 1 and isinstance(outputs, (list, tuple)):
             return outputs[0]
         return outputs
@@ -587,21 +657,34 @@ class AugmentationSequentialOps:
         """
         _data_keys = self.preproc_datakeys(data_keys)
         input_options = extra_args.get(DataKey.INPUT, {})
-        image_options: Dict[str, Any] = {}
-        if "batch_prob" in input_options:
-            image_options["batch_prob"] = input_options["batch_prob"]
+        image_options = {key: value for key, value in input_options.items() if key in _parameter_keys(param.data)}
         carrier = _TPSImageOptions(image_options) if image_options else None
         outputs = []
+        pending_saves: list[tuple[Dict[str, Any], Dict[str, Any]]] = []
         for inp, dcate in zip(arg, _data_keys):
             op = self._get_op(dcate)
             extra_arg = extra_args.get(dcate, {})
-            if carrier is not None and op in (BoxSequentialOps, KeypointSequentialOps):
-                extra_arg = {**extra_arg, _TPS_IMAGE_OPTIONS: carrier}
-            if dcate.name == "MASK" and isinstance(inp, list):
-                # Mirror ``transform``: a list of masks is inverted element by element.
-                outputs.append(MaskSequentialOps.inverse_list(inp, module, param=param, extra_args=extra_arg))
-            else:
-                outputs.append(op.inverse(inp, module, param=param, extra_args=extra_arg))
+            if carrier is not None and op in (BoxSequentialOps, KeypointSequentialOps, MaskSequentialOps):
+                selected = (
+                    _TPSImageOptions({key: value for key, value in image_options.items() if key not in extra_arg})
+                    if op is MaskSequentialOps
+                    else carrier
+                )
+                extra_arg = {**extra_arg, _TPS_IMAGE_OPTIONS: selected}
+            saved = (
+                _saved_draws(param)
+                if len(arg) > 1 and op is not InputSequentialOps and extra_arg.get("save_kwargs", False)
+                else []
+            )
+            try:
+                if dcate.name == "MASK" and isinstance(inp, list):
+                    # Mirror ``transform``: a list of masks is inverted element by element.
+                    outputs.append(MaskSequentialOps.inverse_list(inp, module, param=param, extra_args=extra_arg))
+                else:
+                    outputs.append(op.inverse(inp, module, param=param, extra_args=extra_arg))
+            finally:
+                _defer_label_saves(saved, pending_saves)
+        _publish_label_saves(pending_saves)
         if len(outputs) == 1 and isinstance(outputs, (list, tuple)):
             return outputs[0]
         return outputs
@@ -670,7 +753,7 @@ class InputSequentialOps(SequentialOpsInterface[torch.Tensor]):
                 matrix = module.transform_matrix
                 if matrix is not None:
                     param.matrix = matrix.clone()
-                    param.matrix_gate = extra_args.get("batch_prob", cls.get_instance_module_param(param)["batch_prob"])
+                    param.matrix_params_snapshot = module._transform_matrix_params_snapshot
         elif isinstance(module, (K.container.ImageSequentialBase,)):
             input_dtype = input.dtype
             input = module.transform_inputs(input, params=cls.get_sequential_module_param(param), extra_args=extra_args)
@@ -1048,7 +1131,7 @@ class BoxSequentialOps(SequentialOpsInterface[Boxes]):
             param: the corresponding parameters to the module.
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
         """
-        tps_frame = _staged_tps_frame(extra_args, param.data)
+        tps_frame = _staged_tps_frame(extra_args, param.data) if _is_tps_module(module) else None
         extra_args = _filter_child_options(module, extra_args, param)
         _input = input.clone()
 
@@ -1161,7 +1244,7 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
             param: the corresponding parameters to the module.
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
         """
-        tps_frame = _staged_tps_frame(extra_args, param.data)
+        tps_frame = _staged_tps_frame(extra_args, param.data) if _is_tps_module(module) else None
         extra_args = _filter_child_options(module, extra_args, param)
         _input = input.clone()
 

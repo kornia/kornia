@@ -22,6 +22,7 @@ from typing import Any, Dict, Iterator, List, Literal, Optional, Sequence, Tuple
 import torch
 from torch import nn
 
+import kornia.augmentation as K
 from kornia.augmentation._2d.base import RigidAffineAugmentationBase2D, _InputMetadata
 from kornia.augmentation._2d.geometric.elastic_transform import RandomElasticTransform
 from kornia.augmentation._2d.geometric.fisheye import RandomFisheye
@@ -50,6 +51,7 @@ from .ops import (
     InputSequentialOps,
     _filter_child_options,
     _is_tps_module,
+    _publish_label_saves,
     _remember_repeated_draws,
     _tps_state_from_extra_args,
     _TPSFrameState,
@@ -163,7 +165,9 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     :class:`~kornia.augmentation.RandomThinPlateSpline` uses the image's ``align_corners``,
                     ``src``, ``dst`` and ``batch_prob`` overrides for its boxes and keypoints; pass those controls on
                     ``DataKey.INPUT`` so the image and annotations share one warp. TPS controls on a box or keypoint
-                    key are ignored. For ``DataKey.MASK`` on a 2D geometric augmentation that uses the base mask path,
+                    key are ignored. Rigid 2D annotations inherit the image's parameter overrides by default;
+                    explicit mask parameter overrides take precedence, including during replay and inverse.
+                    For ``DataKey.MASK`` on a 2D geometric augmentation that uses the base mask path,
                     ``resample`` is honoured in both
                     directions; without it, masks use nearest neighbour. ``align_corners`` is handler-dependent:
                     some warps honor it, but resize mask paths replace it.
@@ -247,7 +251,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           call's ``params``: the one the child recorded when it last transformed an image with those params, while no
           value in them has been replaced or edited in place, or else one recomputed from them, so a replay without
           the image, after a newer draw or after an edit follows ``params``. Inference tensors have no version
-          counter, so an in-place edit made inside ``torch.inference_mode`` is not seen; replace the value instead.
+          counter, so ordinary saved inference parameters must be replaced rather than edited in place.
+          Explicit inference parameter overrides are copied and compared on eager replay.
           The mask limitations above apply; a handler the subclass does not implement raises
           ``NotImplementedError``. A non-rigid warp child has no matrix:
           :class:`~kornia.augmentation.RandomThinPlateSpline` moves the coordinate keys with its own spline and the
@@ -725,10 +730,20 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 return True
         return False
 
-    def _has_random_selection(self) -> bool:
-        for module in self.modules():
-            if getattr(module, "random_apply", False):
-                return True
+    @staticmethod
+    def _deterministic_mask_path_has_tps(module: nn.Module) -> bool:
+        if _is_tps_module(module):
+            return True
+        # Do not enter an ordinary PyTorch module: mask dispatch leaves it image-only.
+        # For unknown or randomly selected containers, inspect the selected params instead.
+        if type(module) in (
+            AugmentationSequential,
+            ImageSequential,
+            VideoSequential,
+            PatchSequential,
+            K.auto.operations.PolicySequential,
+        ) and not getattr(module, "random_apply", False):
+            return any(AugmentationSequential._deterministic_mask_path_has_tps(child) for child in module.children())
         return False
 
     def _reject_masks_through_tps(self, data_keys: List[DataKey], params: Optional[List[ParamItem]] = None) -> None:
@@ -744,14 +759,11 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 )
             return
         # Without a draw, only a pipeline without random selection has a known set of selected children.
-        if self._has_random_selection():
-            return
-        for module in self.modules():
-            if isinstance(module, RandomThinPlateSpline):
-                raise NotImplementedError(
-                    f"{type(module).__name__} does not support mask inputs. "
-                    "See https://github.com/kornia/kornia/issues/4420."
-                )
+        if self._deterministic_mask_path_has_tps(self):
+            raise NotImplementedError(
+                f"{RandomThinPlateSpline.__name__} does not support mask inputs. "
+                "See https://github.com/kornia/kornia/issues/4420."
+            )
 
     def _recheck_masks_after_params(self, data_keys: List[DataKey], params: List[ParamItem], generated: bool) -> None:
         if generated:
@@ -1130,8 +1142,14 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     )
                 ):
                     param = _remember_repeated_draws(module, param, set())
+                label_saves: list[tuple[Dict[str, Any], Dict[str, Any]]] = []
                 outputs = self.transform_op.transform(
-                    *outputs, module=module, param=param, extra_args=extra_args, _tps_state=tps_state
+                    *outputs,
+                    module=module,
+                    param=param,
+                    extra_args=extra_args,
+                    _tps_state=tps_state,
+                    _label_saves=label_saves,
                 )
                 if len(self.transform_op.data_keys) == 1 or not isinstance(outputs, (list, tuple)):
                     # One data key can itself hold a mask list; keep it as one argument for the next child.
@@ -1143,6 +1161,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     extra_args=extra_args.get(DataKey.INPUT),
                     image_transformed=DataKey.INPUT in original_data_keys,
                 )
+                # Collect the actual image matrix before publishing independently saved label overrides.
+                _publish_label_saves(label_saves)
 
             if input_first_order != list(range(len(input_first_order))):
                 restore_order = [input_first_order.index(i) for i in range(len(input_first_order))]

@@ -192,68 +192,80 @@ class RigidAffineAugmentationBase2D(AugmentationBase2D):
     _compute_matrix_lazily: bool = False
     _lazy_matrix_args: Optional[_LazyMatrixArgs] = None
     _transform_matrix_params: Optional[Dict[str, Any]] = None
-    _transform_matrix_params_snapshot: Optional[Tuple[Tuple[str, Any, int], ...]] = None
-    _transform_matrix_gate_override: Optional[Tuple[str, Any, int]] = None
+    _transform_matrix_params_snapshot: Optional[Tuple[Tuple[str, Any, int, Optional[torch.Tensor]], ...]] = None
 
     @staticmethod
-    def _params_snapshot(params: Dict[str, Any]) -> Tuple[Tuple[str, Any, int], ...]:
-        """Return each value of ``params`` with the version counter of each tensor value.
+    def _params_snapshot(
+        params: Dict[str, Any], override_keys: tuple[str, ...] = ()
+    ) -> Tuple[Tuple[str, Any, int, Optional[torch.Tensor]], ...]:
+        """Record source identity and version; copy inference-only override values for replay.
 
-        The values themselves are kept, not their ``id()``: a replaced tensor that is freed can hand its address to the
-        next tensor. An inference tensor has no version counter, so only its replacement is seen, not an in-place edit
-        made inside ``torch.inference_mode``.
+        Retain the source objects rather than their addresses, which may be reused after deallocation.
+        Inference tensors have no version counter: copy explicit overrides to detect their edits without
+        adding a device synchronization to a normal inference call that supplies no overrides.
         """
+        if is_compiling():
+            # Dynamo cannot trace inference checks or tensor version counters. Compare effective tensor identity
+            # within the captured call, including any overridden values, instead.
+            return tuple((key, value, -1, None) for key, value in params.items())
         return tuple(
-            (key, value, value._version if isinstance(value, torch.Tensor) and not value.is_inference() else -1)
+            (
+                key,
+                value,
+                value._version if isinstance(value, torch.Tensor) and not value.is_inference() else -1,
+                value.clone()
+                if key in override_keys and isinstance(value, torch.Tensor) and value.is_inference()
+                else None,
+            )
             for key, value in params.items()
         )
 
+    @classmethod
+    def _snapshot_matches_params(
+        cls, recorded: Optional[Tuple[Tuple[str, Any, int, Optional[torch.Tensor]], ...]], params: Dict[str, Any]
+    ) -> bool:
+        if recorded is None or len(recorded) != len(params):
+            return False
+        for (key, value, version, inference_copy), (current_key, current) in zip(recorded, params.items()):
+            if key != current_key or value is not current:
+                return False
+            if is_compiling():
+                continue
+            if isinstance(current, torch.Tensor):
+                if current.is_inference():
+                    if inference_copy is not None and not torch.equal(current, inference_copy):
+                        return False
+                elif version != current._version:
+                    return False
+        return True
+
     def _matrix_matches_params(self, params: Dict[str, Any], overrides: Dict[str, Any]) -> bool:
-        """Whether the recorded matrix was computed from ``params`` as they are now, not before a caller edited them."""
-        if self._transform_matrix_params is not params or any(key != "batch_prob" for key in overrides):
+        """Reuse only the matrix corresponding to the same effective parameter draw."""
+        if self._transform_matrix_params is not params:
             return False
-        recorded = self._transform_matrix_params_snapshot
-        if recorded is None:
-            # An image call inside a Dynamo capture records no snapshot: Dynamo cannot trace ``is_inference`` and reads
-            # each version counter as a new unbacked symbol. Within one compiled call nothing edits the params between
-            # the image and its annotations, so the dict's identity is enough there.
-            return is_compiling()
-        current = self._params_snapshot(params)
-        if len(recorded) != len(current):
-            return False
-        if not all(k0 == k1 and v0 is v1 and n0 == n1 for (k0, v0, n0), (k1, v1, n1) in zip(recorded, current)):
-            return False
-        # An INPUT batch gate is also used by the coordinate handlers. Reuse the image matrix
-        # only for that effective gate, not for an annotation-only replay with a different gate.
-        if not overrides and self._transform_matrix_gate_override is None:
-            return True
-        gate = overrides.get("batch_prob", params["batch_prob"])
-        actual = self._transform_matrix_gate_override
-        if actual is None:
-            actual = next(item for item in recorded if item[0] == "batch_prob")
-        expected = self._params_snapshot({"batch_prob": gate})[0]
-        return actual[1] is expected[1] and actual[2] == expected[2]
+        effective = {**params, **overrides} if overrides else params
+        return self._snapshot_matches_params(self._transform_matrix_params_snapshot, effective)
 
     def forward(
         self, input: torch.Tensor, params: Optional[Dict[str, torch.Tensor]] = None, **kwargs: Any
     ) -> torch.Tensor:
-        """Apply the image operation and remember its effective gate for annotation replay."""
+        """Remember the source tensors of the effective image draw, before parameter copying."""
         output = super().forward(input, params, **kwargs)
-        if (
-            not is_exporting()
-            and not is_compiling()
-            and "batch_prob" in kwargs
-            and not kwargs.get("save_kwargs", False)
-        ):
-            self._transform_matrix_gate_override = self._params_snapshot({"batch_prob": kwargs["batch_prob"]})[0]
+        if not is_exporting() and self._transform_matrix_params is not None:
+            # _process_kwargs_to_params_and_flags clones non-overridden tensors. Compare the source
+            # values, not those temporary clones, to detect replacement and in-place edits on replay.
+            recorded = self._transform_matrix_params
+            overrides = {key: value for key, value in kwargs.items() if key in recorded}
+            if overrides:
+                effective = {**recorded, **overrides}
+                self._transform_matrix_params_snapshot = self._params_snapshot(effective, tuple(overrides))
         return output
 
     def _record_matrix_params(self, params: Dict[str, Any]) -> None:
-        """Record the params dict the image call was given, and its values, next to the matrix computed from it."""
+        """Record the original parameter dictionary and its source tensors."""
         if not is_exporting():
             self._transform_matrix_params = params
-            self._transform_matrix_gate_override = None
-            self._transform_matrix_params_snapshot = None if is_compiling() else self._params_snapshot(params)
+            self._transform_matrix_params_snapshot = self._params_snapshot(params)
 
     @property
     def transform_matrix(self) -> Optional[torch.Tensor]:

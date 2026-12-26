@@ -134,7 +134,8 @@ class RandomThinPlateSpline(AugmentationBase2D):
         Box corners are ordered cyclically around their centroid before edge sampling, so any accepted vertex
         order follows the same four edges.
         On a singleton spatial axis, annotations keep their coordinate along that axis and follow the
-        image sampling grid along the other axis.
+        image sampling grid along the other axis. When reusing TPS parameters at different canvas sizes,
+        each invocation must have its own parameter dictionary so replay records the corresponding frame.
         A ``mask`` data key raises ``NotImplementedError`` whenever the selected draw includes this step,
         even at ``p=0``.
         Half-precision images and coordinates use float32 for the spline and keep their original dtype.
