@@ -1021,6 +1021,75 @@ class TestPatchSequentialAnnotations7154(BaseTester):
                 self.assert_close(actual, expected)
             self.assert_close(other.inverse(output[2], params=params, data_keys=["keypoints"]), data[2])
 
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("children", [0, 1])
+    def test_replay_on_another_image_size_raises(self, children, nested, device, dtype):
+        # An 8 x 8 image is not cropped. With the crop of the 10 x 11 image, its boxes and keypoints would leave it.
+        patch = K.PatchSequential(
+            *[K.RandomBrightness((1.0, 1.0), p=1.0)] * children,
+            grid_size=(4, 4),
+            padding="valid",
+            patchwise_apply=False,
+        )
+        seq = K.AugmentationSequential(K.ImageSequential(patch) if nested else patch, data_keys=self.KEYS)
+        data = self._data(device, dtype)
+        output = seq(*data)
+        saved = seq._params
+        other = self._data(device, dtype, 1, 8, 8)
+        for params in (saved, deepcopy(saved), pickle.loads(pickle.dumps(saved))):  # noqa: S301
+            with pytest.raises(ValueError, match=r"image of size \(10, 11\).* image of size \(8, 8\)"):
+                seq(*other, params=params)
+            with pytest.raises(ValueError, match=r"image of size \(10, 11\).* mask of size \(8, 8\)"):
+                seq(other[1], params=params, data_keys=["mask"])
+            # The rejected calls leave the draw as it was, with and without an image.
+            self._assert_cropped(seq(*data, params=params), data[0])
+            for actual, expected in zip(seq(*data[2:], params=params, data_keys=self.KEYS[2:]), output[2:]):
+                self.assert_close(actual, expected)
+            self.assert_close(seq.inverse(output[2], params=params, data_keys=["keypoints"]), data[2])
+
+    def test_draw_takes_the_size_of_its_first_image(self, device, dtype):
+        # The container cannot know the output size of a plain module, so it draws for 20 x 22 and not for 10 x 11.
+        image = self._data(device, dtype, 1, 20, 22)[0]
+        patch = self._patch()
+        seq = K.AugmentationSequential(torch.nn.MaxPool2d(2), patch, data_keys=["input"])
+        output = seq(image)
+        self.assert_close(output, torch.nn.functional.max_pool2d(image, 2)[..., 1:9, 1:9])
+        self.assert_close(seq(image, params=seq._params), output)
+        assert patch.inverse(output).shape == (1, 1, 10, 11)
+
+        # The same for parameters drawn from another shape: the image and its annotations share one crop.
+        seq = K.AugmentationSequential(self._patch(), data_keys=self.KEYS)
+        data = self._data(device, dtype)
+        self._assert_cropped(seq(*data, params=seq.forward_parameters(torch.Size((1, 1, 8, 8)))), data[0])
+
+    def test_geometric_replay_on_another_image_size(self, device, dtype):
+        # No annotation can follow geometric children, so their replay does not depend on the recorded size.
+        patch = K.PatchSequential(
+            K.RandomHorizontalFlip(p=1.0), grid_size=(4, 4), padding="valid", patchwise_apply=False
+        )
+        patch(self._data(device, dtype)[0])
+        assert patch(self._data(device, dtype, 1, 8, 8)[0], params=patch._params).shape == (1, 1, 8, 8)
+
+    @pytest.mark.parametrize("padding", ["same", "valid"])
+    @pytest.mark.parametrize("patchwise_apply,random_apply", [(True, False), (True, True), (False, False)])
+    def test_records_keep_two_fields(self, padding, patchwise_apply, random_apply):
+        # Without random_apply, patchwise_apply takes one module per patch.
+        count = 16 if patchwise_apply and not random_apply else 1
+        patch = K.PatchSequential(
+            *[K.RandomBrightness((1.0, 1.0), p=1.0)] * count,
+            grid_size=(4, 4),
+            padding=padding,
+            patchwise_apply=patchwise_apply,
+            random_apply=random_apply,
+        )
+        params = patch.forward_parameters(torch.Size((1, 1, 8, 8)))
+        assert isinstance(params, list)
+        assert params
+        for draw in (params, deepcopy(params), pickle.loads(pickle.dumps(params))):  # noqa: S301
+            for indices, param in draw:
+                assert set(indices) <= set(range(16))
+                assert param.name.startswith("RandomBrightness_")
+
     def test_unknown_image_size_raises(self, device, dtype):
         patch = self._patch()
         keypoints = Keypoints(self._data(device, dtype)[2])
