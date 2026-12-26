@@ -789,9 +789,11 @@ class TestNormalizeMinMax(BaseTester):
     @pytest.mark.parametrize("shape", [(4, 5), (3, 4, 5), (2, 3, 4, 5), (2, 2, 3, 4, 5)])
     def test_noncontiguous(self, shape, device, dtype):
         data = torch.rand(shape, device=device, dtype=dtype).transpose(-1, -2)
-        low = data.amin(dim=(-2, -1), keepdim=True)
-        high = data.amax(dim=(-2, -1), keepdim=True)
-        expected = 3.0 * (data - low) / (high - low + 1e-6) - 1.0
+        # Round the reference only once, as intermediate float16 rounding can exceed the tolerance.
+        reference = data.float() if dtype == torch.float16 else data
+        low = reference.amin(dim=(-2, -1), keepdim=True)
+        high = reference.amax(dim=(-2, -1), keepdim=True)
+        expected = (3.0 * (reference - low) / (high - low + 1e-6) - 1.0).to(dtype)
 
         assert not data.is_contiguous()
         actual = kornia.enhance.normalize_min_max(data, min_val=-1.0, max_val=2.0)
