@@ -993,6 +993,14 @@ class TestBbox3D(BaseTester):
 
 
 class TestNMS(BaseTester):
+    def test_no_boxes_returns_indices_on_the_boxes_device(self, device, dtype):
+        # The scores are on another device, so an empty result taken from their order would follow them.
+        boxes = torch.empty(0, 4, device="meta", dtype=dtype)
+        out = nms(boxes, torch.empty(0, device=device, dtype=dtype), 0.5)
+        assert out.device == boxes.device
+        assert out.dtype == torch.long
+        assert out.shape == (0,)
+
     @pytest.mark.parametrize(
         ("side", "offset", "expected"),
         [(200, 0, [0, 2]), (512, 128, [0, 1, 2])],

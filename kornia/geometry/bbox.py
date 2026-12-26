@@ -1045,4 +1045,7 @@ def nms(boxes: torch.Tensor, scores: torch.Tensor, iou_threshold: float) -> torc
         order, boxes = order[remaining], boxes[remaining]
         block_size = min(2 * block_size, max_block_size)
 
-    return torch.cat(keep) if keep else order
+    if len(keep) > 0:
+        return torch.cat(keep)
+
+    return boxes.new_empty((0,), dtype=torch.long)
