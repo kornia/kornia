@@ -84,7 +84,9 @@ def rgb_to_hls(image: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
     # Preserve the epsilon-adjusted calculation for nonzero denominators.
     chroma_denominator = torch.where(s == 0, torch.ones_like(s), s + eps)
 
-    lightness_denominator = torch.where(l_ < 1.0, l_, 2.0 - l_)
+    # Near white, maxc + minc can round to 2 even when the channels differ (#7179).
+    # On the bright side maxc >= 0.5, so subtracting 1 from it first is exact.
+    lightness_denominator = torch.where(l_ < 1.0, l_, 1.0 - ((maxc - 1.0) + minc))
     saturation_denominator = torch.where(
         lightness_denominator == 0, torch.ones_like(lightness_denominator), lightness_denominator + eps
     )

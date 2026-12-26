@@ -188,6 +188,27 @@ class TestRgbToHls(BaseTester):
         actual = kornia.color.rgb_to_hls(image, eps=eps)
         self.assert_close(actual, image.new_tensor(expected).reshape(1, 3, 1, 1))
 
+    def test_saturation_near_white_7179(self, device, dtype):
+        # Three red tints from an 8-bit image and a white pixel. For (255, 255-n, 255-n) the chroma
+        # and the saturation denominator are both n/255, so S = n / (n + 255 * 1e-8).
+        levels = torch.tensor([250, 252, 254, 255], device=device, dtype=dtype)
+        image = torch.stack([torch.full_like(levels, 255), levels, levels]).view(1, 3, 1, 4) / 255
+        saturation = kornia.color.rgb_to_hls(image)[0, 2, 0]
+        expected = image.new_tensor([0.99999949, 0.99999915, 0.99999745, 0.0])
+        self.assert_close(saturation, expected)
+
+    def test_saturation_near_white_with_eps_7179(self, device, dtype):
+        # q is the spacing just below 1. Chroma is 3q and the denominator is 5q plus eps.
+        q = torch.finfo(dtype).eps / 2
+        image = torch.tensor([1 - q, 1 - 2 * q, 1 - 4 * q], device=device, dtype=dtype).view(3, 1, 1)
+        image.requires_grad_()
+        saturation = kornia.color.rgb_to_hls(image, eps=q)[2, 0, 0]
+        self.assert_close(saturation, image.new_tensor(0.5))
+
+        # The derivatives of q * S at this pixel are (1 + S) / 6, 0 and (S - 1) / 6.
+        (q * saturation).backward()
+        self.assert_close(image.grad, image.new_tensor([0.25, 0.0, -1 / 12]).view_as(image))
+
     @pytest.mark.parametrize("max_channel", [0, 1, 2])
     @pytest.mark.parametrize("eps", [0.0, 1e-8, 0.1])
     def test_near_gray_gradients(self, device, dtype, max_channel, eps):
