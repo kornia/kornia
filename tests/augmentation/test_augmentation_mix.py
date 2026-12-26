@@ -19,9 +19,11 @@ import copy
 
 import pytest
 import torch
+from torch import nn
 
 from kornia.augmentation import (
     AugmentationSequential,
+    ImageSequential,
     PatchMix,
     RandomAffine,
     RandomCutMixV2,
@@ -880,24 +882,48 @@ class TestRandomMosaic(BaseTester):
 
     @pytest.mark.parametrize("sequential", [False, True])
     @pytest.mark.parametrize("image_first", [False, True])
-    @pytest.mark.parametrize("p", [0.0, 1.0])
     @pytest.mark.parametrize("drawn, replayed", [(8, 6), (6, 8)])
-    def test_replay_on_another_image_size_raises(self, drawn, replayed, p, image_first, sequential, device, dtype):
+    def test_replay_on_another_image_size_follows_the_image(
+        self, drawn, replayed, image_first, sequential, device, dtype
+    ):
+        # The 6x6 image is returned as it is, and the 8x8 image is cropped to 6x6, whatever size the draw was made for.
         image = torch.rand(1, 1, 8, 8, device=device, dtype=dtype)
-        box = torch.tensor([[[1.0, 1.0, 3.0, 3.0]]], device=device, dtype=dtype)
+        boxes = torch.tensor([[[1.0, 1.0, 3.0, 3.0], [2.0, 2.0, 8.0, 8.0]]], device=device, dtype=dtype)
+        kept = boxes
+        cropped = torch.tensor([[[0.0, 0.0, 0.0, 0.0], [2.0, 2.0, 6.0, 6.0]]], device=device, dtype=dtype)
         keys = ["input", "bbox_xyxy_edge"] if image_first else ["bbox_xyxy_edge", "input"]
 
-        def args(size):
-            pair = (image[..., :size, :size], box)
-            return pair if image_first else pair[::-1]
+        def run(size, params=None):
+            pair = (image[..., :size, :size], boxes)
+            out = aug(*(pair if image_first else pair[::-1]), params=params, data_keys=keys)
+            return out[keys.index("bbox_xyxy_edge")]
 
-        aug = RandomMosaic((6, 6), p=p, min_bbox_size=5.0)
+        aug = RandomMosaic((6, 6), p=0.0, min_bbox_size=5.0)
         if sequential:
             aug = AugmentationSequential(aug)
-        aug(*args(drawn), data_keys=keys)
+        expected = {6: kept, 8: cropped}
+        self.assert_close(run(drawn), expected[drawn])
         params = aug._params
-        with pytest.raises(ValueError, match="cannot be replayed on images of size"):
-            aug(*args(replayed), params=params, data_keys=keys)
+        self.assert_close(run(replayed, params), expected[replayed])
+        self.assert_close(run(drawn, params), expected[drawn])
+
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("size, resized", [(8, 4), (4, 8)])
+    def test_unselected_boxes_after_a_module_that_resizes(self, size, resized, nested, device, dtype):
+        # The container draws the parameters for the size before the plain module.
+        image = torch.rand(1, 1, size, size, device=device, dtype=dtype)
+        boxes = torch.tensor([[[2.0, 2.0, 8.0, 8.0]]], device=device, dtype=dtype)
+        children = [nn.Upsample(size=(resized, resized)), RandomMosaic((6, 6), p=0.0)]
+        if nested:
+            children = [ImageSequential(*children)]
+        aug = AugmentationSequential(*children, data_keys=["input", "bbox_xyxy_edge"])
+        end = 6.0 if resized == 8 else 8.0
+        expected = torch.tensor([[[2.0, 2.0, end, end]]], device=device, dtype=dtype)
+
+        out_image, out_boxes = aug(image, boxes)
+        assert out_image.shape[-2:] == (6, 6)
+        self.assert_close(out_boxes, expected)
+        self.assert_close(aug(boxes, params=aug._params, data_keys=["bbox_xyxy_edge"]), expected)
 
     @pytest.mark.parametrize("sequential", [False, True])
     @pytest.mark.parametrize(
@@ -910,8 +936,8 @@ class TestRandomMosaic(BaseTester):
         aug = RandomMosaic((6, 6), p=0.0, data_keys=["input", "bbox_xyxy_edge"])
         if sequential:
             aug = AugmentationSequential(RandomMosaic((6, 6), p=0.0), data_keys=["input", "bbox_xyxy_edge"])
-        aug(image, boxes)
-        out = aug(boxes, params=aug._params, data_keys=["bbox_xyxy_edge"])
+        params = aug.forward_parameters(image.shape)
+        out = aug(boxes, params=params, data_keys=["bbox_xyxy_edge"])
         self.assert_close(out, torch.tensor([expected], device=device, dtype=dtype))
 
     def test_min_bbox_size_applies_to_cropped_unselected_boxes(self, device, dtype):
