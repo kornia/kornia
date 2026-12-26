@@ -453,6 +453,17 @@ invalid-assignment = "ignore"
 # Silenced because KORNIA_UNWRAP intentionally uses cast for type narrowing
 redundant-cast = "ignore"
 
+[tool.uv]
+# Security floors for docs-only dependencies. They apply to uv.lock and leave the published `docs` extra unchanged.
+override-dependencies = [
+  # GHSA-c3cf-rq9c-2hg9, GHSA-v94f-35v7-v735. Sphinx 8.2 caps docutils below 0.22, and the first Sphinx that allows
+  # 0.23 (9.2) needs Python 3.13, while the docs build on 3.11. Remove this once the docs use Sphinx 9.2 or newer.
+  "docutils>=0.23.1",
+  # GHSA-mmhr-3c5m-f64f and three more. The fixed releases need Python 3.11.5; without the marker, uv would lock
+  # beautifulsoup4 4.6.3 (2018) for 3.11.0-3.11.4. Remove this once `requires-python` is 3.11.5 or newer.
+  "soupsieve>=4.0.0; python_full_version >= '3.11.5'",
+]
+
 [[tool.uv.index]]
 name = "pytorch-cu132"
 url = "https://download.pytorch.org/whl/cu132"
