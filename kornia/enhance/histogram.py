@@ -22,7 +22,10 @@ import torch
 
 from kornia.core.check import _check_async
 from kornia.core.exceptions import ShapeError
-from kornia.core.utils import _autocast_disabled, _reconcile_under_autocast
+from kornia.core.utils import _autocast_disabled, _reconcile_under_autocast, is_compiling
+
+# Kernel values that image_histogram2d evaluates at once, 16 MiB in float32. Larger steps were slower on CPU.
+_MAX_KERNEL_VALUES = 2**22
 
 
 def marginal_pdf(
@@ -281,6 +284,48 @@ def _resolve_bandwidth(
     return range_bandwidth, torch.where(has_spacing, spacing, torch.full_like(spacing, range_bandwidth))
 
 
+def _kernel_sums(
+    image: torch.Tensor, centers: torch.Tensor, bandwidth: float, center_spacing: Optional[torch.Tensor], kernel: str
+) -> torch.Tensor:
+    """Sum the kernel over the pixels of ``(1, B, C, H, W)`` images for each of the ``(K, 1, 1, 1, 1)`` centers."""
+    # Every operation here is one more pass over K copies of the image. The gaussian squares u, so it needs no absolute
+    # value, and the boolean mask is multiplied without a separate cast.
+    u = image - centers
+    if kernel != "gaussian":
+        u = torch.abs(u)
+    u = u / bandwidth if center_spacing is None else u / center_spacing
+    if kernel == "gaussian":
+        kernel_values = torch.exp(-0.5 * u**2)
+    elif kernel in ("triangular", "uniform", "epanechnikov"):
+        mask = u <= 1
+        if kernel == "triangular":
+            kernel_values = (1.0 - u) * mask
+        elif kernel == "uniform":
+            kernel_values = mask.to(u.dtype)
+        else:  # kernel == "epanechnikov"
+            kernel_values = (1.0 - u**2) * mask
+    else:
+        raise ValueError(f"Kernel must be 'triangular', 'gaussian', 'uniform' or 'epanechnikov'. Got {kernel}.")
+    return torch.sum(kernel_values, dim=(-2, -1))
+
+
+def _bounded_kernel_sums(
+    image: torch.Tensor, centers: torch.Tensor, bandwidth: float, center_spacing: Optional[torch.Tensor], kernel: str
+) -> torch.Tensor:
+    """Call :func:`_kernel_sums` for a few centers at a time, into ``(K, B, C)``.
+
+    All centers at once need ``K`` copies of the image per intermediate tensor: 8.3 GB for one 1080p channel and 256
+    bins. Every center has its own sum, so the split does not change the result. A step takes at least one center, so
+    a batch with more than ``_MAX_KERNEL_VALUES`` pixels still needs one copy per tensor. A captured graph keeps the
+    single step, because the number of steps would fix the image size in it.
+    """
+    if not (torch.jit.is_scripting() or torch.jit.is_tracing() or is_compiling()):
+        step = max(1, _MAX_KERNEL_VALUES // max(1, image.numel()))
+        if step < centers.shape[0]:
+            return torch.cat([_kernel_sums(image, c, bandwidth, center_spacing, kernel) for c in centers.split(step)])
+    return _kernel_sums(image, centers, bandwidth, center_spacing, kernel)
+
+
 def image_histogram2d(
     image: torch.Tensor,
     min: float = 0.0,
@@ -387,25 +432,8 @@ def image_histogram2d(
         bin_width = (max - min) / n_bins
         centers = min + bin_width * (torch.arange(n_bins, device=image.device, dtype=compute_dtype) + 0.5)
     centers = centers.to(compute_dtype).reshape(-1, 1, 1, 1, 1)
-
-    u = torch.abs(image.to(compute_dtype).unsqueeze(0) - centers)
-    u = u / bandwidth if center_spacing is None else u / center_spacing
-
-    if kernel == "gaussian":
-        kernel_values = torch.exp(-0.5 * u**2)
-    elif kernel in ("triangular", "uniform", "epanechnikov"):
-        # compute the mask and cast to floating point
-        mask = (u <= 1).to(u.dtype)
-        if kernel == "triangular":
-            kernel_values = (1.0 - u) * mask
-        elif kernel == "uniform":
-            kernel_values = mask
-        else:  # kernel == "epanechnikov"
-            kernel_values = (1.0 - u**2) * mask
-    else:
-        raise ValueError(f"Kernel must be 'triangular', 'gaussian', 'uniform' or 'epanechnikov'. Got {kernel}.")
-
-    hist = torch.sum(kernel_values, dim=(-2, -1)).permute(1, 2, 0)
+    image_values = image.to(compute_dtype).unsqueeze(0)
+    hist = _bounded_kernel_sums(image_values, centers, bandwidth, center_spacing, kernel).permute(1, 2, 0)
     hist = _restore_float_dtype(hist, image, auto_centers)
 
     if return_pdf:
