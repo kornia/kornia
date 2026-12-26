@@ -226,10 +226,8 @@ jobs:
   # Changing the torch pin means re-recording the manifest in the same change, because a
   # release that adds MPS kernels turns recorded failures into strict XPASSes.
   #
-  # The torch pin stays at 2.14.0, behind the CPU matrix (#6390): torch 2.15 uses only a GPU
-  # in MTLGPUFamilyApple7, and the paravirtual GPU of every GitHub-hosted arm64 image reports
-  # Mac2 and Common3 only, so on 2.15 `Verify MPS device` finds no MPS device. Move the pin
-  # only to a release that accepts this GPU again, or together with a runner that has one.
+  # PyTorch 2.15 rejected the paravirtual GPU on GitHub-hosted arm64 runners (#6390).
+  # PyTorch 2.16 restores support. Keep the device check and strict failure manifest enabled.
   #
   # The image is pinned to macos-15 rather than macos-latest, and that is not cosmetic.
   # macos-latest is macos-26-arm64, whose GPU is paravirtualized; on macOS 26 torch 2.14
@@ -252,7 +250,7 @@ jobs:
     with:
       os: macos-15
       python-version: '["3.13"]'
-      pytorch-version: '["2.14.0"]'
+      pytorch-version: '["2.16.0"]'
       pytorch-dtype: float32
       device: mps
       pytest-extra: --xfail-known-failures
