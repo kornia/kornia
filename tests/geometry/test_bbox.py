@@ -40,7 +40,14 @@ from kornia.geometry.bbox import (
 from kornia.geometry.boxes import Boxes3D
 from kornia.geometry.transform.crop3d import crop_and_resize3d, crop_by_boxes3d
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, requires_torchscript
+from testing.base import (
+    DYNAMO_UNAVAILABLE_REASON,
+    BaseTester,
+    dynamo_is_available,
+    host_synchronizations,
+    requires_torchscript,
+    torchscript_is_available,
+)
 
 
 def _coordinate_tolerances(dtype, scale):
@@ -902,6 +909,41 @@ class TestBbox3D(BaseTester):
         self.assert_close(depths, torch.tensor([5.0], device=device, dtype=dtype), atol=0.0, rtol=0.0)
         self.assert_close(heights, torch.tensor([3.0], device=device, dtype=dtype), atol=0.0, rtol=0.0)
         self.assert_close(widths, torch.tensor([4.0], device=device, dtype=dtype), atol=0.0, rtol=0.0)
+
+    def test_infer_bbox_shape3d_single_host_transfer(self, device, dtype):
+        boxes = torch.tensor(
+            [
+                [[0, 1, 2], [4, 1, 2], [4, 3, 2], [0, 3, 2], [0, 1, 6], [4, 1, 6], [4, 3, 6], [0, 3, 6]],
+                [[1, 0, 0], [3, 0, 0], [3, 5, 0], [1, 5, 0], [1, 0, 2], [3, 0, 2], [3, 5, 2], [1, 5, 2]],
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+            depths, heights, widths = infer_bbox_shape3d(boxes)
+        self.assert_close(depths, torch.tensor([5.0, 3.0], device=device, dtype=dtype), atol=0.0, rtol=0.0)
+        self.assert_close(heights, torch.tensor([3.0, 6.0], device=device, dtype=dtype), atol=0.0, rtol=0.0)
+        self.assert_close(widths, torch.tensor([5.0, 3.0], device=device, dtype=dtype), atol=0.0, rtol=0.0)
+        scalar_reads = sum(e.count for e in profile.key_averages() if e.key == "aten::_local_scalar_dense")
+        assert scalar_reads == 0
+
+        empty = torch.empty(0, 8, 3, device=device, dtype=dtype)
+        for extent in infer_bbox_shape3d(empty):
+            assert extent.shape == (0,)
+            assert extent.dtype == dtype
+            assert extent.device == device
+
+        if torchscript_is_available():
+            scripted = torch.jit.script(infer_bbox_shape3d)
+            for actual, expected in zip(scripted(boxes), (depths, heights, widths)):
+                self.assert_close(actual, expected, atol=0.0, rtol=0.0)
+
+        with torch.device("meta"):
+            for actual, expected in zip(infer_bbox_shape3d(boxes), (depths, heights, widths)):
+                self.assert_close(actual, expected, atol=0.0, rtol=0.0)
+
+        if device.type == "cuda":
+            assert host_synchronizations(infer_bbox_shape3d, boxes) <= 1
 
     @pytest.mark.parametrize("num_boxes", [1, 8])
     def test_convention_rank4_input_is_rejected_by_the_3d_helpers_4248(self, device, dtype, num_boxes):

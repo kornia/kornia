@@ -1,0 +1,1 @@
+Reduce host synchronizations in `infer_bbox_shape3d`, `crop_by_boxes3d`, `crop_and_resize3d`, and `center_crop3d` by slicing 3D box extents directly, reading batch dimensions in one host transfer, skipping redundant destination-box validation, and using non-blocking copies for constant box vertices.

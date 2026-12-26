@@ -236,14 +236,22 @@ def _validate_bbox3d(boxes: torch.Tensor) -> bool:
             ~torch.isclose(heights.permute(1, 0), heights[:, 0]).all(),
             ~torch.isclose(depths.permute(1, 0), depths[:, 0]).all(),
         ]
-    ).cpu()
-    if bool(flags[0]):
+    )
+    if not torch.jit.is_scripting():
+        has_non_finite, bad_widths, bad_heights, bad_depths = flags.tolist()
+    else:
+        flags_cpu = flags.cpu()
+        has_non_finite = bool(flags_cpu[0])
+        bad_widths = bool(flags_cpu[1])
+        bad_heights = bool(flags_cpu[2])
+        bad_depths = bool(flags_cpu[3])
+    if has_non_finite:
         return False
-    if bool(flags[1]):
+    if bad_widths:
         raise AssertionError(f"Boxes must have be cube, while get different widths {widths}.")
-    if bool(flags[2]):
+    if bad_heights:
         raise AssertionError(f"Boxes must have be cube, while get different heights {heights}.")
-    if bool(flags[3]):
+    if bad_depths:
         raise AssertionError(f"Boxes must have be cube, while get different depths {depths}.")
 
     return True
@@ -386,15 +394,9 @@ def infer_bbox_shape3d(boxes: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor,
     if not _validate_bbox3d(boxes):
         raise AssertionError("Boxes must have finite coordinates, got non-finite values.")
 
-    left = torch.index_select(boxes, 1, torch.tensor([1, 2, 5, 6], device=boxes.device, dtype=torch.long))[:, :, 0]
-    right = torch.index_select(boxes, 1, torch.tensor([0, 3, 4, 7], device=boxes.device, dtype=torch.long))[:, :, 0]
-    widths = (left - right + 1)[:, 0]
-
-    bot = torch.index_select(boxes, 1, torch.tensor([2, 3, 6, 7], device=boxes.device, dtype=torch.long))[:, :, 1]
-    upper = torch.index_select(boxes, 1, torch.tensor([0, 1, 4, 5], device=boxes.device, dtype=torch.long))[:, :, 1]
-    heights = (bot - upper + 1)[:, 0]
-
-    depths = (boxes[:, 4:, 2] - boxes[:, :4, 2] + 1)[:, 0]
+    widths = boxes[:, 1, 0] - boxes[:, 0, 0] + 1
+    heights = boxes[:, 2, 1] - boxes[:, 0, 1] + 1
+    depths = boxes[:, 4, 2] - boxes[:, 0, 2] + 1
     return depths, heights, widths
 
 

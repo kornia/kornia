@@ -21,7 +21,12 @@ import torch
 import kornia
 from kornia.core._compat import torch_version
 
-from testing.base import BaseTester, supports_bilinear_3d_grid_sample, supports_nearest_3d_grid_sample
+from testing.base import (
+    BaseTester,
+    host_synchronizations,
+    supports_bilinear_3d_grid_sample,
+    supports_nearest_3d_grid_sample,
+)
 
 
 class TestCropAndResize3D(BaseTester):
@@ -640,6 +645,84 @@ class TestCropByBoxes3D(BaseTester):
             match=r"Got depth tensor\(\[2\., 3\.\].*, height tensor\(\[3\., 3\.\].* and width tensor\(\[4\., 4\.\]",
         ):
             kornia.geometry.transform.crop_by_boxes3d(inp, src_box, dst_box)
+
+    @staticmethod
+    def _axis_box(origin, size, device, dtype):
+        x, y, z = origin
+        d, h, w = size
+        x1, y1, z1 = x + w - 1, y + h - 1, z + d - 1
+        corners = [[x, y, z], [x1, y, z], [x1, y1, z], [x, y1, z], [x, y, z1], [x1, y, z1], [x1, y1, z1], [x, y1, z1]]
+        return torch.tensor([corners], device=device, dtype=dtype)
+
+    @pytest.mark.parametrize("d, h, w", [(3.0, 2.0, 2.0), (2.0, 3.0, 2.0), (2.0, 2.0, 3.0)])
+    def test_crop_by_boxes3d_rejects_each_mismatched_axis(self, device, dtype, d, h, w):
+        if not supports_bilinear_3d_grid_sample(device, dtype):
+            pytest.skip("bilinear 3D grid_sample is unavailable for this device and dtype")
+        inp = torch.rand(2, 1, 8, 8, 8, device=device, dtype=dtype)
+        src = self._axis_box((1.0, 1.0, 1.0), (2.0, 2.0, 2.0), device, dtype).repeat(2, 1, 1)
+        mismatched_dst = torch.cat(
+            [
+                self._axis_box((0.0, 0.0, 0.0), (2.0, 2.0, 2.0), device, dtype),
+                self._axis_box((0.0, 0.0, 0.0), (d, h, w), device, dtype),
+            ],
+            dim=0,
+        )
+        with pytest.raises(AssertionError, match="Cropping depth, height and width must be exact same in a batch"):
+            kornia.geometry.transform.crop_by_boxes3d(inp, src, mismatched_dst)
+
+    def test_crop3d_rejects_non_finite_boxes_and_sizes(self, device, dtype):
+        if not supports_bilinear_3d_grid_sample(device, dtype):
+            pytest.skip("bilinear 3D grid_sample is unavailable for this device and dtype")
+        inp = torch.rand(2, 1, 8, 8, 8, device=device, dtype=dtype)
+        src = self._axis_box((1.0, 1.0, 1.0), (2.0, 2.0, 2.0), device, dtype).repeat(2, 1, 1)
+        valid_dst = self._axis_box((0.0, 0.0, 0.0), (2.0, 2.0, 2.0), device, dtype)
+        nan_dst = torch.full((1, 8, 3), float("nan"), device=device, dtype=dtype)
+        with pytest.raises(AssertionError, match="finite"):
+            kornia.geometry.transform.crop_by_boxes3d(inp[:1], src[:1], nan_dst)
+        nan_second_dst = torch.cat([valid_dst, nan_dst], dim=0)
+        with pytest.raises(AssertionError, match="finite"):
+            kornia.geometry.transform.crop_by_boxes3d(inp, src, nan_second_dst)
+        with pytest.raises(AssertionError, match="finite"):
+            kornia.geometry.transform.crop_by_boxes3d(inp[:1], nan_dst, valid_dst)
+        with pytest.raises(AssertionError, match="finite"):
+            kornia.geometry.transform.crop_and_resize3d(inp[:1], src[:1], (float("nan"), 2, 2))
+        with pytest.raises(AssertionError, match="finite"):
+            kornia.geometry.transform.crop_and_resize3d(inp[:1], src[:1], (float("inf"), 2, 2))
+
+    def test_crop3d_reduced_host_synchronizations(self, device, dtype):
+        if not supports_bilinear_3d_grid_sample(device, dtype):
+            pytest.skip("bilinear 3D grid_sample is unavailable for this device and dtype")
+        inp = torch.rand(2, 2, 8, 8, 8, device=device, dtype=dtype)
+        src = self._axis_box((1.0, 1.0, 1.0), (3, 4, 5), device, dtype).repeat(2, 1, 1)
+        dst = self._axis_box((0.0, 0.0, 0.0), (3, 4, 5), device, dtype).repeat(2, 1, 1)
+        flat_src = self._axis_box((1.0, 1.0, 1.0), (1, 4, 5), device, dtype).repeat(2, 1, 1)
+
+        kornia.geometry.transform.crop3d._crop_by_boxes3d_to_size(
+            inp, src, dst, (3, 4, 5), validate_src=False, validate_dst=False
+        )
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as base_profile:
+            kornia.geometry.transform.crop3d._crop_by_boxes3d_to_size(
+                inp, src, dst, (3, 4, 5), validate_src=False, validate_dst=False
+            )
+        baseline_reads = sum(e.count for e in base_profile.key_averages() if e.key == "aten::_local_scalar_dense")
+
+        ops = [
+            (kornia.geometry.transform.crop_by_boxes3d, (inp, src, dst), (3, 4, 5), 6),
+            (kornia.geometry.transform.crop_and_resize3d, (inp, src, (3, 4, 5)), (3, 4, 5), 4),
+            (kornia.geometry.transform.crop_and_resize3d, (inp, flat_src, (1, 4, 5)), (1, 4, 5), 5),
+            (kornia.geometry.transform.center_crop3d, (inp, (3, 4, 5)), (3, 4, 5), 3),
+            (kornia.geometry.transform.center_crop3d, (inp, (1, 4, 5)), (1, 4, 5), 4),
+        ]
+        for fn, args, expected_size, cuda_limit in ops:
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+                out = fn(*args)
+            assert out.shape == (2, 2, *expected_size)
+            scalar_reads = sum(e.count for e in profile.key_averages() if e.key == "aten::_local_scalar_dense")
+            assert scalar_reads <= baseline_reads
+            with torch.device("meta"):
+                self.assert_close(fn(*args), out)
+            if device.type == "cuda":
+                assert host_synchronizations(fn, *args) <= cuda_limit
 
 
 class TestCrop3DSizeValidation:
