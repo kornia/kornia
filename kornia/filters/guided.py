@@ -24,11 +24,23 @@ import torch
 from torch import nn
 from torch.nn.functional import avg_pool2d, interpolate
 
-from kornia.core.check import KORNIA_CHECK, KORNIA_CHECK_IS_TENSOR, KORNIA_CHECK_SHAPE, KORNIA_CHECK_TYPE
+from kornia.core.check import KORNIA_CHECK, KORNIA_CHECK_IS_TENSOR, KORNIA_CHECK_SHAPE, KORNIA_CHECK_TYPE, _check_async
+from kornia.core.exceptions import AsyncCheckError
 
 from .blur import box_blur
 from .filter import _pad, _to_floating
 from .kernels import _unpack_2d_ks
+
+
+def _check_eps(eps: float | torch.Tensor) -> None:
+    if isinstance(eps, torch.Tensor):
+        # Checked where it lives (#6335): reading a device tensor on the host waits for queued kernels.
+        try:
+            _check_async((eps >= 0).all(), "eps must be non-negative")
+        except AsyncCheckError:
+            raise AsyncCheckError(f"eps must be non-negative, got {eps}") from None
+    else:
+        KORNIA_CHECK(not isinstance(eps, bool) and eps >= 0, lambda: f"eps must be non-negative. Got {eps}")
 
 
 def _check_subsample(subsample: int) -> None:
@@ -282,7 +294,9 @@ def guided_blur(
         guidance: image whose edges are kept, with shape ``(B, C_g, H, W)``.
         input: image to smooth, with shape ``(B, C_i, H, W)``.
         kernel_size: window ``(kH, kW)`` in pixels, or one integer for both.
-        eps: regularization of the local variance; smaller values keep more edges.
+        eps: non-negative regularization of the local variance; smaller values keep more edges. ``0`` is allowed when
+          every window has positive variance; on a constant window it divides by zero (``NaN`` for grayscale guidance,
+          ``_LinAlgError`` for multichannel guidance).
         border_type: padding mode, ``'constant'``, ``'reflect'``, ``'replicate'`` or ``'circular'``.
         subsample: subsampling factor of the fast guided filter, a positive integer; ``1`` means none. Guidance and
           input are subsampled by nearest neighbour and the coefficient maps resized back to the input's size, so ``H``
@@ -294,7 +308,10 @@ def guided_blur(
 
     Raises:
         TypeCheckError: if ``subsample`` is not an integer (NumPy integers are accepted).
-        BaseError: if ``subsample`` is not positive, or is a ``bool``.
+        BaseError: if ``subsample`` is not positive, is a ``bool``, or scalar ``eps`` is negative, ``NaN``, or a
+          Python ``bool``.
+        AsyncCheckError: if a tensor ``eps`` contains a negative or ``NaN`` value (on CPU; ``RuntimeError``
+          asynchronously on CUDA and MPS from torch 2.13).
 
     See Also:
         - :class:`GuidedBlur`: the module form.
@@ -312,6 +329,7 @@ def guided_blur(
     """
     KORNIA_CHECK_IS_TENSOR(guidance)
     KORNIA_CHECK_SHAPE(guidance, ["B", "C", "H", "W"])
+    _check_eps(eps)
     _check_subsample(subsample)
     # A NumPy integer passes the check. Its arithmetic stays in its own dtype, so ``(k - 1) // subsample + 1`` can
     # overflow it (``numpy.uint8(2)`` with ``kernel_size=301``): continue with a Python ``int``.
@@ -376,7 +394,10 @@ class GuidedBlur(nn.Module):
 
     Raises:
         TypeCheckError: if ``subsample`` is not an integer (NumPy integers are accepted).
-        BaseError: if ``subsample`` is not positive, or is a ``bool``. Both are raised by the constructor.
+        BaseError: if ``subsample`` is not positive or is a ``bool`` (raised by the constructor), or if scalar ``eps``
+          is negative, ``NaN``, or a Python ``bool`` (raised in ``forward``).
+        AsyncCheckError: if a tensor ``eps`` contains a negative or ``NaN`` value (raised in ``forward`` on CPU;
+          ``RuntimeError`` asynchronously on CUDA and MPS from torch 2.13).
 
     Shape:
         - Input: ``(B, C_g, H, W)``, ``(B, C_i, H, W)``
