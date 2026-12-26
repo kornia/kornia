@@ -1,0 +1,1 @@
+`kornia.geometry.bbox.nms` compares boxes in blocks of up to 128 instead of one kept box at a time, so it is faster on CPU and waits for the GPU far less often on CUDA. It keeps the same boxes in the same order.
