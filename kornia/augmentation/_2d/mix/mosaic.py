@@ -92,8 +92,8 @@ class RandomMosaic(MixAugmentationBaseV2):
           (``[0, 0, 0, 0]`` in ``"bbox_xyxy"`` and ``"bbox_xywh"``, four ``(0, 0)`` vertices in ``"bbox"``), which
           have zero area. When the gate selects no sample the boxes are returned with their ``N`` rows.
         - The boxes of an unselected sample are unchanged unless ``output_size`` crops its image, as above.
-        - Whether the boxes of an unselected sample are clipped follows the size of the image that was last transformed
-          with the same parameters. Without such an image it follows the size recorded in the parameters.
+        - With an explicit ``output_size``, boxes passed together with an image follow the size of that image, also when
+          the parameters were recorded for another size. Boxes passed without an image follow the recorded size.
         - A list box input comes back as a list with one tensor per sample, from a direct call and from
           :class:`~kornia.augmentation.container.AugmentationSequential` alike, whatever the gate selects. An
           unselected sample's tensor is its own boxes, with no padding rows. A selected sample's tensor
@@ -122,9 +122,6 @@ class RandomMosaic(MixAugmentationBaseV2):
         if key == DataKey.CLASS and type(self).apply_transform_class is RandomMosaic.apply_transform_class:
             raise RuntimeError(f"{self.__class__.__name__} does not support `TAG` types.")
         super()._validate_data_key(key)
-
-    # The ``batch_shapes`` of the last params that were supplied with an image, and the ``(H, W)`` of that image.
-    _image_size: Optional[Tuple[torch.Tensor, Tuple[int, ...]]] = None
 
     def __init__(
         self,
@@ -164,16 +161,32 @@ class RandomMosaic(MixAugmentationBaseV2):
         params: Optional[Dict[str, torch.Tensor]] = None,
         data_keys: Optional[List[Union[str, int, DataKey]]] = None,
     ) -> Union[torch.Tensor, List[torch.Tensor]]:
-        if params is not None and "batch_shapes" in params and not is_exporting():
-            # Supplied params can come with an image of another size than they record: a replay, or a container with a
-            # module before this one that resizes the image. The boxes have to follow the crop of that image, and they
-            # may be processed before it or in a later call, so note its size here. ``batch_shapes`` identifies the
-            # draw: it is the same tensor in a shallow copy of the params, and another one in another draw.
+        if params is not None:
             keys = self.data_keys if data_keys is None else [DataKey.get(key) for key in data_keys]
             if DataKey.INPUT in keys:
-                image = input[keys.index(DataKey.INPUT)]
-                self._image_size = (params["batch_shapes"], tuple(image.shape[-2:]))
+                params = self._params_for_image(params, input[keys.index(DataKey.INPUT)])
         return super().forward(*input, params=params, data_keys=data_keys)
+
+    def _params_for_image(self, params: Dict[str, torch.Tensor], image: torch.Tensor) -> Dict[str, torch.Tensor]:
+        """Return params whose ``batch_shapes`` hold the size of ``image``, without changing the given ones.
+
+        The image can have another size than the params record: in a replay, or after a module that resizes it in a
+        container. The tiles and the crop of an unselected sample follow the image, so its boxes need that size.
+        """
+        batch_shapes = params.get("batch_shapes")
+        if (
+            self.flags["output_size"] is None  # The recorded size is then the output size too.
+            or batch_shapes is None
+            or len(batch_shapes) == 0
+            or image.dim() < 2
+            or is_exporting()
+            or batch_shapes[0, -2:].tolist() == list(image.shape[-2:])
+        ):
+            return params
+        batch_shapes = batch_shapes.clone()
+        batch_shapes[:, -2] = image.shape[-2]
+        batch_shapes[:, -1] = image.shape[-1]
+        return {**params, "batch_shapes": batch_shapes}
 
     def transform_boxes(
         self, input: Union[torch.Tensor, Boxes], params: Dict[str, torch.Tensor], flags: Dict[str, Any]
@@ -182,10 +195,7 @@ class RandomMosaic(MixAugmentationBaseV2):
         output_size = flags["output_size"]
         if output_size is None or len(params["batch_prob"]) == 0 or bool((params["batch_prob"] > 0.5).all()):
             return output
-        if self._image_size is not None and self._image_size[0] is params["batch_shapes"]:
-            height, width = self._image_size[1]
-        else:
-            height, width = params["batch_shapes"][0, -2:].tolist()
+        height, width = params["batch_shapes"][0, -2:].tolist()
         if output_size[0] < height or output_size[1] < width:
             # ``apply_non_transform`` crops the unselected images to ``output_size``, so their boxes are cropped too.
             # It has to come last, since the selected samples take tiles from the unselected ones. The selected boxes

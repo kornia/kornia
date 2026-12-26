@@ -905,7 +905,41 @@ class TestRandomMosaic(BaseTester):
         self.assert_close(run(drawn), expected[drawn])
         params = aug._params
         self.assert_close(run(replayed, params), expected[replayed])
-        self.assert_close(run(drawn, params), expected[drawn])
+        # The replay leaves the recorded size alone, which the boxes follow when there is no image.
+        boxes_only = aug(boxes, params=params, data_keys=["bbox_xyxy_edge"])
+        self.assert_close(boxes_only, expected[drawn])
+
+    @pytest.mark.parametrize("sequential", [False, True])
+    def test_failed_replay_leaves_the_recorded_size(self, sequential, device, dtype):
+        boxes = torch.tensor([[[2.0, 2.0, 8.0, 8.0]]], device=device, dtype=dtype)
+        aug = RandomMosaic((6, 6), p=0.0, data_keys=["input", "bbox_xyxy_edge"])
+        if sequential:
+            aug = AugmentationSequential(aug, data_keys=["input", "bbox_xyxy_edge"])
+        params = aug.forward_parameters(torch.Size([1, 1, 8, 8]))
+        with pytest.raises(TypeError):
+            aug(torch.zeros(1, 1, 6, 6, device=device, dtype=torch.uint8), boxes, params=params)
+        out = aug(boxes, params=params, data_keys=["bbox_xyxy_edge"])
+        self.assert_close(out, torch.tensor([[[2.0, 2.0, 6.0, 6.0]]], device=device, dtype=dtype))
+
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("size", [8, 10, 16])
+    def test_selected_boxes_cover_their_object_after_a_module_that_resizes(self, size, nested, device, dtype):
+        # The object is white on black, so the boxes are right when they cover exactly the white pixels.
+        image = torch.zeros(1, 1, 10, 10, device=device, dtype=dtype)
+        image[..., 3:7, 2:8] = 1.0
+        boxes = torch.tensor([[[2.0, 3.0, 8.0, 7.0]]], device=device, dtype=dtype)
+        # Pad or crop at the far edges only, which keeps the coordinates.
+        resize = nn.ZeroPad2d((0, size - 10, 0, size - 10))
+        children = [resize, RandomMosaic((9, 9), p=1.0)]
+        if nested:
+            children = [ImageSequential(*children)]
+        aug = AugmentationSequential(*children, data_keys=["input", "bbox_xyxy_edge"])
+        for _ in range(5):
+            out_image, out_boxes = aug(image, boxes)
+            covered = torch.zeros_like(out_image)
+            for x1, y1, x2, y2 in out_boxes[0].round().long().tolist():
+                covered[..., y1:y2, x1:x2] = 1.0
+            self.assert_close(covered, out_image)
 
     @pytest.mark.parametrize("nested", [False, True])
     @pytest.mark.parametrize("size, resized", [(8, 4), (4, 8)])

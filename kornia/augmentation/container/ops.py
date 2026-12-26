@@ -73,6 +73,39 @@ def _remember_repeated_draws(module: nn.Module, param: ParamItem, seen: set[int]
     return draw
 
 
+class _MosaicParams(Dict[str, torch.Tensor]):
+    """Call-local copy of ``RandomMosaic`` params, which take the size of the image that reaches the module."""
+
+    drawn: Optional[Dict[str, torch.Tensor]] = None
+
+    def follow_image(self, module: "K.RandomMosaic", image: torch.Tensor) -> None:
+        params = module._params_for_image(self, image)
+        if params is not self:
+            self.update(params)
+            if self.drawn is not None:
+                self.drawn.update(params)
+
+
+def _copy_mosaic_params(module: nn.Module, params: List[ParamItem], fresh: bool) -> List[ParamItem]:
+    # The boxes of a nested container are processed after its whole image, so the size has to travel in the params.
+    # A replay leaves the caller's params alone. A fresh draw is corrected too: it was made for the size the container
+    # received, which a plain module before RandomMosaic can change.
+    copied = params
+    for index, param in enumerate(params):
+        child = module.get_submodule(param.name)
+        data: Any = param.data
+        if isinstance(child, K.RandomMosaic) and isinstance(data, dict):
+            data = _MosaicParams(data)
+            data.drawn = param.data if fresh else None
+        elif isinstance(child, K.ImageSequential) and not isinstance(child, K.PatchSequential):
+            data = _copy_mosaic_params(child, data, fresh) if isinstance(data, list) else data
+        if data is not param.data:
+            if copied is params:
+                copied = list(params)
+            copied[index] = ParamItem(param.name, data)
+    return copied
+
+
 def _parameter_keys(params: Optional[Union[Dict[str, Any], List[ParamItem], List[PatchParamItem]]]) -> set[str]:
     if isinstance(params, dict):
         return set(params)
@@ -459,6 +492,8 @@ class InputSequentialOps(SequentialOpsInterface[torch.Tensor]):
             AssertionError: A non-augmentation module receives non-empty params.
         """
         extra_args = _filter_child_options(module, extra_args, param)
+        if isinstance(module, K.RandomMosaic) and isinstance(param.data, _MosaicParams):
+            param.data.follow_image(module, input)
         if isinstance(module, (_AugmentationBase, K.MixAugmentationBaseV2)):
             input = module(input, params=cls.get_instance_module_param(param), data_keys=[DataKey.INPUT], **extra_args)
             if isinstance(param, _ImageDraw):
