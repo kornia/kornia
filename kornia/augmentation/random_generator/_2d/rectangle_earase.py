@@ -109,10 +109,12 @@ class RectangleEraseGenerator(RandomGeneratorBase):
 
         _common_param_check(batch_size, same_on_batch)
         _device, _dtype = _extract_device_dtype([self.ratio, self.scale])
+        # The target area and the squared side lengths can overflow float16 even when both sides fit.
+        size_dtype = torch.float32 if _dtype == torch.float16 else _dtype
         images_area = height * width
         target_areas = (
             _to_device_nonblocking(
-                _adapted_rsampling((batch_size,), self.scale_sampler, same_on_batch), _device, _dtype
+                _adapted_rsampling((batch_size,), self.scale_sampler, same_on_batch), _device, size_dtype
             )
             * images_area
         )
@@ -130,11 +132,11 @@ class RectangleEraseGenerator(RandomGeneratorBase):
         else:
             aspect_ratios = _adapted_rsampling((batch_size,), self.ratio_sampler, same_on_batch)
 
-        aspect_ratios = _to_device_nonblocking(aspect_ratios, _device, _dtype)
+        aspect_ratios = _to_device_nonblocking(aspect_ratios, _device, size_dtype)
 
         # based on target areas and aspect ratios, rectangle params are computed
-        heights = torch.round((target_areas * aspect_ratios) ** (1 / 2)).clamp(1.0, height)
-        widths = torch.round((target_areas / aspect_ratios) ** (1 / 2)).clamp(1.0, width)
+        heights = torch.round((target_areas * aspect_ratios) ** (1 / 2)).clamp(1.0, height).to(_dtype)
+        widths = torch.round((target_areas / aspect_ratios) ** (1 / 2)).clamp(1.0, width).to(_dtype)
 
         position_dtype = torch.promote_types(self.uniform_sampler.low.dtype, _dtype)
         if position_dtype in (torch.float16, torch.bfloat16):
