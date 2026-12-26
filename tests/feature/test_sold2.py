@@ -158,7 +158,7 @@ class TestSOLD2_detector(BaseTester):
             outputs = detector.model(torch.rand(1, 1, 64, 64, device=device, dtype=dtype))
         assert set(outputs) == {"junctions", "heatmap"}
 
-    def test_loads_weights_with_a_descriptor_head_and_detects_as_sold2(self, device, dtype):
+    def test_loads_weights_with_a_descriptor_head_and_detects_as_sold2(self, device, dtype, monkeypatch):
         # the pretrained checkpoint, and state dicts saved from a detector that built the head, carry the head's weights
         torch.manual_seed(0)
         sold2 = SOLD2(pretrained=False).to(device, dtype).eval()
@@ -174,8 +174,14 @@ class TestSOLD2_detector(BaseTester):
         assert len(actual["line_segments"]) == 2
         self.assert_close(actual["junction_heatmap"], expected["junction_heatmap"])
         self.assert_close(actual["line_heatmap"], expected["line_heatmap"])
-        assert len(actual["line_segments"]) == len(expected["line_segments"])
-        for segments, expected_segments in zip(actual["line_segments"], expected["line_segments"]):
+        # Small differences between close heatmaps can change the argmax during endpoint refinement.
+        # Compare the two postprocessing paths on identical maps while checking the real CNN outputs above.
+        shared_maps = {"junctions": expected["junction_heatmap"], "heatmap": expected["line_heatmap"]}
+        monkeypatch.setattr(detector.model, "forward", lambda img: shared_maps)
+        with torch.no_grad():
+            segments_by_image = detector(img)["line_segments"]
+        assert len(segments_by_image) == len(expected["line_segments"]) == 2
+        for segments, expected_segments in zip(segments_by_image, expected["line_segments"]):
             self.assert_close(segments, expected_segments)
 
 

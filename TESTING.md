@@ -551,7 +551,7 @@ includes the native fallback from pytorch/pytorch#200055.
 | `grid_sample` backward (2D and 3D) | `NotImplementedError: The operator 'aten::grid_sampler_2d_backward' …` | <= 2.9.1 |
 | `torch.linalg` `eigh`, `svd`, `qr`, `lu_solve`, `lstsq`, `cholesky_solve`, `matrix_exp` | `NotImplementedError: … is not currently implemented for the MPS device` | <= 2.9.1 |
 
-The last four rows moved between the two releases kornia's CI pins: torch 2.14.0 added MPS
+The last four rows changed between the 2.9.1 and 2.14.0 CI runs. PyTorch 2.14.0 added MPS
 kernels for the whole eigen/QR/LU/SVD family except `_linalg_eigvals`, for both `grid_sample`
 backward passes, and for the two `grid_sample` forward modes above. That took the recorded MPS
 baseline from 200 entries to 14. The intermediate 2.10-2.13 releases were not checked, and
@@ -579,9 +579,28 @@ process before they can raise.
 
 The `padding_mode="border"` issue in `F.grid_sample` (2D) is worked around in the implementation (`kornia/feature/laf.py`) by clamping the sampling grid to the outermost pixel *centers*, at `±(1 - 1/size)`, and using `padding_mode="zeros"`, which is exactly equivalent. Clamping to `[-1, 1]` is not: with `align_corners=False` that is the outer edge of the border pixel, where bilinear sampling blends it with the zero padding.
 
-**CI coverage.** Pull-request CI runs one blocking MPS leg (`tests-mps` in `.github/workflows/pr_test_cpu.yml`): the newest Python and PyTorch 2.14.0, `float32`, on the GitHub-hosted **`macos-15`** Apple-silicon image. PyTorch stays one release behind the CPU matrix: torch 2.15 uses only a GPU in `MTLGPUFamilyApple7`, and the paravirtual GPU of every GitHub-hosted arm64 image does not report that family, so on 2.15 the leg finds no MPS device ([#6390](https://github.com/kornia/kornia/issues/6390)). The image is pinned deliberately. `macos-latest` is `macos-26-arm64`, whose GPU is paravirtualized, and on macOS 26 torch 2.14 emits Metal 4 `mpp::tensor_ops::matmul2d` cooperative-tensor shaders that this virtual GPU cannot compile — one specialization failed 664 tests across every subpackage, since `linalg.inv`, `linalg.solve`, `inv_ex`, `lu_factor_ex` and `F.conv3d` all route through it. The defect is the *virtual* GPU, not macOS 26: a physical M1 on macOS 26.5 compiled those shaders in the #4202 comparison. macOS 15 is Metal 3 and takes the older kernel path, which is the path that happens to work on the runner fleet. Two consequences worth knowing: no job in this repository now exercises the Metal 4 path that users on current macOS actually run, and when GitHub retires the `macos-15` image this leg stops scheduling and `collector` goes red with no fallback. Re-test `macos-latest` once upstream guards those kernels by device capability; `macos-14` segfaults inside MPS kernels and must never be used. The comparison is recorded in [#4159](https://github.com/kornia/kornia/issues/4159#issuecomment-5532655834). The exact known-failure baseline lives in `testing/known_failure_xfails/mps_float32.txt`. `--xfail-known-failures` applies the manifest's entries as strict xfails with their exact exception types. A new failure, a different exception, a skipped recorded test, or a fixed test therefore makes CI red.
+**CI coverage.** Pull-request CI runs one blocking MPS job (`tests-mps` in `.github/workflows/pr_test_cpu.yml`)
+with Python 3.13, PyTorch 2.16.0 and `float32` on the GitHub-hosted **`macos-15`** Apple-silicon image.
+PyTorch 2.15 rejected the runner's paravirtual GPU ([#6390](https://github.com/kornia/kornia/issues/6390)).
+[PyTorch 2.16](https://github.com/pytorch/pytorch/releases/tag/v2.16.0) restored support for these devices.
+The workflow checks MPS availability and runs a tensor addition on the GPU before pytest starts.
 
-Run the identical contract locally with `pixi run test-mps`. `PYTORCH_ENABLE_MPS_FALLBACK=1` silently routes missing MPS kernels to the CPU and invalidates the baseline, so unset it first. The manifest is a full-suite contract and is not intended for `-k` or partial-directory runs; use `pixi run test-module ... --device=mps --dtype=float32` for focused diagnosis without the manifest. "Full suite" means the suite as an `mps`-only run collects it: device-agnostic tests (marked `device_agnostic`, or taking no `device` fixture and not marked `uses_accelerator`) are deselected there and covered by the CPU jobs, so they never appear in the manifest.
+Keep `macos-15` for now. On the hosted `macos-26` GPU, PyTorch 2.16 compiles the shaders that [failed on 2.14](https://github.com/kornia/kornia/issues/4159#issuecomment-5532655834). However, [the full 2.16 run](https://github.com/kornia/kornia/issues/6390#issuecomment-8089872737) found 15 additional failures with incorrect values in ALIKED, SigLip2, LightGlue, Qwen2.5 vision and VisualPrompter, alongside #7157. The `macos-15` job uses Metal 3 and leaves the Metal 4 path untested. Recheck the full suite before GitHub retires the image because `collector` has no fallback. Avoid `macos-14`, where MPS kernels segfault.
+
+The exact known-failure baseline lives in `testing/known_failure_xfails/mps_float32.txt`. `--xfail-known-failures` applies the entries as strict xfails with their exact exception types. A new failure, a different exception, a skipped recorded test or a fixed test makes CI red.
+
+To run the full suite locally on an Apple silicon Mac, match the CI PyTorch version first. The lock selects 2.15.0, where #7157 can unexpectedly pass. Disable CPU fallback and prevent `uv run` from restoring the locked version after installing 2.16.0.
+
+```bash
+unset PYTORCH_ENABLE_MPS_FALLBACK
+pixi run -e py313 install
+pixi run -e py313 uv run --no-sync uv pip install --reinstall-package torch \
+  --index-url https://download.pytorch.org/whl/cpu "torch==2.16.0"
+pixi run -e py313 uv run --no-sync python -c 'import torch; assert torch.__version__.split("+")[0] == "2.16.0" and torch.backends.mps.is_available()'
+UV_NO_SYNC=1 pixi run -e py313 test-mps
+```
+
+The manifest is a full-suite contract and is not intended for `-k` or partial-directory runs; use `pixi run test-module ... --device=mps --dtype=float32` for focused diagnosis without the manifest. "Full suite" means the suite as an `mps`-only run collects it: device-agnostic tests (marked `device_agnostic`, or taking no `device` fixture and not marked `uses_accelerator`) are deselected there and covered by the CPU jobs, so they never appear in the manifest.
 
 When an MPS failure is fixed, remove its line from `mps_float32.txt`. When a test is renamed or reparametrized, update its node ID. Treat an unlisted failure as a regression to fix; add it only when the new limitation is understood and has its own tracking issue, named in a comment beside the entry. After a deliberate Python, PyTorch, or runner-image update, regenerate the full manifest from that CI job's final `short test summary info`, recording one exact exception type and node ID per `FAILED` line.
 
