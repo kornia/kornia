@@ -472,6 +472,7 @@ class InputSequentialOps(SequentialOpsInterface[torch.Tensor]):
                 # Strip temporary matrix snapshots but retain this invocation's replay precision.
                 original = cls.get_sequential_module_param(param.original)
                 module._params = module._record_fisheye_replay_dtypes(module, original, [input_dtype])
+                module._record_matrix_params(module._params)
         elif isinstance(module, (K.auto.operations.OperationBase,)):
             input = module(input, params=cls.get_instance_module_param(param))
         else:
