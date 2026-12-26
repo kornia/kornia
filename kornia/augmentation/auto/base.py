@@ -21,10 +21,18 @@ import torch
 from torch import nn
 
 from kornia.augmentation._2d.geometric.base import GeometricAugmentationBase2D
+from kornia.augmentation._2d.geometric.thin_plate_spline import RandomThinPlateSpline
 from kornia.augmentation.auto.operations.base import OperationBase
 from kornia.augmentation.auto.operations.policy import PolicySequential
 from kornia.augmentation.container.base import ImageSequentialBase, TransformMatrixMinIn
-from kornia.augmentation.container.ops import InputSequentialOps, _filter_child_options, _validate_extra_args
+from kornia.augmentation.container.ops import (
+    InputSequentialOps,
+    _filter_child_options,
+    _tps_state_from_extra_args,
+    _TPSFrameState,
+    _validate_extra_args,
+    _with_tps_state,
+)
 from kornia.augmentation.container.params import ParamItem
 from kornia.core.ops import eye_like
 from kornia.core.utils import is_exporting
@@ -247,6 +255,12 @@ class PolicyAugmentBase(ImageSequentialBase, TransformMatrixMinIn):
             Transformed tensor.
         """
         extra_args = _validate_extra_args(self, extra_args, params)
+        tps_state = _tps_state_from_extra_args(extra_args)
+        publish_tps = False
+        if tps_state is None and any(isinstance(child, RandomThinPlateSpline) for child in self.modules()):
+            tps_state = _TPSFrameState()
+            extra_args = _with_tps_state(extra_args, tps_state)
+            publish_tps = True
         self.clear_state()
         for param in params:
             module = self.get_submodule(param.name)
@@ -254,6 +268,8 @@ class PolicyAugmentBase(ImageSequentialBase, TransformMatrixMinIn):
             self._update_transform_matrix_by_module(module)
         if not is_exporting():
             self._params = params
+        if publish_tps and tps_state is not None:
+            tps_state.publish()
         return input
 
     def forward(

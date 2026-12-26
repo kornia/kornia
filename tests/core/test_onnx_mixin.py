@@ -336,6 +336,51 @@ class TestONNXExportMixin(BaseTester):
         self.assert_close(aug.inverse(y), expected)
 
     @pytest.mark.parametrize("exporter", _EXPORTERS)
+    def test_export_keeps_the_image_gate_for_annotation_replay_6140(self, exporter):
+        import kornia.augmentation as K
+        from kornia.constants import DataKey
+
+        class _ContentAwareFlip(K.RandomHorizontalFlip):
+            # Force the matrix lookup to reuse the actual image's content-dependent matrix.
+            # Reconstructing it from a synthetic input cannot distinguish the two image samples.
+            def compute_transformation(self, input, params, flags):
+                matrix = super().compute_transformation(input, params, flags)
+                selected = input.mean(dim=(1, 2, 3)) > 0.5
+                return torch.where(selected[:, None, None], matrix, self.identity_matrix(input))
+
+            def apply_transform(self, input, params, flags, transform=None):
+                selected = input.mean(dim=(1, 2, 3)) > 0.5
+                return torch.where(selected[:, None, None, None], input.flip(-1), input)
+
+        flip = _ContentAwareFlip(p=1.0)
+        gate = torch.ones(2)
+        seq = K.AugmentationSequential(
+            flip, data_keys=["input", "keypoints"], extra_args={DataKey.INPUT: {"batch_prob": gate}}
+        )
+        dark = torch.linspace(0, 0.4, 3 * 4 * 6).reshape(1, 3, 4, 6)
+        image = torch.cat([dark, dark + 0.6])
+        points = torch.tensor([[[1.0, 2.0]], [[1.0, 2.0]]])
+        expected = torch.tensor([[[1.0, 2.0]], [[4.0, 2.0]]])
+        params = seq.forward_parameters(image.shape)
+        params[0].data["batch_prob"] = torch.zeros_like(gate)
+        output, moved = seq(image, points, params=params)
+        self.assert_close(output, torch.cat([dark, (dark + 0.6).flip(-1)]))
+        self.assert_close(moved, expected)
+        self.assert_close(seq(points, params=params, data_keys=["keypoints"]), expected)
+        before = flip._transform_matrix_params_snapshot
+
+        # Export the same child on 4 x 4 dummies without an INPUT gate override.
+        model = ImageSequential().to_onnx(save=False, model=flip, output_shape=[2, 3, 4, 4], **self._STATIC, **exporter)
+        dummy_dark = torch.linspace(0, 0.4, 3 * 4 * 4).reshape(1, 3, 4, 4)
+        dummy = torch.cat([dummy_dark, dummy_dark + 0.6])
+        self.assert_close(_run(model, dummy), torch.cat([dummy_dark, (dummy_dark + 0.6).flip(-1)]))
+
+        self.assert_close(seq(points, params=params, data_keys=["keypoints"]), expected)
+        self.assert_close(seq.inverse(moved, params=params, data_keys=["keypoints"]), points)
+        assert flip._transform_matrix_params_snapshot is before
+        assert params[0].data["batch_prob"].tolist() == [0, 0]
+
+    @pytest.mark.parametrize("exporter", _EXPORTERS)
     def test_export_leaves_no_state_on_a_module_never_called_6140(self, exporter):
         # Several of the attributes are class-level defaults until a call stores them on the instance.
         import kornia.augmentation as K

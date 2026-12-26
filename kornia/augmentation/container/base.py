@@ -44,7 +44,16 @@ from kornia.core.utils import _autocast_disabled, _reconcile_under_autocast, is_
 from kornia.geometry.boxes import Boxes
 from kornia.geometry.keypoints import Keypoints
 
-from .ops import BoxSequentialOps, InputSequentialOps, KeypointSequentialOps, MaskSequentialOps, _validate_extra_args
+from .ops import (
+    BoxSequentialOps,
+    InputSequentialOps,
+    KeypointSequentialOps,
+    MaskSequentialOps,
+    _tps_state_from_extra_args,
+    _TPSFrameState,
+    _validate_extra_args,
+    _with_tps_state,
+)
 from .params import ParamItem
 
 __all__ = ["BasicSequentialBase", "ImageSequentialBase", "SequentialBase"]
@@ -339,6 +348,12 @@ class ImageSequentialBase(SequentialBase):
             Transformed tensor.
         """
         extra_args = _validate_extra_args(self, extra_args, params)
+        tps_state = _tps_state_from_extra_args(extra_args)
+        publish_tps = False
+        if tps_state is None and any(isinstance(child, K.RandomThinPlateSpline) for child in self.modules()):
+            tps_state = _TPSFrameState()
+            extra_args = _with_tps_state(extra_args, tps_state)
+            publish_tps = True
         if not is_exporting():
             self._sequence_matrices: List[_MatrixPair] = []
         for param in params:
@@ -354,6 +369,8 @@ class ImageSequentialBase(SequentialBase):
                     self._sequence_matrices.append((snapshot, replay_matrix))
                 elif type(module) is K.ImageSequential:
                     self._sequence_matrices.extend(module._sequence_matrices)
+        if publish_tps:
+            tps_state.publish()
         return input
 
     def inverse_inputs(

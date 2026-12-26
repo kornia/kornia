@@ -24,6 +24,12 @@ import kornia.augmentation as K
 from kornia.augmentation.base import _AugmentationBase
 from kornia.augmentation.container.base import SequentialBase
 from kornia.augmentation.container.image import ImageSequential, _get_new_batch_shape
+from kornia.augmentation.container.ops import (
+    _tps_state_from_extra_args,
+    _TPSFrameState,
+    _validate_extra_args,
+    _with_tps_state,
+)
 from kornia.augmentation.utils.helpers import (
     _frame_boxes,
     _frame_keypoints,
@@ -412,9 +418,17 @@ class VideoSequential(ImageSequential):
         frame_num: int = input.size(self._temporal_channel)
         input = self._input_shape_convert_in(input, frame_num)
 
+        tps_state = _tps_state_from_extra_args(extra_args)
+        publish_tps = False
+        if tps_state is None and any(isinstance(child, K.RandomThinPlateSpline) for child in self.modules()):
+            tps_state = _TPSFrameState()
+            extra_args = _with_tps_state(_validate_extra_args(self, extra_args, params), tps_state)
+            publish_tps = True
         input = super().transform_inputs(input, params, extra_args=extra_args)
-
-        return self._input_shape_convert_back(input, frame_num)
+        output = self._input_shape_convert_back(input, frame_num)
+        if publish_tps and tps_state is not None:
+            tps_state.publish()
+        return output
 
     def inverse_inputs(
         self, input: torch.Tensor, params: List[ParamItem], extra_args: Optional[Dict[str, Any]] = None
