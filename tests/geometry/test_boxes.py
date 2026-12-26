@@ -38,6 +38,7 @@ from testing.base import (
     DYNAMO_UNAVAILABLE_REASON,
     BaseTester,
     dynamo_is_available,
+    host_synchronizations,
     raises_value_check,
     skip_unsupported_autocast,
 )
@@ -3311,6 +3312,13 @@ class TestBbox3D(BaseTester):
             device=device,
             dtype=dtype,
         )
+
+    @pytest.mark.applies_to(devices=("cuda",), reason="Host synchronization is observable on CUDA only.")
+    @pytest.mark.parametrize("num_boxes", [1, 5])
+    def test_to_mask_waits_for_the_device_once(self, num_boxes, device, dtype):
+        low = torch.arange(num_boxes, device=device, dtype=dtype)[:, None].expand(-1, 3)
+        boxes = Boxes3D.from_tensor(torch.cat([low, low + 2], -1), mode="xyzxyz")
+        assert host_synchronizations(boxes.to_mask, 8, 9, 10) == 1
 
     def test_convention_to_mask_takes_depth_height_width_and_matches_the_free_function(self, device, dtype):
         # Convention pin: to_mask(depth, height, width) returns (N, depth, height, width) in the box

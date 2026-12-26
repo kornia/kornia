@@ -1,0 +1,1 @@
+`Boxes3D.to_mask` reads all the box bounds at once, so on CUDA it waits for the GPU once per call instead of six times per box. `Boxes.to_mask` does the same on the devices where it fills one box at a time. The masks do not change.
