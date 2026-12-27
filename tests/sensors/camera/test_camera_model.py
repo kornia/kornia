@@ -573,9 +573,59 @@ class TestKannalaBrandtK3Projection(BaseTester):
         rays = torch.tensor([[1e-2, 0.0, -1.0], [1e-6, 0.0, -1.0]], device=device, dtype=dtype)
         expected = torch.tensor([[3084.352986, 240.0], [3110.722501, 240.0]], device=device, dtype=dtype)
         half = dtype in (torch.float16, torch.bfloat16)
-        if half:  # radius_sq of the 1e-6 ray underflows in half precision
-            rays, expected = rays[:1], expected[:1]
         self.assert_close(self._camera(device, dtype).project(Vector3(rays)).data, expected, low_tolerance=half)
+
+    @pytest.mark.parametrize(
+        "ray, expected",
+        [
+            ((0.25, 0.125, 1.0), (417.511481, 288.755740)),
+            ((0.5, 0.25, 0.0), (881.985178, 520.992589)),
+            ((0.5, 0.0, 0.5), (634.159265, 240.0)),
+            ((0.25, 0.5, -0.5), (731.530241, 1063.060482)),
+        ],
+        ids=["front", "camera-plane", "45-degrees", "behind"],
+    )
+    def test_pixel_does_not_depend_on_the_unit_of_length_4267(self, ray, expected, device, dtype):
+        # A ray in metres and the same ray in millimetres are one direction, so they give one pixel. The squares of
+        # the millimetre coordinates are past the float16 range, and so is fx * x: the pixel was inf there.
+        # Without distortion the pixel is analytic: theta = atan2(||(x, y)||, z); 400 * theta * (x, y) / ||(x, y)|| + c.
+        # Every coordinate is exact in both units in float16 and bfloat16, so the two rays really are one direction.
+        params = torch.tensor([400.0, 400.0, 320.0, 240.0, 0.0, 0.0, 0.0, 0.0], device=device, dtype=dtype)
+        camera = CameraModel(ImageSize(480, 640), CameraModelType.KANNALA_BRANDT_K3, params)
+        metres = torch.tensor(ray, device=device, dtype=dtype)
+        millimetres = torch.tensor([1000.0 * c for c in ray], device=device, dtype=dtype)
+        gradients = []
+        for points in (metres, millimetres):
+            points.requires_grad_()
+            pixel = camera.project(Vector3(points)).data
+            assert pixel.dtype == dtype
+            self.assert_close(pixel, torch.tensor(expected, device=device, dtype=dtype), low_tolerance=True)
+            gradients.append(torch.autograd.grad(pixel.sum(), points)[0].float())
+        # d pixel / d ray scales with the inverse of the length
+        assert torch.isfinite(gradients[1]).all()
+        self.assert_close(1000.0 * gradients[1], gradients[0], rtol=1e-2, atol=1e-2)
+
+    @pytest.mark.parametrize("half", [torch.float16, torch.bfloat16])
+    def test_half_precision_is_computed_in_float32_and_rounded_once_4267(self, half, device):
+        rays = torch.tensor(
+            [[0.3, 0.1, 1.0], [300.0, 100.0, 1000.0], [300.0, 400.0, 0.0], [1e-2, 0.0, -1.0], [2.0, 1.0, 60000.0]],
+            device=device,
+            dtype=half,
+        )
+        params = torch.tensor(_KB_PARAMS, device=device, dtype=half)
+
+        def project(points, params):
+            return (
+                CameraModel(ImageSize(480, 640), CameraModelType.KANNALA_BRANDT_K3, params)
+                .project(Vector3(points))
+                .data
+            )
+
+        expected = project(rays.float(), params.float())
+        self.assert_close(project(rays, params), expected.to(half), rtol=0.0, atol=0.0)
+        # the promoted dtype of the points and the parameters, as distort_points_kannala_brandt returns
+        self.assert_close(project(rays, params.float()), expected, rtol=0.0, atol=0.0)
+        self.assert_close(project(rays.float(), params), expected, rtol=0.0, atol=0.0)
 
     def test_front_rays_match_the_z1_plane_path(self, device, dtype):
         # In front of the camera the angle from the ray equals atan of the z = 1 radius, so the result is the

@@ -17,6 +17,7 @@
 
 """Pinhole cameras with extrinsics: project world points to pixels and back, and the dense helpers that use them."""
 
+import math
 import warnings
 from typing import Iterable, List, Union
 
@@ -53,12 +54,14 @@ def _skip_divide_after_intrinsics(
     and a regular depth keeps the caller's arithmetic bit for bit. Where ``abs(z) <= 1e-8`` the divide is skipped and
     ``K`` is applied to the undivided ``(x, y)``: by linearity ``K (x, y, 1) = K p + K[:, 2] (1 - z)``.
     """
-    if projected.shape[-2] == 0:  # no points: as transform_points, return before broadcasting against K
+    if projected.numel() == 0:  # no points or no cameras: nothing to pair
         return divided
     z = projected[..., 2:3]
-    principal_point = camera_matrix[..., :2, 2].to(projected.dtype)
-    while principal_point.dim() < projected.dim():
-        principal_point = principal_point.unsqueeze(-2)
+    # Pair each K with its points as transform_points does: both batches flattened, in order. Broadcasting the batch
+    # axes instead mispairs a camera batch with size-1 axes, such as (1, B) cameras for (B, N, 3) points.
+    principal_point = camera_matrix[..., :2, 2].to(projected.dtype).reshape(-1, 2)
+    repeats = math.prod(projected.shape[:-2]) // principal_point.shape[0]
+    principal_point = principal_point.repeat_interleave(repeats, dim=0).reshape(*projected.shape[:-2], 1, 2)
     undivided = projected[..., :2] + principal_point * (1 - z)
     return torch.where(torch.abs(z) <= 1e-8, undivided, divided)
 
@@ -794,7 +797,7 @@ def cam2pixel(cam_coords_src: torch.Tensor, dst_proj_src: torch.Tensor, eps: flo
         The skipped-divide result is a finite placeholder, not a valid pixel:
         `#4555 <https://github.com/kornia/kornia/issues/4555>`_.
 
-    .. deprecated:: 0.9.3
+    .. deprecated:: 0.10.1
         ``eps`` is ignored: it used to be added to the depth, and the divide is now skipped where
         ``abs(z) <= 1e-8``. Passing a non-default value warns in eager mode; the parameter will be removed in a
         future release.
@@ -822,7 +825,7 @@ def cam2pixel(cam_coords_src: torch.Tensor, dst_proj_src: torch.Tensor, eps: flo
         raise ValueError(f"Input dst_proj_src has to be in the shape of Bx4x4. Got {dst_proj_src.shape}")
     if not torch.jit.is_scripting() and not torch.jit.is_tracing() and not is_compiling() and eps != 1e-12:
         warnings.warn(
-            "`eps` is deprecated since kornia 0.9.3 and ignored by `cam2pixel`: the divide is skipped where "
+            "`eps` is deprecated since kornia 0.10.1 and ignored by `cam2pixel`: the divide is skipped where "
             "abs(z) <= 1e-8, as in `project_points`. It will be removed in a future release.",
             DeprecationWarning,
             stacklevel=2,

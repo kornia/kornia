@@ -270,7 +270,7 @@ class TestCam2Pixel(BaseTester):
         cam_coords = torch.tensor([[[[1.0, 2.0, 0.0], [1.0, 2.0, 4.0]]]], device=device, dtype=dtype)
         expected = kornia.geometry.camera.cam2pixel(cam_coords, _k44(device, dtype))
         message = (
-            "`eps` is deprecated since kornia 0.9.3 and ignored by `cam2pixel`: the divide is skipped where "
+            "`eps` is deprecated since kornia 0.10.1 and ignored by `cam2pixel`: the divide is skipped where "
             "abs(z) <= 1e-8, as in `project_points`. It will be removed in a future release."
         )
         with pytest.warns(DeprecationWarning, match=re.escape(message)) as record:
@@ -1351,6 +1351,48 @@ class TestPinholeCamera(BaseTester):
         work_points = points.float() if dtype in (torch.float16, torch.bfloat16) else points
         fused = kornia.geometry.linalg.transform_points(cam._projection_matrix(), work_points)
         expected = kornia.geometry.conversions.convert_points_from_homogeneous(fused).to(dtype)
+        self.assert_close(cam.project(points), expected, atol=0.0, rtol=0.0)
+
+    @pytest.mark.parametrize("half", [torch.float16, torch.bfloat16])
+    def test_skipped_divide_keeps_the_working_precision_in_half_4267(self, half, device):
+        # The skipped divide and its principal-point term stay in float32 as well: fx * x = 2049 rounds to 2048 in
+        # float16, so rounding before cx = 1 is added gives 2048 instead of 2050.
+        intrinsics = _k44(device, half, fx=683.0, fy=500.0, cx=1.0, cy=240.0)
+        height, width = torch.tensor([480], device=device), torch.tensor([640], device=device)
+        points = torch.tensor(
+            [[3.0, 2.0, 0.0], [0.3, -0.7, 0.0], [3.0, 2.0, 200.0], [40.0, -30.0, 180.0]], device=device, dtype=half
+        )
+        extrinsics = _e44(device, half)
+        cam = kornia.geometry.camera.PinholeCamera(intrinsics, extrinsics, height, width)
+        wide = kornia.geometry.camera.PinholeCamera(intrinsics.float(), extrinsics.float(), height, width)
+        expected = wide.project(points.float())
+        assert torch.isfinite(expected).all()
+        actual = cam.project(points)
+        assert actual.dtype == half
+        self.assert_close(actual, expected.to(half), atol=0.0, rtol=0.0)
+        if half == torch.float16:
+            assert actual[0].tolist() == [2050.0, 1240.0]
+
+    @pytest.mark.parametrize("camera_batch", [(1, 2), (2, 1)])
+    @pytest.mark.parametrize("points_batch", [(2, 5), (2, 2), (2, 3, 5), (2, 2, 2)])
+    def test_skipped_divide_pairs_cameras_with_size_1_axes_4267(self, camera_batch, points_batch, device, dtype):
+        # Each camera's principal point goes to that camera's own points, as transform_points pairs them: size-1
+        # axes of the camera batch aside. With as many points as cameras a wrong pairing would not raise.
+        intrinsics = torch.cat([_k44(device, dtype), _k44(device, dtype, fx=80.0, fy=60.0, cx=50.0, cy=20.0)])
+        extrinsics = torch.cat([_e44(device, dtype), _e44(device, dtype)])
+        height, width = torch.tensor([6, 6], device=device), torch.tensor([8, 8], device=device)
+        points = torch.linspace(0.5, 3.0, 2 * 3 * 5 * 3, device=device, dtype=dtype)
+        points = points[: 3 * math.prod(points_batch)].reshape(*points_batch, 3).clone()
+        points[..., 0, 2] = 0.0
+        expected = kornia.geometry.camera.PinholeCamera(intrinsics, extrinsics, height, width).project(points)
+        cameras = camera_batch[0]
+        with pytest.warns(DeprecationWarning, match="deprecated since kornia 0.9.1"):
+            cam = kornia.geometry.camera.PinholeCamera(
+                intrinsics.reshape(*camera_batch, 4, 4),
+                extrinsics.reshape(*camera_batch, 4, 4),
+                height[:cameras],
+                width[:cameras],
+            )
         self.assert_close(cam.project(points), expected, atol=0.0, rtol=0.0)
 
     def test_project_matches_a_per_camera_loop_for_rank_4_points_4267(self, device, dtype):

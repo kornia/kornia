@@ -22,6 +22,7 @@
 import torch
 
 from kornia.core.check import KORNIA_CHECK_SHAPE
+from kornia.core.utils import _at_least_float32
 from kornia.geometry.camera.distortion_affine import distort_points_affine
 
 
@@ -80,6 +81,10 @@ def _project_points_kannala_brandt(xy: torch.Tensor, z: torch.Tensor, params: to
     the pinhole projection, the affine projection of ``(x, y) / z`` is used, as in
     :func:`distort_points_kannala_brandt`. A ``nan`` coordinate gives ``nan``.
 
+    The result has the promoted dtype of the points and ``params``, as in :func:`distort_points_kannala_brandt`.
+    ``float16`` and ``bfloat16`` are computed in ``float32`` and rounded once: the squared coordinates and ``fx * x``
+    overflow ``float16`` for a ray given in millimetres, whose pixel is the one of the same ray in metres.
+
     Args:
         xy: the camera-frame ``(x, y)`` with shape (..., 2).
         z: the camera-frame ``z`` with shape (...).
@@ -91,6 +96,9 @@ def _project_points_kannala_brandt(xy: torch.Tensor, z: torch.Tensor, params: to
     """
     KORNIA_CHECK_SHAPE(xy, ["*", "2"])
     KORNIA_CHECK_SHAPE(params, ["*", "8"])
+
+    output_dtype = torch.promote_types(xy.dtype, params.dtype)
+    xy, z, params = _at_least_float32(xy), _at_least_float32(z), _at_least_float32(params)
 
     x = xy[..., 0]
     y = xy[..., 1]
@@ -109,10 +117,11 @@ def _project_points_kannala_brandt(xy: torch.Tensor, z: torch.Tensor, params: to
 
     theta = safe_radius.atan2(z)
     r_distorted = _kannala_brandt_radius(theta, params[..., 4], params[..., 5], params[..., 6], params[..., 7])
-    # the unit direction first: r_distorted / radius alone overflows float16 near the axis behind the camera
+    # the unit direction first: near the axis behind the camera r_distorted / radius alone grows without bound
     u = torch.where(on_axis, fx * x / safe_z + cx, fx * r_distorted * (x / safe_radius) + cx)
     v = torch.where(on_axis, fy * y / safe_z + cy, fy * r_distorted * (y / safe_radius) + cy)
-    return torch.stack([u, v], dim=-1)
+    uv = torch.stack([u, v], dim=-1)
+    return uv.to(output_dtype) if output_dtype in (torch.float16, torch.bfloat16) else uv
 
 
 def distort_points_kannala_brandt(
