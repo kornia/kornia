@@ -288,8 +288,8 @@ def guided_blur(
         border_type: padding mode, ``'constant'``, ``'reflect'``, ``'replicate'`` or ``'circular'``.
         subsample: subsampling factor of the fast guided filter, a positive integer; ``1`` means none. Guidance and
           input are subsampled by nearest neighbour and the coefficient maps resized back to the input's size, so ``H``
-          and ``W`` need not be multiples of it. The window is ``(kernel_size - 1) // subsample + 1`` subsampled pixels,
-          plus one where that is even, so that it stays centred.
+          and ``W`` need not be multiples of it. Above ``1``, the window is ``(kernel_size - 1) // subsample + 1``
+          subsampled pixels, plus one where that is even, so that it stays centred.
         separable: ``True`` applies the window means as two 1D passes, which saves work for large windows.
 
     Returns:
