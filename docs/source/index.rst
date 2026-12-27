@@ -291,8 +291,9 @@ Kornia pays off where a hand-written version gets long or fragile, or where the 
 - **Local features on the GPU** — SIFT, HardNet, DISK, ALIKED, XFeat, DeDoDe, LoFTR and LightGlue.
 - **Compiles and exports** — nearly all probed operator configurations run under ``torch.compile``; see
   :doc:`get-started/export-support`.
-- **Batched GPU performance** — in the 0.10.0 benchmarks (``7c7ec7bb3``, RTX 4090, batch 32), eager
-  ``warp_perspective`` ran 11× faster and ``remap`` 64× faster than per-image OpenCV on the i7-14700K.
+- **Batched GPU performance** — in the 0.10.0 benchmarks (``7c7ec7bb3``), eager Kornia processed batches of 32 float32
+  images on an RTX 4090. Compared with per-image OpenCV on an i7-14700K, throughput was 11× higher
+  for ``warp_perspective`` (OpenCV uint8) and 64× higher for ``remap`` (OpenCV float32).
   On the same GPU, eager Kornia was faster than torchvision for normalization and slower for Gaussian blur.
   See :doc:`get-started/performance` for the full results.
 

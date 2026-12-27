@@ -28,11 +28,13 @@ essential, DLT homography and PnP) and `RANSAC` (device-side sampling and scorin
 distortion, Lie groups); 2D augmentation that moves images, masks, boxes and keypoints together and inverts (on CUDA
 with no avoidable host synchronization); GPU local features and matchers (DISK, ALIKED, XFeat, LoFTR, LightGlue,
 SIFT); nearly all probed operator configurations compile with `torch.compile`, and over 1,000 export to ONNX. In the
-0.10.0 benchmarks (`7c7ec7bb3`, RTX 4090, batch 32), eager `warp_perspective` ran 11× faster and `remap` 64×
-faster than per-image OpenCV on the i7-14700K. On the same GPU, eager Kornia was faster than torchvision for
+0.10.0 benchmarks (`7c7ec7bb3`), eager Kornia processed batches of 32 float32 images on an RTX 4090.
+Against per-image OpenCV on an i7-14700K, throughput was 11× higher for `warp_perspective` (OpenCV uint8)
+and 64× higher for `remap` (OpenCV float32). On the same GPU, eager Kornia was faster than torchvision for
 normalization and slower for Gaussian blur. Compiling Kornia reversed the Gaussian blur result.
-`RANSAC` and learned-feature extraction run without
-gradients. For a single fixed-parameter operation, plain PyTorch or torchvision is just as good.
+XFeat scores and descriptors and DeDoDe descriptors follow the caller's gradient mode.
+For inference, call `.eval()` on the model and use `torch.inference_mode()` or `torch.no_grad()`.
+For a single fixed-parameter operation, plain PyTorch or torchvision is just as good.
 
 ## Get started
 
