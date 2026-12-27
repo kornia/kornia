@@ -309,10 +309,22 @@ def _five_point_candidates(design: torch.Tensor) -> Tuple[torch.Tensor, torch.Te
     # loses accuracy on general motions. Rotate X and W only for nearly dependent columns (y2, x1, y1).
     # The Gram determinant is quadratic in the residual. A relative cutoff of sqrt(eps) covers residuals of
     # order 1e-4, including float32 rounding and small perturbations where the unrotated solve still loses E.
+    # The columns are also dependent for other motions, such as R = I and t = (tx, 0, tz) with a fronto-parallel
+    # plane, where y2 = c y1 with c != 1, and there the rotation can move W's component of the true E to zero.
+    # So it applies only when the dependence n (n5 y2 + n6 x1 + n7 y1 = 0) is nearly an essential matrix: with
+    # n5, n6, n7 at (1, 2), (2, 0), (2, 1) its two singular values are equal only for n5^2 = n6^2 + n7^2. On 20,000
+    # such plane scenes the rotated basis lost E less often below a relative defect of 1e-3, and about as often above.
+    # For dependent columns the adjugate of the Gram matrix is a multiple of n n^T, so its diagonal, the principal
+    # 2x2 minors, is n^2 up to scale.
     # One solve per batch. For 256 float64 samples, CPU time was 6.2 ms against 6.0 ms without this check and mix.
     columns = A.detach()[..., 5:8]
-    det, scale = _det_perm_closed_form(columns.mT @ columns)
-    dependent = det.abs() <= torch.finfo(A.dtype).eps ** 0.5 * scale
+    gram = columns.mT @ columns
+    det, scale = _det_perm_closed_form(gram)
+    n5_sq = gram[..., 1, 1] * gram[..., 2, 2] - gram[..., 1, 2] ** 2
+    n6_sq = gram[..., 0, 0] * gram[..., 2, 2] - gram[..., 0, 2] ** 2
+    n7_sq = gram[..., 0, 0] * gram[..., 1, 1] - gram[..., 0, 1] ** 2
+    defect = (n5_sq - n6_sq - n7_sq).abs() / (n5_sq + n6_sq + n7_sq)
+    dependent = (det.abs() <= torch.finfo(A.dtype).eps ** 0.5 * scale) & (defect <= 1e-3)
     basis = _null_space_householder(A)
     mix = A.new_tensor([[0.8, 0.0, 0.0, 0.6], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [-0.6, 0.0, 0.0, 0.8]])
     basis = torch.where(dependent[:, None, None], basis @ mix, basis)

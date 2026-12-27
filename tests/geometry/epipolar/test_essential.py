@@ -252,6 +252,21 @@ class TestFindEssential(BaseTester):
         alone = epi.find_essential(points1[:1], points2[:1])
         self.assert_close(mixed[:1].nan_to_num(7.0), alone.nan_to_num(7.0), atol=1e-6, rtol=0)
 
+    @pytest.mark.parametrize("tz", [0.15985859587841034, 0.05, -0.3, 1.0])
+    @pytest.mark.applies_to(dtypes=("float32", "float64"), reason=_NO_HALF_FIND_ESSENTIAL)
+    def test_true_e_is_recovered_on_a_fronto_parallel_plane(self, device, dtype, tz):
+        # R = I and t = (-0.3, 0, tz) with every point at depth 5 give y2 = 5 / (5 + tz) y1, so the (y2, x1, y1)
+        # columns are dependent as for #7091 but the dependence is not an essential matrix. The basis rotation for
+        # #7091 moved W's component of the true E to zero at the first tz, and find_essential lost it.
+        x1 = torch.tensor([[[0.4, 0.1], [-0.3, 0.2], [0.2, 0.3], [0.1, -0.2], [-0.2, -0.1]]], dtype=torch.float64)
+        t = x1.new_tensor([-0.3, 0.0, tz])
+        x2 = (5 * x1 + t[:2]) / (5 + t[2])
+        expected = epi.cross_product_matrix(t[None])[0]
+        expected = expected / expected.norm()
+        candidates = epi.find_essential(x1.to(device, dtype), x2.to(device, dtype))
+        tolerance = 1e-6 if dtype == torch.float64 else 1e-3
+        assert self._true_e_error(candidates[0], expected) < tolerance
+
     def test_gradcheck_rectified_pair_7091(self, device):
         # The same basis must also recover the solution for small perturbations away from exact rectification.
         x1 = torch.tensor(
