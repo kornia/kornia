@@ -4196,7 +4196,7 @@ class TestRandomGaussianBlur(BaseTester):
         sigma = torch.tensor([[2.0, 2.0]], device=device, dtype=dtype)
         aug = RandomGaussianBlur((5, 7), (2.0, 2.0), p=1.0)
         expected = kornia.filters.gaussian_blur2d(img, (5, 7), sigma.expand(2, 2), "reflect", separable=False)
-        torch.testing.assert_close(aug(img, separable=False), expected, rtol=0.0, atol=0.0)
+        self.assert_close(aug(img, separable=False), expected, rtol=0.0, atol=0.0)
         with pytest.raises(ValueError, match=r"kernel_size=\(21, 21\)"):
             aug(img, kernel_size=21)
 
