@@ -3964,19 +3964,30 @@ class TestConventionAugmentationSequential(BaseTester):
             aug.apply_transform_box(boxes, {}, aug.flags)
 
     @pytest.mark.parametrize(
-        "align_corners,mask_override,image_col,mask_col",
-        [(True, None, 2, 2), (False, None, 1, 1), (True, False, 2, 1), (False, True, 1, 2)],
+        "align_corners,image_override,mask_override,image_col,mask_col",
+        [
+            (True, None, None, 2, 2),
+            (False, None, None, 1, 1),
+            (True, None, False, 2, 1),
+            (False, None, True, 1, 2),
+            (True, False, None, 1, 1),
+            (False, True, None, 2, 2),
+            (True, False, True, 1, 2),
+            (False, True, False, 2, 1),
+        ],
     )
     def test_convention_elastic_mask_align_corners(
-        self, align_corners, mask_override, image_col, mask_col, device, dtype
+        self, align_corners, image_override, mask_override, image_col, mask_col, device, dtype
     ):
         # With width 6 a displacement of 0.55 samples 1.375 pixels to the right for aligned corners
         # and 1.65 otherwise. Nearest moves the stripe at x=3 left by one or two pixels respectively.
         image = torch.zeros(1, 1, 5, 6, device=device, dtype=dtype)
         image[..., 3] = 1
         extra_args = None
-        if mask_override is not None:
+        if image_override is not None or mask_override is not None:
             extra_args = {DataKey.MASK: {"resample": "nearest", "align_corners": mask_override}}
+            if image_override is not None:
+                extra_args[DataKey.INPUT] = {"align_corners": image_override}
         aug = K.AugmentationSequential(
             K.RandomElasticTransform(
                 kernel_size=(1, 1), alpha=(0.55, 0.0), resample="nearest", align_corners=align_corners, p=1.0
@@ -3993,6 +4004,35 @@ class TestConventionAugmentationSequential(BaseTester):
         expected_mask = torch.zeros_like(image)
         expected_mask[..., mask_col] = 1
         self.assert_close(mask, expected_mask)
+
+    def test_nested_elastic_masks_replay_image_alignment(self, device, dtype):
+        # The image override reaches the elastic child even in mask-only replay before the first image call.
+        child = K.RandomElasticTransform(
+            kernel_size=(1, 1), alpha=(0.55, 0.0), resample="nearest", align_corners=True, p=1.0
+        )
+        # The affine sibling keeps its own mask alignment. Reflection makes the two settings differ at (0, 0).
+        sibling = K.RandomAffine(
+            degrees=(45.0, 45.0), padding_mode="reflection", resample="nearest", align_corners=True, p=1.0
+        )
+        aug = K.AugmentationSequential(
+            K.ImageSequential(child, sibling),
+            data_keys=["input", "mask"],
+            extra_args={DataKey.INPUT: {"align_corners": False}, DataKey.MASK: {"resample": "nearest"}},
+        )
+        image = torch.zeros(1, 1, 5, 6, device=device, dtype=dtype)
+        image[..., 3] = 1
+        params = aug.forward_parameters(image.shape)
+        params[0].data[0].data["noise"].fill_(1.0)
+        expected = torch.zeros_like(image)
+        expected[..., 1] = 1
+        replay = aug(image, data_keys=["mask"], params=params)
+        output, masks = aug(image, [image[0]], params=params)
+        self.assert_close(output, sibling(expected, align_corners=False))
+        expected_mask = sibling(expected)
+        self.assert_close(replay, expected_mask)
+        self.assert_close(masks[0], expected_mask)
+        assert child.flags["align_corners"] is True
+        assert "align_corners" not in aug.extra_args[DataKey.MASK]
 
     def test_convention_non_rigid_augmentation_masks_4420(self, device, dtype):
         # Seed zero and a checkerboard with a stronger displacement expose both the image and mask warp.

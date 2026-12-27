@@ -111,6 +111,31 @@ def _remember_repeated_draws(module: nn.Module, param: ParamItem, seen: set[int]
     return draw
 
 
+class _ElasticMaskDraw(ParamItem):
+    """Carry an image override to the elastic child without changing replay parameters."""
+
+    align_corners: bool
+
+
+def _elastic_mask_draw(module: nn.Module, param: ParamItem, align_corners: Optional[bool]) -> ParamItem:
+    if isinstance(module, K.RandomElasticTransform):
+        draw = _ElasticMaskDraw(param.name, param.data)
+        # PyTorch interprets an explicit image None as False.
+        draw.align_corners = False if align_corners is None else align_corners
+        return draw
+    if isinstance(module, K.container.ImageSequentialBase) and isinstance(param.data, list):
+        # Mask options are shared by all children of a nested sequence. Keep other warps' settings intact.
+        children = [
+            _elastic_mask_draw(module.get_submodule(child.name), child, align_corners)
+            if isinstance(child, ParamItem)
+            else child
+            for child in param.data
+        ]
+        if any(new is not old for new, old in zip(children, param.data)):
+            return ParamItem(param.name, children)
+    return param
+
+
 def _parameter_keys(params: Optional[Union[Dict[str, Any], List[ParamItem], List[PatchParamItem]]]) -> set[str]:
     if isinstance(params, dict):
         return set(params)
@@ -157,6 +182,8 @@ def _validate_extra_args(
 def _filter_child_options(module: nn.Module, extra_args: Optional[Dict[str, Any]], param: ParamItem) -> Dict[str, Any]:
     # Dispatch invariant: validate at the public container boundary, then filter at every child boundary.
     # All forward, inverse and matrix traversals use the current ParamItem, never a child's cached state.
+    if isinstance(param, _ElasticMaskDraw):
+        extra_args = {**(extra_args or {}), "align_corners": param.align_corners}
     if not extra_args:
         return {}
     supported = _supported_options(module, param.data)
@@ -408,10 +435,16 @@ class AugmentationSequentialOps:
             inp, dcate = arg[index], _data_keys[index]
             op = self._get_op(dcate)
             extra_arg = extra_args.get(dcate, {})
+            draw = param
+            if dcate == DataKey.MASK and extra_arg.get("align_corners") is None:
+                image_args = extra_args.get(DataKey.INPUT, {})
+                if "align_corners" in image_args:
+                    # INPUT options are available even on a mask-only replay, before any image has been seen.
+                    draw = _elastic_mask_draw(module, param, image_args["align_corners"])
             if dcate.name == "MASK" and isinstance(inp, (list, _MaskList)):
-                outputs[index] = MaskSequentialOps.transform_list(inp, module, param=param, extra_args=extra_arg)
+                outputs[index] = MaskSequentialOps.transform_list(inp, module, param=draw, extra_args=extra_arg)
             else:
-                outputs[index] = op.transform(inp, module, param=param, extra_args=extra_arg)
+                outputs[index] = op.transform(inp, module, param=draw, extra_args=extra_arg)
         if len(outputs) == 1 and isinstance(outputs, (list, tuple)):
             return outputs[0]
         return outputs
