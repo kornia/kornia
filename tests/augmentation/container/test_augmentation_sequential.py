@@ -4023,15 +4023,24 @@ class TestConventionAugmentationSequential(BaseTester):
         image[..., 3] = 1
         params = aug.forward_parameters(image.shape)
         params[0].data[0].data["noise"].fill_(1.0)
-        expected = torch.zeros_like(image)
-        expected[..., 1] = 1
         replay = aug(image, data_keys=["mask"], params=params)
         output, masks = aug(image, [image[0]], params=params)
-        self.assert_close(output, sibling(expected, align_corners=False))
-        expected_mask = sibling(expected)
+
+        # The elastic shift puts the stripe at x = 3 - round(0.55 * 6 / 2) = 1. Undo the clockwise
+        # 45-degree rotation about (2.5, 2): the source column is u = 2.5 + (x + y - 4.5) / sqrt(2).
+        # round(u) == 1 for x + y in {2, 3}. At (0, 0), u = -0.682 reflects about -0.5 to -0.318
+        # for the image (column 0) and about 0 to 0.682 for the mask (column 1).
+        expected_image = image.new_tensor(
+            [[0, 0, 1, 1, 0, 0], [0, 1, 1, 0, 0, 0], [1, 1, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0]]
+        ).reshape_as(image)
+        expected_mask = image.new_tensor(
+            [[1, 0, 1, 1, 0, 0], [0, 1, 1, 0, 0, 0], [1, 1, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0]]
+        ).reshape_as(image)
+        self.assert_close(output, expected_image)
         self.assert_close(replay, expected_mask)
         self.assert_close(masks[0], expected_mask)
         assert child.flags["align_corners"] is True
+        assert sibling.flags["align_corners"] is True
         assert "align_corners" not in aug.extra_args[DataKey.MASK]
 
     def test_convention_non_rigid_augmentation_masks_4420(self, device, dtype):
