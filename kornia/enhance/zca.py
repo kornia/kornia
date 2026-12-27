@@ -20,7 +20,7 @@ from typing import List, Optional, Tuple
 import torch
 from torch import nn
 
-from kornia.core.utils import _autocast_disabled, _torch_svd_cast
+from kornia.core.utils import _autocast_disabled, _svd_work_dtype, is_mps_tensor_safe
 
 __all__ = ["ZCAWhitening", "linear_transform", "zca_mean", "zca_whiten"]
 
@@ -326,6 +326,19 @@ def zca_mean(
     return T, mean, T_inv
 
 
+def _covariance_eigh(cov: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Return the eigenvectors, as columns, and the eigenvalues of a covariance matrix in its dtype.
+
+    The decomposition runs in float64 for float32 input. On MPS it runs on the CPU, because ``torch.linalg.eigh`` is
+    missing there in torch 2.5 and less accurate in torch 2.16.
+    """
+    work = cov.cpu() if is_mps_tensor_safe(cov) else cov
+    eigenvalues, eigenvectors = torch.linalg.eigh(work.to(_svd_work_dtype(work)))
+    # Rounding can make a zero eigenvalue of the covariance negative, which has no square root.
+    eigenvalues = eigenvalues.abs()
+    return eigenvectors.to(cov.dtype).to(cov.device), eigenvalues.to(cov.dtype).to(cov.device)
+
+
 def _zca_mean(
     inp_permute: torch.Tensor, num_features: int, unbiased: bool, eps: float, return_inverse: bool
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
@@ -350,7 +363,7 @@ def _zca_mean(
     if not half_input:
         cov = cov / divisor
 
-    U, S, _ = _torch_svd_cast(cov)
+    U, S = _covariance_eigh(cov)
 
     S = S.reshape(-1, 1)
     S_inv_root: torch.Tensor = torch.rsqrt(S + eps)

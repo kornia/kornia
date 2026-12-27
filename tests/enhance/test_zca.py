@@ -219,6 +219,30 @@ class TestZCA(BaseTester):
         assert actual.shape == query.shape
         self.assert_close(actual, query)
 
+    def test_transform_is_inverse_root_of_covariance(self, device):
+        """The transform is symmetric and satisfies ``T (C + eps I) T = I``, which defines the ZCA solution."""
+        eps = 1e-3
+        torch.manual_seed(0)
+        data = torch.randn(40, 6, device=device) * torch.arange(1, 7, device=device)
+        T, mean, T_inv = kornia.enhance.zca_mean(data, eps=eps, return_inverse=True)
+        centered = data - mean
+        identity = torch.eye(6, device=device)
+        covariance = centered.t() @ centered / 39 + eps * identity
+        self.assert_close(T, T.t())
+        self.assert_close(T @ covariance @ T, identity, low_tolerance=True)
+        self.assert_close(T_inv @ T_inv, covariance, low_tolerance=True)
+
+    @pytest.mark.parametrize("seed", range(4))
+    def test_fewer_samples_than_features(self, device, seed):
+        """Rounding makes some zero eigenvalues of a singular covariance negative, beyond ``eps`` for 8-bit ranges."""
+        torch.manual_seed(seed)
+        num_samples = 4
+        data = 255 * torch.rand(num_samples, 32, device=device)
+        whitened = kornia.enhance.zca_whiten(data)
+        # Whitened samples keep only their mutual centering: their Gram matrix is (N - 1) (I - 1 / N).
+        expected = (num_samples - 1) * (torch.eye(num_samples, device=device) - 1 / num_samples)
+        self.assert_close(whitened @ whitened.t(), expected, rtol=0.0, atol=0.05)
+
     @pytest.mark.parametrize("unbiased", [True, False])
     def test_zca_unbiased(self, unbiased, device, dtype):
         data = torch.tensor([[0, 1], [1, 0], [-1, 0], [0, -1]], device=device, dtype=dtype)

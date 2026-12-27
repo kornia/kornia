@@ -1,0 +1,1 @@
+`zca_mean`, `zca_whiten` and `ZCAWhitening.fit` decompose the covariance with `torch.linalg.eigh` instead of an SVD, which is faster, most of all on CUDA with many features. On CUDA, data with a NaN or Inf now raises `LinAlgError`, as it does on the CPU, instead of returning NaNs.
