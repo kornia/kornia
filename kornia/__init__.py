@@ -133,4 +133,4 @@ def __getattr__(name: str) -> Any:
 
 
 # Version variable
-__version__ = "0.10.0"
+__version__ = "0.10.1.dev"
