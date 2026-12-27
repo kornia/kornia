@@ -26,6 +26,7 @@ from torch.utils.dlpack import from_dlpack, to_dlpack
 import kornia.color
 from kornia.core.check import are_checks_enabled
 from kornia.core.exceptions import ValueCheckError
+from kornia.core.external import _require_numpy
 from kornia.image.base import (
     KORNIA_CHECK_IMAGE_LAYOUT,
     ChannelsOrder,
@@ -396,6 +397,7 @@ class Image:
         The array shares memory with CPU data whose dtype NumPy supports. Bfloat16 data is copied to float32,
         preserving its values, because NumPy has no bfloat16 dtype.
         """
+        _require_numpy()
         data = self.data.cpu().detach()
         if data.dtype == torch.bfloat16:
             data = data.float()

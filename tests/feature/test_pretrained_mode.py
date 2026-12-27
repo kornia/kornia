@@ -58,7 +58,6 @@ from kornia.feature import (
     TFeat,
     XFeat,
 )
-from kornia.feature.sold2 import sold2, sold2_detector
 
 from testing.base import BaseTester
 
@@ -133,6 +132,12 @@ class TestPretrainedMode(BaseTester):
         for key, value in expected.items():
             assert torch.equal(actual[key], value), key
 
+    @pytest.mark.parametrize("cls", [OriNet, LAFAffNetShapeEstimator])
+    def test_incomplete_flat_weights_cannot_leave_the_model_random(self, cls, monkeypatch):
+        monkeypatch.setattr(inspect.getmodule(cls), "load_state_dict_from_url", lambda *args, **kwargs: {})
+        with pytest.raises(RuntimeError, match="Missing key"):
+            cls(pretrained=True)
+
     @pytest.mark.parametrize("factory", _RANDOM_INIT)
     def test_random_init_is_training_mode(self, factory):
         model = _network(factory())
@@ -140,10 +145,7 @@ class TestPretrainedMode(BaseTester):
         assert all(m.training for m in model.modules())
 
     @pytest.mark.parametrize("factory", _WEIGHTED)
-    def test_weighted_factories_are_eval(self, factory, monkeypatch):
-        # SOLD2_detector fetches the wireframe checkpoint from a URL whose file CI does not prefetch; SOLD2's mirror
-        # serves the same bytes and is prefetched.
-        monkeypatch.setitem(sold2_detector.urls, "wireframe", sold2.urls["wireframe"])
+    def test_weighted_factories_are_eval(self, factory):
         model = factory()
         assert not model.training
         assert not any(m.training for m in model.modules())

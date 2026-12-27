@@ -285,8 +285,8 @@ class Sam(ONNXExportMixin, ModelBase[SamConfig]):
         encoder and the mask decoder are not exported. The encoder embeddings
         can be fed into a separate prompt-encoder / mask-decoder pipeline.
 
-        On torch 2.14, whose default exporter is the dynamo exporter, a ViT image encoder (SAM ViT-B, ViT-L, ViT-H)
-        needs ``onnxscript`` 0.7.2 or later: with 0.7.1 the export raises :class:`torch.onnx.OnnxExporterError`
+        On torch 2.14 through 2.16, the default dynamo exporter needs ``onnxscript`` 0.7.2 or later for ViT image
+        encoders (SAM ViT-B, ViT-L, ViT-H). With 0.7.1 the export raises :class:`torch.onnx.OnnxExporterError`
         (https://github.com/kornia/kornia/issues/5947). A TinyViT encoder (MobileSAM) exports with 0.7.1.
 
         Args:

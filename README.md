@@ -167,7 +167,9 @@ Kornia is an open-source project that is developed and maintained by volunteers.
   pip install kornia
   ```
 
-Some features (ONNX, Stable Diffusion dissolving) need extra packages; see [Optional extras](https://kornia.readthedocs.io/en/latest/get-started/installation.html#optional-extras).
+For image files, NumPy conversion and binary PLY files, run `pip install "kornia[io]"`.
+For Pillow support as well, use `pip install "kornia[image]"`.
+See [Optional extras](https://kornia.readthedocs.io/en/latest/get-started/installation.html#optional-extras) for ONNX and Stable Diffusion.
 
 <details>
   <summary>Other installation options</summary>

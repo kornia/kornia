@@ -1,0 +1,1 @@
+`Z1Projection.unproject` (and `CameraModel.unproject` for perspective models) now expands broadcastable tensor depths and Python scalar depths to match the broadcast coordinate shape, so batched and empty point inputs no longer raise `RuntimeError` during stacking.

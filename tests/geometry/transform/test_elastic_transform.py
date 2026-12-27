@@ -237,7 +237,7 @@ class TestElasticTransform(BaseTester):
             ((5, 5), torch.tensor([2.0, 8.0]), torch.tensor([16.0, 64.0])),
         ],
     )
-    def test_valid_paramters(self, device, dtype, kernel_size, sigma, alpha):
+    def test_valid_parameters(self, device, dtype, kernel_size, sigma, alpha):
         image = torch.rand(1, 4, 5, 5, device=device, dtype=dtype)
         noise = torch.rand(1, 2, 5, 5, device=device, dtype=dtype)
         if isinstance(sigma, torch.Tensor):

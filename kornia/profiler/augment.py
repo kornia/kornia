@@ -15,6 +15,8 @@
 # limitations under the License.
 #
 
+from collections import Counter
+
 import torch
 
 import kornia.augmentation as K
@@ -140,9 +142,16 @@ class AugmentationPipeline:
             return {combined_name: self.pipeline(x)}
 
         if self.mode == "individual":
+            name_counts = Counter(name for name, _ in self.augmentations)
+            seen: Counter[str] = Counter()
             outputs = {}
             for name, aug in self.augmentations:
-                outputs[name] = aug(x)
+                if name_counts[name] > 1:
+                    key = f"{name}_{seen[name]}"
+                    seen[name] += 1
+                else:
+                    key = name
+                outputs[key] = aug(x)
             return outputs
 
         raise ValueError(f"Unknown mode: {self.mode}")

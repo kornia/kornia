@@ -22,7 +22,7 @@ import torch
 from torch import nn
 
 from kornia.core.check import KORNIA_CHECK_SHAPE
-from kornia.core.download import hf_url, load_state_dict_from_url
+from kornia.core.download import _checkpoint_urls, load_state_dict_from_url
 from kornia.core.ops import _copied_literal
 from kornia.core.utils import dataclass_to_dict, dict_to_dataclass
 from kornia.feature.sold2.structures import DetectorCfg, HeatMapRefineCfg, JunctionRefineCfg, LineDetectorCfg
@@ -31,10 +31,11 @@ from kornia.geometry.bbox import nms
 from .backbones import SOLD2Net
 
 urls: Dict[str, List[str]] = {}
-urls["wireframe"] = [
-    hf_url("sold2", "sold2_wireframe.pth"),
+urls["wireframe"] = _checkpoint_urls(
+    "sold2",
+    "sold2_wireframe.pth",
     "https://cmp.felk.cvut.cz/~mishkdmy/models/sold2_wireframe.pth",
-]
+)
 
 
 class SOLD2_detector(nn.Module):
@@ -103,7 +104,7 @@ class SOLD2_detector(nn.Module):
 
         if pretrained:
             pretrained_dict = load_state_dict_from_url(urls["wireframe"], map_location=torch.device("cpu"))
-            state_dict = self.adapt_state_dict(pretrained_dict["model_state_dict"])
+            state_dict = self.adapt_state_dict(pretrained_dict.get("model_state_dict", pretrained_dict))
             self.model.load_state_dict(state_dict)
 
         # Initialize the line detector with a configuration from the dataclass

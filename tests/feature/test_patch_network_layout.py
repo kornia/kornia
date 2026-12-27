@@ -143,31 +143,55 @@ class TestPatchConvLayout(BaseTester):
             assert not converted.is_contiguous()
 
     @pytest.mark.parametrize("name", NETWORKS)
-    def test_convolutions_receive_device_layout(self, name, device, dtype):
+    def test_convolutions_receive_device_layout(self, name, device, dtype, monkeypatch):
         torch.manual_seed(0)
         net = NETWORKS[name](pretrained=False).eval().to(device, dtype)
         probe = torch.empty(1, 2, 3, 3, device=device, dtype=dtype)
         channels_last = _patch_conv_layout(probe) is not probe
         convs = [m for m in net.modules() if isinstance(m, nn.Conv2d)]
+        supplied: list[torch.Tensor] = []
+        received: list[torch.Tensor] = []
         seen: list[tuple[str, bool, bool]] = []
+
+        def supply(x):
+            supplied.append(_patch_conv_layout(x))
+            return supplied[-1]
 
         def record(module, args):
             x = args[0]
             seen.append((repr(module), x.is_contiguous(memory_format=torch.channels_last), x.is_contiguous()))
 
         hooks = [conv.register_forward_pre_hook(record) for conv in convs]
+        hooks += [m.register_forward_pre_hook(lambda _, args: received.extend(args)) for m in net.modules()]
         try:
-            with torch.no_grad():
-                _run(name, net, device, dtype)
+            with monkeypatch.context() as patch:
+                for module in CALLERS:
+                    patch.setattr(module, "_patch_conv_layout", supply)
+                with torch.no_grad():
+                    _run(name, net, device, dtype)
         finally:
             for hook in hooks:
                 hook.remove()
         assert len(seen) == len(convs)
-        # A single-channel input is contiguous in both layouts, so the first convolution says nothing; every later one
-        # must see the layout the helper picks for the device.
-        for conv, is_channels_last, is_contiguous in seen[1:]:
-            assert (is_channels_last and not is_contiguous) == channels_last, conv
-            assert is_contiguous != channels_last, conv
+        # What kornia supplies, at a network's entry and before each convolution of a layer loop, is in the layout the
+        # helper picks for the device. A single-channel input is contiguous in both layouts, so the channel stride
+        # tells them apart.
+        assert supplied
+        if name == "HyNet":
+            # The layer7 loop calls the helper too, even if the entry call is missing.
+            assert supplied[0].shape[1:] == (1, 32, 32)
+        for x in supplied:
+            assert (x.stride(1) == 1) == channels_last, tuple(x.stride())
+            # A layer receives that very tensor: dropping the helper's result fails wherever it converts, also where the
+            # kernels do not pass the layout on.
+            assert any(x is y for y in received), tuple(x.shape)
+        # The layout a convolution returns is its kernel's choice. MPS and CUDA keep the input's, so every later
+        # convolution sees the helper's layout there too. A CPU kernel need not: on macOS arm64 with torch 2.16,
+        # HardNet's convolutions return the default layout (#7158).
+        if device.type in ("mps", "cuda"):
+            for conv, is_channels_last, is_contiguous in seen[1:]:
+                assert (is_channels_last and not is_contiguous) == channels_last, conv
+                assert is_contiguous != channels_last, conv
 
     @pytest.mark.device_agnostic
     @pytest.mark.parametrize(
@@ -224,7 +248,10 @@ class TestPatchConvLayout(BaseTester):
         x = torch.rand(3, 1, 32, 32, device=device, dtype=dtype)
         with torch.no_grad(), _ConvolutionLayouts() as eager:
             expected_out = net(x)
-        assert {layout for layout in eager.layouts if layout != "b"} == {expected}
+        # The layouts convolutions return are their kernels' choice; MPS and CUDA keep the input's, a CPU kernel need
+        # not (#7158). test_convolutions_receive_device_layout checks what kornia supplies on every device.
+        if device.type in ("mps", "cuda"):
+            assert {layout for layout in eager.layouts if layout != "b"} == {expected}
         if not torchscript_is_available():
             return
 
