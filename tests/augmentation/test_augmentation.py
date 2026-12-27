@@ -4196,7 +4196,10 @@ class TestRandomGaussianBlur(BaseTester):
         sigma = torch.tensor([[2.0, 2.0]], device=device, dtype=dtype)
         aug = RandomGaussianBlur((5, 7), (2.0, 2.0), p=1.0)
         expected = kornia.filters.gaussian_blur2d(img, (5, 7), sigma.expand(2, 2), "reflect", separable=False)
-        self.assert_close(aug(img, separable=False), expected, rtol=0.0, atol=0.0)
+        with patch.object(aug, "_gaussian_blur2d_fn", wraps=aug._gaussian_blur2d_fn) as blur_fn:
+            self.assert_close(aug(img, separable=False), expected, rtol=0.0, atol=0.0)
+        # both paths give nearly the same values, so also check which one was asked for
+        assert blur_fn.call_args.kwargs["separable"] is False
         with pytest.raises(ValueError, match=r"kernel_size=\(21, 21\)"):
             aug(img, kernel_size=21)
 
