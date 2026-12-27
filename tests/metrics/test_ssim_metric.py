@@ -187,8 +187,8 @@ class TestSsim(BaseTester):
         # A real/complex pair builds its Gaussian window in the complex promoted dtype, which raises in either order;
         # a real img1 with a complex img2 used to return a complex map (#5574). Up to 2.15 the window's arange raises
         # NotImplementedError, a RuntimeError subclass, and a plain RuntimeError on 2.5.1. 2.16 implements a complex
-        # arange, so the window then reaches min(), which raises TypeError (#7139).
-        if torch_version_ge(2, 16):
+        # arange except on MPS, so elsewhere the window then reaches min(), which raises TypeError (#7139).
+        if torch_version_ge(2, 16) and device.type != "mps":
             error, message = TypeError, r"min\(\): does not support complex input"
         else:
             error, message = RuntimeError, "not implemented for 'ComplexFloat'"

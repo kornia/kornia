@@ -172,9 +172,9 @@ class TestSSIM3d(BaseTester):
     def test_exception_complex_volumes(self, device):
         # The window is built in the input dtype, so a complex volume raises as in ssim, in every pairing; ssim3d used
         # to return a complex map (#5534). Up to 2.15 the window's arange raises NotImplementedError, a RuntimeError
-        # subclass, and a plain RuntimeError on 2.5.1. 2.16 implements a complex arange, so the window then reaches
-        # min(), which raises TypeError (#7139).
-        if torch_version_ge(2, 16):
+        # subclass, and a plain RuntimeError on 2.5.1. 2.16 implements a complex arange except on MPS, so elsewhere the
+        # window then reaches min(), which raises TypeError (#7139).
+        if torch_version_ge(2, 16) and device.type != "mps":
             error, message = TypeError, r"min\(\): does not support complex input"
         else:
             error, message = RuntimeError, "not implemented for 'ComplexFloat'"
