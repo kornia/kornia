@@ -15,6 +15,9 @@
 # limitations under the License.
 #
 
+import copy
+import pickle
+
 import pytest
 import torch
 
@@ -302,6 +305,38 @@ class TestCameraModelTypes(BaseTester):
         (CameraModelType.KANNALA_BRANDT_K3, 8),
         (CameraModelType.ORTHOGRAPHIC, 4),
     )
+
+    @pytest.mark.parametrize("model_type,length", _LENGTHS)
+    @pytest.mark.parametrize("operation", ["copy", "deepcopy", "pickle"])
+    def test_copy_and_pickle(self, device, dtype, model_type, length, operation):
+        params = torch.tensor([100.0, 50.0, 4.0, 3.0] + [0.0] * (length - 4), device=device, dtype=dtype)
+        camera = CameraModel(ImageSize(6, 8), model_type, params)
+        points = Vector3(torch.tensor([[0.5, 0.25, 2.0]], device=device, dtype=dtype))
+        expected = camera.project(points).data
+        original_params = params.clone()
+
+        if operation == "pickle":  # noqa: SIM108 - keep the trusted-pickle annotation on its call
+            restored = pickle.loads(pickle.dumps(camera))  # noqa: S301 - round-trip our own object
+        else:
+            restored = getattr(copy, operation)(camera)
+
+        assert type(restored) is CameraModel
+        assert restored is not camera
+        assert restored.params.device == params.device
+        assert restored.params.dtype == dtype
+        self.assert_close(restored.params, params)
+        self.assert_close(restored.project(points).data, expected)
+        assert (restored.height, restored.width) == (6, 8)
+        if operation == "copy":
+            assert restored.params is camera.params
+        else:
+            restored.params.add_(1.0)
+            self.assert_close(camera.params, original_params)
+
+    def test_missing_attribute(self, device, dtype):
+        camera = _pinhole(device, dtype)
+        with pytest.raises(AttributeError):
+            _ = camera.missing_attribute
 
     def test_convention_params_length_is_fixed_per_camera_model_type(self, device, dtype):
         # params is (N,) or (B, N) with N fixed by the model type (4 PINHOLE, 12 BROWN_CONRADY,

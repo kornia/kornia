@@ -833,13 +833,14 @@ def average_quaternions(Q: "Quaternion", w: Optional[torch.Tensor] = None) -> "Q
             w = w.squeeze(-1)
         elif w.shape != (M,):
             raise ValueError(f"weights shape {tuple(w.shape)} must be ({M},) or ({M}, 1)")
-        w = w.to(data.device, dtype=data.dtype)
+        # Individual inlier counts can fit in float16 while their sum overflows, zeroing every weight.
+        w = w.to(data.device, dtype=torch.promote_types(data.dtype, torch.float32))
         if bool((w < 0).any()):
             raise ValueError("weights must be non-negative")
         w_sum = w.sum()
         if bool(w_sum == 0):
             raise ValueError("weights must not all be zero")
-        w = w / w_sum
+        w = (w / w_sum).to(data.dtype)
         # Scale the four rows directly: materializing diag(w) would need M x M storage.
         A = (data.T * w) @ data
 

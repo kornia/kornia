@@ -137,22 +137,21 @@ class BrownConradyTransform:
 
     """
 
-    def distort(self, params: torch.Tensor, points: Vector2) -> Vector2:
-        """Apply Brown-Conrady lens distortion to ideal normalized points.
+    @staticmethod
+    def _prepare_calibration_inputs(
+        params: torch.Tensor, points: Vector2
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool]:
+        point_data = points.data
+        squeeze_point_dim = point_data.ndim <= params.ndim
+        if squeeze_point_dim:
+            point_data = point_data.unsqueeze(-2)
 
-        Args:
-            params: Camera and distortion parameters ordered as
-                ``(fx, fy, cx, cy, k1, k2, p1, p2, k3, k4, k5, k6)``.
-                The first four values define the camera intrinsics and the
-                trailing eight values follow the Brown-Conrady coefficient
-                layout used by :func:`kornia.geometry.calibration.distort_points`.
-            points: Ideal two-dimensional points on the normalized
-                :math:`z = 1` image plane. Leading dimensions may represent a batch.
+        # Align batched camera params with extra point axes beyond the trailing N axis that
+        # distort_points / undistort_points already broadcast over (e.g. (B, 12) with (B, H, W, 2) -> (B, 1, 12)).
+        extra = (point_data.ndim - 2) - (params.ndim - 1)
+        if params.ndim > 1 and extra > 0:
+            params = params.reshape(*params.shape[:-1], *([1] * extra), params.shape[-1])
 
-        Returns:
-            Distorted two-dimensional points in pixel coordinates.
-
-        """
         fx, fy, cx, cy = (
             params[..., 0],
             params[..., 1],
@@ -172,22 +171,28 @@ class BrownConradyTransform:
         )
 
         identity = torch.eye(3, device=params.device, dtype=params.dtype)
+        return point_data, K, params[..., 4:], identity, squeeze_point_dim
 
-        point_data = points.data
-        squeeze_point_dim = point_data.ndim == params.ndim
-        if squeeze_point_dim:
-            point_data = point_data.unsqueeze(-2)
+    def distort(self, params: torch.Tensor, points: Vector2) -> Vector2:
+        """Apply Brown-Conrady lens distortion to ideal normalized points.
 
-        distorted = distort_points(
-            point_data,
-            K,
-            params[..., 4:],
-            new_K=identity,
-        )
+        Args:
+            params: Camera and distortion parameters ordered as
+                ``(fx, fy, cx, cy, k1, k2, p1, p2, k3, k4, k5, k6)``.
+                The first four values define the camera intrinsics and the
+                trailing eight values follow the Brown-Conrady coefficient
+                layout used by :func:`kornia.geometry.calibration.distort_points`.
+            points: Ideal two-dimensional points on the normalized
+                :math:`z = 1` image plane. Leading dimensions may represent a batch.
 
+        Returns:
+            Distorted two-dimensional points in pixel coordinates.
+
+        """
+        point_data, K, dist, identity, squeeze_point_dim = self._prepare_calibration_inputs(params, points)
+        distorted = distort_points(point_data, K, dist, new_K=identity)
         if squeeze_point_dim:
             distorted = distorted.squeeze(-2)
-
         return Vector2(distorted)
 
     def undistort(self, params: torch.Tensor, points: Vector2) -> Vector2:
@@ -205,41 +210,10 @@ class BrownConradyTransform:
             :math:`z = 1` image plane.
 
         """
-        fx, fy, cx, cy = (
-            params[..., 0],
-            params[..., 1],
-            params[..., 2],
-            params[..., 3],
-        )
-        zero = torch.zeros_like(fx)
-        one = torch.ones_like(fx)
-
-        K = torch.stack(
-            (
-                torch.stack((fx, zero, cx), dim=-1),
-                torch.stack((zero, fy, cy), dim=-1),
-                torch.stack((zero, zero, one), dim=-1),
-            ),
-            dim=-2,
-        )
-
-        identity = torch.eye(3, device=params.device, dtype=params.dtype)
-
-        point_data = points.data
-        squeeze_point_dim = point_data.ndim == params.ndim
-        if squeeze_point_dim:
-            point_data = point_data.unsqueeze(-2)
-
-        undistorted = undistort_points(
-            point_data,
-            K,
-            params[..., 4:],
-            new_K=identity,
-        )
-
+        point_data, K, dist, identity, squeeze_point_dim = self._prepare_calibration_inputs(params, points)
+        undistorted = undistort_points(point_data, K, dist, new_K=identity)
         if squeeze_point_dim:
             undistorted = undistorted.squeeze(-2)
-
         return Vector2(undistorted)
 
 

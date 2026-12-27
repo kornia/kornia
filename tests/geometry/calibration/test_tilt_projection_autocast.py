@@ -20,11 +20,11 @@ import torch
 
 from kornia.geometry.calibration.distort import tilt_projection
 
-from testing.base import BaseTester, skip_unsupported_autocast
+from testing.base import BaseTester, requires_torchscript, skip_unsupported_autocast
 
 
 class TestTiltProjectionAutocast(BaseTester):
-    @pytest.mark.parametrize("execution", ["eager", "scripted"])
+    @pytest.mark.parametrize("execution", ["eager", pytest.param("scripted", marks=requires_torchscript)])
     @pytest.mark.parametrize("amp_dtype", ["float16", "bfloat16"])
     @pytest.mark.parametrize("return_inverse", [False, True])
     def test_convention_float32_matrix_and_gradient(self, execution, amp_dtype, return_inverse, device):

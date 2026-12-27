@@ -25,7 +25,7 @@ from kornia.augmentation._2d.mix.base import MixAugmentationBaseV2
 from kornia.constants import DataKey, Resample
 from kornia.core.check import KORNIA_UNWRAP
 from kornia.core.ops import eye_like
-from kornia.core.utils import _to_device_nonblocking, is_exporting
+from kornia.core.utils import _samples_half_in_float32, _to_device_nonblocking, is_exporting
 from kornia.geometry.boxes import Boxes
 from kornia.geometry.transform import crop_by_indices, crop_by_transform_mat, get_perspective_transform
 
@@ -44,8 +44,8 @@ class RandomMosaic(MixAugmentationBaseV2):
         mosaic_grid: the number of images and image arrangement. e.g. (2, 2) means
             each output will mix 4 images in a 2x2 grid.
         min_bbox_size: minimum area of bounding boxes. Default to 0.
-        data_keys: the input type sequential for applying augmentations. Only "input", "image", "bbox",
-            "bbox_xyxy" and "bbox_xywh" are implemented; see the Convention block.
+        data_keys: input kinds in positional order. Supports images and all box keys in
+            :class:`~kornia.constants.DataKey`.
         p: probability of applying the transformation to each sample.
         keepdim: whether to keep the output shape the same as input ``True`` or broadcast it
             to the batch form ``False``.
@@ -70,19 +70,20 @@ class RandomMosaic(MixAugmentationBaseV2):
           the repaired axis conventions from `#4438 <https://github.com/kornia/kornia/issues/4438>`_.
         - ``p`` is per sample and this class fixes ``same_on_batch=False``. It composes ``mosaic_grid[0]`` tiles
           along width and ``mosaic_grid[1]`` tiles along height, then crops each result. It supports
-          ``"bbox"``, ``"bbox_xyxy"``, and ``"bbox_xywh"`` in addition to image inputs; it does not support
-          masks, keypoints, or class labels.
+          every box key in addition to image inputs; it does not support masks, keypoints, or class labels.
         - Both cropping modes propagate gradients to the selected image pixels, including repeated source images.
         - Both ``cropping_mode`` values take an ``output_size`` window of the composed canvas at the drawn corner,
           without rescaling; where the window passes the canvas edge it is zero. With an explicit ``output_size`` an
           unselected sample is zero-padded or cropped to that size rather than returned unchanged. The boxes of a
-          selected sample are translated with its tiles, not rescaled, and clipped to the output window
-          ``[0, W_out] x [0, H_out]``. A box the window clips to zero width or height is removed, as
-          ``min_bbox_size`` removes boxes: every export gives an all-zero row for it, also after a later transform.
-          A tensor
-          under the bare ``"bbox"`` or ``"bbox_xyxy"`` key of
-          :class:`~kornia.augmentation.container.AugmentationSequential` holds pixel-centre corners and is clipped
-          to ``[0, W_out - 1] x [0, H_out - 1]``, as before `#6710 <https://github.com/kornia/kornia/issues/6710>`_.
+          selected sample are translated with their tiles and clipped to the output window in their frame.
+          Edge coordinates span ``[0, W_out] x [0, H_out]``. Pixel-centre coordinates span
+          ``[-0.5, W_out - 0.5] x [-0.5, H_out - 0.5]``. Selected tensor boxes with zero width or height
+          after clipping export as all-zero rows, even when they already had zero extent inside the window.
+          They stay empty through later transforms in the same pipeline.
+        - Use ``"bbox_xyxy_edge"`` or ``"bbox_edge"`` for edge coordinates and ``"bbox_xyxy_index"`` or
+          ``"bbox_index"`` for pixel-centre coordinates. The bare ``"bbox_xyxy"`` and ``"bbox"`` tensor keys
+          retain their historical difference and warn. They use edges here when called directly and
+          pixel centres inside :class:`~kornia.augmentation.container.AugmentationSequential`.
         - A tensor box input comes back as one dense tensor. When the gate selects any sample, every row holds
           ``N * mosaic_grid[0] * mosaic_grid[1]`` boxes for ``N`` input boxes per sample: a selected row holds its
           mosaic boxes, and an unselected row holds its own ``N`` boxes unchanged followed by all-zero padding rows
@@ -100,7 +101,7 @@ class RandomMosaic(MixAugmentationBaseV2):
         - :class:`RandomJigsaw`: shuffles tiles within each individual image.
 
     Examples:
-        >>> mosaic = RandomMosaic((300, 300), data_keys=["input", "bbox_xyxy"])
+        >>> mosaic = RandomMosaic((300, 300), data_keys=["input", "bbox_xyxy_edge"])
         >>> boxes = torch.tensor([[
         ...     [70, 5, 150, 100],
         ...     [60, 180, 175, 220],
@@ -157,13 +158,17 @@ class RandomMosaic(MixAugmentationBaseV2):
         batch_shapes = torch.as_tensor(params["batch_shapes"], device=input.device, dtype=input.dtype)
         offset = torch.zeros((len(to_apply), 2), device=input.device, dtype=input.dtype)  # Bx2
         # ``params["dst"]`` holds inclusive crop-window corners, so its far corner is the last pixel of the output.
-        # Exclusive boxes extend to the far edge of that pixel; the legacy inclusive storage of the bare tensor keys
-        # stops at its centre, as it always did (#6710). The edge is derived before the cast to the box dtype: a
-        # 258-pixel bfloat16 output has the edge 258 but not the centre 257.
+        # The window is that region in the frame of the boxes (#6710): ``[0, last + 1]`` for exclusive boxes, in the
+        # edge frame, and ``[-1/2, last + 1/2]`` for the pixel-centre storage of the bare and ``_index`` tensor keys.
+        # The bounds are derived before the cast to the box dtype: a 258-pixel bfloat16 output has the edge 258 but not
+        # the centre 257.
         offset_end = torch.as_tensor(params["dst"], device=input.device)[0, 2]
-        if not input._inclusive:
+        if input._index_frame:
+            offset_end = offset_end + 0.5
+        elif not input._inclusive:  # A legacy pickle still ends at the last pixel centre.
             offset_end = offset_end + 1
         offset_end = offset_end.to(input.dtype).repeat(input.data.shape[0], 1)
+        window_start = -0.5 if input._index_frame else 0.0
         idx = torch.arange(0, input.data.shape[0], device=input.device, dtype=torch.long)[to_apply]
 
         num_boxes = input.data.shape[1]
@@ -189,10 +194,10 @@ class RandomMosaic(MixAugmentationBaseV2):
                 else:
                     KORNIA_UNWRAP(maybe_out_boxes, Boxes).merge(_box, inplace=True)
         out_boxes: Boxes = KORNIA_UNWRAP(maybe_out_boxes, Boxes)
-        out_boxes.clamp(offset, offset_end, inplace=True)
-        if not out_boxes._inclusive:
-            # A box the window clips away has zero width or height: it is removed, as ``min_bbox_size`` removes
-            # boxes, so a later rotation cannot give its line segment an area (#6710).
+        out_boxes.clamp(offset + window_start, offset_end, inplace=True)
+        # Coincident endpoints span one pixel only in legacy pickles. For continuous regions, remove
+        # zero extents even if already present before clipping, so a later rotation cannot give them area.
+        if not out_boxes._inclusive or out_boxes._index_frame:
             out_boxes._drop_empty()
         out_boxes.filter_boxes_by_area(flags["min_bbox_size"], inplace=True)
 
@@ -307,5 +312,8 @@ class RandomMosaic(MixAugmentationBaseV2):
     ) -> torch.Tensor:
         flags = KORNIA_UNWRAP(maybe_flags, Dict[str, Any])
         output = self._compose_images(input, params, flags=flags)
+        # Use the warp's working dtype before the crop corners are rounded to the image dtype.
+        if flags["cropping_mode"] == "resample" and _samples_half_in_float32(output):
+            output = output.float()
         transform = self.compute_transformation(output, params, flags=flags)
-        return self._crop_images(output, params, flags=flags, transform=transform)
+        return self._crop_images(output, params, flags=flags, transform=transform).to(input.dtype)

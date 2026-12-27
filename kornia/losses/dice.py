@@ -77,6 +77,26 @@ def _check_weight(pred: torch.Tensor, weight: torch.Tensor) -> None:
     )
 
 
+def _may_need_fill(pred: torch.Tensor, target_mask: torch.Tensor) -> bool:
+    """Tell whether an ignored pixel can hold a NaN or Inf logit or forward-mode tangent.
+
+    Filling the ignored logits is a full-size copy with a full-size backward (1.4x the micro loss at batch 32), and it
+    changes nothing for finite logits. Eager code therefore reads two values first: whether a pixel is ignored, and the
+    sum over all logits, which is NaN or Inf if any logit is. Only CPU tensors get here, so this waits for no device.
+    A captured graph and a fake tensor have no values to read, and they always fill. So does a logit with a tangent: a
+    finite logit can have an infinite one, such as that of ``sqrt`` at 0.
+    """
+    if (
+        is_compiling()
+        or type(pred) is not torch.Tensor
+        or type(target_mask) is not torch.Tensor
+        or torch._C._len_torch_dispatch_stack() > 0
+        or torch.autograd.forward_ad.unpack_dual(pred).tangent is not None
+    ):
+        return True
+    return not (bool(target_mask.all()) or bool(pred.detach().sum().isfinite()))
+
+
 def _target_probability(pred_soft: torch.Tensor, target: torch.Tensor, fused: bool) -> torch.Tensor:
     """The probability ``(B, H, W)`` of each pixel's target class.
 
@@ -116,7 +136,8 @@ def _dice_loss_cpu(
     if weight is not None:
         _check_weight(pred, weight)
 
-    if target_mask is not None:
+    # Ignored logits can be NaN or Inf, which the softmax would spread to the loss and its gradient.
+    if target_mask is not None and _may_need_fill(pred, target_mask):
         pred = pred.masked_fill(~target_mask.unsqueeze(1), 0.0)
 
     pred_soft = pred.softmax(1)
@@ -294,6 +315,7 @@ def dice_loss(
         pred_soft = pred_soft * target_mask
 
     # compute the actual dice score
+    weighted = weight is not None
     if weight is not None:
         KORNIA_CHECK_IS_TENSOR(weight, "weight must be torch.Tensor or None.")
         KORNIA_CHECK(
@@ -319,9 +341,10 @@ def dice_loss(
     if average == "micro":
         dims = (1, *dims)
 
-        weight = weight.view(-1, 1, 1)
-        pred_soft = pred_soft * weight
-        target_one_hot = target_one_hot * weight
+        if weighted:  # the default weight is 1: skip two full-size products and a backward
+            weight = weight.view(-1, 1, 1)
+            pred_soft = pred_soft * weight
+            target_one_hot = target_one_hot * weight
 
     # Half-precision pixel counts can overflow before the Dice ratio is formed.
     reduction_dtype = torch.float32 if pred_soft.dtype in (torch.float16, torch.bfloat16) else pred_soft.dtype

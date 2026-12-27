@@ -30,7 +30,13 @@ from kornia.feature.sold2.sold2 import WunschLineMatcher, keypoints_to_grid
 from kornia.feature.sold2.sold2_detector import LineSegmentDetectionModule, line_map_to_segments, prob_to_junctions
 from kornia.feature.sold2.structures import DetectorCfg, LineDetectorCfg
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, skip_unsupported_autocast
+from testing.base import (
+    DYNAMO_UNAVAILABLE_REASON,
+    BaseTester,
+    dynamo_is_available,
+    skip_unsupported_autocast,
+    torchscript_is_available,
+)
 
 
 class TestLocalHeatmapRefinement(BaseTester):
@@ -152,7 +158,7 @@ class TestSOLD2_detector(BaseTester):
             outputs = detector.model(torch.rand(1, 1, 64, 64, device=device, dtype=dtype))
         assert set(outputs) == {"junctions", "heatmap"}
 
-    def test_loads_weights_with_a_descriptor_head_and_detects_as_sold2(self, device, dtype):
+    def test_loads_weights_with_a_descriptor_head_and_detects_as_sold2(self, device, dtype, monkeypatch):
         # the pretrained checkpoint, and state dicts saved from a detector that built the head, carry the head's weights
         torch.manual_seed(0)
         sold2 = SOLD2(pretrained=False).to(device, dtype).eval()
@@ -168,9 +174,87 @@ class TestSOLD2_detector(BaseTester):
         assert len(actual["line_segments"]) == 2
         self.assert_close(actual["junction_heatmap"], expected["junction_heatmap"])
         self.assert_close(actual["line_heatmap"], expected["line_heatmap"])
-        assert len(actual["line_segments"]) == len(expected["line_segments"])
-        for segments, expected_segments in zip(actual["line_segments"], expected["line_segments"]):
+        # Small differences between close heatmaps can change the argmax during endpoint refinement.
+        # Compare the two postprocessing paths on identical maps while checking the real CNN outputs above.
+        shared_maps = {"junctions": expected["junction_heatmap"], "heatmap": expected["line_heatmap"]}
+        monkeypatch.setattr(detector.model, "forward", lambda img: shared_maps)
+        with torch.no_grad():
+            segments_by_image = detector(img)["line_segments"]
+        assert len(segments_by_image) == len(expected["line_segments"]) == 2
+        for segments, expected_segments in zip(segments_by_image, expected["line_segments"]):
             self.assert_close(segments, expected_segments)
+
+
+class TestCandidateSuppression(BaseTester):
+    def test_candidate_suppression_collinear_diagonal(self, device, dtype):
+        junctions = torch.tensor([[10, 10], [22, 22], [34, 34]], device=device, dtype=dtype)
+        candidates = torch.tensor([[0, 1, 1], [0, 0, 1], [0, 0, 0]], device=device, dtype=torch.int32)
+        expected = torch.tensor([[0, 1, 0], [0, 0, 1], [0, 0, 0]], device=device, dtype=torch.int32)
+
+        actual = LineSegmentDetectionModule().candidate_suppression(junctions, candidates)
+
+        self.assert_close(actual, expected)
+
+    def test_detect_with_candidate_suppression_collinear_diagonal(self, device, dtype):
+        junctions = torch.tensor([[10, 10], [22, 22], [34, 34]], device=device, dtype=dtype)
+        heatmap = torch.eye(40, device=device, dtype=dtype)
+        config = LineDetectorCfg(use_heatmap_refinement=False, use_junction_refinement=False)
+        expected = torch.tensor([[0, 1, 0], [1, 0, 1], [0, 1, 0]], device=device, dtype=torch.int32)
+
+        line_map, detected_junctions, _ = LineSegmentDetectionModule(config).detect(junctions, heatmap)
+
+        self.assert_close(line_map, expected)
+        self.assert_close(detected_junctions, junctions)
+
+    @pytest.mark.applies_to(devices=("cpu",), reason="Exhaustive integer collinear sweep on CPU")
+    def test_candidate_suppression_collinear_grid(self, device, dtype):
+        detector = LineSegmentDetectionModule(LineDetectorCfg(nms_dist_tolerance=0.125))
+        candidates = torch.tensor([[0, 1, 1], [0, 0, 1], [0, 0, 0]], device=device, dtype=torch.int32)
+        expected = torch.tensor([[0, 1, 0], [0, 0, 1], [0, 0, 0]], device=device, dtype=torch.int32)
+        failures = []
+        for dx in range(1, 20):
+            for dy in range(1, 20):
+                junctions = torch.tensor([[0, 0], [dx, dy], [2 * dx, 2 * dy]], device=device, dtype=dtype)
+                actual = detector.candidate_suppression(junctions, candidates.clone())
+                if not torch.equal(actual, expected):
+                    failures.append((dx, dy))
+
+        assert not failures, f"{len(failures)}/361 collinear triplets had incorrect suppression: {failures}"
+
+    @pytest.mark.parametrize(
+        "junction",
+        [(10.25, 160), (9.75, 160), (10, 9), (10, 311)],
+        ids=["too-far", "too-far-other-side", "before-start", "after-end"],
+    )
+    def test_candidate_suppression_preserves_segment(self, device, dtype, junction):
+        detector = LineSegmentDetectionModule(LineDetectorCfg(nms_dist_tolerance=0.125))
+        junctions = torch.tensor([(10, 10), junction, (10, 310)], device=device, dtype=dtype)
+        candidate = torch.tensor([[0, 0, 1], [0, 0, 0], [0, 0, 0]], device=device, dtype=torch.int32)
+
+        actual = detector.candidate_suppression(junctions, candidate.clone())
+
+        self.assert_close(actual, candidate)
+
+    def test_candidate_suppression_preserves_zero_length_segment(self, device, dtype):
+        junctions = torch.full((3, 2), 10, device=device, dtype=dtype)
+        candidate = torch.tensor([[0, 0, 1], [0, 0, 0], [0, 0, 0]], device=device, dtype=torch.int32)
+
+        actual = LineSegmentDetectionModule().candidate_suppression(junctions, candidate.clone())
+
+        self.assert_close(actual, candidate)
+
+    def test_candidate_suppression_places_indices_on_junction_device(self, device, monkeypatch):
+        detector = LineSegmentDetectionModule()
+        junctions = torch.tensor([[10.0, 10.0], [10.0, 34.0]], device=device)
+        candidate = torch.tensor([[0, 1], [0, 0]], device=device, dtype=torch.int32)
+        arange = torch.arange
+
+        def checked_arange(*args, **kwargs):
+            assert kwargs.get("device") == junctions.device
+            return arange(*args, **kwargs)
+
+        monkeypatch.setattr(torch, "arange", checked_arange)
+        self.assert_close(detector.candidate_suppression(junctions, candidate.clone()), candidate)
 
 
 class TestJunctionsAndSegments(BaseTester):
@@ -820,11 +904,12 @@ class TestFloat16HourglassBatchNorm(BaseTester):
             self.assert_close(actual[key], expected[key], rtol=0.0, atol=0.0)
         block = model.model.backbone_net.net.fc[0]
         features = torch.rand(1, 256, 8, 8, device=device)
-        self.assert_close(torch.jit.script(block)(features), block(features), rtol=0.0, atol=0.0)
         fused = torch.ao.quantization.fuse_modules(block, [["0", "1", "2"]], inplace=False)
-        self.assert_close(torch.jit.script(fused)(features), fused(features), rtol=0.0, atol=0.0)
         block16 = copy.deepcopy(block).half()
-        self.assert_close(torch.jit.script(block16)(features.half()), block16(features.half()), rtol=0.0, atol=0.0)
+        if torchscript_is_available():
+            self.assert_close(torch.jit.script(block)(features), block(features), rtol=0.0, atol=0.0)
+            self.assert_close(torch.jit.script(fused)(features), fused(features), rtol=0.0, atol=0.0)
+            self.assert_close(torch.jit.script(block16)(features.half()), block16(features.half()), rtol=0.0, atol=0.0)
         model16 = copy.deepcopy(model).half()
         traced16 = torch.fx.symbolic_trace(model16.model)
         expected, actual = model16.model(x.half()), traced16(x.half())

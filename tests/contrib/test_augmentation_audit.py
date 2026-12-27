@@ -217,6 +217,32 @@ class TestAugmentationAudit(BaseTester):
         _, report = audit(aug, image, Boxes.from_tensor(inside, mode="xywh") if key == "bbox" else inside)
         assert report.spatial[0].out_of_frame.item() == 0
 
+    @pytest.mark.parametrize("frame", ["edge", "index"])
+    def test_convention_audit_bounds_and_empty_rows_6710(self, frame, device, dtype):
+        image = torch.zeros(1, 1, 4, 8, device=device, dtype=dtype)
+        # The first box fills the image, the second crosses the left edge, the third is padding.
+        boxes = image.new_tensor([[[0, 0, 8, 4], [-1, 0, 8, 4], [0, 0, 0, 0]]])
+        points = image.new_tensor([[[0.5, 0.5], [7.5, 3.5]]])
+        if frame == "index":
+            boxes[:, :2] -= 0.5
+            points -= 0.5
+        keys = ["input", f"bbox_xyxy_{frame}", "keypoints_edge" if frame == "edge" else "keypoints"]
+        aug = K.AugmentationSequential(K.RandomHorizontalFlip(p=1.0), data_keys=keys)
+        _, report = audit(aug, image, boxes, points)
+        for item, outside in zip(report.spatial, (1, 0)):
+            assert item.count.item() == 2
+            assert item.out_of_frame.item() == outside
+            self.assert_close(item.roundtrip_max, torch.zeros_like(item.roundtrip_max))
+
+    def test_convention_audit_keypoint_bounds_follow_pixel_centres_6710(self, device, dtype):
+        # First and last centres are valid. A quarter pixel past either centre is outside in both frames.
+        image = torch.zeros(1, 1, 4, 8, device=device, dtype=dtype)
+        points = image.new_tensor([[[0, 0], [7, 3], [-0.25, 1], [7.25, 1], [2, -0.25], [2, 3.25]]])
+        for key, offset in (("keypoints", 0.0), ("keypoints_edge", 0.5)):
+            seq = K.AugmentationSequential(data_keys=["input", key])
+            _, report = audit(seq, image, points + offset)
+            assert report.spatial[0].out_of_frame.item() == 4
+
     def test_rows_without_a_box_are_left_out_6710(self, device):
         # Zero-extent "bbox_xywh" rows hold no box: the container removes them and returns all-zero rows. The audit
         # leaves them out of the counts and statistics. Inverse-mapping their zeros as a point reported a 20-pixel

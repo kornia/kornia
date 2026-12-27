@@ -49,7 +49,7 @@ from kornia.core._compat import _emit_deprecation_warning
 from kornia.core.check import _check_async
 from kornia.core.ops import _constant_tensor, eye_like
 from kornia.core.utils import _to_device_nonblocking, is_compiling, is_exporting
-from kornia.geometry._coordinate import _cast_to_floating_point
+from kornia.geometry._coordinate import _cast_to_floating_point, _pixel_centre_matrix_to_edge_frame
 from kornia.geometry.linalg import transform_points
 
 __all__ = ["Boxes", "Boxes3D", "VideoBoxes"]
@@ -116,35 +116,6 @@ def _transform_boxes(boxes: torch.Tensor, M: torch.Tensor) -> torch.Tensor:
 
     transformed_boxes: torch.Tensor = transform_points(M, points)
     return transformed_boxes.view_as(boxes)
-
-
-def _pixel_centre_matrix_to_edge_frame(M: torch.Tensor, boxes_dtype: torch.dtype) -> torch.Tensor:
-    r"""Express a matrix of the pixel-centre frame in the edge frame of exclusive box vertices.
-
-    kornia's image matrices map pixel centres, with pixel ``i`` centred at ``i``. Exclusive box vertices are edges,
-    with pixel ``i`` spanning ``[i, i + 1)``, so a vertex ``e`` is the point ``e - 1/2`` of the pixel-centre frame. The
-    same image transform on the vertices is :math:`T(+\tfrac{1}{2})\, M\, T(-\tfrac{1}{2})`. It works for any
-    ``(..., D + 1, D + 1)`` homogeneous matrix: affine and perspective alike. It is exact for flips, quarter turns and
-    integer translations, which keep the same numbers in both frames.
-
-    The result is float64 when ``M`` or ``boxes_dtype`` is, and float32 otherwise: in half precision the half-pixel
-    terms round, and the translation ``257`` of a bfloat16 flip of a 257-pixel image becomes ``256``.
-    :func:`~kornia.geometry.linalg.transform_points` then applies it in that dtype and returns ``boxes_dtype``.
-    """
-    M = _cast_to_floating_point(M)
-    M = M.to(torch.promote_types(torch.promote_types(M.dtype, boxes_dtype), torch.float32))
-    # The product in closed form, with elementwise operations only: autocast would run a matmul in reduced precision
-    # and round the matrix itself. With M = [[A, b], [c, s]] and h = (1/2, ..., 1/2), the conjugate is
-    # [[A + h c, b - A h + h (s - c h)], [c, s - c h]]. Its operands are float32 or float64, which the ``torch.cat``
-    # below accepts in every autocast region.
-    linear, translation = M[..., :-1, :-1], M[..., :-1, -1:]
-    projective, scale = M[..., -1:, :-1], M[..., -1:, -1:]
-    scale_out = scale - 0.5 * projective.sum(dim=-1, keepdim=True)
-    # The frame correction is formed before it meets the translation: it is zero for an identity, and adding it last
-    # keeps a translation far below one half intact.
-    translation_out = translation + (0.5 * scale_out - 0.5 * linear.sum(dim=-1, keepdim=True))
-    top = torch.cat([linear + 0.5 * projective, translation_out], dim=-1)
-    return torch.cat([top, torch.cat([projective, scale_out], dim=-1)], dim=-2)
 
 
 def _corners_to_polygons(
@@ -438,6 +409,19 @@ def _corners3d_to_hexahedrons(lower: torch.Tensor, upper: torch.Tensor) -> torch
     return faces.flatten(-3, -2)
 
 
+def _mask_bounds(bounds: torch.Tensor, index_frame: bool = False) -> torch.Tensor:
+    """Return half-open integer slice bounds that select exactly the centres inside a box."""
+    # Keep the slice bounds in at least float32 through clipping to the image size.
+    if bounds.dtype in (torch.float16, torch.bfloat16):
+        bounds = bounds.float()
+    if index_frame:
+        return torch.ceil(bounds)
+    # ceil(bound - 0.5), without losing an integer column when the half step is not representable
+    # (e.g. 8388609 - 0.5 rounds down to 8388608 in float32). A tie belongs to the lower column.
+    lower = bounds.floor()
+    return lower + (bounds - lower > 0.5)
+
+
 class Boxes:
     r"""Store 2D boxes as exclusive corners, converting to and from xyxy, xywh and vertices.
 
@@ -531,16 +515,16 @@ class Boxes:
           :meth:`unpad`, :meth:`clamp`, :meth:`filter_boxes_by_area` and :meth:`index_put` reach the caller's tensor.
         - Integer indexing selects one image's box set for batched input, or one box with shape ``(1, 4, 2)`` for
           unbatched input. Scalar integer tensors follow the same rule.
+        - :class:`~kornia.augmentation.container.AugmentationSequential` takes a :class:`Boxes` object under any box
+          key in the edge frame, as it takes tensors under ``"bbox_xyxy_edge"``, ``"bbox_edge"`` and
+          ``"bbox_xywh"``. Its pixel-centre keys, ``"bbox_xyxy_index"``, ``"bbox_index"`` and the bare
+          ``"bbox_xyxy"`` and ``"bbox"``, read tensors half a pixel apart: see :class:`~kornia.constants.DataKey`.
         - An object pickled before `#6710 <https://github.com/kornia/kornia/issues/6710>`_ holds inclusive corners.
           It is read back as such and gives the numbers it gave then; combining it with a new object raises
           ``ValueError``, and ``Boxes.from_tensor(old.to_tensor('xyxy'))`` converts it.
 
     .. warning::
-        :class:`~kornia.augmentation.container.AugmentationSequential` reads a tensor under the bare ``"bbox"`` or
-        ``"bbox_xyxy"`` key as corners in the pixel-centre frame and keeps the numbers it gave before
-        `#6710 <https://github.com/kornia/kornia/issues/6710>`_, while a :class:`Boxes` object under any key, and a
-        tensor under ``"bbox_xywh"``, takes the conversion above: the same boxes give different numbers on the two
-        paths under scaling. The vertex helpers of :mod:`kornia.geometry.bbox` take inclusive pixel-index corners,
+        The vertex helpers of :mod:`kornia.geometry.bbox` take inclusive pixel-index corners,
         the ``'vertices_plus'`` export; the ``'vertices'`` export reads one pixel larger there. :meth:`to_mask` and
         :func:`~kornia.geometry.bbox.bbox_to_mask` agree on ``(height, width)`` once that function is called with
         ``size``; its deprecated ``width, height`` form takes the opposite order:
@@ -556,7 +540,7 @@ class Boxes:
         - :func:`~kornia.geometry.bbox.transform_bbox`: transforms plain ``xyxy`` or ``xywh`` tensors through their two
           endpoints only.
         - :func:`~kornia.geometry.bbox.nms`: suppresses overlapping boxes of one image, given the ``'xyxy'`` export.
-        - :class:`~kornia.geometry.keypoints.Keypoints`: ``(x, y)`` points in the same pixel frame, with matching pad,
+        - :class:`~kornia.geometry.keypoints.Keypoints`: ``(x, y)`` points in the pixel-centre frame, with matching pad,
           unpad and transform methods.
 
     """
@@ -604,13 +588,11 @@ class Boxes:
 
         self._data = boxes
         self._mode = mode
-        # ``_inclusive`` records how ``_data`` is stored. Every public construction stores exclusive vertices, where a
-        # box spans ``[xmin, xmax)`` and a pixel-centre image matrix is applied in the edge frame
-        # (:func:`_pixel_centre_matrix_to_edge_frame`). The legacy inclusive form, first to last pixel centre with
-        # matrices applied as they are, remains for the bare ``"bbox"`` and ``"bbox_xyxy"`` tensor keys of
-        # :class:`~kornia.augmentation.container.AugmentationSequential`, whose outputs keep their numbers
-        # (`#6710 <https://github.com/kornia/kornia/issues/6710>`_), and for objects pickled before the change.
+        # Storage and coordinate frame are independent. Bare tensor keys retain inclusive import/export
+        # arithmetic, while explicit index keys store continuous bounds. Both place pixel centres at integers.
+        # Public Boxes use edge coordinates. Old pickles keep their inclusive storage and export semantics.
         self._inclusive = False
+        self._index_frame = False
         # ``_valid`` marks rows that stay in every export as exact zeros, such as the holes filtering leaves.
         # ``_padding`` marks the rows a list input added, which the trimmed export drops and the padded export keeps as
         # stored; it is ``None`` unless the object comes from a list. Every indexed read and write carries it with the
@@ -625,7 +607,9 @@ class Boxes:
             self._set_padding(_padding_mask(padding_counts, boxes.shape[1]))
 
     @classmethod
-    def _wrap(cls, boxes: torch.Tensor | list[torch.Tensor], mode: str, inclusive: bool = False) -> Boxes:
+    def _wrap(
+        cls, boxes: torch.Tensor | list[torch.Tensor], mode: str, inclusive: bool = False, index_frame: bool = False
+    ) -> Boxes:
         """Wrap stored quadrilaterals as they are, exclusive or, with ``inclusive``, in the legacy inclusive form.
 
         An integer tensor is cast to floating point, as the constructor does with ``raise_if_not_floating_point=False``.
@@ -633,11 +617,13 @@ class Boxes:
         ``torch.compile`` on torch 2.5.1.
         """
         obj = cls(boxes, False, mode)
+        obj._index_frame = index_frame
         obj._inclusive = inclusive
         return obj
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update({name: value for name, value in state.items() if name != "_N"})
+        self._index_frame = state.get("_index_frame", False)
         if "_inclusive" not in state:  # pickled when every object stored inclusive corners
             self._inclusive = True
         if "_valid" not in state:  # pickled before filtering kept validity: every box is valid
@@ -687,7 +673,7 @@ class Boxes:
         one_box = selected.ndim == 2 and not isinstance(key, tuple)
         if one_box:
             selected = selected.unsqueeze(0)
-        new_box = type(self)._wrap(selected, self._mode, self._inclusive)
+        new_box = type(self)._wrap(selected, self._mode, self._inclusive, self._index_frame)
         valid = self._valid[key]
         new_box._valid = valid.unsqueeze(0) if one_box else valid
         if self._padding is not None:
@@ -699,6 +685,8 @@ class Boxes:
 
     def _check_storage(self, other: Boxes) -> None:
         """Refuse to combine the coordinates of objects stored in different conventions."""
+        if other._index_frame != self._index_frame:
+            raise ValueError("Cannot combine boxes in different coordinate frames.")
         if other._inclusive != self._inclusive:
             raise ValueError(
                 "Cannot combine Boxes stored as inclusive corners with Boxes stored as exclusive vertices. The"
@@ -1016,11 +1004,8 @@ class Boxes:
             out-of-range boxes replaced by zero coordinates.
         """
         # The thresholds meet the area before it is rounded to a half-precision box dtype: in float16 the area 65536 of
-        # a 256 x 256 box becomes ``inf``, and 2401 becomes 2400. The legacy inclusive storage of the bare box keys
-        # still meets the rounded area, so that their outputs keep their numbers.
+        # a 256 x 256 box becomes ``inf``, and 2401 becomes 2400.
         area = self._shoelace_area()
-        if self._inclusive:
-            area = area.to(self._data.dtype)
         area_flat = area.reshape(self._valid.shape)
         keep = torch.ones_like(area_flat, dtype=torch.bool)
         if min_area is not None:
@@ -1039,7 +1024,7 @@ class Boxes:
         They are removed as :meth:`filter_boxes_by_area` removes boxes, so every export gives an all-zero row for them,
         also after a later transform: a rotation or shear would turn the line segment of an empty box into a box with
         area. :class:`~kornia.augmentation.RandomMosaic` calls this for the boxes its window clips away, and
-        :class:`~kornia.augmentation.container.AugmentationSequential` for zero extents under ``"bbox_xywh"``.
+        :class:`~kornia.augmentation.container.AugmentationSequential` for zero extents on import.
         """
         extent = self._data.amax(dim=-2) - self._data.amin(dim=-2)
         empty = (extent <= 0).any(dim=-1)
@@ -1257,16 +1242,17 @@ class Boxes:
 
         Convention:
             The size is ``(height, width)`` and the mask ``(N, height, width)`` or
-            ``(B, N, height, width)`` in the box dtype. The exclusive ``'xyxy'`` export is clamped to the
-            image, rounded to the nearest integer and filled over ``[xmin, xmax)``, ``[ymin, ymax)``. Padding
+            ``(B, N, height, width)`` in the box dtype. A pixel belongs to the mask when its centre
+            ``(x + 0.5, y + 0.5)`` lies inside the half-open, axis-aligned ``'xyxy'`` bounds. The slice
+            endpoints are ``ceil(bound - 0.5)``, clipped to the image. Padding
             entries of a list-backed object give empty masks. A box tensor that requires grad raises
             ``RuntimeError``.
 
         .. warning::
             :func:`~kornia.geometry.bbox.bbox_to_mask` takes ``(height, width)`` through its ``size`` argument,
             like this method (`#4014 <https://github.com/kornia/kornia/issues/4014>`_); its deprecated
-            ``width, height`` form takes the opposite order. It also does not round, so a fractional box can
-            fill a different area (`#4015 <https://github.com/kornia/kornia/issues/4015>`_).
+            ``width, height`` form takes the opposite order. It compares pixel indices with inclusive crop
+            bounds, so fractional inputs can fill a different area.
 
         Args:
             height: height of the masked image/images.
@@ -1304,7 +1290,10 @@ class Boxes:
         device = self.device
 
         # Boxes coordinates can be outside the image size after transforms. Clamp values to the image size.
-        clipped_boxes_xyxy = cast(torch.Tensor, self.to_tensor("xyxy", as_padded_sequence=True))
+        # Bare keys need their actual bounds here, without the legacy +1 on the far corner.
+        mode = "xyxy_plus" if self._index_frame and self._inclusive else "xyxy"
+        bounds = cast(torch.Tensor, self.to_tensor(mode, as_padded_sequence=True))
+        clipped_boxes_xyxy = _mask_bounds(bounds, self._index_frame)
         clipped_boxes_xyxy[..., ::2].clamp_(0, width)
         clipped_boxes_xyxy[..., 1::2].clamp_(0, height)
         if self._padding is not None:
@@ -1328,8 +1317,7 @@ class Boxes:
 
             # Flatten mask to (BxN, H, W) and boxes to (BxN, 4) to iterate over all of them. ``flatten`` rather than
             # ``view(-1, height, width)``, which cannot infer BxN when a side of the image is 0.
-            # Cast boxes coordinates to be integer to use them as indexes. Use round to handle decimal values.
-            for mask_channel, box_xyxy in zip(mask.flatten(0, -3), clipped_boxes_xyxy.view(-1, 4).round().int()):
+            for mask_channel, box_xyxy in zip(mask.flatten(0, -3), clipped_boxes_xyxy.view(-1, 4).int()):
                 # Mask channel dimensions: (height, width)
                 mask_channel[box_xyxy[1] : box_xyxy[3], box_xyxy[0] : box_xyxy[2]] = 1
 
@@ -1341,7 +1329,7 @@ class Boxes:
         out_shape: Tuple[int, ...]
         out_shape = (self.shape[0], self.shape[1], height, width) if is_batched else (self.shape[0], height, width)
 
-        xyxy = clipped_boxes_xyxy.view(-1, 4).round().long()
+        xyxy = clipped_boxes_xyxy.view(-1, 4).long()
 
         x1, y1, x2, y2 = xyxy[:, 0], xyxy[:, 1], xyxy[:, 2], xyxy[:, 3]
         x1 = x1.clamp(0, width)
@@ -1392,9 +1380,9 @@ class Boxes:
     def _transform(self, M: torch.Tensor, pixel_centre: bool, inplace: bool) -> Boxes:
         """Apply ``M``, read in the pixel-centre frame with ``pixel_centre``, else in the frame of the vertices.
 
-        The legacy inclusive storage applies every matrix as it is, as it always did.
+        Index-frame bounds and legacy inclusive corners take the pixel-centre matrix directly.
         """
-        if pixel_centre and not self._inclusive:
+        if pixel_centre and not (self._inclusive or self._index_frame):
             M = _pixel_centre_matrix_to_edge_frame(M, self._data.dtype)
         transformed_boxes = _transform_boxes(self._data, M)
         if inplace:
@@ -1498,7 +1486,7 @@ class Boxes:
             as the current mode, list padding, and batched flag is
             preserved.
         """
-        obj = type(self)._wrap(self._data.clone(), self._mode, self._inclusive)
+        obj = type(self)._wrap(self._data.clone(), self._mode, self._inclusive, self._index_frame)
         obj._padding = None if self._padding is None else self._padding.clone()
         obj._valid = self._valid.clone()
         obj._is_batched = self._is_batched
@@ -1537,10 +1525,11 @@ class VideoBoxes(Boxes):
           or ``float64`` when that is the default dtype. Another shape or a list raises ``ValueError``.
           ``validate_boxes=True`` rejects a non-finite coordinate as
           :meth:`Boxes.from_tensor` does for ``'vertices'``.
-        - A ``(B, T, N, 4, 2)`` tensor passed to :class:`~kornia.augmentation.container.AugmentationSequential`
-          is read as inclusive corners instead, under every box key: a tensor under the bare ``"bbox"`` or
-          ``"bbox_xyxy"`` key keeps the numbers it gave before `#6710 <https://github.com/kornia/kornia/issues/6710>`_,
-          and one under ``"bbox_xywh"`` is converted to exclusive vertices, as a :class:`VideoBoxes` object is.
+        - :class:`~kornia.augmentation.container.AugmentationSequential` reads ``(B, T, N, 4, 2)`` corners
+          as given under the four frame-named box keys. Use ``"bbox_edge"`` or ``"bbox_index"`` for padded
+          corners. The bare ``"bbox"`` and ``"bbox_xyxy"`` keys retain their inclusive import, and
+          ``"bbox_xywh"`` converts inclusive corners to exclusive vertices. Under those older keys an
+          all-zero corner row describes a pixel at the origin.
         - :meth:`to_tensor` accepts every :class:`Boxes` mode and restores the temporal axis
           (``to_tensor('xyxy')`` is ``(B, T, N, 4)``).
         - :meth:`compute_area` returns ``(B, T, N)`` areas, and :meth:`to_mask` returns
@@ -1642,7 +1631,7 @@ class VideoBoxes(Boxes):
             selected = selected.unsqueeze(0)
 
         frames = selected.flatten(0, 1)
-        out = type(self)._wrap(frames, self._mode, self._inclusive)
+        out = type(self)._wrap(frames, self._mode, self._inclusive, self._index_frame)
         selected_valid = self._valid.view(batch_size, self.temporal_channel_size, self._valid.shape[-1])[key]
         out._valid = selected_valid.reshape(out._data.shape[:-2])
         if out._data is not frames:  # the constructor cast integer coordinates, into a copy
@@ -1698,7 +1687,7 @@ class VideoBoxes(Boxes):
             New :class:`VideoBoxes` with cloned tensor storage and the same
             ``temporal_channel_size``, mode, and batch metadata.
         """
-        obj = type(self)._wrap(self._data.clone(), self._mode, self._inclusive)
+        obj = type(self)._wrap(self._data.clone(), self._mode, self._inclusive, self._index_frame)
         obj._valid = self._valid.clone()
         obj._is_batched = self._is_batched
         obj.temporal_channel_size = self.temporal_channel_size
@@ -2088,12 +2077,12 @@ class Boxes3D:
         Convention:
             The size is ``(depth, height, width)`` and the mask ``(N, depth, height, width)`` or
             ``(B, N, depth, height, width)`` in the box dtype, with no channel axis. The exclusive
-            ``'xyzxyz'`` export is clamped to the volume, rounded to the nearest integer and filled over
-            half-open ranges. A box tensor that requires grad raises ``RuntimeError``.
+            ``'xyzxyz'`` export includes a voxel when its centre ``(x + 0.5, y + 0.5, z + 0.5)`` lies
+            inside the half-open bounds. A box tensor that requires grad raises ``RuntimeError``.
 
         .. warning::
-            :func:`~kornia.geometry.bbox.bbox_to_mask3d` truncates instead of rounding, so a fractional box can
-            fill a different volume: `#4015 <https://github.com/kornia/kornia/issues/4015>`_.
+            :func:`~kornia.geometry.bbox.bbox_to_mask3d` truncates inclusive crop bounds, so fractional
+            inputs can fill a different volume.
 
         Args:
             depth: depth of the masked image/images.
@@ -2161,13 +2150,12 @@ class Boxes3D:
             )
 
         # Boxes coordinates can be outside the image size after transforms. Clamp values to the image size
-        clipped_boxes_xyzxyz = self.to_tensor("xyzxyz")
+        clipped_boxes_xyzxyz = _mask_bounds(self.to_tensor("xyzxyz"))
         clipped_boxes_xyzxyz[..., ::3].clamp_(0, width)
         clipped_boxes_xyzxyz[..., 1::3].clamp_(0, height)
         clipped_boxes_xyzxyz[..., 2::3].clamp_(0, depth)
 
-        # Cast boxes coordinates to be integer to use them as bounds. Use round to handle decimal values.
-        xyzxyz = clipped_boxes_xyzxyz.view(-1, 6).round().long()
+        xyzxyz = clipped_boxes_xyzxyz.view(-1, 6).long()
 
         if is_compiling() or torch.jit.is_tracing():
             # The loop below slices with data-dependent bounds, which graph capture (torch.compile, torch.export)

@@ -120,7 +120,7 @@ def _frame_boxes(boxes: VideoBoxes) -> Boxes:
     ``permutation``, a gate) index frames. ``VideoBoxes`` indexes whole videos, so a child given one would select
     videos with frame indices (#6173). The view shares the storage and the validity mask.
     """
-    frames = Boxes._wrap(boxes._data, boxes._mode, boxes._inclusive)
+    frames = Boxes._wrap(boxes._data, boxes._mode, boxes._inclusive, boxes._index_frame)
     frames._valid = boxes._valid
     if frames._data is not boxes._data:  # the constructor cast integer coordinates, into a copy
         frames._detach_masks()
@@ -135,7 +135,7 @@ def _video_boxes(frames: Boxes, temporal_channel_size: int) -> VideoBoxes:
     ``RandomMosaic`` gate pads a skipped frame with, is marked invalid instead; every export zeroes invalid rows and
     every indexed read or write carries them.
     """
-    boxes = VideoBoxes._wrap(frames._data, frames._mode, frames._inclusive)
+    boxes = VideoBoxes._wrap(frames._data, frames._mode, frames._inclusive, frames._index_frame)
     boxes._valid = frames._valid
     boxes._set_padding(frames._padding)
     boxes._is_batched = frames._is_batched
@@ -151,6 +151,7 @@ def _frame_keypoints(keypoints: VideoKeypoints) -> Keypoints:
     """
     frames = Keypoints(keypoints._data, False)
     frames._is_batched = keypoints._is_batched
+    frames._edge_frame = keypoints._edge_frame
     return frames
 
 
@@ -158,6 +159,7 @@ def _video_keypoints(frames: Keypoints, temporal_channel_size: int) -> VideoKeyp
     """Wrap frame-level :class:`Keypoints` back into :class:`VideoKeypoints` with ``temporal_channel_size`` frames."""
     keypoints = VideoKeypoints(frames._data, False)
     keypoints._is_batched = frames._is_batched
+    keypoints._edge_frame = frames._edge_frame
     keypoints.temporal_channel_size = temporal_channel_size
     return keypoints
 

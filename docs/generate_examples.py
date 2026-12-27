@@ -301,7 +301,7 @@ def main():
                     K.augmentation.RandomAffine(360, [0.1, 0.1], [0.7, 1.2], [30.0, 50.0], p=1.0),
                     K.augmentation.RandomPerspective(0.5, p=1.0),
                 ),
-                "data_keys": ["input", "bbox_xywh", "keypoints"],
+                "data_keys": ["input", "bbox_xywh", "keypoints_edge"],
             },
             (
                 torch.tensor([[[125, 5, 115, 80]]], dtype=torch.float32),  # bbox

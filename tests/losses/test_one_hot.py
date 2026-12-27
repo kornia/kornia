@@ -29,7 +29,7 @@ import kornia
 from kornia.core.exceptions import BaseError
 from kornia.losses.one_hot import _INDUCTOR_KEEPS_ASSERT_ASYNC, _check_class_labels, one_hot
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, assert_close, dynamo_is_available
+from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, assert_close, dynamo_is_available, requires_torchscript
 
 
 class TestOneHot:
@@ -66,6 +66,7 @@ class TestOneHot:
         with pytest.raises(BaseError, match="floating point dtype"):
             one_hot(labels, 2, device, torch.int64, eps=1e-6)
 
+    @requires_torchscript
     @pytest.mark.parametrize("eps", [0.0, 0.125])
     def test_jit_script(self, device, dtype, eps):
         # The replacement of ``kornia.utils.one_hot``, which scripted in 0.8.2, has to script too (#5901).
@@ -77,12 +78,14 @@ class TestOneHot:
             assert (got.dtype, got.shape) == (expected.dtype, expected.shape)
             assert torch.equal(got, expected)
 
+    @requires_torchscript
     def test_jit_script_integer_dtype(self, device):
         labels = torch.tensor([[0, 2], [1, 0]], device=device)
         assert torch.equal(
             torch.jit.script(one_hot)(labels, 3, device, torch.uint8), one_hot(labels, 3, device, torch.uint8)
         )
 
+    @requires_torchscript
     def test_jit_script_rejects_eps_with_an_integer_dtype(self, device):
         # the scripted path checks the dtype through a tensor, since TorchScript has no ``dtype.is_floating_point``
         labels = torch.tensor([[0, 2], [1, 0]], device=device)

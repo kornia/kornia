@@ -695,7 +695,7 @@ A(
         "models.processors",
         ResizePostProcessor(),
         [torch.rand(1, 1, 32, 40), torch.tensor([[64, 96]])],
-        note="original_sizes via .cpu().numpy().tolist(); returns inputs unchanged when torch.onnx.is_in_onnx_export()",
+        note="original_sizes via .long().tolist(); returns inputs unchanged when torch.onnx.is_in_onnx_export()",
     )
 )
 A(
@@ -1151,7 +1151,7 @@ A(
         lambda m: m,
         [torch.rand(1, 3, 48, 80) * 255],
         note="RgbToBgr + Normalize -> DexiNed -> Sigmoid with ResizePreProcessor(64,64) and ResizePostProcessor "
-        "(numpy tolist); image_size=64 baked",
+        "(.long().tolist()); image_size=64 baked",
         tags=("model", "pretrained"),
     )
 )

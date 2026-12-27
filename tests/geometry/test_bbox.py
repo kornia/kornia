@@ -40,7 +40,7 @@ from kornia.geometry.bbox import (
 from kornia.geometry.boxes import Boxes3D
 from kornia.geometry.transform.crop3d import crop_and_resize3d, crop_by_boxes3d
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available
+from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, requires_torchscript
 
 
 def _coordinate_tolerances(dtype, scale):
@@ -256,6 +256,7 @@ class TestBbox2D(BaseTester):
         # Compare
         self.assert_close(actual, expected)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         # Test with valid rectangular box
         boxes = torch.tensor([[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]], device=device, dtype=dtype)
@@ -348,6 +349,7 @@ class TestBbox2D(BaseTester):
         with pytest.raises(TypeError, match="missing required argument 'size'"):
             bbox_to_mask(boxes, 5)
 
+    @requires_torchscript
     def test_bbox_to_mask_stays_scriptable_for_both_size_forms_4014(self, device, dtype):
         # `size` is an ordinary fourth parameter, not a keyword-only one, precisely because
         # torch.jit.script(bbox_to_mask) works today and TorchScript rejects keyword-only defaults.
@@ -372,7 +374,7 @@ class TestBbox2D(BaseTester):
         # Wart pin for kornia#4015: the fractional box [1.4, 3.0] x [2.0, 2.6] covers the integer
         # columns 2..3 of row 2 under inclusive raw-float comparison, so the integer edges x=3 and
         # y=2 are inside. The [1.4, 3.6] x [1.4, 2.6] box in test_boxes.py covers two pixels here
-        # and twelve under Boxes.to_mask's rounding of the exclusive export.
+        # and six when interpreted as an annotation by Boxes.to_mask.
         boxes = torch.tensor([[[1.4, 2.0], [3.0, 2.0], [3.0, 2.6], [1.4, 2.6]]], device=device, dtype=dtype)
         expected = torch.zeros(1, 5, 6, device=device, dtype=dtype)
         expected[0, 2, 2:4] = 1.0
@@ -866,6 +868,7 @@ class TestBbox3D(BaseTester):
             op(unequal)
         assert traced(unequal).shape == op(cuboid).shape
 
+    @requires_torchscript
     def test_validate_bbox3d_scripted_keeps_the_value_checks_5037(self, device, dtype):
         # TorchScript cannot call is_compiling(); a scripted validate_bbox3d keeps the value checks, as eager does.
         cuboid = self._unit_cuboid(device, dtype)

@@ -315,25 +315,25 @@ class TestMixConventions(BaseTester):
         ).unsqueeze(1)
         self.assert_close(output, expected)
 
-    @pytest.mark.parametrize("data_key", ["bbox", "bbox_xyxy", "bbox_xywh"])
+    @pytest.mark.parametrize(
+        "data_key", ["bbox", "bbox_xyxy", "bbox_index", "bbox_xyxy_index", "bbox_edge", "bbox_xyxy_edge", "bbox_xywh"]
+    )
     def test_convention_mosaic_supports_each_documented_box_key(self, data_key, device, dtype):
         image = torch.rand(4, 1, 6, 8, device=device, dtype=dtype)
-        if data_key == "bbox":
-            boxes = image.new_tensor([[[[1, 1], [7, 1], [7, 5], [1, 5]]]] * 4)
-            expected = image.new_tensor(
-                [
-                    [[0, 0], [3, 0], [3, 2], [0, 2]],
-                    [[0, 4], [3, 4], [3, 6], [0, 6]],
-                    [[5, 0], [8, 0], [8, 2], [5, 2]],
-                    [[5, 4], [8, 4], [8, 6], [5, 6]],
-                ]
-            )
-        elif data_key == "bbox_xyxy":
-            boxes = image.new_tensor([[[1, 1, 7, 5]]] * 4)
-            expected = image.new_tensor([[0, 0, 3, 2], [0, 4, 3, 6], [5, 0, 8, 2], [5, 4, 8, 6]])
-        else:
+        if data_key == "bbox_xywh":
             boxes = image.new_tensor([[[1, 1, 6, 4]]] * 4)
             expected = image.new_tensor([[0, 0, 3, 2], [0, 4, 3, 2], [5, 0, 3, 2], [5, 4, 3, 2]])
+        else:
+            boxes = image.new_tensor([[[1, 1, 7, 5]]] * 4)
+            if not data_key.endswith("_index"):
+                expected = image.new_tensor([[0, 0, 3, 2], [0, 4, 3, 6], [5, 0, 8, 2], [5, 4, 8, 6]])
+            else:
+                expected = image.new_tensor(
+                    [[-0.5, -0.5, 3, 2], [-0.5, 4, 3, 5.5], [5, -0.5, 7.5, 2], [5, 4, 7.5, 5.5]]
+                )
+            if "xyxy" not in data_key:
+                order = [[0, 1], [2, 1], [2, 3], [0, 3]]
+                boxes, expected = boxes[..., order], expected[..., order]
         # The crop starts at (4, 3); translate each tile's box and clip to the 8x6 output.
         output, output_boxes = K.RandomMosaic(start_ratio_range=(0.5, 0.5), p=1.0, data_keys=["input", data_key])(
             image, boxes
@@ -653,7 +653,9 @@ class TestMixConventions(BaseTester):
         # Full-tile boxes on a (6, 8) input; the crop starts at (x, y) = (4, 3) of the (12, 16) canvas and is
         # (4, 10) high and wide, so each tile's box is clipped to the output window [0, 10] x [0, 4].
         boxes = torch.tensor([[[0.0, 0.0, 8.0, 6.0]]] * 3)
-        aug = K.RandomMosaic(output_size=(4, 10), start_ratio_range=(0.5, 0.5), p=1.0, data_keys=["input", "bbox_xyxy"])
+        aug = K.RandomMosaic(
+            output_size=(4, 10), start_ratio_range=(0.5, 0.5), p=1.0, data_keys=["input", "bbox_xyxy_edge"]
+        )
         output, output_boxes = aug(image, boxes)
         assert output.shape == (3, 1, 4, 10)
         # The input extent would give [0, 3, 4, 6], [4, 0, 8, 3] and [4, 3, 8, 6] instead.

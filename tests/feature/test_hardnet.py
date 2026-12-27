@@ -21,7 +21,7 @@ import torch
 from kornia.core.check import ShapeError
 from kornia.feature import HardNet, HardNet8, HyNet, MKDDescriptor, SIFTDescriptor, SOSNet, TFeat
 
-from testing.base import BaseTester, supports_conv2d, supports_replicate_padding
+from testing.base import BaseTester, requires_torchscript, supports_conv2d, supports_replicate_padding
 
 
 class TestHardNet(BaseTester):
@@ -39,6 +39,7 @@ class TestHardNet(BaseTester):
         hardnet = HardNet(pretrained=False).to(patches.device, patches.dtype).eval()
         self.gradcheck(hardnet, (patches,), eps=1e-4, atol=1e-4, nondet_tol=1e-8)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         # `torch.ones` is standardised to an all-zero patch, which any weights map to the constant 1/sqrt(128): random
         # patches and scripting the same instance make the comparison depend on the weights (see TestSOSNet::test_jit).
@@ -59,6 +60,7 @@ class TestHardNet8(BaseTester):
         assert out.dtype == one.dtype
         assert out.device == one.device
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         B, C, H, W = 2, 1, 32, 32
         patches = torch.rand(B, C, H, W, device=device, dtype=dtype)  # see TestHardNet::test_jit

@@ -20,6 +20,7 @@ import importlib
 import pytest
 import torch
 
+from kornia.core.exceptions import BaseError
 from kornia.filters import BoxBlur, box_blur, filter2d, filter2d_separable, gaussian_blur2d, median_blur
 from kornia.filters.kernels import get_box_kernel1d, get_box_kernel2d
 
@@ -29,6 +30,14 @@ blur_module = importlib.import_module("kornia.filters.blur")
 
 
 class TestBoxBlur(BaseTester):
+    @pytest.mark.parametrize("kernel_size", [0, -3, (0, 3), (3, -1)])
+    @pytest.mark.parametrize("separable", [False, True])
+    def test_non_positive_kernel_size(self, kernel_size, separable, device, dtype):
+        data = torch.ones(1, 1, 4, 4, device=device, dtype=dtype)
+
+        with pytest.raises(BaseError, match="Kernel dimensions must be positive"):
+            box_blur(data, kernel_size, separable=separable)
+
     @pytest.mark.parametrize("kernel_size", [5, (3, 5)])
     @pytest.mark.parametrize("batch_size", [1, 2])
     def test_separable(self, batch_size, kernel_size, device, dtype):

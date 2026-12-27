@@ -213,6 +213,8 @@ def torch_optimizer(optimizer_backend):
         return lambda x: x
 
     if optimizer_backend == "jit":
+        if not hasattr(torch.jit, "script"):
+            pytest.skip("PyTorch 2.16 removed torch.jit.script")
         return torch.jit.script
 
     torch._dynamo.reset()

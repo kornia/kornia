@@ -20,7 +20,7 @@ import torch
 
 from kornia.morphology import top_hat
 
-from testing.base import BaseTester, assert_close
+from testing.base import BaseTester, assert_close, requires_torchscript
 from testing.parametrized_tester import parametrized_test
 
 
@@ -109,6 +109,7 @@ class TestTopHat(BaseTester):
         with pytest.raises(ValueError):
             assert top_hat(sample, test)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         op = top_hat
         op_script = torch.jit.script(op)

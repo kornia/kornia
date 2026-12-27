@@ -126,6 +126,7 @@ GENERATORS = [
     pytest.param(lambda: rg.CropGenerator3D((6, 8, 9), resize_to=(4, 6, 7)), (4, 3, 12, 16, 19), id="crop3d-resize"),
     pytest.param(lambda: partial(rg.center_crop_generator3d, size=(6, 8, 9)), (4, 12, 16, 19), id="center-crop3d"),
     pytest.param(lambda: K.RandomThinPlateSpline(p=1.0).generate_parameters, (4, 3, 16, 19), id="tps"),
+    pytest.param(lambda: K.RandomGridDistortion(p=1.0).generate_parameters, (4, 3, 16, 19), id="grid-distortion"),
     pytest.param(lambda: rg.MosaicGenerator((8, 9)), (4, 3, 16, 19), id="mosaic"),
     pytest.param(rg.CutmixGenerator, (4, 3, 16, 19), id="cutmix"),
     pytest.param(lambda: rg.LinearIlluminationGenerator((0.1, 0.2), (0.1, 0.2)), (4, 3, 16, 19), id="linear"),
@@ -182,6 +183,7 @@ class TestParameterConstants(BaseTester):
 AUGMENTATIONS = [
     pytest.param(lambda: K.RandomShear((-10.0, 10.0), p=1.0), (4, 3, 16, 19), id="shear"),
     pytest.param(lambda: K.RandomThinPlateSpline(p=1.0), (4, 3, 16, 19), id="tps"),
+    pytest.param(lambda: K.RandomGridDistortion(p=1.0), (4, 3, 16, 19), id="grid-distortion"),
     pytest.param(lambda: K.RandomErasing(value=0.5, p=1.0), (4, 3, 16, 19), id="erasing"),
     pytest.param(lambda: K.CenterCrop((8, 9), cropping_mode="resample"), (4, 3, 16, 19), id="center-crop"),
     pytest.param(lambda: K.RandomCrop((8, 9), cropping_mode="resample"), (4, 3, 16, 19), id="crop"),

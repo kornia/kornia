@@ -24,6 +24,7 @@ from torch import nn
 
 import kornia.augmentation as K
 from kornia.augmentation.base import _AugmentationBase, _BasicAugmentationBase
+from kornia.augmentation.utils.box_frames import _BOX_KEYS, _KEYPOINT_KEYS
 from kornia.augmentation.utils.helpers import deepcopy_dict, override_parameters
 from kornia.constants import DataKey
 from kornia.core.utils import is_exporting
@@ -32,7 +33,45 @@ from kornia.geometry.keypoints import Keypoints
 
 from .params import ParamItem, PatchParamItem
 
-DataType = Union[torch.Tensor, List[torch.Tensor], Boxes, Keypoints]
+
+class _MaskList:
+    """Run the first sample's masks with the images and every other sample's afterwards, one at a time.
+
+    A batch of uint8 instance masks can fill the device if the input and output lists
+    are both held in float32. Capture the matrix with the image draw, then keep only
+    one sample's working copies across the chain. Casting back after each child would
+    quantize interpolated masks before the next operation.
+
+    The first sample does not wait: a child that refuses masks raises before a later child
+    runs on the images, and the device has work queued while Python prepares the next child.
+    """
+
+    def __init__(self, masks: List[tuple[torch.Tensor, torch.dtype]]) -> None:
+        self.entries = masks
+        self.steps: List[Callable[[int, torch.Tensor], torch.Tensor]] = []
+        self.first = masks[0][0].to(masks[0][1]) if masks else None
+
+    def add(self, step: Callable[[int, torch.Tensor], torch.Tensor]) -> None:
+        if self.first is not None:
+            self.first = step(0, self.first)
+        self.steps.append(step)
+
+    def finish(self, original: List[torch.Tensor]) -> List[torch.Tensor]:
+        result = []
+        if self.first is not None:
+            result.append(self.first.to(original[0].dtype))
+            self.first = None
+        for i, (mask, dtype) in enumerate(self.entries[1:], start=1):
+            value = mask.to(dtype)
+            for step in self.steps:
+                value = step(i, value)
+            result.append(value.to(original[i].dtype))
+            # Free this working copy before the next sample's is allocated.
+            del value
+        return result
+
+
+DataType = Union[torch.Tensor, List[torch.Tensor], Boxes, Keypoints, _MaskList]
 
 # NOTE: shouldn't this SequenceDataType alias be equals to List[DataType]?
 SequenceDataType = Union[List[torch.Tensor], List[List[torch.Tensor]], List[Boxes], List[Keypoints]]
@@ -168,7 +207,11 @@ class SequentialOpsInterface(Generic[T], metaclass=ABCMeta):
         if forward_input_shape is None:
             raise ValueError("`forward_input_shape` is required to replay geometric annotations without an image.")
 
-        if isinstance(input, list):
+        if isinstance(input, _MaskList) and input.entries:
+            # A mask-only replay needs the working dtype and device, not a full-size mask.
+            mask, working = input.entries[0]
+            input = mask.new_empty((), dtype=working)
+        elif isinstance(input, list):
             input = input[0] if input else None
         if isinstance(input, (Boxes, Keypoints)):
             input = input.data
@@ -290,9 +333,9 @@ class AugmentationSequentialOps:
             return InputSequentialOps
         if data_key == DataKey.MASK:
             return MaskSequentialOps
-        if data_key in {DataKey.BBOX, DataKey.BBOX_XYWH, DataKey.BBOX_XYXY}:
+        if data_key in _BOX_KEYS:
             return BoxSequentialOps
-        if data_key == DataKey.KEYPOINTS:
+        if data_key in _KEYPOINT_KEYS:
             return KeypointSequentialOps
         if data_key == DataKey.CLASS:
             return ClassSequentialOps
@@ -321,10 +364,22 @@ class AugmentationSequentialOps:
         """
         _data_keys = self.preproc_datakeys(data_keys)
 
+        if type(module) is K.RandomAffine3D and _data_keys == [DataKey.INPUT, DataKey.MASK]:
+            volume, mask = arg
+            if isinstance(volume, torch.Tensor) and isinstance(mask, torch.Tensor):
+                image, labels = module._transform_pair(
+                    volume,
+                    mask,
+                    InputSequentialOps.get_instance_module_param(param),
+                    _filter_child_options(module, extra_args.get(DataKey.INPUT), param),
+                    _filter_child_options(module, extra_args.get(DataKey.MASK), param),
+                )
+                return [image, labels]
+
         if isinstance(module, K.RandomTransplantation):
             # This child reads the mask while drawing params, before the list-mask handler can reject it.
             for inp, dcate in zip(arg, _data_keys):
-                if dcate == DataKey.MASK and isinstance(inp, list):
+                if dcate == DataKey.MASK and isinstance(inp, (list, _MaskList)):
                     raise NotImplementedError(f"{type(module).__name__} does not support mask lists.")
             # For transforms which require the full input to calculate the parameters (e.g. RandomTransplantation)
             param = ParamItem(
@@ -353,7 +408,7 @@ class AugmentationSequentialOps:
             inp, dcate = arg[index], _data_keys[index]
             op = self._get_op(dcate)
             extra_arg = extra_args.get(dcate, {})
-            if dcate.name == "MASK" and isinstance(inp, list):
+            if dcate.name == "MASK" and isinstance(inp, (list, _MaskList)):
                 outputs[index] = MaskSequentialOps.transform_list(inp, module, param=param, extra_args=extra_arg)
             else:
                 outputs[index] = op.transform(inp, module, param=param, extra_args=extra_arg)
@@ -387,7 +442,7 @@ class AugmentationSequentialOps:
         for inp, dcate in zip(arg, _data_keys):
             op = self._get_op(dcate)
             extra_arg = extra_args.get(dcate, {})
-            if dcate.name == "MASK" and isinstance(inp, list):
+            if dcate.name == "MASK" and isinstance(inp, (list, _MaskList)):
                 # Mirror ``transform``: a list of masks is inverted element by element.
                 outputs.append(MaskSequentialOps.inverse_list(inp, module, param=param, extra_args=extra_arg))
             else:
@@ -453,10 +508,12 @@ class InputSequentialOps(SequentialOpsInterface[torch.Tensor]):
                 if matrix is not None:
                     param.matrix = matrix.clone()
         elif isinstance(module, (K.container.ImageSequentialBase,)):
+            input_dtype = input.dtype
             input = module.transform_inputs(input, params=cls.get_sequential_module_param(param), extra_args=extra_args)
             if isinstance(param, _ImageDraw) and isinstance(module, K.AugmentationSequential):
-                # Only the original parameters belong in replay state.
-                module._params = param.original.data
+                # Strip temporary matrix snapshots but retain this invocation's replay precision.
+                original = cls.get_sequential_module_param(param.original)
+                module._params = module._record_fisheye_replay_dtypes(module, original, [input_dtype])
         elif isinstance(module, (K.auto.operations.OperationBase,)):
             input = module(input, params=cls.get_instance_module_param(param))
         else:
@@ -547,6 +604,15 @@ class ClassSequentialOps(SequentialOpsInterface[torch.Tensor]):
         return input
 
 
+def _map_masks(
+    masks: Union[List[torch.Tensor], _MaskList], step: Callable[[int, torch.Tensor], torch.Tensor]
+) -> Union[List[torch.Tensor], _MaskList]:
+    if isinstance(masks, _MaskList):
+        masks.add(step)
+        return masks
+    return [step(i, mask) for i, mask in enumerate(masks)]
+
+
 class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
     """Apply and inverse transformations for mask tensors."""
 
@@ -626,23 +692,61 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
         return input
 
     @staticmethod
-    def _sample_params(params: Dict[str, torch.Tensor], index: int) -> Dict[str, torch.Tensor]:
-        """Select one sample's gate and tensor parameters without mutating the saved draw."""
+    def _apply_list(
+        masks: Union[List[torch.Tensor], _MaskList],
+        module: _AugmentationBase,
+        operation: Callable[..., torch.Tensor],
+        params: Dict[str, torch.Tensor],
+        transform: Optional[torch.Tensor],
+        extra_args: Dict[str, Any],
+    ) -> Union[List[torch.Tensor], _MaskList]:
+        # Close over the index, not the list: a callback keeping the list alive would retain
+        # the original masks until a cyclic garbage collection.
+        last = len(masks.entries if isinstance(masks, _MaskList) else masks) - 1
+
+        # The input shape is the same for every sample. Prepare it once per draw
+        # without changing the batch parameters saved for replay.
         batch = params["batch_prob"].numel()
-        selected = {}
+        shared = {}
+        batched = {}
         for name, value in params.items():
             if name == "forward_input_shape":
-                value = value.clone()
-                value[0] = 1
+                shape = value.clone()
+                shape[0] = 1
+                shared[name] = shape
             elif value.ndim > 0 and value.shape[0] == batch:
-                value = value[index : index + 1]
-            selected[name] = value
-        return selected
+                batched[name] = value
+            else:
+                shared[name] = value
+
+        def apply_one(i: int, mask: torch.Tensor) -> torch.Tensor:
+            selected = shared.copy()
+            for name, value in batched.items():
+                selected[name] = value[i : i + 1]
+            out = operation(
+                mask,
+                params=selected,
+                flags=module.flags,
+                transform=transform[i : i + 1] if transform is not None else None,
+                **extra_args,
+            )
+            if i in (0, last):
+                # Each mask call records a slice. Keep the batch draw for the next child and for replay.
+                module._commit_state(params=params)
+            return out
+
+        if last < 0:
+            module._commit_state(params=params)
+        return _map_masks(masks, apply_one)
 
     @classmethod
     def transform_list(
-        cls, input: List[torch.Tensor], module: nn.Module, param: ParamItem, extra_args: Optional[Dict[str, Any]] = None
-    ) -> List[torch.Tensor]:
+        cls,
+        input: Union[List[torch.Tensor], _MaskList],
+        module: nn.Module,
+        param: ParamItem,
+        extra_args: Optional[Dict[str, Any]] = None,
+    ) -> Union[List[torch.Tensor], _MaskList]:
         """Transform one mask per image sample, allowing different channel counts.
 
         Args:
@@ -662,7 +766,9 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
         if isinstance(module, K.PatchSequential):
             # Its own handler: masks pass through an intensity-only pipeline, a geometric one raises.
             seq_params = cls.get_sequential_module_param(param)
-            return [module.transform_masks(inp, params=seq_params, extra_args=extra_args) for inp in input]
+            return _map_masks(
+                input, lambda i, inp: module.transform_masks(inp, params=seq_params, extra_args=extra_args)
+            )
         if isinstance(module, K.container.ImageSequentialBase):
             for child_param in cls.get_sequential_module_param(param):
                 input = cls.transform_list(input, module.get_submodule(child_param.name), child_param, extra_args)
@@ -677,19 +783,7 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
             ):
                 extra_args = cls._mask_extra_args(module, extra_args)
                 transform = cls.get_transform_matrix(module, param, input)
-            output = [
-                module.transform_masks(
-                    inp,
-                    params=cls._sample_params(params, i),
-                    flags=module.flags,
-                    transform=transform[i : i + 1] if transform is not None else None,
-                    **extra_args,
-                )
-                for i, inp in enumerate(input)
-            ]
-            # Each call recorded one sample's slice; keep the batch draw as the child's params, as a tensor mask does.
-            module._commit_state(params=params)
-            return output
+            return cls._apply_list(input, module, module.transform_masks, params, transform, extra_args)
         return input
 
     @classmethod
@@ -733,8 +827,12 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
 
     @classmethod
     def inverse_list(
-        cls, input: List[torch.Tensor], module: nn.Module, param: ParamItem, extra_args: Optional[Dict[str, Any]] = None
-    ) -> List[torch.Tensor]:
+        cls,
+        input: Union[List[torch.Tensor], _MaskList],
+        module: nn.Module,
+        param: ParamItem,
+        extra_args: Optional[Dict[str, Any]] = None,
+    ) -> Union[List[torch.Tensor], _MaskList]:
         """Invert each sample's mask with its own forward parameters and matrix.
 
         Args:
@@ -751,25 +849,14 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
             extra_args = cls._mask_extra_args(module, extra_args)
             transform = module.compute_inverse_transformation(cls.get_transform_matrix(module, param, input))
             params = cls.get_instance_module_param(param)
-            output = [
-                module.inverse_masks(
-                    inp,
-                    params=cls._sample_params(params, i),
-                    flags=module.flags,
-                    transform=transform[i : i + 1],
-                    **extra_args,
-                )
-                for i, inp in enumerate(input)
-            ]
-            module._commit_state(params=params)
-            return output
+            return cls._apply_list(input, module, module.inverse_masks, params, transform, extra_args)
         if isinstance(module, K.GeometricAugmentationBase3D):
             raise NotImplementedError("3D mask lists are not supported.")
         if isinstance(module, (K.VideoSequential, K.MixAugmentationBaseV2)):
             raise NotImplementedError(f"{type(module).__name__} does not support mask lists.")
         if isinstance(module, K.PatchSequential):
             seq_params = cls.get_sequential_module_param(param)
-            return [module.inverse_masks(inp, params=seq_params, extra_args=extra_args) for inp in input]
+            return _map_masks(input, lambda i, inp: module.inverse_masks(inp, params=seq_params, extra_args=extra_args))
         if isinstance(module, K.container.ImageSequentialBase):
             for child_param in reversed(cls.get_sequential_module_param(param)):
                 input = cls.inverse_list(input, module.get_submodule(child_param.name), child_param, extra_args)
@@ -918,8 +1005,11 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
             # Dispatch to the mix child's own keypoint handler. Unsupported
             # children raise NotImplementedError from apply_transform_keypoint
             # (matching a direct call) instead of silently returning keypoints.
-            out = module.transform_keypoint(_input.data, cls.get_instance_module_param(param), module.flags)
+            out = module._transform_keypoint_in_frame(
+                _input.data, cls.get_instance_module_param(param), module.flags, edge=_input._edge_frame
+            )
             _input = Keypoints(out, raise_if_not_floating_point=False)
+            _input._edge_frame = input._edge_frame
 
         elif isinstance(module, K.IntensityAugmentationBase2D):
             _input = module.transform_keypoints(
@@ -957,7 +1047,11 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
         _input = input.clone()
 
         if isinstance(module, (K.GeometricAugmentationBase2D,)):
-            transform = module.compute_inverse_transformation(cls.get_transform_matrix(module, param, _input))
+            matrix = cls.get_transform_matrix(module, param, _input)
+            if _input._edge_frame:
+                # The inverse helper returns the matrix dtype. Keep the inverse in working precision too.
+                matrix = matrix.to(torch.promote_types(matrix.dtype, _input.dtype))
+            transform = module.compute_inverse_transformation(matrix)
             _input = module.inverse_keypoints(
                 _input, cls.get_instance_module_param(param), module.flags, transform=transform, **extra_args
             )

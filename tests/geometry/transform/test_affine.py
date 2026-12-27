@@ -28,7 +28,13 @@ from kornia.core._compat import torch_version_ge
 from kornia.core.check import are_checks_enabled, disable_checks, enable_checks
 from kornia.core.exceptions import DeviceError, ShapeError, TypeCheckError
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, supports_reflect_padding
+from testing.base import (
+    DYNAMO_UNAVAILABLE_REASON,
+    BaseTester,
+    dynamo_is_available,
+    requires_torchscript,
+    supports_reflect_padding,
+)
 
 
 class TestResize(BaseTester):
@@ -190,7 +196,7 @@ class TestResize(BaseTester):
             image = torch.rand(1, 1, *shape, device=device, dtype=dtype)
             self.assert_close(captured(image), op(image), atol=0, rtol=0)
 
-    @pytest.mark.skipif(not hasattr(torch.jit, "trace"), reason="this torch build has no TorchScript tracer")
+    @requires_torchscript
     @pytest.mark.parametrize("side", ["short", "long"])
     def test_integer_side_trace_does_not_fix_the_orientation(self, side, device, dtype):
         # torch.jit.trace would record the example's orientation and size the other one wrongly, so it must not succeed.
@@ -257,6 +263,27 @@ class TestResize(BaseTester):
         inp = torch.rand(1, 2, 3, 2, 1, 3, 5, 2, device=device, dtype=dtype)
         out = kornia.geometry.transform.resize(inp, (3, 1), align_corners=False)
         assert out.shape == (1, 2, 3, 2, 1, 3, 3, 1)
+
+    @pytest.mark.parametrize("shape", [(0, 4, 6), (2, 0, 4, 6), (2, 3, 0, 4, 6)])
+    def test_zero_channels(self, shape, device, dtype):
+        inp = torch.empty(shape, device=device, dtype=dtype, requires_grad=True)
+        out = kornia.geometry.transform.resize(inp, 2, antialias=True)
+        assert out.shape == (*shape[:-2], 2, 3)
+        assert out.device == inp.device
+        assert out.dtype == inp.dtype
+        (grad,) = torch.autograd.grad(out.sum(), inp)
+        assert grad.shape == inp.shape
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+    @pytest.mark.skipif(not torch_version_ge(2, 8), reason="dynamic integer resize needs torch >= 2.8")
+    def test_zero_channels_dynamic_export(self, device, dtype):
+        # A derived side can truncate to zero. An empty instance mask still needs the requested extent.
+        model = kornia.geometry.transform.Resize(4, side="long")
+        dims = {2: torch.export.Dim("h", min=8, max=128), 3: torch.export.Dim("w", min=8, max=128)}
+        example = torch.empty(1, 0, 24, 40, device=device, dtype=dtype)
+        exported = torch.export.export(model, (example,), dynamic_shapes=(dims,), strict=False).module()
+        for (h, w), expected in [((24, 40), (2, 4)), ((40, 24), (4, 2)), ((8, 40), (0, 4)), ((40, 8), (4, 0))]:
+            assert exported(example.new_empty((1, 0, h, w))).shape == (1, 0, *expected)
 
     def test_zero_output_size(self, device, dtype):
         # A zero output side gives an empty image, matching warp_affine,
@@ -792,6 +819,7 @@ class TestRotate(BaseTester):
         exported = torch.export.export(module, (image,)).module()
         self.assert_close(exported(image), module(image))
 
+    @requires_torchscript
     def test_shared_angle_trace(self, device, dtype):
         image = torch.rand(3, 2, 5, 7, device=device, dtype=dtype)
         angle = torch.tensor([23.0], device=device, dtype=dtype)
@@ -808,6 +836,7 @@ class TestRotate(BaseTester):
             expected = kornia.geometry.transform.rotate(image, angle)
         self.assert_close(traced(image, angle), expected)
 
+    @requires_torchscript
     def test_trace_generalizes_over_image_and_angle_batches(self, device, dtype):
         image = torch.rand(1, 1, 5, 7, device=device, dtype=dtype)
         angle = torch.tensor([23.0], device=device, dtype=dtype)
@@ -824,6 +853,7 @@ class TestRotate(BaseTester):
             expected = kornia.geometry.transform.rotate(image, angle)
         self.assert_close(traced(image, angle), expected)
 
+    @requires_torchscript
     @pytest.mark.parametrize("op", ["rotate", "Rotate", "affine"])
     def test_shared_trace_generalizes_over_batch(self, device, dtype, op):
         # A trace (and the TorchScript ONNX export built on it) recorded at batch 1 must not bake in the batch.
@@ -907,6 +937,7 @@ class TestRotate(BaseTester):
         input = torch.rand(1, 2, 3, 4, device=device, dtype=torch.float64)
         self.gradcheck(kornia.geometry.transform.rotate, (input, angle))
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         angle = torch.tensor([90.0], device=device, dtype=dtype)
         batch_size, channels, height, width = 2, 3, 64, 64
@@ -979,6 +1010,7 @@ class TestTranslate(BaseTester):
         input = torch.rand(1, 2, 3, 4, device=device, dtype=torch.float64)
         self.gradcheck(kornia.geometry.transform.translate, (input, translation), requires_grad=(True, False))
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         translation = torch.tensor([[1.0, 0.0]], device=device, dtype=dtype)
         batch_size, channels, height, width = 2, 3, 64, 64
@@ -1176,6 +1208,7 @@ class TestShear(BaseTester):
         input = torch.rand(1, 2, 3, 4, device=device, dtype=torch.float64)
         self.gradcheck(kornia.geometry.transform.shear, (input, shear), requires_grad=(True, False))
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         shear = torch.tensor([[0.5, 0.0]], device=device, dtype=dtype)
         batch_size, channels, height, width = 2, 3, 64, 64

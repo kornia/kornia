@@ -26,7 +26,7 @@ from kornia.core._compat import torch_version_lt
 from kornia.core.check import are_checks_enabled, disable_checks, enable_checks
 from kornia.core.exceptions import BaseError, ValueCheckError
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available
+from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, requires_torchscript
 
 
 class TestPyrUp(BaseTester):
@@ -780,6 +780,7 @@ class TestBuildLaplacianPyramid(BaseTester):
         pyramid = kornia.geometry.transform.build_laplacian_pyramid(sample, 2, minimal_padding=True)
         assert [img.shape for img in pyramid] == [torch.Size((0, 3, 6, 8)), torch.Size((0, 3, 3, 4))]
 
+    @requires_torchscript
     def test_default_jit_trace(self, device, dtype):
         class Pyramid(torch.nn.Module):
             def __init__(self):
@@ -802,6 +803,7 @@ class TestBuildLaplacianPyramid(BaseTester):
         for captured, eager in zip(traced(sample), model(sample), strict=True):
             self.assert_close(captured, eager)
 
+    @requires_torchscript
     @pytest.mark.parametrize("height,width,max_level", [(96, 96, 3), (5, 8, 2), (64, 96, 3), (480, 640, 1)])
     def test_minimal_padding_jit_trace_with_parameters(self, height, width, max_level, device, dtype):
         # A module whose parameter feeds the op: the traced graph must run with the parameter's dtype and device.

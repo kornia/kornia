@@ -21,7 +21,7 @@ from torch.autograd import gradcheck
 
 import kornia
 
-from testing.base import BaseTester, assert_close
+from testing.base import BaseTester, assert_close, requires_torchscript
 
 
 class TestGrayscaleToRgb(BaseTester):
@@ -116,6 +116,7 @@ class TestGrayscaleToRgb(BaseTester):
 
 
 class TestRgbToGrayscale(BaseTester):
+    @requires_torchscript
     def test_jit_script(self, device, dtype):
         img = torch.rand(2, 3, 4, 5, device=device, dtype=dtype)
         op_jit = torch.jit.script(kornia.color.rgb_to_grayscale)
@@ -304,6 +305,7 @@ class TestBgrToGrayscale(BaseTester):
         expected = torch.tensor([[[255, 76, 150, 29, 151, 1, 124]]], device=device, dtype=torch.uint8)
         self.assert_close(kornia.color.bgr_to_grayscale(image), expected)
 
+    @requires_torchscript
     def test_jit_script(self, device, dtype):
         image = torch.rand(2, 3, 4, 5, device=device, dtype=dtype)
         op = torch.jit.script(kornia.color.bgr_to_grayscale)

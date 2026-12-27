@@ -517,7 +517,10 @@ class CameraModel:
         self._model = get_model_from_type(model_type, image_size, params)
 
     def __getattr__(self, name: str) -> Any:
-        return getattr(self._model, name)
+        # Copy and pickle probe attributes before restoring _model. A normal lookup of
+        # that missing attribute would re-enter __getattr__ indefinitely.
+        model = object.__getattribute__(self, "_model")
+        return getattr(model, name)
 
     def __repr__(self) -> str:
         return f"CameraModel({self.image_size}, {self._model.__class__.__name__}, {self.params})"

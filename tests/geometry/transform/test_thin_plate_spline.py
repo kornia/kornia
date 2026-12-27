@@ -24,7 +24,7 @@ import torch
 import kornia
 from kornia.geometry.transform.thin_plate_spline import _kernel_distance
 
-from testing.base import BaseTester, supports_2d_border_padding
+from testing.base import BaseTester, requires_torchscript, supports_2d_border_padding
 
 
 def _sample_points(batch_size, device, dtype=torch.float32):
@@ -307,6 +307,7 @@ class TestTransformParameters(BaseTester):
             kornia.geometry.transform.get_tps_transform, (src, dst), raise_exception=True, fast_mode=True
         )
 
+    @requires_torchscript
     @pytest.mark.parametrize("batch_size", [1, 3])
     def test_jit(self, batch_size, device):
         src, dst = _sample_points(batch_size, device)
@@ -379,6 +380,7 @@ class TestWarpPoints(BaseTester):
             kornia.geometry.transform.warp_points_tps, (dst, src, kernel, affine), raise_exception=True, fast_mode=True
         )
 
+    @requires_torchscript
     @pytest.mark.parametrize("batch_size", [1, 3])
     def test_jit(self, batch_size, device):
         src, dst = _sample_points(batch_size, device)
@@ -586,6 +588,7 @@ class TestWarpImage(BaseTester):
             fast_mode=True,
         )
 
+    @requires_torchscript
     @pytest.mark.parametrize("batch_size", [1, 3])
     def test_jit(self, batch_size, device):
         src, dst = _sample_points(batch_size, device)

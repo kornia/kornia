@@ -29,7 +29,7 @@ from kornia.geometry.camera.distortion_kannala_brandt import (
     undistort_points_kannala_brandt,
 )
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 def _count_nodes(graph, kind: str) -> int:
@@ -148,6 +148,7 @@ class TestDistortionAffine(BaseTester):
         expected = undistort_points_affine(points, params)
         self.assert_close(actual, expected)
 
+    @requires_torchscript
     def test_jit(self, device, dtype) -> None:
         self._test_jit_distort(device, dtype)
         self._test_jit_undistort(device, dtype)
@@ -222,6 +223,7 @@ class TestDistortionAffine(BaseTester):
         with pytest.raises(RuntimeError):
             dx_distort_points_affine(points, params)
 
+    @requires_torchscript
     def test_dx_distort_points_jit_batched_6090(self, device, dtype):
         points = torch.rand(5, 2, device=device, dtype=dtype)
         params = torch.tensor([600.0, 610.0, 319.5, 239.5], device=device, dtype=dtype)
@@ -457,6 +459,7 @@ class TestDistortionKannalaBrandt(BaseTester):
             self.assert_close(op_script(points, params), expected)
             assert _count_nodes(torch.jit.last_executed_optimized_graph(), "aten::sub") <= scripted_subs
 
+    @requires_torchscript
     def test_jit(self, device, dtype) -> None:
         self._test_jit_distort(device, dtype)
         self._test_jit_undistort(device, dtype)

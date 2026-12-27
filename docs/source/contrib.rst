@@ -81,15 +81,17 @@ Interpreting the report
 * Per-batch statistics include only finite errors. Inspect
   ``roundtrip_valid_count`` together with the mean, median, or maximum. Empty labels
   and unavailable inverses do not produce a successful zero-error measurement.
-* Out-of-frame counts use inclusive pixel centers from zero to ``width - 1`` and
-  ``height - 1`` for keypoints and for tensor boxes under the bare ``"bbox"`` and
-  ``"bbox_xyxy"`` keys. Exclusive boxes, ``Boxes`` objects and ``"bbox_xywh"``
-  tensors, are checked on their edges, from zero to ``width`` and ``height``, and
-  mapped back on pixel centres for the round trip. A box is outside when any
-  corner is outside. Nonfinite labels are counted separately.
+* A box is outside when any corner falls beyond the image edges. Along x,
+  ``Boxes`` objects and edge-frame tensors span ``[0, width]``. Pixel-centre box
+  tensors, including the bare keys, span ``[-0.5, width - 0.5]``. Keypoints span
+  the first through last pixel centres, ``[0, width - 1]`` under ``"keypoints"``
+  and ``[0.5, width - 0.5]`` under ``"keypoints_edge"``. A ``Keypoints`` object
+  uses the former interval under either key.
+  The same rules apply along y with ``height``. The round trip uses pixel-centre
+  coordinates. Nonfinite labels are counted separately.
 * Box rows that the pipeline returns without a box are left out of every count
   and statistic: rows a ``Boxes`` object marks invalid, and the all-zero rows
-  that replace zero-extent rows under ``"bbox_xywh"``. Input rows that hold no box
+  that replace zero-extent rows under frame-named keys or ``"bbox_xywh"``. Missing rows
   come back that way. Zero rows under the bare ``"bbox"`` and ``"bbox_xyxy"``
   keys are coordinates and are counted.
 * Crop matrices can invert coordinates even after image content has been discarded.

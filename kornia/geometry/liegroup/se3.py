@@ -313,7 +313,7 @@ class Se3(nn.Module):
         safe_theta_sq = torch.where(nonzero, theta_sq, torch.ones_like(theta_sq))
         theta = torch.where(nonzero, safe_theta_sq.sqrt(), torch.zeros_like(theta_sq))
         R = So3.exp(omega)
-        a, b, _ = _so3_small_angle_coefficients(theta)
+        a, b, _ = _so3_small_angle_coefficients(theta, theta_sq)
         V = (
             torch.eye(3, device=v.device, dtype=v.dtype)
             + a[..., None, None] * omega_hat

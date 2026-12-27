@@ -22,7 +22,7 @@ from torch.autograd import gradcheck
 import kornia
 from kornia.core.exceptions import ShapeError
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 # ---------------------------------------------------------------------------------------------
 # Reference model
@@ -294,6 +294,7 @@ class TestRgbToYuv(BaseTester):
         img = torch.rand(2, 3, 4, 4, device=device, dtype=torch.float64, requires_grad=True)
         assert gradcheck(kornia.color.rgb_to_yuv, (img,), raise_exception=True, fast_mode=True)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         img = torch.rand(2, 3, 4, 4, device=device, dtype=dtype)
         op = kornia.color.rgb_to_yuv
@@ -410,6 +411,7 @@ class TestRgbToYuv420(BaseTester):
         img = torch.rand(2, 3, 4, 4, device=device, dtype=torch.float64, requires_grad=True)
         assert gradcheck(kornia.color.rgb_to_yuv420, (img,), raise_exception=True, fast_mode=True)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         img = torch.rand(2, 3, 4, 4, device=device, dtype=dtype)
         op = kornia.color.rgb_to_yuv420
@@ -527,6 +529,7 @@ class TestRgbToYuv422(BaseTester):
         img = torch.rand(2, 3, 4, 4, device=device, dtype=torch.float64, requires_grad=True)
         assert gradcheck(kornia.color.rgb_to_yuv422, (img,), raise_exception=True, fast_mode=True)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         img = torch.rand(2, 3, 4, 4, device=device, dtype=dtype)
         op = kornia.color.rgb_to_yuv422
@@ -635,6 +638,7 @@ class TestYuvToRgb(BaseTester):
         img = torch.rand(2, 3, 4, 4, device=device, dtype=torch.float64, requires_grad=True)
         assert gradcheck(kornia.color.yuv_to_rgb, (img,), raise_exception=True, fast_mode=True)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         img = torch.rand(2, 3, 4, 4, device=device, dtype=dtype)
         op = kornia.color.yuv_to_rgb
@@ -774,6 +778,7 @@ class TestYuv420ToRgb(BaseTester):
         imguv = torch.rand(2, 2, 2, 2, device=device, dtype=torch.float64, requires_grad=True)
         assert gradcheck(kornia.color.yuv420_to_rgb, (imgy, imguv), raise_exception=True, fast_mode=True)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         imgy = torch.rand(2, 1, 4, 4, device=device, dtype=dtype)
         imguv = torch.rand(2, 2, 2, 2, device=device, dtype=dtype)
@@ -912,6 +917,7 @@ class TestYuv422ToRgb(BaseTester):
         imguv = torch.rand(2, 2, 4, 2, device=device, dtype=torch.float64, requires_grad=True)
         assert gradcheck(kornia.color.yuv422_to_rgb, (imgy, imguv), raise_exception=True, fast_mode=True)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         imgy = torch.rand(2, 1, 4, 4, device=device, dtype=dtype)
         imguv = torch.rand(2, 2, 4, 2, device=device, dtype=dtype)
