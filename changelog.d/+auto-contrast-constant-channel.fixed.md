@@ -1,0 +1,1 @@
+The `auto_contrast` operation of `AutoAugment`, `RandAugment` and `TrivialAugment` now keeps a constant channel instead of setting it to 0, as PIL does. The operation no longer turns a white image black.
