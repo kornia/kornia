@@ -65,7 +65,8 @@ def _fast_guided_filter_reference(guidance, input, kernel_size, eps, subsample, 
     g = guidance[..., rows, :][..., cols]
     p = input[..., rows, :][..., cols]
     kernel_size = (kernel_size, kernel_size) if isinstance(kernel_size, int) else kernel_size
-    window = tuple((k - 1) // subsample + 1 for k in kernel_size)
+    # 2 * r + 1 for a whole radius r on the subsampled grid, so the window is centred on its pixel
+    window = tuple(2 * math.ceil(Fraction((k - 1) // subsample, 2)) + 1 for k in kernel_size)
 
     def mean(x):
         return box_blur(x, window, border_type)
@@ -752,6 +753,24 @@ class TestGuidedBlur(BaseTester):
         on_a_multiple = _subsample_indices(multiple, subsample, torch.device("cpu")).tolist()
         assert on_a_multiple == list(range(0, multiple, subsample))
 
+    @pytest.mark.parametrize("guide_dim", [1, 3])
+    @pytest.mark.parametrize("kernel_size,subsample", [(3, 2), (7, 2), (15, 2), (5, 4), ((7, 9), 2), (9, 2)])
+    def test_subsample_does_not_shift_the_image(self, guide_dim, kernel_size, subsample, device, dtype):
+        """A flat guidance makes the filter a symmetric smoothing, which keeps the centre of a square where it is.
+
+        All but the last ``kernel_size`` give an even ``(k - 1) // s + 1``. An even window is off centre, and the filter
+        averages twice, so the centre moved by ``s`` pixels: (29.5, 29.5) instead of (31.5, 31.5) for ``(7, 2)``.
+        """
+        inp = torch.zeros(1, 1, 64, 64, device=device, dtype=dtype)
+        inp[..., 28:36, 28:36] = 1.0
+        guide = torch.full((1, guide_dim, 64, 64), 0.5, device=device, dtype=dtype)
+
+        out = guided_blur(guide, inp, kernel_size, 0.01, subsample=subsample)[0, 0].cpu().double()
+
+        pixels = torch.arange(64, dtype=torch.float64)
+        centre = torch.stack([(out.sum(1) * pixels).sum(), (out.sum(0) * pixels).sum()]) / out.sum()
+        self.assert_close(centre, torch.full_like(centre, 31.5), rtol=0.0, atol=1e-2)
+
     def test_subsample_is_closer_to_the_full_filter_on_a_size_not_divisible(self):
         """A smooth image of 61 x 83 at ``s = 2`` is about as close to ``subsample=1`` as one of 60 x 84.
 
@@ -786,24 +805,24 @@ class TestGuidedBlur(BaseTester):
         if guide_dim == 3:
             guide = torch.cat([guide, guide.flip(-1), guide.flip(-2)], dim=1)
         expected = {
-            # Generated with ``guided_blur(guide / 16, inp / 16, 3, 0.01, border_type="replicate", subsample=2)`` in
-            # float64 on kornia 4df7b3040, which resized by ``scale_factor`` (guide: 11, 0, 7, ... as above).
+            # Generated with ``guided_blur(guide / 16, inp / 16, 5, 0.01, border_type="replicate", subsample=2)`` in
+            # float64 on kornia b6b19910d (guide: 11, 0, 7, ... as above). A kernel of 5 has an odd subsampled window.
             1: [
-                [0.7266702, 0.3351883, 0.5368115, 0.3295509, 0.6382735, 0.6360668],
-                [0.5934205, 0.7918876, 0.7382599, 0.6238963, 0.3651183, 0.3326832],
-                [0.6852125, 0.4912689, 0.6089832, 0.4800173, 0.3805514, 0.3665639],
-                [0.7858949, 0.5469661, 0.4165676, 0.3695447, 0.3933863, 0.375],
+                [0.7758476, 0.2877479, 0.5892747, 0.316049, 0.8422758, 0.8837733],
+                [0.599239, 0.8977061, 0.8930931, 0.8008048, 0.3536396, 0.2605259],
+                [0.7207458, 0.4707382, 0.7555411, 0.6231379, 0.3991172, 0.3062259],
+                [0.8764394, 0.55362, 0.4216769, 0.3684681, 0.5294038, 0.4379791],
             ],
             3: [
-                [0.7919061, 0.4808834, 0.4991143, 0.3269996, 0.624895, 0.5421822],
-                [0.6066366, 0.6224128, 0.6795592, 0.5507318, 0.3280907, 0.3211122],
-                [0.5977503, 0.6155415, 0.6254567, 0.505276, 0.3778669, 0.354401],
-                [0.6942412, 0.4737252, 0.4527047, 0.3636655, 0.4088435, 0.375],
+                [0.9024687, 0.5764335, 0.5438478, 0.3773599, 0.7921621, 0.7729675],
+                [0.5856584, 0.7000946, 0.8745371, 0.7771727, 0.3522106, 0.2515365],
+                [0.6252393, 0.6043236, 0.7955676, 0.6903664, 0.401647, 0.2644625],
+                [0.7704857, 0.5591308, 0.4940321, 0.3921926, 0.6092058, 0.4989899],
             ],
         }[guide_dim]
         expected = torch.tensor(expected, device=device, dtype=dtype).view(1, 1, 4, 6)
 
-        actual = guided_blur(guide / 16, inp / 16, 3, 0.01, border_type="replicate", subsample=2)
+        actual = guided_blur(guide / 16, inp / 16, 5, 0.01, border_type="replicate", subsample=2)
 
         # measured against float64 on this fixture: 5e-4 for float16, 1.1e-2 for bfloat16
         tolerance = {torch.float16: 0.01, torch.bfloat16: 0.05}.get(dtype)

@@ -1,0 +1,1 @@
+`guided_blur` and `GuidedBlur` with `subsample` above 1 no longer shift the result by `subsample` pixels when `(kernel_size - 1) // subsample + 1` is even, for example `kernel_size=7, subsample=2`. The subsampled window is now rounded up to an odd size, so results change for these combinations; all others are unchanged.
