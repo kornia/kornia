@@ -32,7 +32,7 @@ from kornia.constants import BorderType, DataKey, Resample
 from kornia.core._compat import torch_version_lt
 from kornia.geometry.bbox import bbox_to_mask
 from kornia.geometry.boxes import Boxes
-from kornia.geometry.transform import resize
+from kornia.geometry.transform import resize, warp_affine3d
 
 from testing.augmentation.utils import oversized_random_crop_params, reproducibility_test
 from testing.base import BaseTester, assert_close, autocast_for, raises_value_check, supports_bilinear_2d_grid_sample
@@ -1236,6 +1236,55 @@ class TestAugmentationSequential:
 
 @pytest.mark.usefixtures("restore_torch_rng")
 class TestVolumeMaskAffine(BaseTester):
+    @pytest.mark.parametrize("align_corners", [False, True])
+    def test_chained_affines_mask_resampling_and_replay(self, device, dtype, align_corners):
+        image = torch.zeros(2, 1, 3, 3, 7, device=device, dtype=dtype)
+        image[..., 2] = 1
+        mask = torch.zeros(2, 1, 3, 3, 7, device=device, dtype=torch.long)
+        mask[..., 2] = 257
+        first = K.RandomAffine3D(0.0, p=0.5, align_corners=align_corners)
+        second = K.RandomAffine3D(0.0, p=0.5, align_corners=align_corners)
+        aug = K.AugmentationSequential(first, second, data_keys=["input", "mask"])
+        params = aug.forward_parameters(image.shape)
+        for item in params:
+            item.data["translations"].zero_()
+            item.data["translations"][:, 0] = 0.6
+        params[0].data["batch_prob"][:] = params[0].data["batch_prob"].new_tensor([1.0, 0.0])
+        params[1].data["batch_prob"][:] = params[1].data["batch_prob"].new_tensor([1.0, 1.0])
+
+        # One +0.6-voxel step gives weights [0.4, 0.6]; applying it twice convolves to [0.16, 0.48, 0.36].
+        expected_image = torch.zeros_like(image)
+        expected_image[0, ..., 2:5] = image.new_tensor([0.16, 0.48, 0.36])
+        expected_image[1, ..., 2:4] = image.new_tensor([0.4, 0.6])
+        # Nearest sampling moves the label one voxel per step, while the composed +1.2 shift rounds to one voxel.
+        expected_mask = torch.zeros_like(mask)
+        expected_mask[0, ..., 4] = 257
+        expected_mask[1, ..., 3] = 257
+        output, labels = aug(image, mask, params=params)
+        self.assert_close(output, expected_image)
+        self.assert_close(labels, expected_mask, atol=0, rtol=0)
+        assert labels.dtype == mask.dtype
+
+        expected_matrix = torch.eye(4, device=device, dtype=dtype).repeat(2, 1, 1)
+        expected_matrix[0, 0, 3] = 1.2
+        expected_matrix[1, 0, 3] = 0.6
+        self.assert_close(aug.transform_matrix, expected_matrix)
+
+        single_step = warp_affine3d(image, aug.transform_matrix[:, :3], image.shape[-3:], align_corners=align_corners)
+        # A single +1.2-voxel bilinear sample gives weights [0.8, 0.2], unlike two separate resamplings.
+        expected_single_step = torch.zeros_like(image)
+        expected_single_step[0, ..., 3:5] = image.new_tensor([0.8, 0.2])
+        expected_single_step[1, ..., 2:4] = image.new_tensor([0.4, 0.6])
+        self.assert_close(single_step, expected_single_step)
+        assert not torch.equal(output, single_step)
+
+        saved_params = aug._params
+        aug(image, mask)
+        replay_image, replay_mask = aug(image, mask, params=saved_params)
+        self.assert_close(replay_image, output)
+        self.assert_close(replay_mask, labels, atol=0, rtol=0)
+        self.assert_close(aug.transform_matrix, expected_matrix)
+
     @pytest.mark.parametrize("align_corners", [False, True])
     def test_convention_affine_mask_and_replay(self, device, dtype, align_corners):
         # A shift of 3/4 voxel splits the image impulse 1:3. Its label moves one voxel to the right.
