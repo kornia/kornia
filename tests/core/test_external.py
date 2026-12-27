@@ -23,7 +23,9 @@ import sys
 import tempfile
 import textwrap
 import types
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from unittest import mock
 
 import pytest
@@ -144,6 +146,67 @@ def pretend_terminal(monkeypatch):
     return to_give, prompts
 
 
+def test_tensor_workflows_without_numpy(tmp_path):
+    """Start before torch initializes its NumPy bridge, as in a minimal installation."""
+    code = textwrap.dedent(
+        """
+        import sys
+        from pathlib import Path
+
+        sys.modules["numpy"] = None
+        import pytest
+        import torch
+        import kornia
+        from kornia.feature.efficient_loftr.backbone.repvgg import RepVGGBlock
+        from kornia.models.processors import ResizePostProcessor
+
+        torch.set_num_threads(1)
+        torch.manual_seed(0)
+        x = torch.rand(1, 4, 8, 8)
+        block = RepVGGBlock(4, 4, 3, padding=1, groups=2).eval()
+        expected = block(x)
+        block.switch_to_deploy()
+        torch.testing.assert_close(block(x), expected)
+        resized = ResizePostProcessor()(x, torch.tensor([[5, 6]]))
+        assert resized[0].shape == (1, 4, 5, 6)
+        blur = kornia.filters.GaussianBlur2d((3, 3), (1.0, 1.0))
+        assert blur(x).shape == x.shape
+
+        target = Path(sys.argv[1]) / "points.ply"
+        target.write_bytes(b"existing data")
+        image = target.with_suffix(".png")
+        image.touch()
+        mixin = kornia.core.ImageModuleMixIn()
+        for operation in (
+            lambda: kornia.image.tensor_to_image(x),
+            lambda: mixin.to_numpy(x),
+            lambda: kornia.io.write_image(image, x[0].byte()),
+            lambda: kornia.io.load_image(image),
+            lambda: kornia.geometry.save_pointcloud_ply_binary(target, torch.zeros(1, 3)),
+        ):
+            with pytest.raises(ImportError) as error:
+                operation()
+            assert 'pip install "kornia[io]"' in str(error.value)
+        assert target.read_bytes() == b"existing data"
+
+        sys.modules["PIL"] = None
+        with pytest.raises(ImportError) as error:
+            mixin.to_pil(x[0])
+        assert 'pip install "kornia[image]"' in str(error.value)
+        """
+    )
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code, str(tmp_path)],
+        cwd=REPO_ROOT,
+        env={**os.environ, ENV_VAR: "raise"},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 class TestLazyLoaderExtra:
     """Check that a missing optional dependency points at the extra that installs it."""
 
@@ -170,6 +233,7 @@ class TestLazyLoaderExtra:
     @pytest.mark.parametrize(
         ("name", "extra"),
         [
+            ("numpy", "io"),
             ("PILImage", "image"),
             ("onnx", "onnx"),
             ("onnxruntime", "onnx"),
@@ -548,6 +612,38 @@ class TestAutoMode:
             _ = LazyLoader(module_name).attr
         assert str(excinfo.value) == not_installed(module_name)
         assert commands == []
+
+    @pytest.mark.parametrize("succeeds", [True, False])
+    def test_concurrent_numpy_install_runs_pip_once(self, monkeypatch, restore_mode, commands, blocked, succeeds):
+        loader = LazyLoader("numpy", extra="io")
+        kornia_config.lazyloader.installation_mode = "auto"
+        blocked.add("numpy")
+        ready = Barrier(2)
+        should_install = loader._should_install
+
+        def simultaneous_requests():
+            decision = should_install()
+            ready.wait(timeout=10)  # both callers observed the missing dependency
+            return decision
+
+        def fake_pip(args, *, check):
+            commands.append(args)
+            if not succeeds:
+                raise subprocess.CalledProcessError(1, args)
+            blocked.discard("numpy")
+            return subprocess.CompletedProcess(args, 0)
+
+        monkeypatch.setattr(loader, "_should_install", simultaneous_requests)
+        monkeypatch.setattr(subprocess, "run", fake_pip)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = [pool.submit(getattr, loader, "ndarray") for _ in range(2)]
+            for call in calls:
+                if succeeds:
+                    assert call.result() is sys.modules["numpy"].ndarray
+                else:
+                    with pytest.raises(ImportError, match="failed"):
+                        call.result()
+        assert commands == [pip_install("io")]
 
     def test_pip_failure_raises_import_error_once(self, monkeypatch, restore_mode, commands, no_prompt):
         def failing_pip(args, *rest, check=False, **kwargs):

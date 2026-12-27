@@ -21,7 +21,7 @@ from torch.autograd import gradcheck
 
 import kornia
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 class TestRgbToLuv(BaseTester):
@@ -134,6 +134,7 @@ class TestRgbToLuv(BaseTester):
         img = torch.rand(B, C, H, W, device=device, dtype=torch.float64, requires_grad=True)
         assert gradcheck(kornia.color.rgb_to_luv, (img,), raise_exception=True, fast_mode=True)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         B, C, H, W = 2, 3, 4, 4
         img = torch.rand(B, C, H, W, device=device, dtype=dtype)
@@ -250,6 +251,7 @@ class TestLuvToRgb(BaseTester):
         img = kornia.color.rgb_to_luv(img)
         assert gradcheck(kornia.color.luv_to_rgb, (img,), raise_exception=True, fast_mode=True)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         B, C, H, W = 2, 3, 4, 4
         img = torch.rand(B, C, H, W, device=device, dtype=dtype)

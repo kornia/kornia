@@ -182,6 +182,18 @@ class TestSmallSRNetWeights:
         # A local checkpoint is unpickled with weights_only=True, as the hub path does.
         assert loads == [True]
 
+    def test_local_safetensors(self, monkeypatch, tmp_path):
+        from kornia.models import small_sr
+
+        source = SmallSRNet(upscale_factor=3, pretrained=False)
+        path = tmp_path / "weights.safetensors"
+        path.touch()
+        monkeypatch.setattr(small_sr, "load_safetensors", lambda file: source.state_dict() if file == str(path) else {})
+        model = SmallSRNet(upscale_factor=3, pretrained=False).train()
+        model.load_from_file(str(path))
+        assert all(torch.equal(v, source.state_dict()[k]) for k, v in model.state_dict().items())
+        assert not model.training
+
     def test_a_url_goes_through_the_hub_cache(self, monkeypatch, tmp_path):
         from kornia.models import small_sr
 
@@ -198,7 +210,8 @@ class TestSmallSRNetWeights:
         monkeypatch.setattr(small_sr, "load_state_dict_from_url", _load)
         model = SmallSRNet(upscale_factor=3, pretrained=True)
         # The torch hub cache: no ``model_dir`` overrides it.
-        assert calls == [(small_sr.url, None, None)]
+        model.load_from_file(small_sr.url)
+        assert calls == [(small_sr.urls, None, None), (small_sr.url, None, None)]
         assert all(torch.equal(v, source.state_dict()[k]) for k, v in model.state_dict().items())
         # Not cached under the working directory, where each new one downloaded the weights again.
         assert not any(tmp_path.iterdir())

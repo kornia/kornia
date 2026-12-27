@@ -565,8 +565,9 @@ Augmentations
   contains :class:`kornia.augmentation.RandomElasticTransform`,
   :class:`kornia.augmentation.RandomThinPlateSpline` or
   :class:`kornia.augmentation.RandomFisheye` raises ``NotImplementedError`` on
-  a keypoint or box data key, even at ``p=0``. Elastic warps masks; the other
-  two raise on masks (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
+  a keypoint or box data key, even at ``p=0``. Elastic and fisheye warps support
+  masks. Fisheye uses nearest sampling with zero padding for masks. Thin-plate
+  spline raises on masks (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
 - Intensity augmentations leave masks unchanged, except
   :class:`kornia.augmentation.RandomErasing`, which erases the same rectangle
   in the mask and fills it with ``0`` (background) whatever ``value`` fills

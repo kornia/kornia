@@ -45,7 +45,7 @@ from kornia.core._small_linalg import (
     _inverse_3x3_scalar,
 )
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 ADJUGATE = {2: _adjugate_2x2, 3: _adjugate_3x3, 4: _adjugate_4x4}
 DET_PERM = {2: _det_perm_2x2, 3: _det_perm_3x3, 4: _det_perm_4x4}
@@ -194,6 +194,7 @@ class TestAdjugateKernels(BaseTester):
         self.assert_close(actual_adj, expected_adj)
         self.assert_close(actual_det, expected_det)
 
+    @requires_torchscript
     @pytest.mark.parametrize("n", [2, 3, 4])
     def test_scripts(self, device, dtype, n):
         x = _well_conditioned(n, device, dtype, (2,))
@@ -310,6 +311,7 @@ class TestDetPermKernels(BaseTester):
         self.assert_close(actual_det, expected_det)
         self.assert_close(actual_perm, expected_perm)
 
+    @requires_torchscript
     @pytest.mark.parametrize("n", [2, 3, 4])
     def test_scripts(self, device, dtype, n):
         x = _signed(n, device, dtype)
@@ -378,6 +380,7 @@ class TestInverse3x3Kernels(BaseTester):
         x = _well_conditioned(3, device, dtype, (2,))
         self.assert_close(torch_optimizer(kernel)(x), kernel(x))
 
+    @requires_torchscript
     @pytest.mark.parametrize("kernel", [_inverse_3x3_cross, _inverse_3x3_scalar])
     def test_scripts(self, device, dtype, kernel):
         x = _well_conditioned(3, device, dtype, (2,))

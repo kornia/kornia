@@ -25,7 +25,7 @@ from kornia.feature import FilterResponseNorm2d, HyNet, LAFDescriptor, SOSNet, g
 from kornia.feature._normalization import _DescriptorSequential
 from kornia.feature.laf import extract_patches_from_pyramid, laf_from_center_scale_ori
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 _COMMON_SLICES = [slice(None), slice(None, -1), slice(1, None), slice(0, 0)]
 _SLICES = {SOSNet: [*_COMMON_SLICES, slice(None, 3)], HyNet: _COMMON_SLICES}
@@ -65,7 +65,7 @@ class TestDescriptorNormalization(BaseTester):
 
     @pytest.mark.parametrize("model_cls", [SOSNet, HyNet])
     @pytest.mark.parametrize("model_dtype", [torch.float32, torch.float16])
-    @pytest.mark.parametrize("scripted", [False, True])
+    @pytest.mark.parametrize("scripted", [False, pytest.param(True, marks=requires_torchscript)])
     def test_laf_descriptor_half_statistics(self, device, model_cls, model_dtype, scripted):
         model = model_cls(pretrained=False).to(device).eval()
         norm = [layer for layer in model.modules() if isinstance(layer, torch.nn.BatchNorm2d)][-1]

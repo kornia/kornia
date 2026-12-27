@@ -27,13 +27,14 @@ import torch.nn.functional as F
 from torch import nn
 
 from kornia.color import rgb_to_grayscale
+from kornia.core._union_find import _merge_components
 from kornia.core.check import (
     KORNIA_CHECK,
     KORNIA_CHECK_IS_COLOR_OR_GRAY,
     KORNIA_CHECK_IS_TENSOR,
     KORNIA_CHECK_SHAPE,
 )
-from kornia.core.utils import _autocast_disabled, is_exporting
+from kornia.core.utils import _autocast_disabled, is_compiling, is_exporting
 
 from .filter import _to_floating
 from .gaussian import gaussian_blur2d
@@ -58,10 +59,55 @@ def _hysteresis_step(strong: torch.Tensor, low: torch.Tensor) -> torch.Tensor:
     return (h[..., 1:-1, :] | h[..., :-2, :] | h[..., 2:, :]) & low
 
 
+def _hysteresis_components(strong: torch.Tensor, low: torch.Tensor) -> torch.Tensor:
+    """Keep each 8-connected component of low that contains a strong pixel."""
+    # Local dilation is cheaper on short chains. Check less often as the chain grows
+    # to avoid a device sync on every step.
+    for step in range(1, 49):
+        previous = strong
+        strong = _hysteresis_step(previous, low)
+        if (step <= 4 or step == 6 or step % 4 == 0) and torch.equal(previous, strong):
+            return strong
+        # Beyond 1/8 density the int64 active indices alone cost a full byte image.
+        # Give dense masks a few more rounds to finish before building that graph.
+        if step == 16 and 8 * torch.count_nonzero(low ^ previous) <= low.numel():
+            break
+
+    # Build a sparse graph of the remaining weak pixels. Include the last frontier
+    # so every component connected to an earlier strong pixel has a seed.
+    return _link_weak_pixels(low ^ previous, strong)
+
+
+def _link_weak_pixels(weak: torch.Tensor, strong: torch.Tensor) -> torch.Tensor:
+    """Add each weak component touching the strong frontier to the accepted edges."""
+    weak = F.pad(weak, (1, 1, 1, 1))
+    width = weak.shape[-1]
+    active = weak.flatten().nonzero().flatten()
+    labels = torch.zeros(weak.numel(), device=weak.device, dtype=torch.long)
+    parents = torch.arange(active.numel() + 1, device=weak.device)
+    labels.index_copy_(0, active, parents[1:])
+
+    # A zero border separates rows and images. Visit each undirected edge once
+    # via the left neighbour and the three neighbours in the previous row.
+    neighbours = torch.cat([labels.index_select(0, active - d) for d in (1, width + 1, width, width - 1)])
+    edges = neighbours.nonzero().flatten()
+    sources = edges.remainder(active.numel()) + 1
+    targets = neighbours.index_select(0, edges)
+
+    # Zero is the common root of all seeds. Only reachability matters, so
+    # merging seeded components (even across images) cannot change the answer.
+    out = F.pad(strong, (1, 1, 1, 1))
+    seeds = out.flatten().index_select(0, active)
+    parents[1:].masked_fill_(seeds.bool(), 0)
+    roots = _merge_components(parents, sources, targets)
+    out.flatten().index_copy_(0, active, (roots[1:] == 0).to(out.dtype))
+    return out[..., 1:-1, 1:-1]
+
+
 def _hysteresis_loop(strong: torch.Tensor, low: torch.Tensor) -> torch.Tensor:
     # Repeat the round until nothing changes, for torch.jit.trace: written in the subset of Python that TorchScript
-    # compiles, so _hysteresis_loop_traced can hand a trace a scripted copy. canny keeps its eager loop inline: under
-    # torch.compile the loop condition breaks the graph, and a break inside a called function splits canny once more.
+    # compiles, so _hysteresis_loop_traced can hand a trace a scripted copy. Under torch.compile, keep the loop
+    # inline in canny: its condition breaks the graph and a break inside a helper splits canny once more.
     cur = strong
     while True:
         prev = cur
@@ -79,7 +125,11 @@ def _scripted_hysteresis_loop() -> Callable[[torch.Tensor, torch.Tensor], torch.
         # and torch.jit.trace already warns for them, so this would be noise.
         warnings.simplefilter("ignore", DeprecationWarning)
         warnings.simplefilter("ignore", FutureWarning)
-        return torch.jit.script(_hysteresis_loop)
+        scripted = torch.jit.script(_hysteresis_loop)
+    # With PYTORCH_JIT=0, script is a no-op. Tracing that Python function would unroll the example again.
+    if scripted is _hysteresis_loop:
+        raise RuntimeError("TorchScript is disabled")
+    return scripted
 
 
 def _hysteresis_loop_traced(strong: torch.Tensor, low: torch.Tensor) -> torch.Tensor:
@@ -87,7 +137,14 @@ def _hysteresis_loop_traced(strong: torch.Tensor, low: torch.Tensor) -> torch.Te
     # function called from a trace keeps its control flow (and becomes an ONNX Loop).
     try:
         scripted_loop = _scripted_hysteresis_loop()
-    except Exception as error:  # noqa: BLE001 - TorchScript may be absent, or unable to read the source
+    except Exception as error:
+        # A trace can only unroll the example's iterations. Without the scripted loop (removed in torch 2.16),
+        # exporting that trace would silently truncate longer edges in ONNX Runtime (#7139).
+        if torch.onnx.is_in_onnx_export():
+            raise RuntimeError(
+                "Legacy ONNX export of Canny with hysteresis=True requires TorchScript to preserve the loop. "
+                "Use torch.onnx.export(..., dynamo=True) with PyTorch 2.11 or later."
+            ) from error
         warnings.warn(
             "canny with hysteresis=True could not compile its hysteresis loop with TorchScript, so the traced "
             "graph repeats the hysteresis round as many times as the traced input needed, on every input: a "
@@ -139,16 +196,17 @@ def canny(
           diagonal it must be strictly greater than both. A pixel with zero gradient is never kept. The returned
           magnitude is taken after this step, so it is zero off the edge ridges; it is differentiable with respect
           to the input, and the edge map is not.
-        - Hysteresis keeps a weak pixel connected to a strong one through any of its 8 neighbours, repeated until
-          nothing changes, and returns edges of 0 and 1. Under ``torch.export`` the loop is a ``torch.while_loop``,
+        - Hysteresis keeps a weak pixel if its 8-connected component contains a strong pixel. Eager mode
+          links any weak chains left after a few local steps by union-find. Compiled and exported graphs
+          propagate until nothing changes. Under ``torch.export`` the loop is a ``torch.while_loop``,
           so the exported graph also repeats until nothing changes, for any input; the dynamo ONNX exporter writes
           it as an ONNX ``Loop`` from torch 2.11 and cannot export it before.
           Under ``torch.jit.trace``, and so the legacy TorchScript ONNX exporter (``torch.onnx.export(...,
           dynamo=False)``), the loop is a scripted function that the trace calls, so the traced graph also repeats
-          until nothing changes, for any input, and the exporter writes it as an ONNX ``Loop``. A trace cannot
-          record a loop whose condition depends on the data on its own: if TorchScript cannot compile the function,
-          a ``RuntimeWarning`` says so and the traced graph repeats the rounds the traced image needed on every input,
-          which cuts a longer edge chain short without an error.
+          until nothing changes, for any input, and the exporter writes it as an ONNX ``Loop``. If scripting fails,
+          legacy ONNX export raises ``RuntimeError``. This includes PyTorch 2.16, which removed ``torch.jit.script``.
+          Use ``dynamo=True`` on PyTorch 2.11 or later. A plain JIT trace without scripting warns and repeats
+          only the rounds the example needed, which can cut longer edge chains short.
         - An integer image is promoted to float32 before the grayscale conversion, so a 3-channel integer image
           is converted with the floating weights rather than rounded to an integer grey.
 
@@ -206,6 +264,60 @@ def canny(
         gradients = _canny_gradients(input, kernel_size, sigma)
     dtype = input.dtype
 
+    # Release the direction and neighbour masks before allocating the connectivity graph.
+    magnitude = _suppress_non_maxima(gradients, eps)
+
+    # Threshold
+    low: torch.Tensor = magnitude > low_threshold
+    high: torch.Tensor = magnitude > high_threshold
+
+    # Hysteresis
+    if hysteresis:
+        if is_exporting():
+            # Graph capture cannot branch on the data, so the loop is a while_loop, which the dynamo ONNX exporter
+            # writes as a Loop node from torch 2.11. The body must not return its input, hence the clone.
+            def _changed(old: torch.Tensor, new: torch.Tensor) -> torch.Tensor:
+                return (old != new).any()
+
+            def _step(old: torch.Tensor, new: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                return new.clone(), _hysteresis_step(new, low)
+
+            _, strong = torch.while_loop(_changed, _step, (~high, high))
+        elif torch.jit.is_tracing():
+            strong = _hysteresis_loop_traced(high, low)
+        elif is_compiling():
+            # The sparse graph has data-dependent sizes. Keep the fixed-shape loop for graph capture.
+            # A tensor loop condition, not `if not bool(...): break`: Dynamo resumes after a graph break on the
+            # condition, while a break inside the loop body makes it run the whole of canny eagerly.
+            # The loop carries uint8, not bool. Inductor's CPU code (seen on torch 2.5.1 through 2.16.0.dev20261113)
+            # reads a bool input of the step's pad with an unmasked vector load starting one pixel before the image
+            # (and ending one after): SIGBUS on macOS arm64 or SIGSEGV on Linux x86 when the mask borders an unmapped
+            # page, as large allocations on macOS can. A uint8 input gets a masked load. Casting inside the step is not
+            # enough, since Inductor folds the cast into the bool load; the TorchScript, trace and export paths keep
+            # bool, as the legacy ONNX exporter rejects a uint8 OR. Retire once the supported torch range has a fixed
+            # Inductor; test_dynamo_hysteresis_reads_inside_the_image pins it. Cost at 1 or 32 x 256 x 256: compiled
+            # CPU canny +18% / +44% on an M1 Pro (the masked load) but 8-13% faster on an x86 i7-14700K; eager CPU,
+            # MPS and compiled MPS within 2%; eager CUDA +0.03-0.1 ms for the casts. Compiled CPU is still faster than
+            # 0.9.0's convolution.
+            low = low.to(torch.uint8)
+            strong = high.to(torch.uint8)
+            strong_old = strong ^ 1
+            while (strong_old != strong).any():
+                strong_old = strong
+                strong = _hysteresis_step(strong, low)
+        else:
+            strong = _hysteresis_components(high.to(torch.uint8), low.to(torch.uint8))
+
+        edges = strong.to(dtype)
+    else:
+        # Cast before scaling: a boolean times a Python float exports as aten.mul.Scalar, which onnxscript < 0.7.2
+        # cannot translate. The result is 0, 0.5 or 1, exact in every floating dtype.
+        edges = ((low.to(dtype) + high.to(dtype)) * 0.5).to(dtype)
+
+    return magnitude.to(output_dtype), edges.to(output_dtype)
+
+
+def _suppress_non_maxima(gradients: torch.Tensor, eps: float) -> torch.Tensor:
     # Unpack the edges
     gx: torch.Tensor = gradients[:, :, 0]
     gy: torch.Tensor = gradients[:, :, 1]
@@ -241,53 +353,7 @@ def canny(
     # since one of them is strict for every direction; this states the rule independently of the angle.
     is_max = is_max & (magnitude > padded[..., :1, :1])
 
-    magnitude = magnitude * is_max
-
-    # Threshold
-    low: torch.Tensor = magnitude > low_threshold
-    high: torch.Tensor = magnitude > high_threshold
-
-    # Hysteresis
-    if hysteresis:
-        if is_exporting():
-            # Graph capture cannot branch on the data, so the loop is a while_loop, which the dynamo ONNX exporter
-            # writes as a Loop node from torch 2.11. The body must not return its input, hence the clone.
-            def _changed(old: torch.Tensor, new: torch.Tensor) -> torch.Tensor:
-                return (old != new).any()
-
-            def _step(old: torch.Tensor, new: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-                return new.clone(), _hysteresis_step(new, low)
-
-            _, strong = torch.while_loop(_changed, _step, (~high, high))
-        elif torch.jit.is_tracing():
-            strong = _hysteresis_loop_traced(high, low)
-        else:
-            # A tensor loop condition, not `if not bool(...): break`: Dynamo resumes after a graph break on the
-            # condition, while a break inside the loop body makes it run the whole of canny eagerly.
-            # The loop carries uint8, not bool. Inductor's CPU code (seen on torch 2.5.1 through 2.16.0.dev20261113)
-            # reads a bool input of the step's pad with an unmasked vector load starting one pixel before the image
-            # (and ending one after): SIGBUS on macOS arm64 or SIGSEGV on Linux x86 when the mask borders an unmapped
-            # page, as large allocations on macOS can. A uint8 input gets a masked load. Casting inside the step is not
-            # enough, since Inductor folds the cast into the bool load; the TorchScript, trace and export paths keep
-            # bool, as the legacy ONNX exporter rejects a uint8 OR. Retire once the supported torch range has a fixed
-            # Inductor; test_dynamo_hysteresis_reads_inside_the_image pins it. Cost at 1 or 32 x 256 x 256: compiled
-            # CPU canny +18% / +44% on an M1 Pro (the masked load) but 8-13% faster on an x86 i7-14700K; eager CPU,
-            # MPS and compiled MPS within 2%; eager CUDA +0.03-0.1 ms for the casts. Compiled CPU is still faster than
-            # 0.9.0's convolution.
-            low = low.to(torch.uint8)
-            strong = high.to(torch.uint8)
-            strong_old = strong ^ 1
-            while (strong_old != strong).any():
-                strong_old = strong
-                strong = _hysteresis_step(strong, low)
-
-        edges = strong.to(dtype)
-    else:
-        # Cast before scaling: a boolean times a Python float exports as aten.mul.Scalar, which onnxscript < 0.7.2
-        # cannot translate. The result is 0, 0.5 or 1, exact in every floating dtype.
-        edges = ((low.to(dtype) + high.to(dtype)) * 0.5).to(dtype)
-
-    return magnitude.to(output_dtype), edges.to(output_dtype)
+    return magnitude * is_max
 
 
 def _canny_gradients(

@@ -68,12 +68,12 @@ Kornia pays off where a hand-written version gets long or fragile, or where the 
 - **Compiles and exports.** Nearly all probed operator configurations run under `torch.compile` and match eager,
   and over 1,000 export to ONNX; the result for every operator is on the
   [export support page](https://kornia.readthedocs.io/en/latest/get-started/export-support.html).
-- **Fast where it is designed to be: batched tensors on a GPU.** In the published 0.9.1 and 0.9.2 flagship benchmarks
-  (RTX 4090, batch 32), many filters, warps, feature-matching steps and image metrics run about 10× to 70× faster in
-  eager mode than per-image OpenCV or scikit-image on the CPU, and `torch.compile` takes several of them past 100×.
-  On the small overlap with torchvision on the same GPU, eager Kornia is slower; compiled Kornia is faster for hue,
-  color jitter and Gaussian blur and still slower for flips, crops and brightness. OpenCV wins single-image `uint8` CPU
-  work. Results vary with hardware and workload; every number, win and loss is published on the
+- **Batched GPU performance.** In the 0.10.0 benchmarks (`7c7ec7bb3`), eager Kornia processed batches of 32 float32
+  images on an RTX 4090. Compared with per-image OpenCV on an i7-14700K, throughput was 11× higher
+  for `warp_perspective` (OpenCV uint8) and 64× higher for `remap` (OpenCV float32).
+  With `torch.compile`, `remap` reached 114× the OpenCV throughput. On the same GPU, eager Kornia was
+  faster than torchvision for normalization and slower for Gaussian blur. Compiling Kornia reversed the
+  Gaussian blur result. Results vary by hardware and workload. See the full comparison on the
   [performance page](https://kornia.readthedocs.io/en/latest/get-started/performance.html).
 
 These operators run on the input's device with no NumPy round trip, and most are differentiable; robust estimation
@@ -167,7 +167,9 @@ Kornia is an open-source project that is developed and maintained by volunteers.
   pip install kornia
   ```
 
-Some features (ONNX, Stable Diffusion dissolving) need extra packages; see [Optional extras](https://kornia.readthedocs.io/en/latest/get-started/installation.html#optional-extras).
+For image files, NumPy conversion and binary PLY files, run `pip install "kornia[io]"`.
+For Pillow support as well, use `pip install "kornia[image]"`.
+See [Optional extras](https://kornia.readthedocs.io/en/latest/get-started/installation.html#optional-extras) for ONNX and Stable Diffusion.
 
 <details>
   <summary>Other installation options</summary>

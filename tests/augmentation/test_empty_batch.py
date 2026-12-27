@@ -78,14 +78,19 @@ class TestEmptyBatchInventory(BaseTester):
         assert {case.name.partition("[")[0] for case in _CASES} == exported
 
     @pytest.mark.parametrize(
-        "case,probability",
+        "case,probability,same_on_batch",
         [
-            pytest.param(case, probability, id=f"{case.name}-{probability}")
+            pytest.param(
+                case, probability, same_on_batch, id=f"{case.name}-{probability}-same_on_batch={same_on_batch}"
+            )
             for case in _CASES
             for probability in ((None,) if case.name == "PadTo" else (0.0, 0.5, 1.0))
+            for same_on_batch in (
+                (False, True) if "same_on_batch" in inspect.signature(case.build).parameters else (None,)
+            )
         ],
     )
-    def test_empty_forward_and_saved_parameters(self, case, probability, device, dtype, monkeypatch):
+    def test_empty_forward_and_saved_parameters(self, case, probability, same_on_batch, device, dtype, monkeypatch):
         if case.name == "RandomDissolving":
             model = torch.nn.Identity()
             monkeypatch.setattr(
@@ -94,7 +99,12 @@ class TestEmptyBatchInventory(BaseTester):
             monkeypatch.setattr(
                 "kornia.augmentation._2d.intensity.dissolving.StableDiffusionDissolving", Mock(return_value=model)
             )
-        augmentation = case.build() if probability is None else case.build(p=probability)
+        kwargs = {}
+        if probability is not None:
+            kwargs["p"] = probability
+        if same_on_batch is not None:
+            kwargs["same_on_batch"] = same_on_batch
+        augmentation = case.build(**kwargs)
         spatial = (8, 16, 16) if case.kind == "3d" else (32, 32)
         image = torch.empty(0, 3, *spatial, device=device, dtype=dtype)
         inputs = [image]

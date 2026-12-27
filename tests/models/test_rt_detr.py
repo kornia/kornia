@@ -107,6 +107,19 @@ class TestDETRPostProcessor(BaseTester):
         # the top query of sigmoid([5, -5]) is class 0
         assert out[..., 0].tolist() == [[0.0], [0.0]]
 
+    def test_postprocessor_clamps_num_top_queries_to_available_scores(self, device, dtype):
+        post_processor = DETRPostProcessor(
+            confidence_threshold=0.0, num_classes=5, num_top_queries=300, confidence_filtering=False
+        )
+        logits = torch.randn(2, 20, 5, device=device, dtype=dtype)
+        boxes = torch.rand(2, 20, 4, device=device, dtype=dtype)
+        sizes = torch.tensor([[100, 200], [200, 300]], device=device)
+
+        out = post_processor(logits, boxes, sizes)
+
+        assert out.shape == (2, 100, 6)
+        assert out.dtype == dtype
+
 
 class TestRTDETR(BaseTester):
     @pytest.mark.slow  # This will be slow for the bigger variants

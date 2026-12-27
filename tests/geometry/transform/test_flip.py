@@ -20,7 +20,7 @@ import torch
 
 import kornia
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 class TestVflip(BaseTester):
@@ -53,6 +53,7 @@ class TestVflip(BaseTester):
 
         self.assert_close(f(input), expected)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         @torch.jit.script
         def op_script(data: torch.Tensor) -> torch.Tensor:
@@ -123,6 +124,7 @@ class TestHflip(BaseTester):
 
         self.assert_close(f(input), expected)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         @torch.jit.script
         def op_script(data: torch.Tensor) -> torch.Tensor:
@@ -191,6 +193,7 @@ class TestRot180(BaseTester):
 
         self.assert_close(f(input), expected)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         @torch.jit.script
         def op_script(data: torch.Tensor) -> torch.Tensor:

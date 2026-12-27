@@ -26,6 +26,7 @@ from testing.base import (
     assert_close,
     dynamic_export_is_available,
     dynamo_is_available,
+    requires_torchscript,
     supports_bilinear_2d_grid_sample,
     supports_bilinear_3d_grid_sample,
 )
@@ -107,6 +108,7 @@ def test_normalized_meshgrid_integer_dtype_promotes_uniformly(height, width, gri
         assert_close(grid[..., 0], torch.zeros_like(grid[..., 0]), atol=0.0, rtol=0.0)
 
 
+@requires_torchscript
 @pytest.mark.parametrize("grid_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize(("trace_height", "runtime_height"), [(2, 1), (1, 2)])
 def test_normalized_meshgrid_integer_trace_crosses_singleton_boundary(grid_dtype, trace_height, runtime_height, device):
@@ -126,6 +128,7 @@ def test_normalized_meshgrid_integer_trace_crosses_singleton_boundary(grid_dtype
     assert_close(traced(runtime), IntegerMeshGrid()(runtime), atol=0.0, rtol=0.0)
 
 
+@requires_torchscript
 @pytest.mark.parametrize(("trace_height", "runtime_height"), [(2, 1), (1, 2)])
 def test_normalized_meshgrid_trace_crosses_singleton_boundary(trace_height, runtime_height, device, dtype):
     class MeshGrid(torch.nn.Module):
@@ -140,6 +143,7 @@ def test_normalized_meshgrid_trace_crosses_singleton_boundary(trace_height, runt
     assert_close(traced(runtime), MeshGrid()(runtime), atol=0.0, rtol=0.0)
 
 
+@requires_torchscript
 @pytest.mark.parametrize("is_3d", [False, True], ids=["2d", "3d"])
 @pytest.mark.parametrize("size", [258, 300, 1000, 2050, 3000])
 def test_normalized_meshgrid_trace_matches_eager_at_unrepresentable_sizes(is_3d, size, device, dtype):
@@ -238,6 +242,7 @@ def test_pixel_meshgrid_default_dtype_matches_compile(is_3d, default_dtype):
     assert_close(actual, expected, atol=0.0, rtol=0.0)
 
 
+@requires_torchscript
 @pytest.mark.parametrize("is_3d", [False, True], ids=["2d", "3d"])
 def test_pixel_meshgrid_scripted_ramp_follows_the_runtime_default_dtype(is_3d):
     """A scripted grid with no explicit dtype must track ``torch.get_default_dtype()`` per call.
@@ -418,6 +423,7 @@ def test_normalized_meshgrid3d_singleton_axis_is_centered(depth, height, width, 
     assert_close(grid[..., axis], torch.zeros_like(grid[..., axis]), atol=0.0, rtol=0.0)
 
 
+@requires_torchscript
 @pytest.mark.parametrize(("trace_depth", "runtime_depth"), [(2, 1), (1, 2)])
 def test_normalized_meshgrid3d_trace_crosses_singleton_boundary(trace_depth, runtime_depth, device, dtype):
     class MeshGrid3d(torch.nn.Module):

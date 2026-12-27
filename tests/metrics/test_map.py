@@ -154,6 +154,15 @@ class TestMeanAveragePrecision(BaseTester):
         assert mean_ap.device == boxes.device
         assert ap == dict.fromkeys(range(1, n_classes), -1.0)
 
+    @pytest.mark.parametrize("n_classes", [1, 3])
+    def test_empty_image_lists(self, n_classes):
+        mean_ap, ap = kornia.metrics.mean_average_precision([], [], [], [], [], n_classes)
+
+        self.assert_close(mean_ap, torch.tensor(-1.0))
+        assert mean_ap.shape == torch.Size([])
+        assert mean_ap.dtype == torch.get_default_dtype()
+        assert ap == dict.fromkeys(range(1, n_classes), -1.0)
+
     @pytest.mark.parametrize("invalid_label", [-1, 3, 5])
     @pytest.mark.parametrize("label_source", ["pred_labels", "gt_labels"])
     def test_label_range_5540(self, device, dtype, invalid_label, label_source):

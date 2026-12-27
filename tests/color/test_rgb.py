@@ -21,7 +21,7 @@ from torch.autograd import gradcheck
 
 import kornia
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 class TestRgbToBgr(BaseTester):
@@ -88,6 +88,7 @@ class TestRgbToBgr(BaseTester):
         img = torch.ones(B, C, H, W, device=device, dtype=torch.float64, requires_grad=True)
         assert gradcheck(kornia.color.rgb_to_bgr, (img,), raise_exception=True, fast_mode=True)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         B, C, H, W = 2, 3, 4, 4
         img = torch.rand(B, C, H, W, device=device, dtype=dtype)
@@ -209,11 +210,13 @@ class TestRgbToRgba(BaseTester):
         with pytest.raises(ValueError, match=r"background_color torch.Tensor must have shape \(3,\)"):
             kornia.color.rgba_to_rgb(image, background)
 
+    @requires_torchscript
     def test_rgba_to_rgb_jit_with_default_background(self, device, dtype):
         image = torch.rand(4, 2, 2, device=device, dtype=dtype)
         scripted = torch.jit.script(kornia.color.rgba_to_rgb)
         self.assert_close(scripted(image), kornia.color.rgba_to_rgb(image))
 
+    @requires_torchscript
     def test_rgba_to_rgb_jit_with_custom_background_6621(self, device, dtype):
         # The annotation names the tuple and the list the docstring documents, and both still script.
         image = torch.tensor([0.2, 0.4, 0.6, 0.5], device=device, dtype=dtype).view(4, 1, 1).expand(2, 4, 2, 2)
@@ -433,6 +436,7 @@ class TestLinearRgb(BaseTester):
         assert gradcheck(kornia.color.rgb_to_linear_rgb, (img,), raise_exception=True, fast_mode=True)
         assert gradcheck(kornia.color.linear_rgb_to_rgb, (img,), raise_exception=True, fast_mode=True)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         B, C, H, W = 2, 3, 4, 4
         img = torch.rand(B, C, H, W, device=device, dtype=dtype)
@@ -440,6 +444,7 @@ class TestLinearRgb(BaseTester):
         op_jit = torch.jit.script(op)
         self.assert_close(op(img), op_jit(img))
 
+    @requires_torchscript
     def test_jit_linear(self, device, dtype):
         B, C, H, W = 2, 3, 4, 4
         img = torch.rand(B, C, H, W, device=device, dtype=dtype)
@@ -536,6 +541,7 @@ class TestRgb255Normals(BaseTester):
         assert gradcheck(kornia.color.normals_to_rgb255, (img,), raise_exception=True, fast_mode=True)
         assert gradcheck(kornia.color.rgb255_to_normals, (img,), raise_exception=True, fast_mode=True)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         B, C, H, W = 2, 3, 4, 4
         img = torch.rand(B, C, H, W, device=device, dtype=dtype)

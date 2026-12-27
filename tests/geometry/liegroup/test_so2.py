@@ -32,6 +32,7 @@ from testing.base import (
     BaseTester,
     assert_deepcopy_copies_state_as_leaves,
     dynamo_is_available,
+    requires_torchscript,
 )
 
 NO_COMPLEX_BFLOAT16 = pytest.mark.applies_to(
@@ -183,6 +184,7 @@ class TestSo2(BaseTester):
         self.gradcheck(lambda x: So2.exp(x).matrix(), (theta,))
         self.gradcheck(lambda x: So2.exp(x).log(), (theta,))
 
+    @requires_torchscript
     @NO_COMPLEX_BFLOAT16
     def test_jit(self, device, dtype):
         # Scripting is not part of the contract, so the graph is traced. It is evaluated on another input, with an

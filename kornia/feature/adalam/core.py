@@ -245,7 +245,6 @@ def extract_local_patterns(
     im2seeds: Keypoint index of chosen seeds in image I_2
     scores: Scores to rank correspondences by confidence.
             Lower scores are assumed to be more confident, consistently with Lowe's ratio scores.
-            Note: scores should be between 0 and 1 for this function to work as expected.
 
     Returns:
         All information required for running the parallel RANSACs.
@@ -275,11 +274,11 @@ def extract_local_patterns(
     im1loc = im1abspattern - k1[im1seeds[ransidx]]
     im2loc = im2abspattern - k2[im2seeds[ransidx]]
 
-    # Finally we need to sort keypoints by scores in a way that assignments to the same seed are close together
-    # To achieve this we assume scores lie in (0, 1) and add the integer index of the corresponding seed
-    expanded_local_scores = scores[tokp1] + ransidx.type(scores.dtype)
-
-    sorting_perm = torch.argsort(expanded_local_scores)
+    # Keep assignments grouped by seed and preserve score order within each group.
+    # Adding the seed index to floating-point scores can merge distinct scores or
+    # cause neighbouring seeds to overlap, while `ransidx` remains in seed order.
+    by_score = torch.argsort(scores[tokp1], stable=True)
+    sorting_perm = by_score[torch.argsort(ransidx[by_score], stable=True)]
 
     return im1loc[sorting_perm], im2loc[sorting_perm], ransidx, tokp1[sorting_perm], tokp2[sorting_perm]
 

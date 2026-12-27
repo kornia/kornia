@@ -20,7 +20,7 @@ import torch
 
 import kornia
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 def _lovasz_grad_reference(foreground_sorted):
@@ -280,6 +280,7 @@ class TestLovaszSoftmaxLoss(BaseTester):
         labels = torch.randint(0, num_classes, (2, 3, 2), device=device)
         self.gradcheck(kornia.losses.lovasz_softmax_loss, (logits, labels), dtypes=[torch.float64, torch.int64])
 
+    @requires_torchscript
     def test_jit_script(self, device, dtype):
         # TorchScript compiles the loss with its weight check, whose message formats shapes rather than a lambda
         num_classes = 4

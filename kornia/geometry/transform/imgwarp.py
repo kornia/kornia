@@ -1893,6 +1893,18 @@ def warp_affine3d(
           matrix, and broadcasts a batch-1 matrix.
 
     """
+    return _warp_affine3d_with_grid(src, M, dsize, flags, padding_mode, align_corners)[0]
+
+
+def _warp_affine3d_with_grid(
+    src: torch.Tensor,
+    M: torch.Tensor,
+    dsize: tuple[int, int, int],
+    flags: str,
+    padding_mode: str,
+    align_corners: bool,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Return the sampled volume and its grid for paired annotations. Empty warps have no grid."""
     if len(src.shape) != 5:
         raise AssertionError(src.shape)
     if not (len(M.shape) == 3 and M.shape[-2:] == (3, 4)):
@@ -1905,7 +1917,7 @@ def warp_affine3d(
     # affine_grid rejects a zero batch: an empty batch takes the empty-output path, which keeps the
     # sampling-option, dtype, device and batch checks and the autograd links to both inputs.
     if B == 0 or dsize[0] == 0 or dsize[1] == 0 or dsize[2] == 0:
-        return _empty_warp_output_3d(src, M, dsize, flags, padding_mode, align_corners)
+        return _empty_warp_output_3d(src, M, dsize, flags, padding_mode, align_corners), None
     out_dtype = src.dtype
     if _runs_in_float32(src, M):
         src, M = src.float(), M.float()
@@ -1933,9 +1945,8 @@ def warp_affine3d(
         # compute meshgrid and apply to input
         dsize_out: list[int] = [B, C, *list(size_out)]
         grid = F.affine_grid(P_norm, dsize_out, align_corners=align_corners)
-    return _torch_grid_sample(src, grid, align_corners=align_corners, mode=flags, padding_mode=padding_mode).to(
-        out_dtype
-    )
+    output = _torch_grid_sample(src, grid, align_corners=align_corners, mode=flags, padding_mode=padding_mode)
+    return output.to(out_dtype), grid
 
 
 def projection_from_Rt(rmat: torch.Tensor, tvec: torch.Tensor) -> torch.Tensor:

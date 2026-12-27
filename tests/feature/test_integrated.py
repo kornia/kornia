@@ -51,6 +51,7 @@ from testing.base import (
     DYNAMO_UNAVAILABLE_REASON,
     BaseTester,
     dynamo_is_available,
+    requires_torchscript,
     supports_reflect_padding,
     supports_replicate_padding,
 )
@@ -446,6 +447,7 @@ class TestDescriptorModuleIsNotModified(BaseTester):
             assert torch.isfinite(p.grad).all()
         assert module.proj.weight.grad.abs().sum() > 0
 
+    @requires_torchscript
     @pytest.mark.applies_to(
         when=lambda p: not (p["device_name"] == "mps" and p["image_dtype"] == torch.float64),
         reason="MPS does not support float64",
@@ -480,6 +482,7 @@ class TestDescriptorModuleIsNotModified(BaseTester):
         assert out.shape == (1, 0, 5)
         assert out.dtype == torch.float32
 
+    @requires_torchscript
     def test_torchscript_gradients_reach_the_module_5724(self, device, cudnn_tf32_follows_option):
         # a float32 CPU module: on the CPU the image is float64 (a dtype cast), elsewhere the module is on another
         # device than the image (a device cast). On CUDA, cuDNN's default TF32 convolutions make even two eager

@@ -59,17 +59,14 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
 
-      # On direct pull_request runs (empty inputs) fall back to a prefix restore of the
-      # model-weights caches saved by the test workflows. A dozen doctests build
-      # pretrained models, so a warm cache is what keeps them covered here: without
-      # `download-weights` a cache miss skips those examples rather than downloading
-      # ~950 MB of checkpoints (see #4005).
+      # Direct docs runs use the same revision-specific cache as the test workflows.
+      # Without download-weights a miss skips pretrained doctests (#4005).
       - name: Restore cache
         uses: actions/cache/restore@v6
         with:
           path: ${{ inputs.cache-path || 'weights/' }}
-          key: ${{ inputs.cache-key || 'model-weights-docs' }}
-          restore-keys: ${{ inputs.cache-restore-keys || 'model-weights-' }}
+          key: ${{ inputs.cache-key || format('model-weights-{0}', hashFiles('.github/download-models-weights.py', 'kornia/core/download.py')) }}
+          restore-keys: ${{ inputs.cache-restore-keys }}
 
       - name: Set pixi environment name
         id: pixi-env

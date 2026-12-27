@@ -472,22 +472,18 @@ class TestONNXSequentialComposition:
     def test_targets_without_a_converter_adapter_raise_the_converters_error(self):
         # Breaking: main ignored target_opset_version here and returned the opset-18 graph, which ran.
         import numpy as np
-        from onnx.helper import make_node
-        from onnx.numpy_helper import from_array
+        from onnx.helper import make_node, make_tensor_value_info
 
-        scales = from_array(np.array([1.0, 1.0, 2.0, 2.0], dtype=np.float32), "scales")
-        resize = _model(
-            [make_node("Resize", ["input", "", "scales"], ["output"], mode="linear")],
+        # Split has no opset 18 -> 17 adapter in onnx 1.22 or 1.24; Resize got one in onnx 1.24
+        split = _model(
+            [make_node("Split", ["input"], ["first", "second"], axis=0, num_outputs=2)],
             [_vector("input")],
-            [_vector("output")],
-            initializers=[scales],
+            [make_tensor_value_info(name, onnx.TensorProto.FLOAT, [1]) for name in ("first", "second")],
         )
-        for value in (*resize.graph.input, *resize.graph.output):
-            value.type.tensor_type.ClearField("shape")  # any rank
 
-        assert ONNXSequential(resize)(np.ones((1, 1, 2, 2), dtype=np.float32))[0].shape == (1, 1, 4, 4)
-        with pytest.raises(RuntimeError, match=r"No Adapter To Version \$17 for Resize"):
-            ONNXSequential(resize, target_opset_version=17)
+        assert [out.tolist() for out in ONNXSequential(split)(np.array([1.0, 2.0], dtype=np.float32))] == [[1.0], [2.0]]
+        with pytest.raises(RuntimeError, match=r"No Adapter From Version \$18 for Split"):
+            ONNXSequential(split, target_opset_version=17)
 
     @pytest.mark.parametrize(
         "kwargs",

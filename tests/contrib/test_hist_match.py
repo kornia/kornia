@@ -20,7 +20,7 @@ import torch
 
 import kornia
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 inf = float("inf")
 
@@ -350,6 +350,7 @@ class TestHistMatch(BaseTester):
         )
         assert out.tolist() == [float("inf")]
 
+    @requires_torchscript
     def test_jit_script(self, device, dtype):
         # A recursive interp (for the complex parts) made both public functions unscriptable, also for real inputs.
         interp_script = torch.jit.script(kornia.contrib.interp)

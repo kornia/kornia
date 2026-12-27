@@ -22,7 +22,7 @@ import torch
 
 from kornia.feature import GeometryAwareDescriptorMatcher, laf_from_center_scale_ori, match_adalam
 from kornia.feature.adalam import AdalamFilter, get_adalam_default_config
-from kornia.feature.adalam.core import _merge_duplicate_matches, select_seeds
+from kornia.feature.adalam.core import _merge_duplicate_matches, extract_local_patterns, select_seeds
 from kornia.feature.adalam.ransac import (
     _select_inliers,
     ransac,
@@ -565,3 +565,148 @@ class TestMergeDuplicateMatches(BaseTester):
         self.assert_close(evals_only, evals_full)
         idx = torch.tensor([0, 0, 0, 3, 3, 3, 3, 1, 1, 2], device=device)
         self.assert_close(piecewise_arange(idx), torch.tensor([0, 1, 2, 0, 1, 2, 3, 0, 1, 0], device=device))
+
+
+class TestExtractLocalPatterns(BaseTester):
+    @pytest.mark.parametrize("case", ["unit_boundary", "unbounded"])
+    def test_scores_stay_within_their_seed(self, device, dtype, case):
+        n_per_seed = 25
+        n_total = 2 * n_per_seed
+        k1 = torch.zeros(n_total, 2, device=device, dtype=dtype)
+        k1[:n_per_seed, 0] = torch.arange(n_per_seed, device=device, dtype=dtype)
+        k1[n_per_seed:, 0] = 100.0 + torch.arange(n_per_seed, device=device, dtype=dtype)
+        k2 = k1 + torch.tensor([3.0, -2.0], device=device, dtype=dtype)
+        fnn12 = torch.arange(n_total, device=device)
+        im1seeds = torch.tensor([0, n_per_seed], device=device)
+        im2seeds = im1seeds.clone()
+        mask = torch.zeros(2, n_total, device=device, dtype=torch.bool)
+        mask[0, :n_per_seed] = True
+        mask[1, n_per_seed:] = True
+
+        if case == "unit_boundary":
+            # Ratio scores of 1.0 (equidistant top-2 descriptors) in seed 0 and 0.0 in seed 1
+            # both gave `score + ransidx == 1.0`, letting unstable argsort swap samples across seeds.
+            scores = torch.ones(n_total, device=device, dtype=dtype)
+            scores[0] = 0.1
+            scores[n_per_seed:] = 0.0
+            scores[n_per_seed + 1 : n_per_seed + 5] = 0.5
+        else:
+            scores = torch.linspace(2.5, -0.5, n_total, device=device, dtype=dtype)
+
+        im1loc, im2loc, ransidx, tokp1, tokp2 = extract_local_patterns(fnn12, mask, k1, k2, im1seeds, im2seeds, scores)
+
+        if case == "unit_boundary":
+            # Verify exact seed boundaries, score order, completeness, and stable order among ties.
+            expected = torch.tensor([*range(25), 25, *range(30, 50), *range(26, 30)], device=device)
+            self.assert_close(tokp1, expected)
+
+        for seed_id in range(2):
+            sel = ransidx == seed_id
+            seed_kps = tokp1[sel]
+            assert mask[seed_id, seed_kps].all()
+            seed_scores = scores[seed_kps]
+            assert (seed_scores[1:] >= seed_scores[:-1]).all()
+            self.assert_close(im1loc[sel], k1[seed_kps] - k1[im1seeds[seed_id]])
+            self.assert_close(im2loc[sel], k2[tokp2[sel]] - k2[im2seeds[seed_id]])
+        self.assert_close(tokp2, fnn12[tokp1])
+
+    @pytest.mark.applies_to(dtypes=("float32", "float64"), reason="precision check targets float32/float64 scores")
+    def test_score_order_survives_large_seed_indices(self, device, dtype):
+        # At seed index 500, float32 spacing is about 3.05e-5. Adding the seed index collapses
+        # distinct scores near 0.5 and rounds 500 + (1 - 1e-6) up to 501.0 (colliding with seed 501).
+        num_seeds = 502
+        n_total = num_seeds + 3
+        k1 = torch.arange(2 * n_total, device=device, dtype=dtype).reshape(n_total, 2)
+        k2 = k1.clone()
+        fnn12 = torch.arange(n_total, device=device)
+        im1seeds = torch.arange(num_seeds, device=device)
+        im2seeds = im1seeds.clone()
+        mask = torch.zeros(num_seeds, n_total, device=device, dtype=torch.bool)
+        mask[torch.arange(num_seeds, device=device), torch.arange(num_seeds, device=device)] = True
+        extra = torch.tensor([num_seeds, num_seeds + 1, num_seeds + 2], device=device)
+        mask[500, extra] = True
+
+        scores = torch.full((n_total,), 0.25, device=device, dtype=dtype)
+        scores[500] = 0.500001
+        scores[num_seeds] = 0.5
+        scores[num_seeds + 1] = 1.0 - 1e-6
+        scores[num_seeds + 2] = 0.500002
+        scores[501] = 0.0
+
+        _, _, ransidx, tokp1, _ = extract_local_patterns(fnn12, mask, k1, k2, im1seeds, im2seeds, scores)
+        assert tokp1[ransidx == 500].tolist() == [num_seeds, 500, num_seeds + 2, num_seeds + 1]
+        assert tokp1[ransidx == 501].tolist() == [501]
+
+    @pytest.mark.applies_to(dtypes=("float32", "float64"), reason="match_adalam runs in float32")
+    def test_match_adalam_preserves_exact_inliers_next_to_tied_descriptors(self, device, dtype):
+        g = torch.Generator().manual_seed(0)
+        pts0_good = torch.tensor(
+            [[50.0 + 3.0 * i, 50.0 + 3.0 * (i % 3)] for i in range(10)], device=device, dtype=dtype
+        )
+        pts0_tie = torch.tensor(
+            [[52.0 + 2.0 * (i % 10), 55.0 + 2.0 * (i // 10)] for i in range(40)], device=device, dtype=dtype
+        )
+        pts1_exact = torch.tensor(
+            [[500.0 + 4.0 * (i % 3), 500.0 + 4.0 * (i // 3)] for i in range(9)], device=device, dtype=dtype
+        )
+        pts1_mid = torch.tensor(
+            [[520.0 + 4.0 * (i % 5), 520.0 + 4.0 * (i // 5)] for i in range(10)], device=device, dtype=dtype
+        )
+        # An isolated exact-descriptor outlier that AdaLAM's ratio fallback would keep,
+        # ensuring this test exercises local RANSAC verification rather than the fallback.
+        pt_iso_outlier_1 = torch.tensor([[300.0, 100.0]], device=device, dtype=dtype)
+        pt_iso_outlier_2 = torch.tensor([[100.0, 500.0]], device=device, dtype=dtype)
+
+        k1_all = torch.cat([pts0_good, pts0_tie, pts1_exact, pts1_mid, pt_iso_outlier_1], dim=0)
+        k2_0_good = pts0_good + torch.tensor([10.0, 0.0], device=device, dtype=dtype)
+        # Tied-descriptor outliers sit within cluster 0's search radius with incoherent displacements.
+        k2_0_tie_a = (
+            pts0_tie
+            + torch.tensor([40.0, -40.0], device=device, dtype=dtype)
+            + (torch.rand(40, 2, generator=g) - 0.5).to(device=device, dtype=dtype) * 40.0
+        )
+        k2_0_tie_b = (
+            pts0_tie
+            + torch.tensor([-40.0, 40.0], device=device, dtype=dtype)
+            + (torch.rand(40, 2, generator=g) - 0.5).to(device=device, dtype=dtype) * 40.0
+        )
+        rot_scale = torch.tensor([[0.8, -0.6], [0.6, 0.8]], device=device, dtype=dtype) * 1.2
+        k2_1_exact = (pts1_exact - 500.0) @ rot_scale.T + torch.tensor([480.0, 530.0], device=device, dtype=dtype)
+        k2_1_mid = (
+            (pts1_mid - 500.0) @ rot_scale.T
+            + torch.tensor([480.0, 530.0], device=device, dtype=dtype)
+            + torch.randn(10, 2, generator=g).to(device=device, dtype=dtype) * 15.0
+        )
+        k2_all = torch.cat([k2_0_good, k2_0_tie_a, k2_0_tie_b, k2_1_exact, k2_1_mid, pt_iso_outlier_2], dim=0)
+
+        dim = 32
+        d1_0_good = torch.nn.functional.normalize(torch.randn(10, dim, generator=g), dim=-1).to(device, dtype)
+        d1_0_tie = torch.nn.functional.normalize(torch.randn(40, dim, generator=g), dim=-1).to(device, dtype)
+        d1_1_exact = torch.nn.functional.normalize(torch.randn(9, dim, generator=g), dim=-1).to(device, dtype)
+        d1_1_mid = torch.nn.functional.normalize(torch.randn(10, dim, generator=g), dim=-1).to(device, dtype)
+        d_iso_outlier = torch.nn.functional.normalize(torch.randn(1, dim, generator=g), dim=-1).to(device, dtype)
+        d1_all = torch.cat([d1_0_good, d1_0_tie, d1_1_exact, d1_1_mid, d_iso_outlier], dim=0)
+
+        noise_tie = torch.nn.functional.normalize(torch.randn(40, dim, generator=g), dim=-1).to(device, dtype)
+        d2_0_tie_a = torch.nn.functional.normalize(d1_0_tie + 0.2 * noise_tie, dim=-1)
+        d2_0_tie_b = d2_0_tie_a.clone()  # equidistant top-2 target descriptors -> ratio score == 1.0
+        noise_mid = torch.nn.functional.normalize(torch.randn(10, dim, generator=g), dim=-1).to(device, dtype)
+        d2_1_mid = torch.nn.functional.normalize(d1_1_mid + 0.6 * noise_mid, dim=-1)
+        d2_all = torch.cat([d1_0_good, d2_0_tie_a, d2_0_tie_b, d1_1_exact, d2_1_mid, d_iso_outlier], dim=0)
+
+        lafs1 = laf_from_center_scale_ori(
+            k1_all[None], torch.full((1, len(k1_all), 1, 1), 10.0, device=device, dtype=dtype)
+        )
+        lafs2 = laf_from_center_scale_ori(
+            k2_all[None], torch.full((1, len(k2_all), 1, 1), 10.0, device=device, dtype=dtype)
+        )
+
+        quality, matches = match_adalam(d1_all, d2_all, lafs1, lafs2, hw1=(600, 600), hw2=(600, 600))
+        matched_pairs = {(int(i), int(j)) for i, j in matches.tolist()}
+        matched_k1 = {i for i, _ in matched_pairs}
+        # Cluster 0 inliers map i -> i; cluster 1 inliers map 50+i -> 90+i (after 40*2 tied targets).
+        assert {(i, i) for i in range(10)}.issubset(matched_pairs)
+        assert {(50 + i, 90 + i) for i in range(9)}.issubset(matched_pairs)
+        assert matched_k1.isdisjoint(range(10, 50))
+        assert 69 not in matched_k1  # isolated exact-descriptor outlier rejected by local RANSAC
+        assert (quality <= 1.0 / 200).all()

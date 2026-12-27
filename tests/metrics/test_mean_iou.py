@@ -23,7 +23,7 @@ import kornia
 from kornia.core._compat import torch_version_lt
 from kornia.core.exceptions import BaseError
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available
+from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, requires_torchscript
 
 
 class TestMeanIoU(BaseTester):
@@ -325,6 +325,7 @@ class TestMeanIoUBBox(BaseTester):
         self.assert_close(actual, kornia.metrics.mean_iou_bbox(boxes_1, boxes_2))
         assert counter.frame_count == 1
 
+    @requires_torchscript
     def test_jit_keeps_the_box_check(self, device, dtype):
         # TorchScript cannot call is_compiling(); a scripted call keeps the box check, as an eager call does.
         boxes_1 = torch.tensor([[0.0, 0.0, 4.0, 4.0], [1.0, 1.0, 3.0, 6.0]], device=device, dtype=dtype)

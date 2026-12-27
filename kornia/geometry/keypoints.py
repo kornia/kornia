@@ -269,8 +269,8 @@ class Keypoints:
         if not 2 <= M.ndim <= 3 or M.shape[-2:] != (3, 3):
             raise ValueError(f"The transformation matrix shape must be (3, 3) or (B, 3, 3). Got {M.shape}.")
 
-        # Move the matrix to the point frame as for Boxes. Shifting points instead would round off the
-        # half pixel when transform_points casts them to a cached float16 or bfloat16 image matrix.
+        # Move the matrix to the point frame as for Boxes. Conjugating in at least float32 avoids rounding the
+        # half-pixel shift of half-precision coordinates before transform_points runs.
         if self._edge_frame:
             M = _pixel_centre_matrix_to_edge_frame(M, self._data.dtype)
         transformed = transform_points(M, self._data)

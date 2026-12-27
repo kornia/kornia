@@ -22,7 +22,7 @@ import torch
 from torch import nn
 
 from kornia.core.check import KORNIA_CHECK_SHAPE
-from kornia.core.download import hf_url, load_state_dict_from_url
+from kornia.core.download import _checkpoint_urls, load_state_dict_from_url
 from kornia.core.ops import _copied_literal
 from kornia.core.utils import dataclass_to_dict, dict_to_dataclass
 from kornia.feature.sold2.structures import DetectorCfg, HeatMapRefineCfg, JunctionRefineCfg, LineDetectorCfg
@@ -31,10 +31,11 @@ from kornia.geometry.bbox import nms
 from .backbones import SOLD2Net
 
 urls: Dict[str, List[str]] = {}
-urls["wireframe"] = [
-    hf_url("sold2", "sold2_wireframe.pth"),
+urls["wireframe"] = _checkpoint_urls(
+    "sold2",
+    "sold2_wireframe.pth",
     "https://cmp.felk.cvut.cz/~mishkdmy/models/sold2_wireframe.pth",
-]
+)
 
 
 class SOLD2_detector(nn.Module):
@@ -103,7 +104,7 @@ class SOLD2_detector(nn.Module):
 
         if pretrained:
             pretrained_dict = load_state_dict_from_url(urls["wireframe"], map_location=torch.device("cpu"))
-            state_dict = self.adapt_state_dict(pretrained_dict["model_state_dict"])
+            state_dict = self.adapt_state_dict(pretrained_dict.get("model_state_dict", pretrained_dict))
             self.model.load_state_dict(state_dict)
 
         # Initialize the line detector with a configuration from the dataclass
@@ -411,10 +412,6 @@ class LineSegmentDetectionModule:
         # Define the distance tolerance
         dist_tolerance = self.nms_dist_tolerance
 
-        # Compute distance between junction pairs
-        # (num_junc x 1 x 2) - (1 x num_junc x 2) => num_junc x num_junc map
-        line_dist_map = torch.sum((torch.unsqueeze(junctions, dim=1) - junctions[None, ...]) ** 2, dim=-1) ** 0.5
-
         # Fetch all the "detected lines"
         seg_indexes = torch.where(torch.triu(candidate_map, diagonal=1))
         start_point_idxs = seg_indexes[0]
@@ -422,30 +419,27 @@ class LineSegmentDetectionModule:
         start_points = junctions[start_point_idxs, :]
         end_points = junctions[end_point_idxs, :]
 
-        # Fetch corresponding entries
-        line_dists = line_dist_map[start_point_idxs, end_point_idxs]
-
-        # Check whether they are on the line
-        dir_vecs = (end_points - start_points) / torch.norm(end_points - start_points, dim=-1)[..., None]
-        # Get the orthogonal distance
+        line_vecs = end_points - start_points
+        line_dists = torch.linalg.vector_norm(line_vecs, dim=-1, keepdim=True)
+        # Zero-length candidates have no direction and are excluded from suppression.
+        valid_segs = line_dists > 0
+        safe_dists = torch.where(valid_segs, line_dists, 1.0)
+        dir_vecs = line_vecs / safe_dists
         cand_vecs = junctions[None, ...] - start_points.unsqueeze(dim=1)
-        cand_vecs_norm = torch.norm(cand_vecs, dim=-1)
-        # Check whether they are projected directly onto the segment
-        proj = torch.einsum("bij,bjk->bik", cand_vecs, dir_vecs[..., None]) / line_dists[..., None, None]
-        # proj is num_segs x num_junction x 1
-        proj_mask = (proj >= 0) * (proj <= 1)
-        cand_angles = torch.acos(
-            torch.einsum("bij,bjk->bik", cand_vecs, dir_vecs[..., None]) / cand_vecs_norm[..., None]
-        )
-        cand_dists = cand_vecs_norm[..., None] * torch.sin(cand_angles)
-        junc_dist_mask = cand_dists <= dist_tolerance
-        junc_mask = junc_dist_mask * proj_mask
 
-        # Minus starting points
-        num_segs = len(start_point_idxs)
-        junc_counts = torch.sum(junc_mask, dim=[1, 2])
-        junc_counts -= junc_mask[..., 0][torch.arange(0, num_segs), start_point_idxs].to(torch.int)
-        junc_counts -= junc_mask[..., 0][torch.arange(0, num_segs), end_point_idxs].to(torch.int)
+        # Check whether they are projected directly onto the segment
+        proj = torch.einsum("bji,bi->bj", cand_vecs, dir_vecs) / safe_dists
+        proj_mask = valid_segs & (proj >= 0) & (proj <= 1)
+
+        # The 2D cross product with a unit direction gives the signed perpendicular distance.
+        cand_dists = (cand_vecs[..., 0] * dir_vecs[:, None, 1] - cand_vecs[..., 1] * dir_vecs[:, None, 0]).abs()
+        junc_mask = (cand_dists <= dist_tolerance) & proj_mask
+
+        # Exclude the segment endpoints from the count.
+        seg_ids = torch.arange(len(start_point_idxs), device=junctions.device)
+        junc_counts = torch.sum(junc_mask, dim=1)
+        junc_counts -= junc_mask[seg_ids, start_point_idxs].to(torch.int)
+        junc_counts -= junc_mask[seg_ids, end_point_idxs].to(torch.int)
 
         # Get the invalid candidate mask
         final_mask = junc_counts > 0
