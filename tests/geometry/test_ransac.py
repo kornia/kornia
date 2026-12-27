@@ -73,7 +73,10 @@ class TestRANSACHomography(BaseTester):
         selected_points = points1[inliers]
         assert selected_points.shape == ((16 if model_found else 0), 2)
 
-    @pytest.mark.xfail(reason="might slightly and randomly imprecise due to RANSAC randomness")
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"),
+        reason="the 1e-3 tolerance is below half-precision resolution at these coordinates",
+    )
     def test_dirty_points(self, device, dtype):
         # generate input data
         torch.random.manual_seed(0)
@@ -111,8 +114,8 @@ class TestRANSACHomography(BaseTester):
 
         self.assert_close(transform_points(dst_homo_src[None], pts_src[None]), pts_dst[None], rtol=1e-2, atol=1.0)
 
+    @pytest.mark.applies_to(dtypes=("float32", "float64"), reason="torch.inverse does not support half precision")
     @pytest.mark.slow
-    @pytest.mark.xfail(reason="might slightly and randomly imprecise due to RANSAC randomness")
     @pytest.mark.parametrize("data", ["loftr_homo"], indirect=True)
     def test_real_dirty(self, device, dtype, data):
         # generate input data
@@ -144,7 +147,10 @@ class TestRANSACHomographyLineSegments(BaseTester):
         H, _ = ransac(points1, points2)
         assert H.shape == (3, 3)
 
-    @pytest.mark.xfail(reason="might slightly and randomly imprecise due to RANSAC randomness")
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"),
+        reason="the 1e-3 tolerance is below half-precision resolution at these coordinates",
+    )
     def test_dirty_points(self, device, dtype):
         # generate input data
         torch.random.manual_seed(0)
