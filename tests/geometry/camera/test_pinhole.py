@@ -288,6 +288,7 @@ class TestCam2Pixel(BaseTester):
             kornia.geometry.camera.cam2pixel(cam_coords, _k44(device, dtype), **kwargs)
         assert not [w for w in caught if "cam2pixel" in str(w.message)]
 
+    @requires_torchscript
     def test_non_default_eps_does_not_warn_when_traced(self, device, dtype):
         cam_coords = torch.tensor([[[[1.0, 2.0, 0.0], [1.0, 2.0, 4.0]]]], device=device, dtype=dtype)
         projection = _k44(device, dtype)
@@ -1290,15 +1291,18 @@ class TestPinholeCamera(BaseTester):
     def test_convention_project_and_project_points_agree_at_small_depth_4267(self, device, dtype, z):
         # #4267: PinholeCamera.project and project_points apply K on the same side of the masked divide (after
         # it), so they agree at every depth, z = 0 included: (104, 203) there. The world point sits 4 units ahead
-        # of the camera-frame point, so the mask is applied in the camera frame, after the extrinsics.
+        # of the camera-frame point, so the mask is applied in the camera frame, after the extrinsics. A small nonzero
+        # z would round away in z + 4, so those depths use the identity pose. The stored z decides: 1e-8 rounds to
+        # just past the threshold in bfloat16, and to 0 in float16.
+        offset = 0.0 if 0.0 < abs(torch.tensor(z, dtype=dtype).item()) <= 1e-8 else 4.0
         cam = kornia.geometry.camera.PinholeCamera(
             _k44(device, dtype),
-            _e44(device, dtype, tz=-4.0),
+            _e44(device, dtype, tz=-offset),
             torch.tensor([6], device=device),
             torch.tensor([8], device=device),
         )
         K3 = _k44(device, dtype)[:, :3, :3].contiguous()
-        world = torch.tensor([[1.0, 2.0, z + 4.0]], device=device, dtype=dtype)
+        world = torch.tensor([[1.0, 2.0, z + offset]], device=device, dtype=dtype)
         camera_frame = torch.tensor([[1.0, 2.0, z]], device=device, dtype=dtype)
         expected = kornia.geometry.camera.project_points(camera_frame, K3)
         self.assert_close(cam.project(world), expected)
