@@ -990,7 +990,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     # masks, the completed draw is authoritative for both the parent and the inner cache.
                     # The source tree has no temporary matrices from repeated-draw dispatch.
                     child._params = updated
-                    if getattr(child, "_matrix_params", None) is not None:
+                    if getattr(child, "_matrix_params", None) is data:
                         child._record_matrix_params(updated)
             else:
                 continue

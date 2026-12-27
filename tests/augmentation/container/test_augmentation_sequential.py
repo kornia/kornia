@@ -4096,6 +4096,42 @@ class TestAugmentationSequentialReplay:
             assert_close(replayed_kp, expected_kp)
             assert_close(aug.transform_matrix, expected_matrix)
 
+    def test_annotation_replay_repeated_fisheye_container_matrix(self, device, dtype):
+        if not supports_bilinear_2d_grid_sample(device, dtype):
+            pytest.skip("2D bilinear grid sampling is unsupported for this device/dtype.")
+        # Repeated child where only the first draw invokes RandomFisheye must not overwrite _matrix_params
+        # belonging to the later draw.
+        bound = torch.tensor([-0.3, 0.3], device=device, dtype=dtype)
+        dist = torch.tensor([0.9, 1.0], device=device, dtype=dtype)
+        fisheye = K.RandomFisheye(bound, bound, dist, p=1.0)
+        flip = K.RandomHorizontalFlip(p=0.5)
+        inner = K.AugmentationSequential(fisheye, flip, data_keys=["input"], random_apply=True)
+        outer = K.AugmentationSequential(inner, inner, data_keys=["input", "mask"])
+        image = torch.rand(1, 3, 16, 16, device=device, dtype=dtype)
+        mask = torch.ones(1, 1, 16, 16, device=device, dtype=dtype)
+        shape = torch.tensor(image.shape, device=device)
+        d0 = [
+            ParamItem("RandomFisheye_0", fisheye.forward_parameters(image.shape)),
+            ParamItem(
+                "RandomHorizontalFlip_1",
+                {"batch_prob": torch.tensor([True], device=device), "forward_input_shape": shape},
+            ),
+        ]
+        d1 = [
+            ParamItem(
+                "RandomHorizontalFlip_1",
+                {"batch_prob": torch.tensor([False], device=device), "forward_input_shape": shape},
+            ),
+        ]
+        outer(
+            image,
+            mask,
+            params=[ParamItem("AugmentationSequential_0", d0), ParamItem("AugmentationSequential_1", d1)],
+        )
+        expected_matrix = outer.transform_matrix.clone()
+        outer(mask, params=outer._params, data_keys=["mask"])
+        assert_close(outer.transform_matrix, expected_matrix)
+
     @pytest.mark.parametrize("nested", [False, True])
     def test_annotation_replay_edited_params_matrix(self, nested, device, dtype):
         affine = K.RandomAffine(30.0, p=1.0)
