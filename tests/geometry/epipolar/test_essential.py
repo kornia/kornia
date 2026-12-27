@@ -24,7 +24,7 @@ from kornia.core.exceptions import BaseError
 from kornia.geometry.conversions import convert_points_to_homogeneous
 from kornia.geometry.epipolar.essential import _refine_essential_lm
 
-from testing.base import BaseTester, requires_torchscript, skip_unsupported_autocast
+from testing.base import BaseTester, requires_torchscript, script_uncached, skip_unsupported_autocast
 from testing.geometry.create import generate_two_view_random_scene
 from testing.two_view import (
     ONE_ROUNDING_EPS,
@@ -623,6 +623,33 @@ class TestEssentialFromFundamental(BaseTester):
         K1 = torch.rand(1, 3, 3, device=device, dtype=torch.float64)
         K2 = torch.rand(1, 3, 3, device=device, dtype=torch.float64)
         self.gradcheck(epi.essential_from_fundamental, (F_mat, K1, K2), requires_grad=(True, False, False))
+
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="CPU and CUDA autocast")
+    @pytest.mark.parametrize("autocast_dtype", ["bfloat16", "float16"])
+    def test_preserves_working_precision_under_autocast(self, device, autocast_dtype, torch_optimizer):
+        skip_unsupported_autocast(device, autocast_dtype)
+        # Pixel-scale intrinsics (~1000 px) multiply tiny F entries in K2^T @ F @ K1: downcasting under autocast
+        # introduces large cancellation errors in E even when all inputs are float32.
+        scene = pixel_two_view_batch(4, 20, seed=0)
+        F_mat = scene["F"].to(device=device, dtype=torch.float32)
+        K1 = scene["K1"].to(device=device, dtype=torch.float32)
+        K2 = scene["K2"].to(device=device, dtype=torch.float32)
+        op = torch_optimizer(epi.essential_from_fundamental)
+
+        expected = epi.essential_from_fundamental(F_mat, K1, K2)
+        with torch.autocast(device.type, dtype=getattr(torch, autocast_dtype)):
+            actual = op(F_mat, K1, K2)
+
+        assert actual.dtype == torch.float32
+        self.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+
+    @requires_torchscript
+    def test_still_scriptable(self, device, dtype):
+        F_mat = torch.rand(1, 3, 3, device=device, dtype=dtype)
+        K1 = torch.eye(3, device=device, dtype=dtype)[None]
+        K2 = torch.eye(3, device=device, dtype=dtype)[None]
+        scripted = script_uncached(epi.essential_from_fundamental)
+        self.assert_close(scripted(F_mat, K1, K2), epi.essential_from_fundamental(F_mat, K1, K2))
 
 
 class TestRelativeCameraMotion(BaseTester):

@@ -41,6 +41,7 @@ from testing.base import (
     dynamo_is_available,
     requires_torchscript,
     script_uncached,
+    skip_unsupported_autocast,
 )
 from testing.geometry.create import create_random_fundamental_matrix, generate_two_view_random_scene
 from testing.two_view import (
@@ -807,6 +808,25 @@ class TestComputeCorrespondEpilines(BaseTester):
         # F (1, 1, 1) = (1, 1, -1), scaled to a unit normal.
         self.assert_close(lines, torch.tensor([[1.0, 1.0, -1.0]], device=device) / 2**0.5)
 
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="CPU and CUDA autocast")
+    @pytest.mark.parametrize("autocast_dtype", ["bfloat16", "float16"])
+    def test_preserves_working_precision_under_autocast(self, device, autocast_dtype, torch_optimizer):
+        skip_unsupported_autocast(device, autocast_dtype)
+        # Pixel-unit F has tiny top-left entries (~1e-7) that cancel against c in F @ x: downcasting to half
+        # precision under autocast breaks both epiline accuracy and the unit-normal contract (a^2 + b^2 = 1).
+        scene = pixel_two_view_batch(4, 20, seed=0)
+        x1 = scene["x1"].to(device=device, dtype=torch.float32)
+        F_mat = scene["F"].to(device=device, dtype=torch.float32)
+        op = torch_optimizer(epi.compute_correspond_epilines)
+
+        expected = epi.compute_correspond_epilines(x1, F_mat)
+        with torch.autocast(device.type, dtype=getattr(torch, autocast_dtype)):
+            actual = op(x1, F_mat)
+
+        assert actual.dtype == torch.float32
+        self.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+        self.assert_close(actual[..., :2].norm(dim=-1), torch.ones_like(actual[..., 0]), rtol=1e-4, atol=1e-4)
+
 
 class TestFundamentlFromEssential(BaseTester):
     def test_smoke(self, device, dtype):
@@ -886,6 +906,33 @@ class TestFundamentlFromEssential(BaseTester):
         actual = epi.fundamental_from_essential(E_mat.to(device), K1.to(device), K2.to(device))
         assert actual.dtype == dtype
         assert max_relative_error(actual, expected) <= ONE_ROUNDING_EPS * torch.finfo(dtype).eps
+
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="CPU and CUDA autocast")
+    @pytest.mark.parametrize("autocast_dtype", ["bfloat16", "float16"])
+    def test_preserves_working_precision_under_autocast(self, device, autocast_dtype, torch_optimizer):
+        skip_unsupported_autocast(device, autocast_dtype)
+        # Focal lengths near 1000 px put K2^-T @ E @ K1^-1 top-left entries near 1e-7 (float16 subnormals),
+        # causing large Sampson errors on exact correspondences if autocast narrows the product.
+        scene = pixel_two_view_batch(4, 20, seed=0)
+        E_mat = scene["E"].to(device=device, dtype=torch.float32)
+        K1 = scene["K1"].to(device=device, dtype=torch.float32)
+        K2 = scene["K2"].to(device=device, dtype=torch.float32)
+        op = torch_optimizer(epi.fundamental_from_essential)
+
+        expected = epi.fundamental_from_essential(E_mat, K1, K2)
+        with torch.autocast(device.type, dtype=getattr(torch, autocast_dtype)):
+            actual = op(E_mat, K1, K2)
+
+        assert actual.dtype == torch.float32
+        self.assert_close(actual, expected, rtol=1e-5, atol=1e-7)
+
+    @requires_torchscript
+    def test_still_scriptable(self, device, dtype):
+        E_mat = torch.rand(1, 3, 3, device=device, dtype=dtype)
+        K1 = torch.eye(3, device=device, dtype=dtype)[None]
+        K2 = torch.eye(3, device=device, dtype=dtype)[None]
+        scripted = script_uncached(epi.fundamental_from_essential)
+        self.assert_close(scripted(E_mat, K1, K2), epi.fundamental_from_essential(E_mat, K1, K2))
 
 
 class TestFundamentalFromProjections(BaseTester):
