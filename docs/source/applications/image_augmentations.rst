@@ -168,3 +168,72 @@ sampled for the image to its mask:
 
 For pipelines with masks, boxes or keypoints, prefer
 :py:class:`~kornia.augmentation.container.AugmentationSequential`, which does this bookkeeping for you.
+
+Using torch.compile
+-------------------
+
+Random color ordering in :py:class:`~kornia.augmentation.ColorJiggle` and
+:py:class:`~kornia.augmentation.ColorJitter`, and ``random_apply`` selection in
+:py:class:`~kornia.augmentation.container.ImageSequential` or
+:py:class:`~kornia.augmentation.container.AugmentationSequential`, use data-dependent
+Python dispatch. Use non-fullgraph compilation to allow graph breaks around that
+dispatch. For example, generate the parameters eagerly and reuse them to compare
+compiled and eager output:
+
+.. code-block:: python
+
+   import torch
+   import kornia.augmentation as K
+
+   x = torch.rand(1, 3, 8, 8)
+   aug = K.ColorJiggle(0.1, 0.1, 0.1, 0.1, p=1.0)
+   params = aug.forward_parameters(x.shape)  # eager: samples factors and order
+   expected = aug(x, params=params)
+   compiled_aug = torch.compile(aug, backend="eager", fullgraph=False)
+   actual = compiled_aug(x, params=params)
+   torch.testing.assert_close(actual, expected)
+
+Calling ``compiled_aug(x)`` also samples parameters, with graph breaks where needed.
+Setting ``fullgraph=True`` rejects graph breaks; passing sampled parameters alone
+does not remove the random color-order dispatch. For RGB input, choose a fixed
+``order=`` to capture the color transform as a full graph. This changes the
+augmentation distribution by fixing the order; see the class documentation for
+the meaning of each index.
+
+.. code-block:: python
+
+   aug = K.ColorJiggle(0.1, 0.1, 0.1, 0.1, order=(0, 1, 2, 3), p=1.0)
+   params = aug.forward_parameters(x.shape)  # eager: samples the color factors
+   expected = aug(x, params=params)
+   compiled_aug = torch.compile(aug, backend="eager", fullgraph=True)
+   actual = compiled_aug(x, params=params)
+   torch.testing.assert_close(actual, expected)
+
+For ``random_apply``, parameter generation selects the members and their order.
+Keep that selection eager and compile only application of the selected parameters:
+
+.. code-block:: python
+
+   aug = K.ImageSequential(
+       K.RandomHorizontalFlip(p=1.0),
+       K.RandomVerticalFlip(p=1.0),
+       random_apply=1,
+   )
+   params = aug.forward_parameters(x.shape)  # eager: selects a member and its parameters
+   expected = aug(x, params=params)
+   compiled_aug = torch.compile(aug, backend="eager", fullgraph=True)
+   actual = compiled_aug(x, params=params)
+   torch.testing.assert_close(actual, expected)
+
+Generate new parameters eagerly for each new draw and pass them to the same compiled
+callable. Different selections or orderings can cause recompilation and reach
+PyTorch's recompile limit. This example does not compile random selection itself,
+and each selected augmentation must also support fullgraph capture (use a fixed
+color order for RGB color transforms).
+
+These examples check CPU Dynamo capture with PyTorch 2.15 and ``backend="eager"``;
+they do not run Inductor or demonstrate a speed-up. Validate your chosen backend,
+device, dtype and shapes separately. Current tensor-input examples do not need
+the older ``disable_features=True`` workaround. See
+`issue #5137 <https://github.com/kornia/kornia/issues/5137>`_ for the remaining
+fullgraph limitations.
