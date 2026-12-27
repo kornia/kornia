@@ -47,6 +47,7 @@ Which function to use:
 
 from __future__ import annotations
 
+import warnings
 from typing import Optional
 
 import torch
@@ -63,6 +64,7 @@ from kornia.core.utils import (
     _torch_grid_sample,
     _torch_inverse_cast,
     _torch_solve_cast,
+    is_compiling,
     is_exporting,
 )
 from kornia.geometry.conversions import (
@@ -1459,6 +1461,46 @@ def invert_affine_transform(matrix: torch.Tensor) -> torch.Tensor:
     return matrix_inv[..., :2, :3]
 
 
+_GET_AFFINE_MATRIX2D_SIGN_MESSAGE = (
+    "Direct calls to `get_affine_matrix2d` with a non-zero `angle` currently rotate clockwise as displayed, opposite "
+    "to `get_rotation_matrix2d`, `rotate` and `Affine`. A future minor release will drop the internal angle negation "
+    "so positive angles rotate counter-clockwise as displayed; negate `angle` after the flip to keep the clockwise "
+    "direction (kornia#4408)."
+)
+
+_GET_AFFINE_MATRIX3D_SIGN_MESSAGE = (
+    "Direct calls to `get_affine_matrix3d` with non-zero `angles` currently negate `angles` relative to "
+    "`get_projective_transform` and `rotate3d`. A future minor release will drop the internal angle negation so "
+    "positive angles follow the right-hand rule like `get_projective_transform` and `rotate3d`; negate `angles` after "
+    "the flip to keep the current direction (kornia#4408)."
+)
+
+
+def _get_affine_matrix2d(
+    translations: torch.Tensor,
+    center: torch.Tensor,
+    scale: torch.Tensor,
+    angle: torch.Tensor,
+    sx: Optional[torch.Tensor] = None,
+    sy: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Internal 2D affine matrix composer without the direct-call sign-flip warning."""
+    transform: torch.Tensor = get_rotation_matrix2d(center, -angle, scale)
+    transform[..., 2] += translations  # tx/ty
+
+    # F.pad transform to get Bx3x3
+    transform_h = convert_affinematrix_to_homography(transform)
+
+    if any(s is not None for s in [sx, sy]):
+        # Outside a caller's autocast region, as in get_rotation_matrix2d.
+        transform_h, center, sx, sy = _reconcile_under_autocast(transform_h, center, sx, sy)
+        with _autocast_disabled(center.device.type):
+            shear_mat = get_shear_matrix2d(center, sx, sy)
+            transform_h = transform_h @ shear_mat
+
+    return transform_h
+
+
 def get_affine_matrix2d(
     translations: torch.Tensor,
     center: torch.Tensor,
@@ -1476,6 +1518,11 @@ def get_affine_matrix2d(
     **clockwise** as displayed, unlike :func:`get_rotation_matrix2d`, :func:`rotate` and :class:`Affine`
     (`#4408 <https://github.com/kornia/kornia/issues/4408>`_). Pass ``M[:, :2]`` to :func:`warp_affine` or ``M`` to
     :func:`warp_perspective`.
+
+    .. warning::
+        Direct eager calls with a non-zero ``angle`` emit a ``FutureWarning``: a future minor release will drop the
+        internal angle negation so a positive ``angle`` turns counter-clockwise as displayed
+        (`#4408 <https://github.com/kornia/kornia/issues/4408>`_).
 
     Convention:
         - ``center`` is ``(x, y)`` in pixels, origin at top-left
@@ -1509,19 +1556,15 @@ def get_affine_matrix2d(
           built from parameters.
 
     """
-    transform: torch.Tensor = get_rotation_matrix2d(center, -angle, scale)
-    transform[..., 2] += translations  # tx/ty
-
-    # F.pad transform to get Bx3x3
-    transform_h = convert_affinematrix_to_homography(transform)
-
-    if any(s is not None for s in [sx, sy]):
-        # Outside a caller's autocast region, as in get_rotation_matrix2d.
-        transform_h, center, sx, sy = _reconcile_under_autocast(transform_h, center, sx, sy)
-        with _autocast_disabled(center.device.type):
-            shear_mat = get_shear_matrix2d(center, sx, sy)
-            transform_h = transform_h @ shear_mat
-
+    transform_h = _get_affine_matrix2d(translations, center, scale, angle, sx, sy)
+    if (
+        not torch.jit.is_scripting()
+        and not torch.jit.is_tracing()
+        and not is_compiling()
+        and angle.device.type != "meta"
+        and bool((angle != 0).any())
+    ):
+        warnings.warn(_GET_AFFINE_MATRIX2D_SIGN_MESSAGE, FutureWarning, stacklevel=2)
     return transform_h
 
 
@@ -1629,6 +1672,36 @@ def get_shear_matrix2d(
     return convert_affinematrix_to_homography(shear_mat)
 
 
+def _get_affine_matrix3d(
+    translations: torch.Tensor,
+    center: torch.Tensor,
+    scale: torch.Tensor,
+    angles: torch.Tensor,
+    sxy: Optional[torch.Tensor] = None,
+    sxz: Optional[torch.Tensor] = None,
+    syx: Optional[torch.Tensor] = None,
+    syz: Optional[torch.Tensor] = None,
+    szx: Optional[torch.Tensor] = None,
+    szy: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Internal 3D affine matrix composer without the direct-call sign-flip warning."""
+    transform: torch.Tensor = get_projective_transform(center, -angles, scale)
+    transform[..., 3] += translations  # tx/ty/tz
+
+    # F.pad transform to get Bx4x4
+    transform_h = convert_affinematrix_to_homography3d(transform)
+    if any(s is not None for s in [sxy, sxz, syx, syz, szx, szy]):
+        # Outside a caller's autocast region, as in get_rotation_matrix2d.
+        transform_h, center, sxy, sxz, syx, syz, szx, szy = _reconcile_under_autocast(
+            transform_h, center, sxy, sxz, syx, syz, szx, szy
+        )
+        with _autocast_disabled(center.device.type):
+            shear_mat = get_shear_matrix3d(center, sxy, sxz, syx, syz, szx, szy)
+            transform_h = transform_h @ shear_mat
+
+    return transform_h
+
+
 def get_affine_matrix3d(
     translations: torch.Tensor,
     center: torch.Tensor,
@@ -1651,6 +1724,11 @@ def get_affine_matrix3d(
     rotation about ``z`` turns counter-clockwise on screen, as :func:`rotate` does and :func:`get_affine_matrix2d`
     does not (`#4408 <https://github.com/kornia/kornia/issues/4408>`_). Pass ``M[:, :3]`` to :func:`warp_affine3d`
     or ``M`` to :func:`warp_perspective3d`.
+
+    .. warning::
+        Direct eager calls with non-zero ``angles`` emit a ``FutureWarning``: a future minor release will drop the
+        internal angle negation so positive angles follow the right-hand rule like :func:`get_projective_transform`
+        and :func:`rotate3d` (`#4408 <https://github.com/kornia/kornia/issues/4408>`_).
 
     Convention:
         - ``center`` is ``(x, y, z)`` in pixels, origin at the top-left of the first depth
@@ -1693,20 +1771,15 @@ def get_affine_matrix3d(
         - :func:`warp_affine3d`: warp a volume by ``M[:, :3]``.
 
     """
-    transform: torch.Tensor = get_projective_transform(center, -angles, scale)
-    transform[..., 3] += translations  # tx/ty/tz
-
-    # F.pad transform to get Bx3x3
-    transform_h = convert_affinematrix_to_homography3d(transform)
-    if any(s is not None for s in [sxy, sxz, syx, syz, szx, szy]):
-        # Outside a caller's autocast region, as in get_rotation_matrix2d.
-        transform_h, center, sxy, sxz, syx, syz, szx, szy = _reconcile_under_autocast(
-            transform_h, center, sxy, sxz, syx, syz, szx, szy
-        )
-        with _autocast_disabled(center.device.type):
-            shear_mat = get_shear_matrix3d(center, sxy, sxz, syx, syz, szx, szy)
-            transform_h = transform_h @ shear_mat
-
+    transform_h = _get_affine_matrix3d(translations, center, scale, angles, sxy, sxz, syx, syz, szx, szy)
+    if (
+        not torch.jit.is_scripting()
+        and not torch.jit.is_tracing()
+        and not is_compiling()
+        and angles.device.type != "meta"
+        and bool((angles != 0).any())
+    ):
+        warnings.warn(_GET_AFFINE_MATRIX3D_SIGN_MESSAGE, FutureWarning, stacklevel=2)
     return transform_h
 
 

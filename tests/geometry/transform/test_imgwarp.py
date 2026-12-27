@@ -16,6 +16,8 @@
 #
 
 
+import warnings
+
 import pytest
 import torch
 
@@ -2447,3 +2449,192 @@ class TestWarpOnePixelSourceAxis6433(BaseTester):
         for shape in [(1, 4), (4, 1), (1, 1), (5, 6)]:
             image = torch.rand(1, 2, *shape, device=device, dtype=dtype)
             self.assert_close(compiled(image, matrix), op(image, matrix))
+
+
+class TestAffineRotationSignWarning4408(BaseTester):
+    """Direct affine-composer calls with non-zero angles warn ahead of the sign flip (#4408)."""
+
+    def test_get_affine_matrix2d_warns_only_for_nonzero_angle(self, device, dtype):
+        translations = torch.zeros(2, 2, device=device, dtype=dtype)
+        center = torch.zeros(2, 2, device=device, dtype=dtype)
+        scale = torch.ones(2, 2, device=device, dtype=dtype)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", FutureWarning)
+            zero_mat = kornia.geometry.transform.get_affine_matrix2d(
+                translations, center, scale, torch.tensor([0.0, -0.0], device=device, dtype=dtype)
+            )
+            empty_mat = kornia.geometry.transform.get_affine_matrix2d(
+                translations[:0], center[:0], scale[:0], torch.empty(0, device=device, dtype=dtype)
+            )
+        assert not [w for w in caught if issubclass(w.category, FutureWarning)]
+        self.assert_close(zero_mat, torch.eye(3, device=device, dtype=dtype).expand(2, 3, 3))
+        assert empty_mat.shape == (0, 3, 3)
+
+        with pytest.warns(FutureWarning, match=r"get_affine_matrix2d.*kornia#4408"):
+            mixed = kornia.geometry.transform.get_affine_matrix2d(
+                translations, center, scale, torch.tensor([0.0, 30.0], device=device, dtype=dtype)
+            )
+
+        # Independent reference vectors for +30 deg (current clockwise) vs -30 deg (future counter-clockwise).
+        # cos(30 deg) = sqrt(3)/2 = 0.8660254037844386, sin(30 deg) = 0.5.
+        expected_cw = torch.tensor(
+            [[0.8660254037844386, -0.5, 0.0], [0.5, 0.8660254037844386, 0.0], [0.0, 0.0, 1.0]],
+            device=device,
+            dtype=dtype,
+        )
+        expected_ccw = torch.tensor(
+            [[0.8660254037844386, 0.5, 0.0], [-0.5, 0.8660254037844386, 0.0], [0.0, 0.0, 1.0]],
+            device=device,
+            dtype=dtype,
+        )
+        self.assert_close(mixed[0], torch.eye(3, device=device, dtype=dtype))
+        self.assert_close(mixed[1], expected_cw)
+
+        with pytest.warns(FutureWarning, match=r"get_affine_matrix2d.*kornia#4408"):
+            negated = kornia.geometry.transform.get_affine_matrix2d(
+                translations[:1], center[:1], scale[:1], torch.tensor([-30.0], device=device, dtype=dtype)
+            )
+        self.assert_close(negated[0], expected_ccw)
+        rot = kornia.geometry.transform.get_rotation_matrix2d(
+            center[:1], torch.tensor([30.0], device=device, dtype=dtype), scale[:1]
+        )
+        self.assert_close(negated[0, :2], rot[0])
+
+    def test_get_affine_matrix3d_warns_only_for_nonzero_angles(self, device, dtype):
+        translations = torch.zeros(2, 3, device=device, dtype=dtype)
+        center = torch.zeros(2, 3, device=device, dtype=dtype)
+        scale = torch.ones(2, 3, device=device, dtype=dtype)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", FutureWarning)
+            zero_mat = kornia.geometry.transform.get_affine_matrix3d(
+                translations, center, scale, torch.zeros(2, 3, device=device, dtype=dtype)
+            )
+            empty_mat = kornia.geometry.transform.get_affine_matrix3d(
+                translations[:0], center[:0], scale[:0], torch.empty(0, 3, device=device, dtype=dtype)
+            )
+        assert not [w for w in caught if issubclass(w.category, FutureWarning)]
+        self.assert_close(zero_mat, torch.eye(4, device=device, dtype=dtype).expand(2, 4, 4))
+        assert empty_mat.shape == (0, 4, 4)
+
+        angles = torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, 30.0]], device=device, dtype=dtype)
+        with pytest.warns(FutureWarning, match=r"get_affine_matrix3d.*kornia#4408"):
+            mixed = kornia.geometry.transform.get_affine_matrix3d(translations, center, scale, angles)
+
+        # Independent reference vectors for Rz(-30 deg) (current) vs right-handed Rz(+30 deg) (future).
+        expected_current = torch.tensor(
+            [
+                [0.8660254037844386, 0.5, 0.0, 0.0],
+                [-0.5, 0.8660254037844386, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        expected_future = torch.tensor(
+            [
+                [0.8660254037844386, -0.5, 0.0, 0.0],
+                [0.5, 0.8660254037844386, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        self.assert_close(mixed[0], torch.eye(4, device=device, dtype=dtype))
+        self.assert_close(mixed[1], expected_current)
+
+        with pytest.warns(FutureWarning, match=r"get_affine_matrix3d.*kornia#4408"):
+            negated = kornia.geometry.transform.get_affine_matrix3d(
+                translations[:1],
+                center[:1],
+                scale[:1],
+                torch.tensor([[0.0, 0.0, -30.0]], device=device, dtype=dtype),
+            )
+        self.assert_close(negated[0], expected_future)
+        proj = kornia.geometry.transform.get_projective_transform(
+            center[:1], torch.tensor([[0.0, 0.0, 30.0]], device=device, dtype=dtype), scale[:1]
+        )
+        self.assert_close(negated[0, :3], proj[0])
+
+    def test_affine_module_and_rotate_do_not_warn(self, device, dtype):
+        img = torch.zeros(1, 1, 7, 7, device=device, dtype=dtype)
+        img[..., 1, 4] = 1.0
+        angle = torch.tensor([90.0], device=device, dtype=dtype)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", FutureWarning)
+            out_affine = kornia.geometry.transform.Affine(angle=angle)(img)
+            out_rotate = kornia.geometry.transform.rotate(img, angle)
+        assert not [w for w in caught if issubclass(w.category, FutureWarning)]
+        # Both stay counter-clockwise: (row 1, col 4) -> (row 2, col 1).
+        assert out_affine[0, 0].argmax().item() == 2 * 7 + 1
+        assert out_rotate[0, 0].argmax().item() == 2 * 7 + 1
+
+    def test_invalid_inputs_raise_without_warning(self, device, dtype):
+        bad = torch.zeros(2, 2, device=device, dtype=dtype)
+        angle2 = torch.tensor([30.0, 30.0], device=device, dtype=dtype)
+        angles3 = torch.tensor([[0.0, 0.0, 30.0]], device=device, dtype=dtype)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", FutureWarning)
+            with pytest.raises((ValueError, ShapeError)):
+                kornia.geometry.transform.get_affine_matrix2d(bad, bad[:1], bad, angle2)
+            with pytest.raises((ValueError, ShapeError)):
+                kornia.geometry.transform.get_affine_matrix3d(
+                    torch.zeros(1, 3, device=device, dtype=dtype),
+                    torch.zeros(1, 3, device=device, dtype=dtype),
+                    torch.ones(2, 2, device=device, dtype=dtype),
+                    angles3,
+                )
+        assert not [w for w in caught if issubclass(w.category, FutureWarning)]
+
+    @pytest.mark.device_agnostic
+    def test_meta_tensors_do_not_warn_or_fail(self):
+        translations2 = torch.empty(1, 2, device="meta")
+        center2 = torch.empty(1, 2, device="meta")
+        scale2 = torch.empty(1, 2, device="meta")
+        angle2 = torch.empty(1, device="meta")
+        translations3 = torch.empty(1, 3, device="meta")
+        center3 = torch.empty(1, 3, device="meta")
+        scale3 = torch.empty(1, 3, device="meta")
+        angles3 = torch.empty(1, 3, device="meta")
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", FutureWarning)
+            m2 = kornia.geometry.transform.get_affine_matrix2d(translations2, center2, scale2, angle2)
+            m3 = kornia.geometry.transform.get_affine_matrix3d(translations3, center3, scale3, angles3)
+        assert not [w for w in caught if issubclass(w.category, FutureWarning)]
+        assert m2.shape == (1, 3, 3)
+        assert m3.shape == (1, 4, 4)
+
+    def test_dynamo(self, device, dtype, torch_optimizer, optimizer_backend):
+        if optimizer_backend == "jit":
+            pytest.skip("TorchScript does not compile get_affine_matrix2d / angle_to_rotation_matrix")
+        t2 = torch.zeros(1, 2, device=device, dtype=dtype)
+        c2 = torch.zeros(1, 2, device=device, dtype=dtype)
+        s2 = torch.ones(1, 2, device=device, dtype=dtype)
+        a2 = torch.tensor([30.0], device=device, dtype=dtype)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FutureWarning)
+            expected2 = kornia.geometry.transform.get_affine_matrix2d(t2, c2, s2, a2)
+
+        t3 = torch.zeros(1, 3, device=device, dtype=dtype)
+        c3 = torch.zeros(1, 3, device=device, dtype=dtype)
+        s3 = torch.ones(1, 3, device=device, dtype=dtype)
+        a3 = torch.tensor([[0.0, 0.0, 30.0]], device=device, dtype=dtype)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FutureWarning)
+            expected3 = kornia.geometry.transform.get_affine_matrix3d(t3, c3, s3, a3)
+
+        op2 = torch_optimizer(kornia.geometry.transform.get_affine_matrix2d)
+        op3 = torch_optimizer(kornia.geometry.transform.get_affine_matrix3d)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", FutureWarning)
+            actual2 = op2(t2, c2, s2, a2)
+            actual3 = op3(t3, c3, s3, a3)
+        self.assert_close(actual2, expected2)
+        self.assert_close(actual3, expected3)
+        assert not [w for w in caught if issubclass(w.category, FutureWarning)]
