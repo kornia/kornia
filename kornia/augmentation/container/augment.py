@@ -76,6 +76,17 @@ _NON_RIGID_WARPS = (RandomElasticTransform, RandomFisheye, RandomGridDistortion,
 
 _FISHEYE_REPLAY_DTYPE_PREFIX = "_fisheye_replay_dtype_"
 
+# Matrix-building hooks that decide whether an AugmentationSequential subclass inherits default replay behavior.
+_DEFAULT_REPLAY_MATRIX_METHODS = (
+    "transform_inputs",
+    "_replay_matrix",
+    "_update_image_sequence_matrix",
+    "_update_transform_matrix_for_valid_op",
+    "_update_transform_matrix_by_module",
+    "_update_transform_matrix",
+    "transform_matrix",
+)
+
 MaskDataType = Union[torch.Tensor, List[torch.Tensor]]
 
 
@@ -594,6 +605,16 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         self._record_matrix(matrix, module._replay_matrix() if isinstance(module, TransformMatrixMinIn) else matrix)
 
     @staticmethod
+    def _uses_default_replay_matrices(module: "AugmentationSequential") -> bool:
+        """Return whether ``module`` inherits default ``AugmentationSequential`` matrix behavior."""
+        cls = type(module)
+        if cls is AugmentationSequential:
+            return True
+        return all(
+            getattr(cls, name) is getattr(AugmentationSequential, name) for name in _DEFAULT_REPLAY_MATRIX_METHODS
+        )
+
+    @staticmethod
     def _module_replay_matrices(
         container: ImageSequentialBase,
         module: nn.Module,
@@ -615,7 +636,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         elif isinstance(module, AugmentationSequential):
             if module._transformation_matrix_arg == "skip":
                 return
-            if type(module) is AugmentationSequential:
+            if AugmentationSequential._uses_default_replay_matrices(module):
                 seq_params = InputSequentialOps.get_sequential_module_param(param)
                 if module._replay_matrix_matches_params(seq_params):
                     matrix = module._replay_matrix()

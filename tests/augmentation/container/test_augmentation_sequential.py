@@ -3986,10 +3986,21 @@ class TestAugmentationSequentialReplay:
 
     @pytest.mark.parametrize(
         "layout",
-        ["direct", "mixed", "custom_child", "color_and_affine", "nested_aug", "image_nested_aug"],
+        [
+            "direct",
+            "mixed",
+            "custom_child",
+            "color_and_affine",
+            "nested_aug",
+            "nested_subclass_with_sibling",
+            "image_nested_aug",
+        ],
     )
     def test_annotation_replay_matrix_after_other_image_call(self, layout, device, dtype):
         class CustomFlip(K.RandomHorizontalFlip):
+            pass
+
+        class Nested(K.AugmentationSequential):
             pass
 
         children = {
@@ -3998,6 +4009,10 @@ class TestAugmentationSequentialReplay:
             "custom_child": lambda: (CustomFlip(p=1.0),),
             "color_and_affine": lambda: (K.ColorJiggle(0.1, 0.1, 0.1, 0.1, p=1.0), K.RandomAffine(20.0, p=1.0)),
             "nested_aug": lambda: (K.AugmentationSequential(K.RandomAffine(30.0, p=1.0), data_keys=["input"]),),
+            "nested_subclass_with_sibling": lambda: (
+                Nested(K.RandomHorizontalFlip(p=1.0), data_keys=["input"]),
+                K.RandomVerticalFlip(p=1.0),
+            ),
             "image_nested_aug": lambda: (
                 K.ImageSequential(K.AugmentationSequential(K.RandomAffine(30.0, p=1.0), data_keys=["input"])),
             ),
@@ -4016,6 +4031,25 @@ class TestAugmentationSequentialReplay:
             assert_close(replayed_kp, expected_kp)
             assert aug.transform_matrix.shape == (2, 3, 3)
             assert_close(aug.transform_matrix, expected_matrix)
+
+    def test_annotation_replay_preserves_subclass_override(self, device, dtype):
+        class CustomSequential(K.AugmentationSequential):
+            def transform_inputs(self, input, params, extra_args=None):
+                output = super().transform_inputs(input, params, extra_args)
+                vertical = input.new_tensor([[[1.0, 0.0, 0.0], [0.0, -1.0, 15.0], [0.0, 0.0, 1.0]]])
+                self._transform_matrix = vertical @ self.transform_matrix
+                return output.flip(-2)
+
+        aug = K.AugmentationSequential(
+            CustomSequential(K.RandomHorizontalFlip(p=1.0), data_keys=["input"]),
+            data_keys=["input", "keypoints"],
+        )
+        image = torch.rand(2, 3, 16, 16, device=device, dtype=dtype)
+        kp = torch.rand(2, 4, 2, device=device, dtype=dtype) * 10.0
+        aug(image, kp)
+        expected = aug.transform_matrix.clone()
+        aug(kp, params=aug._params, data_keys=["keypoints"])
+        assert_close(aug.transform_matrix, expected)
 
     def test_annotation_replay_3d_matrix_after_other_image_call(self, device, dtype):
         from testing.base import supports_bilinear_3d_grid_sample
