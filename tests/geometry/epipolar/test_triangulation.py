@@ -24,6 +24,7 @@ import torch
 
 import kornia
 import kornia.geometry.epipolar as epi
+from kornia.core._compat import torch_version_ge
 from kornia.geometry.conversions import axis_angle_to_rotation_matrix
 
 from testing.base import BaseTester
@@ -95,7 +96,8 @@ class TestTriangulation(BaseTester):
     # Two-view accuracy on a noise-free synthetic scene
     # ------------------------------------------------------------------
 
-    def test_two_view(self, device, dtype):
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_two_view(self, solver, device, dtype):
         torch.manual_seed(0)
         num_views: int = 2
         num_points: int = 10
@@ -106,10 +108,17 @@ class TestTriangulation(BaseTester):
         x1 = scene["points2d"][0:1]
         x2 = scene["points2d"][1:2]
 
-        X = epi.triangulate_points(P1, P2, x1, x2)
+        X = epi.triangulate_points(P1, P2, x1, x2, solver=solver)
         x_reprojected = kornia.geometry.transform_points(scene["P"], X.expand(num_views, -1, -1))
 
         atol = {torch.float16: 1e-2, torch.bfloat16: 0.25, torch.float32: 1e-4}.get(dtype, 1e-4)
+        if solver == "eigh" and device.type == "mps" and torch_version_ge(2, 16):
+            # From PyTorch 2.16, torch.linalg.eigh on MPS runs small batches on its Metal kernel too, which is less
+            # accurate than the CPU (pytorch/pytorch#211159; up to 2.15 only calls with 768 or more points did): this
+            # scene's points move by 2.3e-4. Of the 4603 scenes (seeds 0-4999) within 1e-4 on MPS with 2.14, 99.2%
+            # keep their points and reprojections within 1e-3 on 2.16; svd and cofactor stay within 1e-4 here.
+            # Reassess when the upstream issue is fixed.
+            atol = max(atol, 1e-3)
         self.assert_close(scene["points3d"], X, rtol=atol, atol=atol)
         self.assert_close(scene["points2d"], x_reprojected, rtol=atol, atol=atol)
 

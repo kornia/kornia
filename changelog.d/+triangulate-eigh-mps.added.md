@@ -1,0 +1,1 @@
+Document that `triangulate_points(solver="eigh")` on MPS gives points 30 to 70 times less accurate than on the CPU, for 768 or more points per call up to PyTorch 2.15 and for any number from 2.16 (pytorch/pytorch#211159), and recommend `solver="cofactor"` there.
