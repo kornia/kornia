@@ -3963,6 +3963,37 @@ class TestConventionAugmentationSequential(BaseTester):
         with pytest.raises(NotImplementedError, match=r"RandomElasticTransform does not support box inputs.*4420"):
             aug.apply_transform_box(boxes, {}, aug.flags)
 
+    @pytest.mark.parametrize(
+        "align_corners,mask_override,image_col,mask_col",
+        [(True, None, 2, 2), (False, None, 1, 1), (True, False, 2, 1), (False, True, 1, 2)],
+    )
+    def test_convention_elastic_mask_align_corners(
+        self, align_corners, mask_override, image_col, mask_col, device, dtype
+    ):
+        # With width 6 a displacement of 0.55 samples 1.375 pixels to the right for aligned corners
+        # and 1.65 otherwise. Nearest moves the stripe at x=3 left by one or two pixels respectively.
+        image = torch.zeros(1, 1, 5, 6, device=device, dtype=dtype)
+        image[..., 3] = 1
+        extra_args = None
+        if mask_override is not None:
+            extra_args = {DataKey.MASK: {"resample": "nearest", "align_corners": mask_override}}
+        aug = K.AugmentationSequential(
+            K.RandomElasticTransform(
+                kernel_size=(1, 1), alpha=(0.55, 0.0), resample="nearest", align_corners=align_corners, p=1.0
+            ),
+            data_keys=["input", "mask"],
+            extra_args=extra_args,
+        )
+        params = aug.forward_parameters(image.shape)
+        params[0].data["noise"].fill_(1.0)
+        output, mask = aug(image, image.clone(), params=params)
+        expected = torch.zeros_like(image)
+        expected[..., image_col] = 1
+        self.assert_close(output, expected)
+        expected_mask = torch.zeros_like(image)
+        expected_mask[..., mask_col] = 1
+        self.assert_close(mask, expected_mask)
+
     def test_convention_non_rigid_augmentation_masks_4420(self, device, dtype):
         # Seed zero and a checkerboard with a stronger displacement expose both the image and mask warp.
         torch.manual_seed(0)
