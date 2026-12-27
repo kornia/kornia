@@ -176,10 +176,11 @@ def triangulate_points(
             input; forming :math:`X^\top X` squares the singular values, so on ill-conditioned
             rows, such as a baseline much shorter than the depth, it loses accuracy that
             ``"svd"`` keeps. Typically **10-26x
-            faster** than ``"svd"`` on GPU for large batches. On MPS it gives points 30 to 70 times
-            less accurate than on the CPU, for 768 or more points per call up to PyTorch 2.15 and for any
-            number from 2.16 (`pytorch/pytorch#211159 <https://github.com/pytorch/pytorch/issues/211159>`__);
-            use ``"cofactor"`` there, which stays close to the CPU's accuracy.
+            faster** than ``"svd"`` on GPU for large batches. On MPS it raises ``NotImplementedError``
+            before PyTorch 2.14, and from 2.14 it gives points 30 to 70 times less accurate than on the
+            CPU: for 768 or more points per call in 2.14 and 2.15, and for any number from 2.16
+            (`pytorch/pytorch#211159 <https://github.com/pytorch/pytorch/issues/211159>`__). Use
+            ``"cofactor"`` on MPS, which stays close to the CPU's accuracy.
           * ``"cofactor"`` — closed form, no LAPACK call. The null vectors of the four
             :math:`3 \times 4` sub-systems (the cofactors, as in
             :func:`~kornia.geometry.solvers.null_vector_3x4`) form the adjugate of the
