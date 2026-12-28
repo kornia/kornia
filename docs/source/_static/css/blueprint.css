@@ -136,33 +136,33 @@ html[data-theme="dark"] {
     --kornia-band-b: #10233a;
 }
 
-/* full-bleed bands: break out of the centred article column to span the viewport, then re-pad the
-   content back to a ~1200px column -- the homepage's full-width solid sections. */
+/* Banded sections on the landing page: contained cleanly within the article column so they
+   sit beside the left documentation sidebar without overlapping it. */
 .kornia-sponsor-band,
 #features {
     box-sizing: border-box;
-    width: 100vw;
-    margin-left: calc(50% - 50vw);
-    margin-right: calc(50% - 50vw);
-    padding-left: max(1.5rem, calc(50vw - 600px));
-    padding-right: max(1.5rem, calc(50vw - 600px));
+    width: 100%;
+    padding-left: 2rem;
+    padding-right: 2rem;
+    border-radius: 6px;
 }
 
 .kornia-sponsor-band {
-    margin-top: 3rem;
-    padding-top: 3rem;
-    padding-bottom: 3rem;
+    margin-top: 2.5rem;
+    padding-top: 2.25rem;
+    padding-bottom: 2.25rem;
     background-color: var(--kornia-band-a);
+    border: 1px solid var(--pst-color-border);
     text-align: center;
 }
 
 /* the Features section becomes the next solid band; override the inline hairline-separator rule */
 #features {
-    margin-top: 0 !important;
-    padding-top: 3rem !important;
-    padding-bottom: 3.5rem !important;
+    margin-top: 2rem !important;
+    padding-top: 2.25rem !important;
+    padding-bottom: 2.5rem !important;
     background-color: var(--kornia-band-b);
-    border-top: 0 !important;
+    border: 1px solid var(--pst-color-border) !important;
 }
 
 .kornia-sponsor-band__lead {
