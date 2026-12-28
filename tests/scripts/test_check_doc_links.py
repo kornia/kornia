@@ -119,3 +119,19 @@ def test_unrelated_repo_and_query_string_pass_offline(tmp_path: Path, monkeypatc
     monkeypatch.setattr(sys, "argv", ["check_doc_links.py", "--offline"])
 
     assert check_doc_links.main() == 0
+
+
+def test_markdown_tilde_and_indented_code_blocks_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    stale_url = "https://colab.research.google.com/github/kornia/tutorials/blob/master/source/example.ipynb"
+    (tmp_path / "README.md").write_text(
+        f"~~~text\n{stale_url}\n~~~\n\nIndented example:\n\n    {stale_url}\n",
+        encoding="utf-8",
+    )
+
+    probed: list[str] = []
+    monkeypatch.setattr(check_doc_links, "ROOT", tmp_path)
+    monkeypatch.setattr(check_doc_links, "probe", lambda u: (probed.append(u) or ("ok", 200)))
+    monkeypatch.setattr(sys, "argv", ["check_doc_links.py"])
+
+    assert check_doc_links.main() == 0
+    assert probed == []

@@ -82,7 +82,9 @@ notes: list[str] = []
 NOT_MAILBOXES = re.compile(r"@(?:\d+x)?\.(?:png|jpe?g|svg|gif|webp|ico)$|^git@", re.I)
 
 COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
-FENCE_RE = re.compile(r"^```.*?^```", re.S | re.M)
+BACKTICK_FENCE_RE = re.compile(r"^```.*?^```", re.S | re.M)
+TILDE_FENCE_RE = re.compile(r"^~~~.*?^~~~", re.S | re.M)
+INDENTED_CODE_RE = re.compile(r"(?:^|\n[ \t]*\n)(?:(?: {4}|\t)(?![-*+] |\d+\. )[^\n]*(?:\n|$))+")
 INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
 
 
@@ -94,7 +96,9 @@ def strip_noncontent(text: str) -> str:
     does not exist and is not meant to; flagging it would be a false alarm.
     """
     text = COMMENT_RE.sub("", text)
-    text = FENCE_RE.sub("", text)
+    text = BACKTICK_FENCE_RE.sub("", text)
+    text = TILDE_FENCE_RE.sub("", text)
+    text = INDENTED_CODE_RE.sub("\n", text)
     return INLINE_CODE_RE.sub("", text)
 
 
