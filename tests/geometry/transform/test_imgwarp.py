@@ -1425,6 +1425,36 @@ class TestFillValueChannels6021(BaseTester):
 
 
 class TestRemap(BaseTester):
+    @pytest.mark.parametrize("align_corners", [False, True])
+    @pytest.mark.parametrize("padding_mode", ["zeros", "border", "reflection"])
+    def test_convention_fractional_pixels_at_boundaries(self, padding_mode, align_corners, device, dtype):
+        # Bilinear weights are (1-dx)(1-dy), dx(1-dy), (1-dx)dy and dx*dy on the four neighbours.
+        # For example, (0.25, 0.5) gives 0*0.375 + 2*0.125 + 10*0.375 + 14*0.125 = 5.75.
+        # Zero padding drops outside neighbours; border clamps coordinates to [0, size-1]. Reflection folds
+        # coordinates repeatedly into [0, size-1] (align_corners=True) or [-0.5, size-0.5] (False), then clamps.
+        # A scalar reference can fold v with t=(v-lo) % (2*(hi-lo)), v=lo+min(t, 2*(hi-lo)-t), and apply
+        # the weights above. The last two points cross multiple reflection boundaries on both axes.
+        image = torch.tensor([[0, 2, 5, 9], [10, 14, 19, 25], [30, 36, 43, 51]], device=device, dtype=dtype)
+        image = image.view(1, 1, 3, 4)
+        map_x = torch.tensor([[0.25, -0.75, 3.75, 1.25], [2.5, -0.75, 7.25, -6.25]], device=device, dtype=dtype)
+        map_y = torch.tensor([[0.5, 0.5, 1.25, -0.75], [2.75, -0.75, 5.25, -4.25]], device=device, dtype=dtype)
+        expected_values = {
+            "zeros": [5.75, 1.25, 7.875, 0.6875, 11.75, 0, 0, 0],
+            "border": [5.75, 5, 31.5, 2.75, 47, 0, 51, 0],
+            "reflection": (
+                [5.75, 7.25, 26.625, 12.125, 28.25, 10.125, 20.875, 3.125]
+                if align_corners
+                else [5.75, 5, 31.5, 2.75, 47, 0, 0, 35.375]
+            ),
+        }[padding_mode]
+        expected = torch.tensor(expected_values, device=device, dtype=dtype).view(1, 1, 2, 4)
+
+        actual = kornia.geometry.remap(
+            image, map_x.unsqueeze(0), map_y.unsqueeze(0), padding_mode=padding_mode, align_corners=align_corners
+        )
+
+        self.assert_close(actual, expected)
+
     @pytest.mark.parametrize("align_corners", [None, True, False])
     def test_identity_reproduces_input(self, align_corners, device, dtype):
         # A pixel map is normalized with the align_corners that reaches grid_sample, so the identity map returns
