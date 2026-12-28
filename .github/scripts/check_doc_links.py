@@ -70,7 +70,6 @@ OWN_NUMBERED_PAGE_RE = re.compile(r"https?://github\.com/kornia/kornia/(?:issues
 COLAB_GITHUB_RE = re.compile(
     r"https?://colab\.(?:research|sandbox)\.google\.com/github/([^/\s]+/[^/\s]+/blob/[^/\s]+/[^\s)>\"'`]+)"
 )
-STALE_TUTORIALS_SOURCE_RE = re.compile(r"https?://[^\s)>\"'`]*kornia/tutorials/blob/master/source/")
 
 # [text](url) and bare <url>
 LINK_RE = re.compile(r"\[[^\]]*\]\(\s*<?([^)\s>]+)>?\s*(?:\"[^\"]*\")?\s*\)")
@@ -125,6 +124,22 @@ def colab_files() -> list[Path]:
     return sorted(out)
 
 
+def probe_target(url: str) -> str:
+    """Return the URL to probe; rewrite Colab GitHub links to the underlying GitHub file."""
+    m = COLAB_GITHUB_RE.fullmatch(url)
+    if m:
+        return f"https://github.com/{m.group(1)}"
+    return url
+
+
+def is_stale_tutorials_source(url: str) -> bool:
+    """Return True if url (or its Colab backing target) points to kornia/tutorials/blob/master/source/."""
+    parsed = urlparse(probe_target(url))
+    return parsed.netloc.lower() in {"github.com", "www.github.com"} and parsed.path.startswith(
+        "/kornia/tutorials/blob/master/source/"
+    )
+
+
 def collect_colab_links(external: dict[str, list[str]]) -> None:
     """Collect Colab notebook links from Sphinx RST and Python docstrings and flag stale source/ paths."""
     for path in colab_files():
@@ -135,17 +150,9 @@ def collect_colab_links(external: dict[str, list[str]]) -> None:
             external.setdefault(url, []).append(str(rel))
 
     for url, locs in sorted(external.items()):
-        if STALE_TUTORIALS_SOURCE_RE.search(url):
+        if is_stale_tutorials_source(url):
             where = ", ".join(sorted(set(locs)))
             errors.append(f"{where}: stale kornia/tutorials 'source/' path (moved to 'nbs/'): {url}")
-
-
-def probe_target(url: str) -> str:
-    """Return the URL to probe; rewrite Colab GitHub links to the underlying GitHub file."""
-    m = COLAB_GITHUB_RE.fullmatch(url)
-    if m:
-        return f"https://github.com/{m.group(1)}"
-    return url
 
 
 def probe(url: str) -> tuple[str, object]:
@@ -173,6 +180,8 @@ def main() -> int:  # noqa: C901
     # --offline skips every network probe, so pull requests get a fast,
     # deterministic check. The networked run is scheduled, where a
     # third-party blip costs a red cron job rather than a blocked PR.
+    errors.clear()
+    notes.clear()
     offline = "--offline" in sys.argv
 
     files = markdown_files()
@@ -188,7 +197,11 @@ def main() -> int:  # noqa: C901
         rel = path.relative_to(ROOT)
         text = strip_noncontent(path.read_text(encoding="utf-8"))
 
-        targets = set(LINK_RE.findall(text)) | set(AUTOLINK_RE.findall(text))
+        targets = (
+            set(LINK_RE.findall(text))
+            | set(AUTOLINK_RE.findall(text))
+            | {m.group(0).rstrip(".,;:") for m in COLAB_GITHUB_RE.finditer(text)}
+        )
 
         for target in targets:
             target = target.strip()
