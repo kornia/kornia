@@ -64,6 +64,14 @@ SKIP_DIRS = {".git", "node_modules", ".venv", "target", "__pycache__"}
 # A numbered issue or pull request page of this repository; see the module docstring.
 OWN_NUMBERED_PAGE_RE = re.compile(r"https?://github\.com/kornia/kornia/(?:issues|pull)/\d+/?(?:[#?].*)?")
 
+# Colab links return HTTP 200 for their app shell even when the backing GitHub
+# notebook returns 404. Rewrite them to the underlying GitHub blob URL when
+# probing so missing notebooks fail loudly.
+COLAB_GITHUB_RE = re.compile(
+    r"https?://colab\.(?:research|sandbox)\.google\.com/github/([^/\s]+/[^/\s]+/blob/[^/\s]+/[^\s)>\"'`]+)"
+)
+STALE_TUTORIALS_SOURCE_RE = re.compile(r"https?://[^\s)>\"'`]*kornia/tutorials/blob/master/source/")
+
 # [text](url) and bare <url>
 LINK_RE = re.compile(r"\[[^\]]*\]\(\s*<?([^)\s>]+)>?\s*(?:\"[^\"]*\")?\s*\)")
 AUTOLINK_RE = re.compile(r"<((?:https?://|mailto:)[^>\s]+)>")
@@ -103,10 +111,32 @@ def markdown_files() -> list[Path]:
     return sorted(out)
 
 
+def colab_files() -> list[Path]:
+    """Collect Sphinx RST and Python source files that may contain Colab notebook links."""
+    out: list[Path] = []
+    for base, pattern in (("docs/source", "*.rst"), ("kornia", "*.py")):
+        root_dir = ROOT / base
+        if not root_dir.exists():
+            continue
+        for p in root_dir.rglob(pattern):
+            if any(part in SKIP_DIRS for part in p.parts):
+                continue
+            out.append(p)
+    return sorted(out)
+
+
+def probe_target(url: str) -> str:
+    """Return the URL to probe; rewrite Colab GitHub links to the underlying GitHub file."""
+    m = COLAB_GITHUB_RE.fullmatch(url)
+    if m:
+        return f"https://github.com/{m.group(1)}"
+    return url
+
+
 def probe(url: str) -> tuple[str, object]:
     """Fetch a URL and classify it as ok, dead, or unverified."""
     # Only http/https reach this point: callers filter on the parsed scheme.
-    req = urllib.request.Request(url, headers={"User-Agent": UA}, method="GET")  # noqa: S310
+    req = urllib.request.Request(probe_target(url), headers={"User-Agent": UA}, method="GET")  # noqa: S310
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:  # noqa: S310
             return "ok", resp.status
@@ -167,6 +197,20 @@ def main() -> int:  # noqa: C901
             local = (path.parent / parsed.path).resolve()
             if not local.exists():
                 errors.append(f"{rel}: relative link '{target}' does not exist on disk")
+
+    # Also collect Colab notebook links from Sphinx RST and Python docstrings so
+    # dead notebook paths (which Colab masks with a 200 app shell) are caught.
+    for path in colab_files():
+        rel = path.relative_to(ROOT)
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        for match in COLAB_GITHUB_RE.finditer(text):
+            url = match.group(0).rstrip(".,;:")
+            external.setdefault(url, []).append(str(rel))
+
+    for url, locs in sorted(external.items()):
+        if STALE_TUTORIALS_SOURCE_RE.search(url):
+            where = ", ".join(sorted(set(locs)))
+            errors.append(f"{where}: stale kornia/tutorials 'source/' path (moved to 'nbs/'): {url}")
 
     # Bare email addresses outside markdown link syntax, e.g. in prose.
     for path in files:
