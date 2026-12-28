@@ -1462,10 +1462,10 @@ def invert_affine_transform(matrix: torch.Tensor) -> torch.Tensor:
 
 
 _GET_AFFINE_MATRIX2D_SIGN_MESSAGE = (
-    "Direct calls to `get_affine_matrix2d` with a non-zero `angle` currently rotate clockwise as displayed, opposite "
-    "to `get_rotation_matrix2d`, `rotate` and `Affine`. A future minor release will drop the internal angle negation "
-    "so positive angles rotate counter-clockwise as displayed; negate `angle` after the flip to keep the clockwise "
-    "direction (kornia#4408)."
+    "`get_affine_matrix2d` currently rotates positive angles clockwise as displayed, opposite to "
+    "`get_rotation_matrix2d`, `rotate` and `Affine`. A future minor release will drop the internal angle negation "
+    "so positive angles rotate counter-clockwise. Negate `angle` after the flip to preserve the current direction "
+    "(kornia#4408)."
 )
 
 _GET_AFFINE_MATRIX3D_SIGN_MESSAGE = (
@@ -1474,6 +1474,23 @@ _GET_AFFINE_MATRIX3D_SIGN_MESSAGE = (
     "positive angles follow the right-hand rule like `get_projective_transform` and `rotate3d`; negate `angles` after "
     "the flip to keep the current direction (kornia#4408)."
 )
+
+
+@torch.jit.unused
+def _warn_affine_rotation(angles: torch.Tensor, message: str) -> None:
+    """Inspect angle values only in eager execution, where a host read is possible."""
+    if torch.jit.is_tracing() or is_compiling() or angles.device.type == "meta":
+        return
+    # make_fx can trace real tensors, and fake tensors can report a real device outside FX.
+    from torch._subclasses.fake_tensor import is_fake
+    from torch.fx.experimental.proxy_tensor import get_proxy_mode
+
+    if get_proxy_mode() is not None or is_fake(angles):
+        return
+    if angles.is_cuda and torch.cuda.is_current_stream_capturing():
+        return
+    if bool((angles != 0).any()):
+        warnings.warn(message, FutureWarning, stacklevel=3)
 
 
 def _get_affine_matrix2d(
@@ -1557,14 +1574,8 @@ def get_affine_matrix2d(
 
     """
     transform_h = _get_affine_matrix2d(translations, center, scale, angle, sx, sy)
-    if (
-        not torch.jit.is_scripting()
-        and not torch.jit.is_tracing()
-        and not is_compiling()
-        and angle.device.type != "meta"
-        and bool((angle != 0).any())
-    ):
-        warnings.warn(_GET_AFFINE_MATRIX2D_SIGN_MESSAGE, FutureWarning, stacklevel=2)
+    if not torch.jit.is_scripting():
+        _warn_affine_rotation(angle, _GET_AFFINE_MATRIX2D_SIGN_MESSAGE)
     return transform_h
 
 
@@ -1772,14 +1783,8 @@ def get_affine_matrix3d(
 
     """
     transform_h = _get_affine_matrix3d(translations, center, scale, angles, sxy, sxz, syx, syz, szx, szy)
-    if (
-        not torch.jit.is_scripting()
-        and not torch.jit.is_tracing()
-        and not is_compiling()
-        and angles.device.type != "meta"
-        and bool((angles != 0).any())
-    ):
-        warnings.warn(_GET_AFFINE_MATRIX3D_SIGN_MESSAGE, FutureWarning, stacklevel=2)
+    if not torch.jit.is_scripting():
+        _warn_affine_rotation(angles, _GET_AFFINE_MATRIX3D_SIGN_MESSAGE)
     return transform_h
 
 

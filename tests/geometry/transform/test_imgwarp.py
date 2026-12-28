@@ -2454,6 +2454,57 @@ class TestWarpOnePixelSourceAxis6433(BaseTester):
 class TestAffineRotationSignWarning4408(BaseTester):
     """Direct affine-composer calls with non-zero angles warn ahead of the sign flip (#4408)."""
 
+    @staticmethod
+    def _composer_inputs(dim, device, dtype):
+        fn = getattr(kornia.geometry.transform, f"get_affine_matrix{dim}d")
+        center = torch.zeros(1, dim, device=device, dtype=dtype)
+        angle = torch.tensor([30.0] if dim == 2 else [[0.0, 0.0, 30.0]], device=device, dtype=dtype)
+        return fn, (torch.zeros_like(center), center, torch.ones_like(center), angle)
+
+    @pytest.mark.applies_to(devices=("cpu",), reason="FX capture needs no accelerator")
+    @pytest.mark.parametrize("dim", [2, 3])
+    @pytest.mark.parametrize("mode", ["real", "fake", "symbolic"])
+    def test_fx_capture(self, device, dtype, dim, mode):
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        fn, args = self._composer_inputs(dim, device, dtype)
+        with pytest.warns(FutureWarning, match="4408"):
+            expected = fn(*args)
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", ".*4408", FutureWarning)
+
+            # Give FX exactly the four inputs being traced, omitting the optional shear arguments.
+            def compose(translations, center, scale, angles):
+                return fn(translations, center, scale, angles)
+
+            traced = make_fx(compose, tracing_mode=mode)(*args)
+        self.assert_close(traced(*args), expected)
+
+    @pytest.mark.applies_to(devices=("cpu",), reason="FakeTensorMode simulates CPU tensors")
+    @pytest.mark.parametrize("dim", [2, 3])
+    def test_fake_tensor_without_tracer(self, device, dtype, dim):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        with FakeTensorMode(), warnings.catch_warnings():
+            warnings.filterwarnings("error", ".*4408", FutureWarning)
+            fn, args = self._composer_inputs(dim, device, dtype)
+            assert fn(*args).shape == (1, dim + 1, dim + 1)
+
+    @pytest.mark.applies_to(devices=("cuda",), reason="CUDA graphs need a CUDA device")
+    @pytest.mark.parametrize("dim", [2, 3])
+    def test_cuda_graph_capture(self, device, dtype, dim):
+        fn, args = self._composer_inputs(dim, device, dtype)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream), pytest.warns(FutureWarning, match="4408"):
+            expected = fn(*args)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = fn(*args)
+        graph.replay()
+        self.assert_close(captured, expected)
+
     def test_get_affine_matrix2d_warns_only_for_nonzero_angle(self, device, dtype):
         translations = torch.zeros(2, 2, device=device, dtype=dtype)
         center = torch.zeros(2, 2, device=device, dtype=dtype)
@@ -2491,7 +2542,7 @@ class TestAffineRotationSignWarning4408(BaseTester):
         self.assert_close(mixed[0], torch.eye(3, device=device, dtype=dtype))
         self.assert_close(mixed[1], expected_cw)
 
-        with pytest.warns(FutureWarning, match=r"get_affine_matrix2d.*kornia#4408"):
+        with pytest.warns(FutureWarning, match=r"get_affine_matrix2d.*positive angles clockwise.*kornia#4408"):
             negated = kornia.geometry.transform.get_affine_matrix2d(
                 translations[:1], center[:1], scale[:1], torch.tensor([-30.0], device=device, dtype=dtype)
             )
