@@ -21,7 +21,7 @@ import torch
 from torch import Tensor, nn
 
 from kornia.feature.loftr.utils.coarse_matching import CoarseMatching as _LoFTRCoarseMatching
-from kornia.feature.loftr.utils.coarse_matching import _dual_softmax
+from kornia.feature.loftr.utils.coarse_matching import _native_dual_softmax
 
 INF = 1e9
 
@@ -87,7 +87,7 @@ class CoarseMatching(nn.Module):
                 if mask_c0 is not None and mask_c1 is not None:
                     sim_matrix = sim_matrix.float().masked_fill(~(mask_c0[..., None] * mask_c1[:, None]).bool(), -INF)
         if not self.skip_softmax:
-            sim_matrix = _dual_softmax(sim_matrix)
+            sim_matrix = _native_dual_softmax(sim_matrix)
 
         data.update({"conf_matrix": sim_matrix})
 

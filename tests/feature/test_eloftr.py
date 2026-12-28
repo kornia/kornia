@@ -233,8 +233,8 @@ class TestELoFTR(BaseTester):
     @pytest.mark.parametrize("data", ["loftr_homo"], indirect=True)
     def test_matches_the_upstream_reference(self, device, dtype, data):
         # Upstream EfficientLoFTR at ffd4a4644 on this pair cropped to 448x576, written by
-        # tests/feature/generate_eloftr_reference.py. Reducing the columns separately can change the last bits
-        # of the float32 confidences.
+        # tests/feature/generate_eloftr_reference.py. The CPU matches it to float32 rounding: bitwise with torch 2.14,
+        # within one unit in the last place with 2.15.
         expected = load_reference_data("eloftr_outdoor")
         images = {name: data[name][..., :448, :576].to(device, dtype) for name in ("image0", "image1")}
         eloftr = EfficientLoFTR().to(device, dtype).eval()

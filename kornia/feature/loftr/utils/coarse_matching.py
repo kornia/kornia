@@ -21,6 +21,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from kornia.core.utils import _needs_derivatives
+
 INF = 1e9
 
 
@@ -33,23 +35,15 @@ def _masked_similarity(dtype: torch.dtype) -> float:
     return -min(INF, torch.finfo(dtype).max)
 
 
-def _dual_softmax(sim: torch.Tensor) -> torch.Tensor:
-    """Multiply row and column probabilities, reusing the similarity buffer when autograd is off."""
+def _native_dual_softmax(sim: torch.Tensor) -> torch.Tensor:
+    """Multiply native softmaxes, reusing the temporary similarity matrix during inference."""
+    # Rounding the exponentials to FP16 before normalization can change the mutual nearest neighbour.
+    # Both grad modes must use the same kernels. An out= call bypasses autocast, so use it only
+    # when the row softmax kept the input dtype and neither backward nor forward AD needs the logits.
     rows = F.softmax(sim, dim=2)
-    if sim.requires_grad:
-        if sim.dtype == torch.float16:
-            # Keep the native backward, including its full-precision normalization.
-            return rows * F.softmax(sim, dim=1)
-        cols = torch.exp(sim - sim.amax(dim=1, keepdim=True))
-        return rows * (cols / cols.sum(dim=1, keepdim=True))
-
-    # Contiguous passes over the coarse grid are faster than softmax(dim=1) on CUDA. Reuse sim
-    # unless autocast promoted the row softmax, in which case normalize both axes in that dtype.
-    cols = sim.to(rows.dtype)
-    cols.sub_(cols.amax(dim=1, keepdim=True)).exp_()
-    # Even after subtracting the maximum, a column of 65536 equal logits overflows a float16 sum.
-    sum_dtype = torch.float32 if cols.dtype == torch.float16 else cols.dtype
-    return rows.mul_(cols.div_(cols.sum(dim=1, keepdim=True, dtype=sum_dtype)))
+    if rows.dtype != sim.dtype or _needs_derivatives(sim):
+        return rows * F.softmax(sim, dim=1)
+    return rows.mul_(torch.softmax(sim, dim=1, out=sim))
 
 
 def mask_border(m: torch.Tensor, b: int, v: Union[torch.Tensor, float, bool]) -> None:
@@ -205,7 +199,20 @@ class CoarseMatching(nn.Module):
             sim_matrix = torch.einsum("nlc,nsc->nls", feat_c0, feat_c1).div_(self.temperature)
             if invalid is not None:
                 sim_matrix.masked_fill_(invalid, _masked_similarity(sim_matrix.dtype))
-            conf_matrix = _dual_softmax(sim_matrix)
+            if sim_matrix.dtype == torch.float16:
+                conf_matrix = _native_dual_softmax(sim_matrix)
+            else:
+                # softmax(dim=1) as exp(sim - column max) / column sum: PyTorch's dim-1 softmax kernel is several
+                # times slower on (L, S) similarity matrices than these contiguous passes.
+                conf_matrix = F.softmax(sim_matrix, 2)
+                if sim_matrix.requires_grad:
+                    col_exp = torch.exp(sim_matrix - sim_matrix.amax(dim=1, keepdim=True))
+                    conf_matrix = col_exp / col_exp.sum(dim=1, keepdim=True) * conf_matrix
+                else:
+                    # Without autograd, in place: two (L, S) matrices alive instead of four, which also keeps the
+                    # CUDA caching allocator from re-reserving them for every new pair of image sizes.
+                    col_exp = sim_matrix.sub_(sim_matrix.amax(dim=1, keepdim=True)).exp_()
+                    conf_matrix.mul_(col_exp.div_(col_exp.sum(dim=1, keepdim=True)))
             # Fully masked rows/columns can still receive softmax mass; masked cells are never valid matches.
             if invalid is not None:
                 conf_matrix.masked_fill_(invalid, 0.0)

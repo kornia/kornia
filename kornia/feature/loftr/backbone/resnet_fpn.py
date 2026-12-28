@@ -21,8 +21,6 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from kornia.feature._layout import _patch_conv_layout
-
 
 def _upsample_and_add(coarse: torch.Tensor, lateral: torch.Tensor) -> torch.Tensor:
     """Crop the doubled map to the skip size and release it before the following convolutions."""
@@ -148,10 +146,8 @@ class ResNetFPN_8_2(nn.Module):
             List containing coarse feature map with shape ``(B, C_c, H/8, W/8)``
             and fine feature map with shape ``(B, C_f, H/2, W/2)``.
         """
-        # Use the patch networks' convolution layout for the high-resolution stem. Return to NCHW
-        # before the strided blocks and their 1x1 projections, which need a different layout.
-        x1 = self.relu(self.bn1(self.conv1(_patch_conv_layout(x))))
-        x1 = self.layer1(x1).contiguous()  # 1/2
+        x1 = self.relu(self.bn1(self.conv1(x)))
+        x1 = self.layer1(x1)  # 1/2
         x2 = self.layer2(x1)  # 1/4
         x3_out = self.layer3_outconv(self.layer3(x2))  # 1/8
 
