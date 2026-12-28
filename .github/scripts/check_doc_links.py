@@ -125,6 +125,21 @@ def colab_files() -> list[Path]:
     return sorted(out)
 
 
+def collect_colab_links(external: dict[str, list[str]]) -> None:
+    """Collect Colab notebook links from Sphinx RST and Python docstrings and flag stale source/ paths."""
+    for path in colab_files():
+        rel = path.relative_to(ROOT)
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        for match in COLAB_GITHUB_RE.finditer(text):
+            url = match.group(0).rstrip(".,;:")
+            external.setdefault(url, []).append(str(rel))
+
+    for url, locs in sorted(external.items()):
+        if STALE_TUTORIALS_SOURCE_RE.search(url):
+            where = ", ".join(sorted(set(locs)))
+            errors.append(f"{where}: stale kornia/tutorials 'source/' path (moved to 'nbs/'): {url}")
+
+
 def probe_target(url: str) -> str:
     """Return the URL to probe; rewrite Colab GitHub links to the underlying GitHub file."""
     m = COLAB_GITHUB_RE.fullmatch(url)
@@ -198,19 +213,7 @@ def main() -> int:  # noqa: C901
             if not local.exists():
                 errors.append(f"{rel}: relative link '{target}' does not exist on disk")
 
-    # Also collect Colab notebook links from Sphinx RST and Python docstrings so
-    # dead notebook paths (which Colab masks with a 200 app shell) are caught.
-    for path in colab_files():
-        rel = path.relative_to(ROOT)
-        text = path.read_text(encoding="utf-8", errors="ignore")
-        for match in COLAB_GITHUB_RE.finditer(text):
-            url = match.group(0).rstrip(".,;:")
-            external.setdefault(url, []).append(str(rel))
-
-    for url, locs in sorted(external.items()):
-        if STALE_TUTORIALS_SOURCE_RE.search(url):
-            where = ", ".join(sorted(set(locs)))
-            errors.append(f"{where}: stale kornia/tutorials 'source/' path (moved to 'nbs/'): {url}")
+    collect_colab_links(external)
 
     # Bare email addresses outside markdown link syntax, e.g. in prose.
     for path in files:
