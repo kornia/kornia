@@ -258,7 +258,7 @@ def adjust_saturation(image: torch.Tensor, factor: Union[float, torch.Tensor]) -
         Adjusted image with shape ``(*, 3, H, W)``.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/image_enhancement.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/enhance-adjust_saturation/>`__.
 
     See Also:
         - :func:`adjust_saturation_with_gray_subtraction`: blends with the gray image instead of scaling the HSV
@@ -387,7 +387,7 @@ def adjust_hue(image: torch.Tensor, factor: Union[float, torch.Tensor]) -> torch
         Adjusted image with shape ``(*, 3, H, W)``.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/image_enhancement.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/enhance-adjust_hue/>`__.
 
     See Also:
         - :func:`adjust_hue_raw`: the same shift on an HSV image.
@@ -447,7 +447,7 @@ def adjust_gamma(
         Adjusted image with the shape of ``input``.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/image_enhancement.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/enhance-adjust_gamma/>`__.
 
     .. note::
        The non-negativity check on ``gamma``/``gain`` reads a CPU value during the call and raises
@@ -575,7 +575,7 @@ def adjust_contrast(image: torch.Tensor, factor: Union[float, torch.Tensor], cli
         Adjusted image with the shape of ``image``.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/image_enhancement.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/enhance-adjust_contrast/>`__.
 
     .. note::
        The non-negativity check on ``factor`` reads a CPU value during the call and raises
@@ -709,7 +709,7 @@ def adjust_brightness(
         Adjusted image with the shape of ``image``.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/image_enhancement.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/enhance-adjust_brightness/>`__.
 
     See Also:
         - :func:`adjust_brightness_accumulative`: multiplies instead of adding.

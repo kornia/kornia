@@ -67,7 +67,7 @@ def spatial_gradient(input: torch.Tensor, mode: str = "sobel", order: int = 1, n
         for ``order=2``.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/filtering_edges.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/filters-spatial_gradient/>`__.
 
     See Also:
         - :class:`SpatialGradient`: the module form.
@@ -232,7 +232,7 @@ def sobel(input: torch.Tensor, normalized: bool = True, eps: float = 1e-6) -> to
         the gradient magnitudes, with shape ``(B, C, H, W)``.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/filtering_edges.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/filters-sobel/>`__.
 
     See Also:
         - :class:`Sobel`: the module form.

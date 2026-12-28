@@ -17,7 +17,7 @@ except that :func:`rgb_to_xyz` takes linear RGB and the ``*rgb255*`` helpers use
 hue is measured in radians. The conversion pages define the remaining channel orders and ranges.
 
 .. note::
-   Check a tutorial for color space conversions `here <https://www.kornia.org/tutorials/nbs/hello_world_tutorial.html>`__.
+   Try color space conversions interactively in the `Playground <https://www.kornia.org/playground/ops/color-rgb_to_hsv/>`__.
 
 .. list-table::
    :widths: 30 70

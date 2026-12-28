@@ -144,7 +144,7 @@ def box_blur(
         the blurred image with shape ``(B, C, H, W)``.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/filtering_operators.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/filters-box_blur/>`__.
 
     See Also:
         - :class:`BoxBlur`: the module form.
