@@ -296,6 +296,14 @@ children that support them. The default mask options ``resample``, ``align_corne
 also accepted for pipelines without interpolation. Unknown container options emit the same warning.
 :class:`~kornia.augmentation.AugmentationSequential` checks the options of a data key only in calls that pass that
 data key. A forward call always keeps the ``INPUT`` options, since its matrix collection reads them.
+Rigid annotation handlers inherit the effective image parameter draw unless that label key explicitly
+overrides a parameter. These inherited values are call-local: a label's ``save_kwargs=True``
+saves only that label's explicit parameter overrides, not the image's temporary overrides.
+In a multi-key container, label saves are published after successful dispatch (including all deferred
+mask-list samples), in data-key dispatch order. If several label keys explicitly save the same parameter,
+the last such write wins; the other labels still use their own effective draw during that call.
+TPS coordinate annotations instead share the authoritative image controls, which only the image
+dispatch may save.
 
 Validation does not expand which overrides a method consumes: matrix recomputation continues to consume
 flag overrides only, and policy image operations retain their existing override behavior. Shared options

@@ -719,14 +719,18 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 if key in present
             }
             outputs: List[DataType] = in_args
+            label_saves: list[tuple[Dict[str, Any], Dict[str, Any]]] = []
             for param in params[::-1]:
                 module = self.get_submodule(param.name)
-                outputs = self.transform_op.inverse(*outputs, module=module, param=param, extra_args=extra_args)
+                outputs = self.transform_op.inverse(
+                    *outputs, module=module, param=param, extra_args=extra_args, _label_saves=label_saves
+                )
                 if len(self.transform_op.data_keys) == 1 or not isinstance(outputs, (list, tuple)):
                     # One data key can itself hold a mask list; keep it as one argument for the next child.
                     outputs = [outputs]
 
             outputs = self._arguments_postproc(args, outputs, data_keys=self.transform_op.data_keys)
+            _publish_label_saves(label_saves)
 
         finally:
             self.transform_op.data_keys = original_data_keys
@@ -1181,6 +1185,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             }
             tps_state = self._tps_frame_state(original_data_keys)
             outputs: Union[torch.Tensor, List[DataType]] = in_args
+            label_saves: list[tuple[Dict[str, Any], Dict[str, Any]]] = []
             for param in params:
                 module = self.get_submodule(param.name)
                 if (
@@ -1193,7 +1198,6 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     )
                 ):
                     param = _remember_repeated_draws(module, param, set())
-                label_saves: list[tuple[Dict[str, Any], Dict[str, Any]]] = []
                 outputs = self.transform_op.transform(
                     *outputs,
                     module=module,
@@ -1212,8 +1216,6 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     extra_args=extra_args.get(DataKey.INPUT),
                     image_transformed=DataKey.INPUT in original_data_keys,
                 )
-                # Collect the actual image matrix before publishing independently saved label overrides.
-                _publish_label_saves(label_saves)
 
             if input_first_order != list(range(len(input_first_order))):
                 restore_order = [input_first_order.index(i) for i in range(len(input_first_order))]
@@ -1221,6 +1223,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 self.transform_op.data_keys = original_data_keys
 
             outputs = self._arguments_postproc(args, outputs, data_keys=original_data_keys)
+            # Deferred list masks also finish in postprocessing. Only publish once all labels succeeded.
+            _publish_label_saves(label_saves)
             self._publish_tps_state(tps_state)
         finally:
             self.transform_op.data_keys = self.data_keys

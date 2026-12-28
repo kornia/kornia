@@ -367,6 +367,349 @@ class TestDenseGeometricConventions(BaseTester):
         # The effective override is call-local; replay must not silently replace the saved draw.
         assert leaf["batch_prob"].tolist() == saved_gate
 
+    @pytest.mark.parametrize("container", ["direct", "image", "augmentation"])
+    @pytest.mark.parametrize("label", ["mask", "mask_list", "bbox_xyxy_edge", "keypoints"])
+    @pytest.mark.parametrize("explicit", ["none", "angle", "gate", "both", "same"])
+    @pytest.mark.parametrize("label_save", [False, True])
+    @pytest.mark.parametrize("image_save", [False, True])
+    def test_label_save_only_persists_its_explicit_draw(
+        self, device, dtype, container, label, explicit, label_save, image_save
+    ):
+        # Use a draw with nontrivial inherited gate and angle. A label can read both, but its
+        # save flag may only publish the parameters it explicitly overrides, including on replay.
+        image = torch.zeros(2, 1, 7, 7, device=device, dtype=dtype)
+        image[:, 0, 3, 1] = 1
+        key = DataKey.MASK if label == "mask_list" else DataKey.get(label)
+        payload = {
+            "mask": image.clone(),
+            "mask_list": list(image.clone()),
+            "bbox_xyxy_edge": image.new_tensor([[[1.0, 3.0, 2.0, 4.0]], [[1.0, 3.0, 2.0, 4.0]]]),
+            "keypoints": image.new_tensor([[[1.0, 3.0]], [[1.0, 3.0]]]),
+        }[label]
+        image_values = {"batch_prob": torch.tensor([1.0, 0.0], device=device), "angle": image.new_tensor([90.0, -90.0])}
+        label_values = {}
+        if explicit in ("angle", "both"):
+            label_values["angle"] = image.new_tensor([-90.0, 90.0])
+        if explicit in ("gate", "both"):
+            label_values["batch_prob"] = torch.tensor([0.0, 1.0], device=device)
+        if explicit == "same":
+            label_values.update(image_values)
+        effective = {**image_values, **label_values}
+        options = {
+            DataKey.INPUT: {**image_values, "save_kwargs": image_save},
+            key: {**label_values, "save_kwargs": label_save},
+        }
+
+        def make_sequence(extra_args):
+            child = K.RandomAffine((0.0, 0.0), p=0.5)
+            module = {
+                "direct": lambda: child,
+                "image": lambda: K.ImageSequential(child),
+                "augmentation": lambda: K.AugmentationSequential(child),
+            }[container]()
+            return K.AugmentationSequential(module, data_keys=["input", key], extra_args=extra_args)
+
+        def fresh_params(seq):
+            params = seq.forward_parameters(image.shape)
+            leaf = params[0].data if container == "direct" else params[0].data[0].data
+            leaf["batch_prob"] = torch.ones_like(leaf["batch_prob"])
+            leaf["angle"] = torch.zeros_like(leaf["angle"])
+            return params, leaf
+
+        def comparable(data):
+            return (
+                torch.cat([entry.unsqueeze(0) if entry.ndim == 3 else entry for entry in data])
+                if isinstance(data, list)
+                else data
+            )
+
+        def assert_saved(leaf, initial, paired):
+            expected = dict(initial)
+            if paired and image_save:
+                expected.update(image_values)
+            if label_save:
+                expected.update(label_values)
+            for name, value in expected.items():
+                self.assert_close(leaf[name], value, atol=0, rtol=0)
+
+        # Reference has no inherited or explicit kwargs. Its saved draw already has the effective
+        # values, so comparing to it is independent of the new override propagation path.
+        reference = make_sequence({})
+        ref_params, ref_leaf = fresh_params(reference)
+        ref_leaf.update(effective)
+        expected_label = reference(payload, params=ref_params, data_keys=[key])
+
+        seq = make_sequence(options)
+        params, leaf = fresh_params(seq)
+        initial = {name: value.clone() for name, value in leaf.items()}
+        out, moved = seq(image, payload, params=params)
+        assert out.flatten(1).argmax(-1).tolist() == [10, 22]
+        self.assert_close(comparable(moved), comparable(expected_label))
+        assert_saved(leaf, initial, paired=True)
+
+        params, leaf = fresh_params(seq)
+        initial = {name: value.clone() for name, value in leaf.items()}
+        restored_image, restored_label = seq.inverse(out, moved, params=params)
+        self.assert_close(restored_image, image)
+        self.assert_close(comparable(restored_label), comparable(payload))
+        assert_saved(leaf, initial, paired=True)
+
+        # Fresh annotation-only forward and inverse must neither require an image matrix in
+        # memory nor save the image-owned overrides, even if the image key requests saving.
+        replay = make_sequence(options)
+        params, leaf = fresh_params(replay)
+        initial = {name: value.clone() for name, value in leaf.items()}
+        moved = replay(payload, params=params, data_keys=[key])
+        self.assert_close(comparable(moved), comparable(expected_label))
+        assert_saved(leaf, initial, paired=False)
+        params, leaf = fresh_params(replay)
+        initial = {name: value.clone() for name, value in leaf.items()}
+        restored = replay.inverse(moved, params=params, data_keys=[key])
+        self.assert_close(comparable(restored), comparable(payload))
+        assert_saved(leaf, initial, paired=False)
+
+    @pytest.mark.parametrize("container", ["direct", "image", "augmentation"])
+    @pytest.mark.parametrize("as_list", [False, True])
+    @pytest.mark.parametrize("reverse_order", [False, True])
+    def test_label_draw_saves_do_not_affect_siblings_or_deferred_mask_steps(
+        self, device, dtype, container, as_list, reverse_order
+    ):
+        image = torch.zeros(2, 1, 7, 7, device=device, dtype=dtype)
+        image[:, 0, 3, 1] = 1
+        boxes = image.new_tensor([[[1.0, 3.0, 2.0, 4.0]], [[1.0, 3.0, 2.0, 4.0]]])
+        points = image.new_tensor([[[1.5, 3.5]], [[1.5, 3.5]]])
+        children = (K.RandomAffine((0.0, 0.0), p=0.5), K.RandomAffine((0.0, 0.0), p=0.5))
+        modules = {
+            "direct": lambda: children,
+            "image": lambda: (K.ImageSequential(*children),),
+            "augmentation": lambda: (K.AugmentationSequential(*children),),
+        }[container]()
+        keys = ["input", "mask", "bbox_xyxy_edge", "keypoints_edge"]
+        seq = K.AugmentationSequential(
+            *modules,
+            data_keys=keys,
+            extra_args={
+                DataKey.INPUT: {
+                    "batch_prob": torch.tensor([1.0, 0.0], device=device),
+                    "angle": image.new_tensor([90.0, -90.0]),
+                },
+                DataKey.MASK: {"batch_prob": torch.tensor([0.0, 1.0], device=device), "save_kwargs": True},
+                DataKey.BBOX_XYXY_EDGE: {"save_kwargs": True},
+                DataKey.KEYPOINTS_EDGE: {"save_kwargs": True},
+            },
+        )
+        params = seq.forward_parameters(image.shape)
+        leaves = [item.data for item in (params if container == "direct" else params[0].data)]
+        for leaf in leaves:
+            leaf["batch_prob"].fill_(1.0)
+        mask = list(image.clone()) if as_list else image.clone()
+        inputs = [image, mask, boxes, points]
+        if reverse_order:
+            keys, inputs = keys[::-1], inputs[::-1]
+        result = seq(*inputs, data_keys=keys, params=params)
+        out, labels, bounds, moved = result[::-1] if reverse_order else result
+        assert out.flatten(1).argmax(-1).tolist() == [26, 22]
+        assert (torch.cat(labels) if as_list else labels).flatten(1).argmax(-1).tolist() == [22, 26]
+        self.assert_close(bounds, image.new_tensor([[[5.0, 3.0, 6.0, 4.0]], [[1.0, 3.0, 2.0, 4.0]]]))
+        self.assert_close(moved, image.new_tensor([[[5.5, 3.5]], [[1.5, 3.5]]]))
+        for leaf in leaves:
+            assert leaf["batch_prob"].tolist() == [0.0, 1.0]
+            assert leaf["angle"].tolist() == [0.0, 0.0]
+            leaf["batch_prob"] = torch.ones_like(leaf["batch_prob"])
+        result = seq.inverse(*result, data_keys=keys, params=params)
+        out, labels, bounds, moved = result[::-1] if reverse_order else result
+        self.assert_close(out, image)
+        self.assert_close(torch.cat(labels) if as_list else labels, image)
+        self.assert_close(bounds, boxes)
+        self.assert_close(moved, points)
+        for leaf in leaves:
+            assert leaf["batch_prob"].tolist() == [0.0, 1.0]
+            assert leaf["angle"].tolist() == [0.0, 0.0]
+
+    @pytest.mark.parametrize("container", ["direct", "image", "augmentation"])
+    @pytest.mark.parametrize("as_list", [False, True])
+    @pytest.mark.parametrize("mask_last", [False, True])
+    def test_label_save_order_records_explicit_restoration_of_image_values(
+        self, device, dtype, container, as_list, mask_last
+    ):
+        image = torch.zeros(2, 1, 7, 7, device=device, dtype=dtype)
+        image[:, 0, 3, 1] = 1
+        points = image.new_tensor([[[1.0, 3.0]], [[1.0, 3.0]]])
+        image_values = {"batch_prob": torch.tensor([1.0, 0.0], device=device), "angle": image.new_tensor([90.0, -90.0])}
+        mask_values = {"batch_prob": torch.tensor([0.0, 1.0], device=device), "angle": image.new_tensor([-90.0, 90.0])}
+        child = K.RandomAffine((0.0, 0.0), p=0.5)
+        module = {
+            "direct": lambda: child,
+            "image": lambda: K.ImageSequential(child),
+            "augmentation": lambda: K.AugmentationSequential(child),
+        }[container]()
+        seq = K.AugmentationSequential(
+            module,
+            data_keys=["input", "mask", "keypoints"],
+            extra_args={
+                DataKey.INPUT: {**image_values, "save_kwargs": True},
+                DataKey.MASK: {**mask_values, "save_kwargs": True},
+                # Use the same actual objects as the saved image draw. This is still an explicit write
+                # which must supersede the mask's earlier write if it is dispatched later.
+                DataKey.KEYPOINTS: {**image_values, "save_kwargs": True},
+            },
+        )
+        params = seq.forward_parameters(image.shape)
+        leaf = params[0].data if container == "direct" else params[0].data[0].data
+        leaf["batch_prob"].fill_(1.0)
+        mask = list(image.clone()) if as_list else image.clone()
+        keys = ["input", "keypoints", "mask"] if mask_last else ["input", "mask", "keypoints"]
+        result = seq(image, *((points, mask) if mask_last else (mask, points)), params=params, data_keys=keys)
+        out, moved, labels = result if mask_last else (result[0], result[2], result[1])
+        expected = mask_values if mask_last else image_values
+        assert out.flatten(1).argmax(-1).tolist() == [10, 22]
+        assert (torch.cat(labels) if as_list else labels).flatten(1).argmax(-1).tolist() == [22, 10]
+        self.assert_close(moved, image.new_tensor([[[3.0, 1.0]], [[1.0, 3.0]]]))
+        for key, value in expected.items():
+            assert leaf[key] is value
+        leaf["batch_prob"] = torch.ones_like(leaf["batch_prob"])
+        leaf["angle"] = torch.zeros_like(leaf["angle"])
+        result = seq.inverse(*result, params=params, data_keys=keys)
+        out, moved, labels = result if mask_last else (result[0], result[2], result[1])
+        self.assert_close(out, image)
+        self.assert_close(torch.cat(labels) if as_list else labels, image)
+        self.assert_close(moved, points)
+        for key, value in expected.items():
+            assert leaf[key] is value
+
+    @pytest.mark.parametrize("container", ["direct", "image", "augmentation"])
+    @pytest.mark.parametrize("as_list", [False, True])
+    @pytest.mark.parametrize("reverse_order", [False, True])
+    def test_label_save_is_not_visible_to_later_use_of_an_aliased_rigid_draw(
+        self, device, dtype, container, as_list, reverse_order
+    ):
+        from kornia.augmentation.container.params import ParamItem
+
+        image = torch.zeros(2, 1, 7, 7, device=device, dtype=dtype)
+        image[:, 0, 3, 1] = 1
+        points = image.new_tensor([[[1.0, 3.0]], [[1.0, 3.0]]])
+        children = (K.RandomAffine((90.0, 90.0), p=0.5), K.RandomAffine((90.0, 90.0), p=0.5))
+        modules = {
+            "direct": lambda: children,
+            "image": lambda: (K.ImageSequential(*children),),
+            "augmentation": lambda: (K.AugmentationSequential(*children),),
+        }[container]()
+        seq = K.AugmentationSequential(
+            *modules,
+            data_keys=["input", "mask", "keypoints"],
+            extra_args={
+                DataKey.MASK: {"batch_prob": torch.tensor([0.0, 1.0], device=device), "save_kwargs": True},
+                DataKey.KEYPOINTS: {"save_kwargs": True},
+            },
+        )
+        params = seq.forward_parameters(image.shape)
+        items = params if container == "direct" else params[0].data
+        # Reuse one rigid draw on the same canvas. Saving one label's override must not change
+        # what another image or annotation sees until the enclosing call is complete.
+        items[1] = ParamItem(items[1].name, items[0].data)
+        leaf = items[0].data
+        leaf["batch_prob"] = torch.tensor([1.0, 0.0], device=device)
+        mask = list(image.clone()) if as_list else image.clone()
+        keys, args = ["input", "mask", "keypoints"], [image, mask, points]
+        if reverse_order:
+            keys, args = keys[::-1], args[::-1]
+        result = seq(*args, params=params, data_keys=keys)
+        out, labels, moved = result[::-1] if reverse_order else result
+        assert out.flatten(1).argmax(-1).tolist() == [26, 22]
+        assert (torch.cat(labels) if as_list else labels).flatten(1).argmax(-1).tolist() == [22, 26]
+        self.assert_close(moved, image.new_tensor([[[5.0, 3.0]], [[1.0, 3.0]]]))
+        assert leaf["batch_prob"].tolist() == [0.0, 1.0]
+        leaf["batch_prob"] = torch.tensor([1.0, 0.0], device=device)
+        result = seq.inverse(*result, params=params, data_keys=keys)
+        out, labels, moved = result[::-1] if reverse_order else result
+        self.assert_close(out, image)
+        self.assert_close(torch.cat(labels) if as_list else labels, image)
+        self.assert_close(moved, points)
+        assert leaf["batch_prob"].tolist() == [0.0, 1.0]
+
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("as_list", [False, True])
+    @pytest.mark.parametrize("inverse", [False, True])
+    def test_label_saves_rollback_if_later_mask_processing_raises(self, device, dtype, nested, as_list, inverse):
+        class FailingMask(K.RandomAffine):
+            def transform_masks(self, input, params, flags, transform=None, **kwargs):
+                if input.max() > 1.5:
+                    raise RuntimeError("forced later mask failure")
+                return super().transform_masks(input, params, flags, transform, **kwargs)
+
+            def inverse_masks(self, input, params, flags, transform=None, **kwargs):
+                if input.max() > 1.5:
+                    raise RuntimeError("forced later mask failure")
+                return super().inverse_masks(input, params, flags, transform, **kwargs)
+
+        image = torch.zeros(2, 1, 7, 7, device=device, dtype=dtype)
+        image[:, 0, 3, 1] = 1
+        bad_mask = image.clone()
+        bad_mask[1] *= 2
+        child, failing = K.RandomAffine((0.0, 0.0), p=0.5), FailingMask((0.0, 0.0), p=0.5)
+        children = (failing, child) if inverse else (child, failing)
+        seq = K.AugmentationSequential(
+            *((K.ImageSequential(*children),) if nested else children),
+            data_keys=["input", "mask"],
+            extra_args={
+                DataKey.INPUT: {
+                    "batch_prob": torch.tensor([1.0, 0.0], device=device),
+                    "angle": image.new_tensor([90.0, -90.0]),
+                },
+                DataKey.MASK: {"batch_prob": torch.tensor([0.0, 1.0], device=device), "save_kwargs": True},
+            },
+        )
+        params = seq.forward_parameters(image.shape)
+        leaves = [item.data for item in (params[0].data if nested else params)]
+        for leaf in leaves:
+            leaf["batch_prob"].fill_(1.0)
+        originals = [{key: value.clone() for key, value in leaf.items()} for leaf in leaves]
+        operation = seq.inverse if inverse else seq
+        with pytest.raises(RuntimeError, match="forced later mask failure"):
+            operation(image, list(bad_mask) if as_list else bad_mask, params=params)
+        for leaf, original in zip(leaves, originals):
+            for key, value in original.items():
+                self.assert_close(leaf[key], value, atol=0, rtol=0)
+        operation(image, list(image.clone()) if as_list else image.clone(), params=params)
+        for leaf in leaves:
+            assert leaf["batch_prob"].tolist() == [0.0, 1.0]
+            assert leaf["angle"].tolist() == [0.0, 0.0]
+
+    @pytest.mark.parametrize("data_format", ["BTCHW", "BCTHW"])
+    @pytest.mark.parametrize("same_on_frame", [False, True])
+    def test_video_label_save_does_not_persist_inherited_frame_draw(self, device, dtype, data_format, same_on_frame):
+        video = torch.zeros(2, 2, 1, 7, 7, device=device, dtype=dtype)
+        video[:, :, 0, 3, 1] = 1
+        if data_format == "BCTHW":
+            video = video.transpose(1, 2)
+        boxes = video.new_tensor([1.0, 3.0, 2.0, 4.0]).expand(2, 2, 1, 4).clone()
+        points = video.new_tensor([1.5, 3.5]).expand(2, 2, 1, 2).clone()
+        seq = K.AugmentationSequential(
+            K.VideoSequential(K.RandomAffine((0.0, 0.0), p=0.5), data_format=data_format, same_on_frame=same_on_frame),
+            data_keys=["input", "mask", "bbox_xyxy_edge", "keypoints_edge"],
+            extra_args={
+                DataKey.INPUT: {
+                    "batch_prob": torch.tensor([1.0, 0.0, 0.0, 1.0], device=device),
+                    "angle": video.new_tensor([90.0, -90.0, 90.0, -90.0]),
+                },
+                DataKey.MASK: {"save_kwargs": True},
+                DataKey.BBOX_XYXY_EDGE: {"save_kwargs": True},
+                DataKey.KEYPOINTS_EDGE: {"save_kwargs": True},
+            },
+        )
+        params = seq.forward_parameters(video.shape)
+        leaf = params[0].data[0].data
+        leaf["batch_prob"].fill_(1.0)
+        out, mask, bounds, moved = seq(video, video.clone(), boxes, points, params=params)
+        self.assert_close(out, mask)
+        self.assert_close(moved, video.new_tensor([[[[3.5, 1.5]], [[1.5, 3.5]]], [[[1.5, 3.5]], [[3.5, 5.5]]]]))
+        for actual, expected in zip(
+            seq.inverse(out, mask, bounds, moved, params=params), (video, video, boxes, points)
+        ):
+            self.assert_close(actual, expected)
+        assert leaf["batch_prob"].tolist() == [1.0] * 4
+        assert leaf["angle"].tolist() == [0.0] * 4
+
     @pytest.mark.parametrize("as_list", [False, True])
     @pytest.mark.parametrize("nested", [False, True])
     def test_mask_replay_inherits_non_gate_parameter_overrides(self, device, dtype, as_list, nested):
@@ -1082,6 +1425,8 @@ class TestDenseGeometricConventions(BaseTester):
             self.assert_close(actual, target)
         assert result[0].flatten(1).argmax(-1).tolist() == [10, 22]
         assert result[1].flatten(1).argmax(-1).tolist() == ([22, 38] if independent_mask else [10, 22])
+        assert leaf["angle"].tolist() == [0.0, 0.0]
+        assert leaf["batch_prob"].tolist() == ([0.0, 1.0] if independent_mask else [1.0, 1.0])
 
     @pytest.mark.parametrize("nested", [False, True])
     def test_tps_realized_canvas_dynamo(self, device, dtype, torch_optimizer, nested):

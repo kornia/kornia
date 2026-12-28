@@ -135,10 +135,12 @@ class _TPSFrameState:
 
 
 class _TPSImageOptions(NamedTuple):
-    """Internal carrier for image-level controls forwarded to coordinate handlers."""
+    """Internal image draw and the enclosing label-save transaction."""
 
     options: Dict[str, Any]
     state: Optional[_TPSFrameState] = None
+    is_label: bool = False
+    label_saves: Optional[list[tuple[Dict[str, Any], Dict[str, Any]]]] = None
 
 
 class _ImageDraw(ParamItem):
@@ -237,33 +239,50 @@ def _filter_child_options(module: nn.Module, extra_args: Optional[Dict[str, Any]
             # The image call is authoritative for TPS controls. Label-key copies must not create a second warp.
             for key in _TPS_CONTROL_KEYS:
                 filtered.pop(key, None)
-            filtered = {
-                **filtered,
-                **{
-                    key: value
-                    for key, value in image_options.options.items()
-                    if key in _TPS_CONTROL_KEYS and key in supported
-                },
-            }
+            if image_options.is_label:
+                # Keep the inherited image controls apart from label kwargs: only the image may
+                # persist the TPS draw. The annotation dispatcher resolves their effective values.
+                filtered[_TPS_IMAGE_OPTIONS] = _TPSImageOptions(
+                    {
+                        key: value
+                        for key, value in image_options.options.items()
+                        if key in _TPS_CONTROL_KEYS and key in supported
+                    },
+                    state=image_options.state,
+                    is_label=True,
+                    label_saves=image_options.label_saves,
+                )
+            else:
+                filtered = {
+                    **filtered,
+                    **{
+                        key: value
+                        for key, value in image_options.options.items()
+                        if key in _TPS_CONTROL_KEYS and key in supported
+                    },
+                }
         # The realized canvas has one owner: the image dispatch records it for this call.
         filtered.pop("forward_input_shape", None)
     elif image_options is not None:
-        if isinstance(module, (K.RigidAffineAugmentationBase2D, K.RigidAffineAugmentationBase3D)) and not isinstance(
-            module, K.IntensityAugmentationBase2D
-        ):
-            # Share the actual image parameter draw by default. Mask-specific overrides were removed from the
-            # carrier at dispatch; explicit per-key coordinate overrides remain supported.
-            parameter_keys = _parameter_keys(param.data)
-            for key, value in image_options.options.items():
-                if key in parameter_keys and key != "forward_input_shape":
-                    filtered.setdefault(key, value)
-            if "batch_prob" in image_options.options and "batch_prob" in parameter_keys:
-                filtered["batch_prob"] = image_options.options["batch_prob"]
         if isinstance(module, K.container.ImageSequentialBase) or any(
             isinstance(child, K.RandomThinPlateSpline) for child in module.modules()
         ):
             filtered[_TPS_IMAGE_OPTIONS] = image_options
             filtered.pop("forward_input_shape", None)
+        elif image_options.is_label:
+            if isinstance(
+                module, (K.RigidAffineAugmentationBase2D, K.RigidAffineAugmentationBase3D)
+            ) and not isinstance(module, K.IntensityAugmentationBase2D):
+                # Do not inject inherited values into kwargs: save_kwargs belongs to this label key.
+                filtered[_TPS_IMAGE_OPTIONS] = image_options
+            elif image_options.label_saves is not None and isinstance(
+                module, (_AugmentationBase, K.auto.operations.OperationBase)
+            ):
+                # These children participate in saving their own parameters, but do not inherit
+                # geometry from an image path which does not consume the same runtime controls.
+                filtered[_TPS_IMAGE_OPTIONS] = _TPSImageOptions(
+                    {}, is_label=True, label_saves=image_options.label_saves
+                )
     elif "forward_input_shape" in filtered and any(
         isinstance(child, K.RandomThinPlateSpline) for child in module.modules()
     ):
@@ -278,6 +297,69 @@ def _resolve_transform_params(params: Dict[str, Any], extra_args: Optional[Dict[
         return params
     overrides = {key: value for key, value in extra_args.items() if key in params}
     return params if not overrides else {**params, **overrides}
+
+
+def _effective_parameter_overrides(params: Dict[str, Any], extra_args: Dict[str, Any]) -> Dict[str, Any]:
+    """Resolve inherited read-only parameters, then explicit per-key overrides."""
+    carrier = extra_args.get(_TPS_IMAGE_OPTIONS)
+    inherited: Dict[str, Any] = {}
+    if isinstance(carrier, _TPSImageOptions) and carrier.is_label:
+        inherited = {
+            key: value for key, value in carrier.options.items() if key in params and key != "forward_input_shape"
+        }
+    # An explicit rigid label override takes precedence, including the gate. TPS label
+    # geometry controls are already filtered out at the leaf and remain image-authoritative.
+    return {**inherited, **{key: value for key, value in extra_args.items() if key in params}}
+
+
+def _label_call_options(module: nn.Module, extra_args: Dict[str, Any]) -> Dict[str, Any]:
+    """Options to pass to a label operation. Persistence is owned by the dispatcher."""
+    options = {key: value for key, value in extra_args.items() if key not in (_TPS_IMAGE_OPTIONS, "save_kwargs")}
+    carrier = extra_args.get(_TPS_IMAGE_OPTIONS)
+    if (
+        isinstance(module, K.RandomThinPlateSpline)
+        and isinstance(carrier, _TPSImageOptions)
+        and carrier.is_label
+        and "align_corners" in carrier.options
+    ):
+        options["align_corners"] = carrier.options["align_corners"]
+    return options
+
+
+def _effective_label_params(params: Dict[str, Any], extra_args: Dict[str, Any]) -> Dict[str, Any]:
+    overrides = _effective_parameter_overrides(params, extra_args)
+    return {**params, **overrides} if overrides else params
+
+
+def _persist_label_overrides(module: _AugmentationBase, params: Dict[str, Any], extra_args: Dict[str, Any]) -> None:
+    """Save only explicitly supplied parameter values; never persist an inherited image draw."""
+    if extra_args.get("save_kwargs", False):
+        explicit = {key: value for key, value in extra_args.items() if key in params}
+        carrier = extra_args.get(_TPS_IMAGE_OPTIONS)
+        if isinstance(carrier, _TPSImageOptions) and carrier.label_saves is not None:
+            # Record the explicit write intent even if the value is already in the source draw.
+            # Identity-based change detection loses a later write that restores an earlier value.
+            if explicit:
+                carrier.label_saves.append((params, explicit))
+        else:
+            params.update(explicit)
+    module._commit_state(params=params)
+
+
+def _apply_label_draw(
+    module: _AugmentationBase,
+    operation: Callable[..., T],
+    input: T,
+    params: Dict[str, Any],
+    extra_args: Dict[str, Any],
+    transform: Optional[torch.Tensor] = None,
+) -> T:
+    """Run on an effective draw and publish only the label's explicitly saved overrides."""
+    effective = _effective_label_params(params, extra_args)
+    options = _label_call_options(module, extra_args)
+    output = operation(input, params=effective, flags=module.flags, transform=transform, **options)
+    _persist_label_overrides(module, params, extra_args)
+    return output
 
 
 def _staged_tps_frame(extra_args: Optional[Dict[str, Any]], params: Any) -> Optional[torch.Tensor]:
@@ -342,9 +424,9 @@ def _wrapped_tps_annotation_draw(
     if not isinstance(param.data, dict):
         raise TypeError("Expected a parameter dictionary for the wrapped TPS operation.")
     params = _tps_params_with_frame(param.data, frame)
-    params = _resolve_transform_params(params, options)
+    params = _effective_label_params(params, options)
     gate = params["batch_prob"] > 0
-    flags = override_parameters(module.flags, options, in_place=False)
+    flags = override_parameters(module.flags, _label_call_options(module, options), in_place=False)
     return {**params, "batch_prob": gate.to(params["batch_prob"].dtype)}, flags, gate
 
 
@@ -377,7 +459,7 @@ class SequentialOpsInterface(Generic[T], metaclass=ABCMeta):
         """Get the matrix recorded by these params, not by the module's most recent image call."""
         extra_args = _filter_child_options(module, extra_args, param)
         params = cls.get_instance_module_param(param)
-        overrides = {key: value for key, value in extra_args.items() if key in params}
+        overrides = _effective_parameter_overrides(params, extra_args)
         effective_params = {**params, **overrides} if overrides else params
         # Repeated occurrences use the same full effective-draw check as the ordinary matrix cache.
         if (
@@ -478,31 +560,6 @@ class SequentialOpsInterface(Generic[T], metaclass=ABCMeta):
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
         """
         raise NotImplementedError
-
-
-def _saved_draws(param: ParamItem) -> list[tuple[Dict[str, Any], Dict[str, Any]]]:
-    """Snapshot parameter dictionaries for a label call that explicitly saves overrides."""
-    if isinstance(param.data, dict):
-        return [(param.data, dict(param.data))]
-    if isinstance(param.data, list):
-        items: list[tuple[Dict[str, Any], Dict[str, Any]]] = []
-        for child in param.data:
-            item = child.param if isinstance(child, PatchParamItem) else child
-            items.extend(_saved_draws(item))
-        return items
-    return []
-
-
-def _defer_label_saves(
-    saved: list[tuple[Dict[str, Any], Dict[str, Any]]], pending: list[tuple[Dict[str, Any], Dict[str, Any]]]
-) -> None:
-    """Restore the input draw for subsequent keys, retaining successful parameter overrides for publication."""
-    for params, before in saved:
-        overrides = {key: value for key, value in params.items() if key not in before or value is not before[key]}
-        if overrides:
-            pending.append((params, overrides))
-        params.clear()
-        params.update(before)
 
 
 def _publish_label_saves(pending: list[tuple[Dict[str, Any], Dict[str, Any]]]) -> None:
@@ -646,30 +703,18 @@ class AugmentationSequentialOps:
             inp, dcate = arg[index], _data_keys[index]
             op = self._get_op(dcate)
             extra_arg = extra_args.get(dcate, {})
-            if carrier is not None and (
-                (op is InputSequentialOps and has_tps)
-                or (op in (BoxSequentialOps, KeypointSequentialOps) and (has_tps or image_options))
-                or (op is MaskSequentialOps and image_options)
+            if carrier is not None and op is InputSequentialOps and has_tps:
+                extra_arg = {**extra_arg, _TPS_IMAGE_OPTIONS: carrier}
+            elif op in (BoxSequentialOps, KeypointSequentialOps, MaskSequentialOps) and (
+                has_tps or image_options or extra_arg.get("save_kwargs", False)
             ):
-                # Masks can explicitly override their own geometry. Otherwise carry the image draw through nesting.
-                selected = (
-                    _TPSImageOptions({key: value for key, value in image_options.items() if key not in extra_arg})
-                    if op is MaskSequentialOps
-                    else carrier
-                )
+                # Read the image draw through nesting; record label writes separately, in dispatch order.
+                selected = _TPSImageOptions(image_options, state=_tps_state, is_label=True, label_saves=pending_saves)
                 extra_arg = {**extra_arg, _TPS_IMAGE_OPTIONS: selected}
-            saved = (
-                _saved_draws(param)
-                if len(arg) > 1 and op is not InputSequentialOps and extra_arg.get("save_kwargs", False)
-                else []
-            )
-            try:
-                if dcate.name == "MASK" and isinstance(inp, (list, _MaskList)):
-                    outputs[index] = MaskSequentialOps.transform_list(inp, module, param=param, extra_args=extra_arg)
-                else:
-                    outputs[index] = op.transform(inp, module, param=param, extra_args=extra_arg)
-            finally:
-                _defer_label_saves(saved, pending_saves)
+            if dcate.name == "MASK" and isinstance(inp, (list, _MaskList)):
+                outputs[index] = MaskSequentialOps.transform_list(inp, module, param=param, extra_args=extra_arg)
+            else:
+                outputs[index] = op.transform(inp, module, param=param, extra_args=extra_arg)
         if _label_saves is None:
             _publish_label_saves(pending_saves)
         if len(outputs) == 1 and isinstance(outputs, (list, tuple)):
@@ -683,6 +728,7 @@ class AugmentationSequentialOps:
         param: ParamItem,
         extra_args: Dict[DataKey, Dict[str, Any]],
         data_keys: Optional[Union[List[str], List[int], List[DataKey]]] = None,
+        _label_saves: Optional[list[tuple[Dict[str, Any], Dict[str, Any]]]] = None,
     ) -> Union[DataType, SequenceDataType]:
         """Apply inverse transformation dispatch for one module step.
 
@@ -700,33 +746,23 @@ class AugmentationSequentialOps:
         _data_keys = self.preproc_datakeys(data_keys)
         input_options = extra_args.get(DataKey.INPUT, {})
         image_options = {key: value for key, value in input_options.items() if key in _parameter_keys(param.data)}
-        carrier = _TPSImageOptions(image_options) if image_options else None
         outputs = []
-        pending_saves: list[tuple[Dict[str, Any], Dict[str, Any]]] = []
+        pending_saves: list[tuple[Dict[str, Any], Dict[str, Any]]] = [] if _label_saves is None else _label_saves
         for inp, dcate in zip(arg, _data_keys):
             op = self._get_op(dcate)
             extra_arg = extra_args.get(dcate, {})
-            if carrier is not None and op in (BoxSequentialOps, KeypointSequentialOps, MaskSequentialOps):
-                selected = (
-                    _TPSImageOptions({key: value for key, value in image_options.items() if key not in extra_arg})
-                    if op is MaskSequentialOps
-                    else carrier
-                )
+            if op in (BoxSequentialOps, KeypointSequentialOps, MaskSequentialOps) and (
+                image_options or extra_arg.get("save_kwargs", False)
+            ):
+                selected = _TPSImageOptions(image_options, is_label=True, label_saves=pending_saves)
                 extra_arg = {**extra_arg, _TPS_IMAGE_OPTIONS: selected}
-            saved = (
-                _saved_draws(param)
-                if len(arg) > 1 and op is not InputSequentialOps and extra_arg.get("save_kwargs", False)
-                else []
-            )
-            try:
-                if dcate.name == "MASK" and isinstance(inp, (list, _MaskList)):
-                    # Mirror ``transform``: a list of masks is inverted element by element.
-                    outputs.append(MaskSequentialOps.inverse_list(inp, module, param=param, extra_args=extra_arg))
-                else:
-                    outputs.append(op.inverse(inp, module, param=param, extra_args=extra_arg))
-            finally:
-                _defer_label_saves(saved, pending_saves)
-        _publish_label_saves(pending_saves)
+            if dcate.name == "MASK" and isinstance(inp, (list, _MaskList)):
+                # Mirror ``transform``: a list of masks is inverted element by element.
+                outputs.append(MaskSequentialOps.inverse_list(inp, module, param=param, extra_args=extra_arg))
+            else:
+                outputs.append(op.inverse(inp, module, param=param, extra_args=extra_arg))
+        if _label_saves is None:
+            _publish_label_saves(pending_saves)
         if len(outputs) == 1 and isinstance(outputs, (list, tuple)):
             return outputs[0]
         return outputs
@@ -953,12 +989,13 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
             module, K.IntensityAugmentationBase2D
         ):
             extra_args = cls._mask_extra_args(module, extra_args)
-            input = module.transform_masks(
+            input = _apply_label_draw(
+                module,
+                module.transform_masks,
                 input,
-                params=cls.get_instance_module_param(param),
-                flags=module.flags,
+                cls.get_instance_module_param(param),
+                extra_args,
                 transform=cls.get_transform_matrix(module, param, input, extra_args=extra_args),
-                **extra_args,
             )
 
         elif isinstance(module, (K.GeometricAugmentationBase3D,)):
@@ -978,8 +1015,8 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
             input = module.transform_mask(input, cls.get_instance_module_param(param), module.flags)
 
         elif isinstance(module, (_AugmentationBase)):
-            input = module.transform_masks(
-                input, params=cls.get_instance_module_param(param), flags=module.flags, **extra_args
+            input = _apply_label_draw(
+                module, module.transform_masks, input, cls.get_instance_module_param(param), extra_args
             )
 
         elif isinstance(module, K.container.ImageSequentialBase):
@@ -1005,8 +1042,10 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
 
         # The input shape is the same for every sample. Prepare it once per draw
         # without changing the batch parameters saved for replay.
-        effective = _resolve_transform_params(params, extra_args)
-        sample_args = {key: value for key, value in extra_args.items() if key not in params}
+        effective = _effective_label_params(params, extra_args)
+        sample_args = {
+            key: value for key, value in _label_call_options(module, extra_args).items() if key not in params
+        }
         batch = effective["batch_prob"].numel()
         shared = {}
         batched = {}
@@ -1039,10 +1078,9 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
         if last < 0:
             module._commit_state(params=params)
         output = _map_masks(masks, apply_one)
-        if extra_args.get("save_kwargs", False):
-            # Publish at dispatch time, not inside deferred callbacks, so sibling dispatch can
-            # restore its original draw and defer the save until the enclosing call succeeds.
-            params.update(effective)
+        # Record the explicit write once, not inside each deferred sample callback.
+        # The outer container publishes only after every sample finished successfully.
+        _persist_label_overrides(module, params, extra_args)
         return output
 
     @classmethod
@@ -1112,18 +1150,9 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
             transform = module.compute_inverse_transformation(
                 cls.get_transform_matrix(module, param, input, extra_args=extra_args)
             )
-            params = cls.get_instance_module_param(param)
-            effective = _resolve_transform_params(params, extra_args)
-            input = module.inverse_masks(
-                input,
-                params=effective,
-                flags=module.flags,
-                transform=transform,
-                **extra_args,
+            input = _apply_label_draw(
+                module, module.inverse_masks, input, cls.get_instance_module_param(param), extra_args, transform
             )
-            if extra_args.get("save_kwargs", False):
-                params.update(effective)
-            module._commit_state(params=params)
 
         elif isinstance(module, (K.GeometricAugmentationBase3D,)):
             raise NotImplementedError(
@@ -1207,12 +1236,13 @@ class BoxSequentialOps(SequentialOpsInterface[Boxes]):
         if isinstance(module, K.RigidAffineAugmentationBase2D) and not isinstance(
             module, K.IntensityAugmentationBase2D
         ):
-            _input = module.transform_boxes(
+            _input = _apply_label_draw(
+                module,
+                module.transform_boxes,
                 _input,
                 cls.get_instance_module_param(param),
-                module.flags,
+                extra_args,
                 transform=cls.get_transform_matrix(module, param, _input, extra_args=extra_args),
-                **extra_args,
             )
 
         elif isinstance(module, (K.GeometricAugmentationBase3D,)):
@@ -1233,7 +1263,7 @@ class BoxSequentialOps(SequentialOpsInterface[Boxes]):
                 # Only image dispatch may publish TPS parameter overrides. Annotation-only replay
                 # must not let a label's save_kwargs persist the image controls.
                 extra_args = {**extra_args, "save_kwargs": False}
-            _input = module.transform_boxes(_input, params, module.flags, **extra_args)
+            _input = _apply_label_draw(module, module.transform_boxes, _input, params, extra_args)
 
         elif isinstance(module, K.container.ImageSequentialBase):
             _input = module.transform_boxes(
@@ -1272,13 +1302,8 @@ class BoxSequentialOps(SequentialOpsInterface[Boxes]):
             transform = module.compute_inverse_transformation(
                 cls.get_transform_matrix(module, param, _input, extra_args=extra_args)
             )
-            params = _resolve_transform_params(cls.get_instance_module_param(param), extra_args)
-            _input = module.inverse_boxes(
-                _input,
-                params,
-                module.flags,
-                transform=transform,
-                **extra_args,
+            _input = _apply_label_draw(
+                module, module.inverse_boxes, _input, cls.get_instance_module_param(param), extra_args, transform
             )
 
         elif isinstance(module, (K.GeometricAugmentationBase3D,)):
@@ -1320,12 +1345,13 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
         if isinstance(module, K.RigidAffineAugmentationBase2D) and not isinstance(
             module, K.IntensityAugmentationBase2D
         ):
-            _input = module.transform_keypoints(
+            _input = _apply_label_draw(
+                module,
+                module.transform_keypoints,
                 _input,
                 cls.get_instance_module_param(param),
-                module.flags,
+                extra_args,
                 transform=cls.get_transform_matrix(module, param, _input, extra_args=extra_args),
-                **extra_args,
             )
 
         elif isinstance(module, (K.GeometricAugmentationBase3D,)):
@@ -1349,7 +1375,7 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
             if isinstance(module, K.RandomThinPlateSpline):
                 params = _tps_params_with_frame(params, tps_frame)
                 extra_args = {**extra_args, "save_kwargs": False}
-            _input = module.transform_keypoints(_input, params, module.flags, **extra_args)
+            _input = _apply_label_draw(module, module.transform_keypoints, _input, params, extra_args)
 
         elif isinstance(module, K.container.ImageSequentialBase):
             _input = module.transform_keypoints(
@@ -1392,8 +1418,9 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
                 # The inverse helper returns the matrix dtype. Keep the inverse in working precision too.
                 matrix = matrix.to(torch.promote_types(matrix.dtype, _input.dtype))
             transform = module.compute_inverse_transformation(matrix)
-            params = _resolve_transform_params(cls.get_instance_module_param(param), extra_args)
-            _input = module.inverse_keypoints(_input, params, module.flags, transform=transform, **extra_args)
+            _input = _apply_label_draw(
+                module, module.inverse_keypoints, _input, cls.get_instance_module_param(param), extra_args, transform
+            )
 
         elif isinstance(module, (K.GeometricAugmentationBase3D,)):
             raise NotImplementedError(
