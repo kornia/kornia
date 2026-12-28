@@ -443,8 +443,9 @@ class TestBlobHessian(BaseTester):
         img = torch.rand(batch_size, channels, height, width, device=device, dtype=torch.float64)
         self.gradcheck(kornia.feature.hessian_response, (img), nondet_tol=1e-4)
 
-    def test_autocast_float16_sigmas_backward_finite_6601(self, device):
-        _skip_without_half_padding(device, torch.float16)
+    @pytest.mark.parametrize("autocast_dtype", [torch.float16])
+    def test_autocast_float16_sigmas_backward_finite_6601(self, device, autocast_dtype):
+        _skip_without_half_padding(device, autocast_dtype)
         base = torch.rand(1, 1, 16, 16, generator=torch.Generator().manual_seed(0), dtype=torch.float32)
         ref_x = base.double().requires_grad_()
         ref_sigmas = torch.tensor([5.0], dtype=torch.float64)
@@ -454,7 +455,7 @@ class TestBlobHessian(BaseTester):
 
         x = base.to(device).clone().requires_grad_()
         sigmas = torch.tensor([5.0], device=device, dtype=torch.float32)
-        with torch.autocast(device.type, dtype=torch.float16):
+        with torch.autocast(device.type, dtype=autocast_dtype):
             out = kornia.feature.hessian_response(x, "diff", sigmas)
         assert out.dtype == torch.float32
         grad = torch.autograd.grad(out[0, 0, 8, 8] * 120.0, x)[0]

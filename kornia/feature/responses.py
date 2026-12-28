@@ -343,15 +343,18 @@ def hessian_response(
     gradients: torch.Tensor = spatial_gradient(input, grads_mode, 2)
     # Form the Hessian determinant and apply sigma**4 in at least float32 so large
     # scale-space gradients under float16 autocast do not overflow float16 in backward (#6601).
+    out_dtype: torch.dtype = gradients.dtype
     calc_dtype: torch.dtype = torch.promote_types(gradients.dtype, torch.float32)
+    if sigmas is not None:
+        out_dtype = torch.promote_types(gradients.dtype, sigmas.dtype)
+        calc_dtype = torch.promote_types(calc_dtype, sigmas.dtype)
+
     dxx: torch.Tensor = gradients[:, :, 0].to(calc_dtype)
     dxy: torch.Tensor = gradients[:, :, 1].to(calc_dtype)
     dyy: torch.Tensor = gradients[:, :, 2].to(calc_dtype)
 
     scores: torch.Tensor = dxx * dyy - dxy**2
-    out_dtype: torch.dtype = gradients.dtype
     if sigmas is not None:
-        out_dtype = torch.promote_types(gradients.dtype, sigmas.dtype)
         scores = scores * sigmas.to(calc_dtype).pow(4).view(-1, 1, 1, 1)
 
     return scores.to(out_dtype)
