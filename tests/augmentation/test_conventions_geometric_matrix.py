@@ -423,8 +423,9 @@ class TestConventionGeometricMatrices(BaseTester):
         assert not [w for w in caught if issubclass(w.category, FutureWarning)]
 
         # Asymmetric ranges warn once at construction, not on forward or sampler migration.
-        for degrees in ((-15.0, 20.0), (30.0, 30.0), (-30.0, 0.0), torch.tensor([10.0, 20.0])):
-            with pytest.warns(FutureWarning, match=r"RandomAffine.*kornia#4408"):
+        warning = r"RandomAffine.*preserve the current rotation distribution.*kornia#4408"
+        for degrees in ((-15.0, 20.0), (30.0, 30.0), (-90.0, -90.0), (-30.0, 0.0), torch.tensor([10.0, 20.0])):
+            with pytest.warns(FutureWarning, match=warning):
                 aug = K.RandomAffine(degrees, p=1.0)
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always", FutureWarning)

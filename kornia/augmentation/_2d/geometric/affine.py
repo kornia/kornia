@@ -30,8 +30,8 @@ from kornia.geometry.transform.imgwarp import _get_affine_matrix2d, warp_affine
 _RANDOM_AFFINE_ROTATION_SIGN_MESSAGE = (
     "Constructing `RandomAffine` with an asymmetric `degrees` range currently rotates clockwise for positive angles, "
     "opposite to `RandomRotation` and `rotate`. A future minor release will flip the sign so positive angles rotate "
-    "counter-clockwise as displayed; replace `degrees=(a, b)` with `(-b, -a)` after the flip to keep the clockwise "
-    "direction (kornia#4408)."
+    "counter-clockwise as displayed. After the flip, replace `degrees=(a, b)` with `(-b, -a)` to preserve the current "
+    "rotation distribution (kornia#4408)."
 )
 
 
