@@ -11,19 +11,13 @@ Kornia: Differentiable Computer Vision for PyTorch
 .. raw:: html
 
    <style>
-     /* Landing page only. conf.py already gives this page no right-rail items, but pydata still
-        renders the (empty) rail column and its header toggle; hide both. */
+     /* Landing page only. conf.py gives this page no right-rail items, so hide the empty right rail;
+        keep the left primary sidebar visible with Getting started / API / Applications links. */
      #pst-secondary-sidebar, dialog#pst-secondary-sidebar-modal,
      button.sidebar-toggle.secondary-toggle { display: none !important; }
-     /* Room for the two-column hero; the theme caps articles at 960px. */
-     .bd-main .bd-content .bd-article-container { max-width: 1240px; }
-     /* Let the full-width bands (sponsor, features) escape the centred column: the article container
-        clips overflow by default, which would confine the bleed to 1240px. The container is already
-        viewport-centred, so visible overflow lets the negative-margin bands reach the viewport edges;
-        clip the outermost (full-width) wrapper so 100vw cannot add a horizontal scrollbar. */
-     .bd-main .bd-content .bd-article-container,
-     .bd-main .bd-content .bd-article-container .bd-article { overflow: visible; }
-     .bd-container { overflow-x: clip; }
+     /* Room for the two-column hero beside the left sidebar. */
+     .bd-main .bd-content .bd-article-container { max-width: 1180px; }
+     .kornia-hero { margin-top: 1rem; }
      /* The document title provides the semantic H1 and browser title; the hero is its visible presentation. */
      span#kornia-docs-home + h1 {
        border: 0; clip: rect(0 0 0 0); height: 1px; margin: -1px; overflow: hidden;

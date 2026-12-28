@@ -394,8 +394,9 @@ html_context = {
     "github_version": code_ref,
     "doc_path": "docs/source",
 }
-# The landing page has its own card grid; a section sidebar next to it would be empty noise.
-html_sidebars = {"index": []}
+# Show a curated docs navigation sidebar (Getting started, API, Applications) on the landing page
+# so first-time visitors see the documentation tree immediately beside the hero.
+html_sidebars = {"index": ["home-sidebar.html"]}
 
 # html_logo = '_static/img/kornia_logo.svg'
 # html_logo = '_static/img/kornia_logo_only.png'
