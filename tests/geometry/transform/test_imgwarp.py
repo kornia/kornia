@@ -2490,6 +2490,23 @@ class TestAffineRotationSignWarning4408(BaseTester):
             fn, args = self._composer_inputs(dim, device, dtype)
             assert fn(*args).shape == (1, dim + 1, dim + 1)
 
+    def test_vmap_over_3d_angles(self, device, dtype):
+        # Try different rotations about the same center without batching the other parameters.
+        center = torch.zeros(1, 3, device=device, dtype=dtype)
+        translations = torch.zeros_like(center)
+        scale = torch.ones_like(center)
+        angles = torch.tensor([[[10.0, 0.0, 0.0]], [[0.0, 0.0, -30.0]]], device=device, dtype=dtype)
+
+        def compose(angle):
+            return kornia.geometry.transform.get_affine_matrix3d(translations, center, scale, angle)
+
+        with pytest.warns(FutureWarning, match="4408"):
+            expected = torch.stack([compose(angle) for angle in angles])
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", ".*4408", FutureWarning)
+            actual = torch.vmap(compose)(angles)
+        self.assert_close(actual, expected)
+
     @pytest.mark.applies_to(devices=("cuda",), reason="CUDA graphs need a CUDA device")
     @pytest.mark.parametrize("dim", [2, 3])
     def test_cuda_graph_capture(self, device, dtype, dim):

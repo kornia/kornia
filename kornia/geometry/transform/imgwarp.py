@@ -53,7 +53,7 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 
-from kornia.core.check import KORNIA_CHECK, KORNIA_CHECK_SHAPE
+from kornia.core.check import KORNIA_CHECK, KORNIA_CHECK_SHAPE, _vmap_is_active
 from kornia.core.ops import eye_like
 from kornia.core.utils import (
     _autocast_disabled,
@@ -1479,7 +1479,8 @@ _GET_AFFINE_MATRIX3D_SIGN_MESSAGE = (
 @torch.jit.unused
 def _warn_affine_rotation(angles: torch.Tensor, message: str) -> None:
     """Inspect angle values only in eager execution, where a host read is possible."""
-    if torch.jit.is_tracing() or is_compiling() or angles.device.type == "meta":
+    # Under vmap, any() still has a batch dimension and cannot drive a Python warning.
+    if torch.jit.is_tracing() or is_compiling() or angles.device.type == "meta" or _vmap_is_active():
         return
     # make_fx can trace real tensors, and fake tensors can report a real device outside FX.
     from torch._subclasses.fake_tensor import is_fake
