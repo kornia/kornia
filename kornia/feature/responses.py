@@ -341,16 +341,20 @@ def hessian_response(
             raise ValueError(f"Invalid sigmas shape, we expect B == input.size(0). Got: {sigmas.shape}")
 
     gradients: torch.Tensor = spatial_gradient(input, grads_mode, 2)
-    dxx: torch.Tensor = gradients[:, :, 0]
-    dxy: torch.Tensor = gradients[:, :, 1]
-    dyy: torch.Tensor = gradients[:, :, 2]
+    # Form the Hessian determinant and apply sigma**4 in at least float32 so large
+    # scale-space gradients under float16 autocast do not overflow float16 in backward (#6601).
+    calc_dtype: torch.dtype = torch.promote_types(gradients.dtype, torch.float32)
+    dxx: torch.Tensor = gradients[:, :, 0].to(calc_dtype)
+    dxy: torch.Tensor = gradients[:, :, 1].to(calc_dtype)
+    dyy: torch.Tensor = gradients[:, :, 2].to(calc_dtype)
 
     scores: torch.Tensor = dxx * dyy - dxy**2
-
+    out_dtype: torch.dtype = gradients.dtype
     if sigmas is not None:
-        scores = scores * sigmas.pow(4).view(-1, 1, 1, 1)
+        out_dtype = torch.promote_types(gradients.dtype, sigmas.dtype)
+        scores = scores * sigmas.to(calc_dtype).pow(4).view(-1, 1, 1, 1)
 
-    return scores
+    return scores.to(out_dtype)
 
 
 def dog_response(input: torch.Tensor) -> torch.Tensor:
