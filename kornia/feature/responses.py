@@ -22,6 +22,7 @@ import torch
 from torch import nn
 
 from kornia.core.check import KORNIA_CHECK_SHAPE
+from kornia.core.utils import is_autocast_enabled
 from kornia.filters import gaussian_blur2d, spatial_gradient
 
 
@@ -341,13 +342,17 @@ def hessian_response(
             raise ValueError(f"Invalid sigmas shape, we expect B == input.size(0). Got: {sigmas.shape}")
 
     gradients: torch.Tensor = spatial_gradient(input, grads_mode, 2)
-    # Form the Hessian determinant and apply sigma**4 in at least float32 so large
-    # scale-space gradients under float16 autocast do not overflow float16 in backward (#6601).
+    # Under autocast (or when widening to sigmas.dtype), compute the determinant and
+    # sigmas**4 scaling in at least float32 so large scale-space gradients do not overflow
+    # float16 in forward or backward (#6601), while keeping pure half-precision runs native.
     out_dtype: torch.dtype = gradients.dtype
-    calc_dtype: torch.dtype = torch.promote_types(gradients.dtype, torch.float32)
     if sigmas is not None:
         out_dtype = torch.promote_types(gradients.dtype, sigmas.dtype)
-        calc_dtype = torch.promote_types(calc_dtype, sigmas.dtype)
+
+    if is_autocast_enabled() or (sigmas is not None and out_dtype != gradients.dtype):
+        calc_dtype: torch.dtype = torch.promote_types(out_dtype, torch.float32)
+    else:
+        calc_dtype = gradients.dtype
 
     dxx: torch.Tensor = gradients[:, :, 0].to(calc_dtype)
     dxy: torch.Tensor = gradients[:, :, 1].to(calc_dtype)
