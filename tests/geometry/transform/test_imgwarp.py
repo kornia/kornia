@@ -2678,31 +2678,19 @@ class TestAffineRotationSignWarning4408(BaseTester):
         assert m2.shape == (1, 3, 3)
         assert m3.shape == (1, 4, 4)
 
-    def test_dynamo(self, device, dtype, torch_optimizer, optimizer_backend):
+    @pytest.mark.parametrize("dim", [2, 3])
+    def test_dynamo(self, device, dtype, torch_optimizer, optimizer_backend, dim):
         if optimizer_backend == "jit":
             pytest.skip("TorchScript does not compile get_affine_matrix2d / angle_to_rotation_matrix")
-        t2 = torch.zeros(1, 2, device=device, dtype=dtype)
-        c2 = torch.zeros(1, 2, device=device, dtype=dtype)
-        s2 = torch.ones(1, 2, device=device, dtype=dtype)
-        a2 = torch.tensor([30.0], device=device, dtype=dtype)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", FutureWarning)
-            expected2 = kornia.geometry.transform.get_affine_matrix2d(t2, c2, s2, a2)
+        fn, args = self._composer_inputs(dim, device, dtype)
+        with pytest.warns(FutureWarning, match="4408"):
+            expected = fn(*args)
 
-        t3 = torch.zeros(1, 3, device=device, dtype=dtype)
-        c3 = torch.zeros(1, 3, device=device, dtype=dtype)
-        s3 = torch.ones(1, 3, device=device, dtype=dtype)
-        a3 = torch.tensor([[0.0, 0.0, 30.0]], device=device, dtype=dtype)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", FutureWarning)
-            expected3 = kornia.geometry.transform.get_affine_matrix3d(t3, c3, s3, a3)
-
-        op2 = torch_optimizer(kornia.geometry.transform.get_affine_matrix2d)
-        op3 = torch_optimizer(kornia.geometry.transform.get_affine_matrix3d)
+        op = torch_optimizer(fn)
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", FutureWarning)
-            actual2 = op2(t2, c2, s2, a2)
-            actual3 = op3(t3, c3, s3, a3)
-        self.assert_close(actual2, expected2)
-        self.assert_close(actual3, expected3)
-        assert not [w for w in caught if issubclass(w.category, FutureWarning)]
+            actual = op(*args)
+        self.assert_close(actual, expected)
+        # --optimizer=all includes "" and None, which leave the composer in eager mode.
+        sign_warnings = [w for w in caught if issubclass(w.category, FutureWarning) and "4408" in str(w.message)]
+        assert len(sign_warnings) == (0 if optimizer_backend else 1)
