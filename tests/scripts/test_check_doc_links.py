@@ -130,7 +130,7 @@ def test_markdown_tilde_and_indented_code_blocks_ignored(tmp_path: Path, monkeyp
 
     probed: list[str] = []
     monkeypatch.setattr(check_doc_links, "ROOT", tmp_path)
-    monkeypatch.setattr(check_doc_links, "probe", lambda u: (probed.append(u) or ("ok", 200)))
+    monkeypatch.setattr(check_doc_links, "probe", lambda u: probed.append(u) or ("ok", 200))
     monkeypatch.setattr(sys, "argv", ["check_doc_links.py"])
 
     assert check_doc_links.main() == 0
