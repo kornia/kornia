@@ -100,7 +100,7 @@ def laplacian(
             it is ``1`` or ``(1, 1)``: a :math:`1 \times 1` kernel is all zeros, and its normalized form is ``0 / 0``.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/filtering_edges.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/filters-laplacian/>`__.
 
     See Also:
         - :class:`Laplacian`: the module form.

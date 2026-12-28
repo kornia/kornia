@@ -343,7 +343,7 @@ def dilation(
         - :func:`reconstruction`: repeats a dilation clipped to a mask until the result stops changing.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/morphology_101.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/morphology-dilation/>`__.
 
     Example:
         >>> tensor = torch.rand(1, 3, 5, 5)
@@ -516,7 +516,7 @@ def erosion(
           stops changing.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/morphology_101.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/morphology-erosion/>`__.
 
     Example:
         >>> tensor = torch.rand(1, 3, 5, 5)
@@ -690,7 +690,7 @@ def opening(
           a kept shape survive, unlike in opening.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/morphology_101.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/morphology-opening/>`__.
 
     Example:
         >>> tensor = torch.rand(1, 3, 5, 5)
@@ -773,7 +773,7 @@ def closing(
         - :func:`dilation`: the first half alone, which also grows the shapes that are kept.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/morphology_101.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/morphology-closing/>`__.
 
     Example:
         >>> tensor = torch.rand(1, 3, 5, 5)
@@ -855,7 +855,7 @@ def gradient(
           maximum and a minimum.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/morphology_101.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/morphology-gradient/>`__.
 
     Example:
         >>> tensor = torch.rand(1, 3, 5, 5)
@@ -927,7 +927,7 @@ def top_hat(
         - :func:`opening`: the image with these details removed.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/morphology_101.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/morphology-top_hat/>`__.
 
     Example:
         >>> tensor = torch.rand(1, 3, 5, 5)
@@ -1002,7 +1002,7 @@ def bottom_hat(
         - :func:`closing`: the image with these details filled.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/morphology_101.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/morphology-bottom_hat/>`__.
 
     Example:
         >>> tensor = torch.rand(1, 3, 5, 5)
