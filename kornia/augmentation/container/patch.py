@@ -128,7 +128,7 @@ class PatchSequential(ImageSequential):
         Those transformations in ``kornia.geometry`` will not be taken into account.
 
     .. note::
-        See a working example `here <https://www.kornia.org/tutorials/nbs/data_augmentation_sequential.html>`__.
+        See a working example `here <https://www.kornia.org/tutorials/nbs/data_patch_sequential.html>`__.
 
     .. warning::
         Under ``torch.compile`` with the default inductor backend, torch earlier than 2.15 returns wrong values when a
