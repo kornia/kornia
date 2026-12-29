@@ -115,91 +115,32 @@ document.addEventListener("DOMContentLoaded", function () {
     return i;
   }
 
-  // Hero buttons that leave the site get the same outbound icon.
-  document.querySelectorAll(".kornia-hero-actions a.sd-btn[href^='http']").forEach(function (a) {
-    a.appendChild(externalIcon());
-  });
-
-  // Landing-page install command: copy on click, flash a check mark for a moment.
-  document.querySelectorAll(".kornia-pip__copy[data-copy]").forEach(function (button) {
-    const icon = button.querySelector("i");
-    button.addEventListener("click", function () {
-      if (!navigator.clipboard) return;
-      navigator.clipboard.writeText(button.getAttribute("data-copy")).then(function () {
-        button.classList.add("is-copied");
-        if (icon) icon.className = "fa-solid fa-check";
-        setTimeout(function () {
-          button.classList.remove("is-copied");
-          if (icon) icon.className = "fa-regular fa-copy";
-        }, 1500);
-      });
-    });
-  });
-
-  // "Why Kornia?" tabs advance on their own like a carousel until the visitor takes over: hovering
-  // or focusing the tab set pauses the cycle, choosing a tab stops it for good. Nothing moves for
-  // visitors who asked for reduced motion, and ticks are skipped while the page is hidden.
-  document.querySelectorAll(".kornia-why-tabs").forEach(function (tabSet) {
-    const inputs = Array.from(tabSet.querySelectorAll(":scope > input[type='radio']"));
-    if (inputs.length < 2 || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    const PERIOD_MS = 7000;
-    tabSet.style.setProperty("--kornia-tab-period", PERIOD_MS + "ms");
-    let timer = null;
-    let startedAt = 0;
-    let remaining = PERIOD_MS;
-    let paused = false;
-    let stopped = false;
-
-    function advance() {
-      if (document.hidden) {
-        remaining = PERIOD_MS;
-        schedule();
-        return;
+  // Keep the full Sphinx search available for symbols beyond the module descriptions.
+  const filter = document.querySelector("#api-reference .kornia-search input");
+  if (filter) {
+    const groups = [];
+    for (const group of document.querySelectorAll("#api-reference section")) {
+      const rows = Array.from(group.querySelectorAll("tbody tr"));
+      if (!rows.length) continue;
+      const title = group.querySelector("h2")?.cloneNode(true);
+      title?.querySelector(".headerlink")?.remove();
+      groups.push({ group, rows, heading: title?.textContent || "" });
+    }
+    function filterModules() {
+      const terms = filter.value.trim().toLowerCase().split(/\s+/);
+      for (const { group, rows, heading } of groups) {
+        for (const row of rows) {
+          const text = (heading + " " + row.textContent).toLowerCase();
+          row.hidden = !terms.every(term => text.includes(term));
+        }
+        group.hidden = !rows.some(row => !row.hidden);
       }
-      const current = inputs.findIndex((input) => input.checked);
-      inputs[(current + 1) % inputs.length].checked = true;
-      remaining = PERIOD_MS;
-      schedule();
+      document.getElementById("module-empty").hidden = groups.some(({ group }) => !group.hidden);
     }
-    function schedule() {
-      startedAt = Date.now();
-      timer = setTimeout(advance, remaining);
-    }
-    function pause() {
-      if (stopped || paused || timer === null) return;
-      paused = true;
-      clearTimeout(timer);
-      remaining = Math.max(200, remaining - (Date.now() - startedAt));
-      tabSet.classList.add("is-paused");
-    }
-    function resume() {
-      if (stopped || !paused) return;
-      paused = false;
-      tabSet.classList.remove("is-paused");
-      schedule();
-    }
-    // Choosing a tab ends the cycle for good. A click always arrives as pointerenter -> change ->
-    // pointerleave, so without ``stopped`` the trailing pointerleave would resume the carousel the
-    // visitor just took over; the same holds for focusin -> change -> focusout on the keyboard.
-    function stop() {
-      stopped = true;
-      paused = false;
-      clearTimeout(timer);
-      timer = null;
-      tabSet.classList.remove("is-autoplaying", "is-paused");
-    }
-
-    tabSet.addEventListener("pointerenter", pause);
-    tabSet.addEventListener("pointerleave", resume);
-    tabSet.addEventListener("focusin", pause);
-    tabSet.addEventListener("focusout", function (e) {
-      if (!tabSet.contains(e.relatedTarget)) resume();
-    });
-    // Setting ``checked`` from script fires no ``change``; a real click or arrow key does.
-    inputs.forEach((input) => input.addEventListener("change", stop));
-    tabSet.classList.add("is-autoplaying");
-    schedule();
-  });
+    filter.addEventListener("input", filterModules);
+    window.addEventListener("pageshow", filterModules);
+    filterModules();
+  }
 
   const menusEl = document.getElementById("kornia-navbar-menus");
   if (!menusEl) return;
