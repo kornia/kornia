@@ -4500,10 +4500,8 @@ class TestAugmentationSequentialReplay:
         replayed_kp = resize_seq(kp, params=resize_params, data_keys=["keypoints"])
         assert_close(replayed_kp, expected_kp)
         assert_close(resize_seq.transform_matrix, resize_matrix)
-        assert_close(
-            resize_seq.inverse(replayed_kp, params=resize_params, data_keys=["keypoints"]),
-            resize_seq.inverse(expected_kp, params=resize_params, data_keys=["keypoints"]),
-        )
+        inv_tol = {"atol": 5e-2, "rtol": 5e-2} if dtype in (torch.float16, torch.bfloat16) else {}
+        assert_close(resize_seq.inverse(replayed_kp, params=resize_params, data_keys=["keypoints"]), kp, **inv_tol)
 
         # Direct, ImageSequential, and nested AugmentationSequential Resize keep INPUT align_corners=False on replay
         # and annotation-only inverse even after another image call.
@@ -4536,6 +4534,79 @@ class TestAugmentationSequentialReplay:
             )
             assert_close(inv_pts, pts_edge)
             assert_close(inv_box, box_edge)
+
+        # INPUT align_corners=False and default MASK NEAREST keep mask replay aligned with the image matrix.
+        half_mask = torch.arange(48, device=device, dtype=dtype).reshape(1, 1, 6, 8)
+        mask_resize_seq = K.AugmentationSequential(
+            K.Resize((12, 16)),
+            data_keys=["input", "mask"],
+            extra_args={DataKey.INPUT: {"align_corners": False}, DataKey.MASK: {"resample": "NEAREST"}},
+        )
+        _, joint_mask = mask_resize_seq(im_6x8, half_mask)
+        saved_mask_resize = mask_resize_seq._params
+        expected_mask_mat = mask_resize_seq.transform_matrix.clone()
+        mask_resize_seq(
+            torch.zeros(2, 1, 6, 8, device=device, dtype=dtype), torch.ones(2, 1, 6, 8, device=device, dtype=dtype)
+        )
+        assert_close(mask_resize_seq(half_mask, params=saved_mask_resize, data_keys=["mask"]), joint_mask)
+        assert_close(mask_resize_seq.transform_matrix, expected_mask_mat)
+
+        # INPUT parameter overrides (plus combined nested mask & TPS replay and inference-mode override edits).
+        angle = torch.tensor([90.0], device=device, dtype=dtype)
+        for affine_child in (
+            K.RandomAffine(0.0, p=1.0),
+            K.AugmentationSequential(K.RandomAffine(0.0, p=1.0), data_keys=["input"]),
+        ):
+            affine_seq = K.AugmentationSequential(
+                affine_child,
+                data_keys=["input", "keypoints"],
+                extra_args={DataKey.INPUT: {"angle": angle}},
+            )
+            _, affine_kp = affine_seq(image[:1], kp[:1])
+            saved_affine = affine_seq._params
+            expected_affine_mat = affine_seq.transform_matrix.clone()
+            affine_seq(
+                torch.rand(1, 3, 24, 24, device=device, dtype=dtype), torch.rand(1, 4, 2, device=device, dtype=dtype)
+            )
+            assert_close(affine_seq(kp[:1], params=saved_affine, data_keys=["keypoints"]), affine_kp)
+            assert_close(affine_seq.transform_matrix, expected_affine_mat)
+            assert_close(affine_seq.inverse(affine_kp, params=saved_affine, data_keys=["keypoints"]), kp[:1], **inv_tol)
+
+        with torch.inference_mode():
+            inf_angle = torch.tensor([90.0], device=device, dtype=dtype)
+            inf_seq = K.AugmentationSequential(
+                K.AugmentationSequential(K.RandomAffine(0.0, p=1.0), data_keys=["input"]),
+                data_keys=["input", "keypoints"],
+                extra_args={DataKey.INPUT: {"angle": inf_angle}},
+            )
+            inf_seq(image[:1], kp[:1])
+            saved_inf = inf_seq._params
+            inf_angle.fill_(0.0)
+            inf_kp = inf_seq(kp[:1], params=saved_inf, data_keys=["keypoints"])
+            assert_close(inf_kp, kp[:1])
+            assert_close(inf_seq.transform_matrix, torch.eye(3, device=device, dtype=dtype).unsqueeze(0))
+
+        # Combined TPS + nested mask & box replay with edited params.
+        tps_seq = K.AugmentationSequential(
+            K.RandomAffine(15.0, p=1.0),
+            K.RandomThinPlateSpline(scale=0.1, p=1.0),
+            data_keys=["input", "keypoints_edge", "bbox_xyxy_edge"],
+        )
+        tps_img = torch.rand(2, 3, 12, 16, device=device, dtype=dtype)
+        tps_pts = torch.tensor([[[2.0, 2.0], [10.0, 8.0]], [[3.0, 3.0], [12.0, 9.0]]], device=device, dtype=dtype)
+        tps_box = torch.tensor([[[2.0, 2.0, 10.0, 8.0]], [[3.0, 3.0, 12.0, 9.0]]], device=device, dtype=dtype)
+        _, expected_tps_pts, expected_tps_box = tps_seq(tps_img, tps_pts, tps_box)
+        saved_tps = tps_seq._params
+        tps_seq(
+            torch.rand(1, 3, 12, 16, device=device, dtype=dtype),
+            tps_pts[:1],
+            tps_box[:1],
+        )
+        rep_tps_pts, rep_tps_box = tps_seq(
+            tps_pts, tps_box, params=saved_tps, data_keys=["keypoints_edge", "bbox_xyxy_edge"]
+        )
+        assert_close(rep_tps_pts, expected_tps_pts)
+        assert_close(rep_tps_box, expected_tps_box)
 
     def test_annotation_replay_matrix_modes_and_export(self, device, dtype):
         from copy import deepcopy

@@ -543,7 +543,10 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         if isinstance(value, list):
             return ("list", tuple(AugmentationSequential._param_value_snapshot(item) for item in value))
         if isinstance(value, dict):
-            return ("dict", RigidAffineAugmentationBase2D._params_snapshot(value))
+            return (
+                "dict",
+                tuple((key, AugmentationSequential._param_value_snapshot(item)) for key, item in value.items()),
+            )
         return ("val", value, value._version if isinstance(value, torch.Tensor) and not value.is_inference() else -1)
 
     @staticmethod
@@ -559,12 +562,17 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             )
         if kind == "dict":
             return len(recorded[1]) == len(current[1]) and all(
-                k0 == k1 and v0 is v1 and n0 == n1 for (k0, v0, n0, _), (k1, v1, n1, _) in zip(recorded[1], current[1])
+                k0 == k1 and AugmentationSequential._snapshots_match(v0, v1)
+                for (k0, v0), (k1, v1) in zip(recorded[1], current[1])
             )
-        return recorded[1] is current[1] and recorded[2] == current[2]
+        if isinstance(recorded[1], torch.Tensor) or isinstance(current[1], torch.Tensor):
+            return recorded[1] is current[1] and recorded[2] == current[2]
+        return recorded[1] == current[1] and recorded[2] == current[2]
 
     @staticmethod
-    def _extra_args_snapshot(extra_args: Optional[Dict[str, Any]]) -> Tuple[Tuple[str, Any, int], ...]:
+    def _extra_args_snapshot(
+        extra_args: Optional[Dict[str, Any]],
+    ) -> Tuple[Tuple[str, Any, int, Optional[torch.Tensor]], ...]:
         if not extra_args:
             return ()
         return tuple(
@@ -572,6 +580,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 key,
                 value,
                 value._version if isinstance(value, torch.Tensor) and not value.is_inference() else -1,
+                value.clone() if isinstance(value, torch.Tensor) and value.is_inference() else None,
             )
             for key, value in sorted(extra_args.items())
             if key != "_tps_image_options"
@@ -579,14 +588,18 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
 
     @staticmethod
     def _extra_args_match(
-        recorded: Tuple[Tuple[str, Any, int], ...], current: Tuple[Tuple[str, Any, int], ...]
+        recorded: Tuple[Tuple[str, Any, int, Optional[torch.Tensor]], ...],
+        current: Tuple[Tuple[str, Any, int, Optional[torch.Tensor]], ...],
     ) -> bool:
         if len(recorded) != len(current):
             return False
-        for (k0, v0, n0), (k1, v1, n1) in zip(recorded, current):
+        for (k0, v0, n0, inf0), (k1, v1, n1, _) in zip(recorded, current):
             if k0 != k1:
                 return False
-            if isinstance(v0, torch.Tensor) or isinstance(v1, torch.Tensor):
+            if inf0 is not None:
+                if not isinstance(v1, torch.Tensor) or v0 is not v1 or not torch.equal(v1, inf0):
+                    return False
+            elif isinstance(v0, torch.Tensor) or isinstance(v1, torch.Tensor):
                 if v0 is not v1 or n0 != n1:
                     return False
             elif v0 != v1:
