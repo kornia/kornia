@@ -29,6 +29,23 @@ from testing.base import BaseTester
 class TestSmallSRNet(BaseTester):
     """Test suite for SmallSRNet - the core super-resolution model."""
 
+    def test_orthogonal_init(self, dtype):
+        # At 8x, conv4 has 64 outputs like conv1 and conv2, but no ReLU follows it.
+        previous_dtype = torch.get_default_dtype()
+        try:
+            torch.set_default_dtype(dtype)
+            model = SmallSRNet(upscale_factor=8, pretrained=False)
+        finally:
+            torch.set_default_dtype(previous_dtype)
+
+        # Orthogonal initialization gives gain**2 times the identity on the narrower side.
+        for layer, gain_sq in ((model.conv1, 2), (model.conv2, 2), (model.conv3, 2), (model.conv4, 1)):
+            weight = layer.weight.detach().flatten(1)
+            assert weight.dtype == dtype
+            if weight.size(0) > weight.size(1):
+                weight = weight.T
+            self.assert_close(weight @ weight.T, gain_sq * torch.eye(weight.size(0), dtype=dtype, device=weight.device))
+
     def test_smoke_upscale_factor_one(self, device, dtype):
         """Test that upscale_factor=1 works correctly (PixelShuffle acts as identity)."""
         # SmallSRNet doesn't validate upscale_factor, it just uses it in PixelShuffle
