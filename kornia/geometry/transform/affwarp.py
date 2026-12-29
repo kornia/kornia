@@ -48,7 +48,7 @@ from torch import nn
 from kornia.core._compat import _emit_deprecation_warning, torch_version_ge
 from kornia.core.check import KORNIA_CHECK_SHAPE
 from kornia.core.ops import _device_literal, eye_like
-from kornia.core.utils import _extract_device_dtype, is_exporting
+from kornia.core.utils import _extract_device_dtype, _samples_half_in_float32, is_exporting
 from kornia.filters import gaussian_blur2d
 
 from .imgwarp import _get_affine_matrix2d, get_projective_transform, get_rotation_matrix2d, warp_affine, warp_affine3d
@@ -404,6 +404,18 @@ def rotate(
     if len(tensor.shape) not in (3, 4):
         raise ValueError(f"Invalid tensor shape, we expect CxHxW or BxCxHxW. Got: {tensor.shape}")
 
+    out_dtype = tensor.dtype
+    promote_half = (
+        _samples_half_in_float32(tensor)
+        and angle.dtype == out_dtype
+        and (center is None or center.dtype == out_dtype)
+    )
+    if promote_half:
+        tensor = tensor.float()
+        angle = angle.float()
+        if center is not None:
+            center = center.float()
+
     # compute the rotation center
     if center is None:
         center = _compute_tensor_center(tensor, angle)
@@ -428,7 +440,8 @@ def rotate(
     rotation_matrix: torch.Tensor = _compute_rotation_matrix(angle, center)
 
     # warp using the affine transform
-    return affine(tensor, rotation_matrix[..., :2, :3], mode, padding_mode, align_corners)
+    out = affine(tensor, rotation_matrix[..., :2, :3], mode, padding_mode, align_corners)
+    return out.to(out_dtype) if promote_half else out
 
 
 def rotate3d(
@@ -507,6 +520,22 @@ def rotate3d(
     if len(tensor.shape) not in (4, 5):
         raise ValueError(f"Invalid tensor shape, we expect CxDxHxW or BxCxDxHxW. Got: {tensor.shape}")
 
+    out_dtype = tensor.dtype
+    promote_half = (
+        _samples_half_in_float32(tensor)
+        and yaw.dtype == out_dtype
+        and pitch.dtype == out_dtype
+        and roll.dtype == out_dtype
+        and (center is None or center.dtype == out_dtype)
+    )
+    if promote_half:
+        tensor = tensor.float()
+        yaw = yaw.float()
+        pitch = pitch.float()
+        roll = roll.float()
+        if center is not None:
+            center = center.float()
+
     # compute the rotation center
     if center is None:
         # The matrix builder combines the center with the concatenated angles, which promote their dtypes.
@@ -524,7 +553,8 @@ def rotate3d(
     rotation_matrix: torch.Tensor = _compute_rotation_matrix3d(yaw, pitch, roll, center)
 
     # warp using the affine transform
-    return affine3d(tensor, rotation_matrix[..., :3, :4], mode, padding_mode, align_corners)
+    out = affine3d(tensor, rotation_matrix[..., :3, :4], mode, padding_mode, align_corners)
+    return out.to(out_dtype) if promote_half else out
 
 
 def translate(
@@ -659,6 +689,18 @@ def scale(
         # convert isotropic scaling to x-y direction
         scale_factor = scale_factor.unsqueeze(-1)
 
+    out_dtype = tensor.dtype
+    promote_half = (
+        _samples_half_in_float32(tensor)
+        and scale_factor.dtype == out_dtype
+        and (center is None or center.dtype == out_dtype)
+    )
+    if promote_half:
+        tensor = tensor.float()
+        scale_factor = scale_factor.float()
+        if center is not None:
+            center = center.float()
+
     # compute the tensor center
     if center is None:
         center = _compute_tensor_center(tensor, scale_factor)
@@ -670,7 +712,8 @@ def scale(
     scaling_matrix: torch.Tensor = _compute_scaling_matrix(scale_factor, center)
 
     # warp using the affine transform
-    return affine(tensor, scaling_matrix[..., :2, :3], mode, padding_mode, align_corners)
+    out = affine(tensor, scaling_matrix[..., :2, :3], mode, padding_mode, align_corners)
+    return out.to(out_dtype) if promote_half else out
 
 
 def shear(
@@ -1328,26 +1371,48 @@ class Affine(nn.Module):
             Affine-warped tensor with the input's shape, except that one image warped by ``P > 1`` parameter sets
             gives ``(P, C, H, W)``. Values sampled outside the input image are handled by ``self.padding_mode``.
         """
-        if self.shear is None:
+        out_dtype = input.dtype
+        promote_half = (
+            _samples_half_in_float32(input)
+            and self.angle.dtype == out_dtype
+            and self.translation.dtype == out_dtype
+            and self.scale_factor.dtype == out_dtype
+            and (self.shear is None or self.shear.dtype == out_dtype)
+            and (self.center is None or self.center.dtype == out_dtype)
+        )
+        if promote_half:
+            input = input.float()
+            angle = self.angle.float()
+            translation = self.translation.float()
+            scale_factor = self.scale_factor.float()
+            shear_t = None if self.shear is None else self.shear.float()
+            center_t = None if self.center is None else self.center.float()
+        else:
+            angle = self.angle
+            translation = self.translation
+            scale_factor = self.scale_factor
+            shear_t = self.shear
+            center_t = self.center
+
+        if shear_t is None:
             sx = sy = None
         else:
-            sx, sy = self.shear[..., 0], self.shear[..., 1]
+            sx, sy = shear_t[..., 0], shear_t[..., 1]
 
         batch = input.shape[0] if input.dim() == 4 else 1
-        params_batch = self.angle.shape[0]
+        params_batch = angle.shape[0]
         # The default center is the same for every image, so it takes the parameters' batch: a batch-1 parameter set
         # then warps every image, and B parameter sets warp one image, as with an explicit center.
-        center = (
-            _compute_tensor_center(input, self.angle).expand(params_batch, -1) if self.center is None else self.center
-        )
+        center = _compute_tensor_center(input, angle).expand(params_batch, -1) if center_t is None else center_t
 
-        matrix = _get_affine_matrix2d(self.translation, center, self.scale_factor, -self.angle, sx=sx, sy=sy)
+        matrix = _get_affine_matrix2d(translation, center, scale_factor, -angle, sx=sx, sy=sy)
         if params_batch not in (batch, 1) and batch != 1:
             raise ValueError(
                 f"Affine has {params_batch} parameter sets for an input batch of {batch}: the two must match, or one "
                 "of them must be 1."
             )
-        return affine(input, matrix[..., :2, :3], self.mode, self.padding_mode, self.align_corners)
+        out = affine(input, matrix[..., :2, :3], self.mode, self.padding_mode, self.align_corners)
+        return out.to(out_dtype) if promote_half else out
 
 
 class Rescale(nn.Module):

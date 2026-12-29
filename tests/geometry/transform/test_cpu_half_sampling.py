@@ -28,12 +28,15 @@ from kornia.core.utils import _torch_grid_sample
 from kornia.geometry import DepthWarper, PinholeCamera, warp_frame_depth
 from kornia.geometry.grid import create_meshgrid
 from kornia.geometry.transform import (
+    Affine,
     HomographyWarper,
     elastic_transform2d,
     homography_warp,
     homography_warp3d,
     remap,
     rotate,
+    rotate3d,
+    scale,
     warp_affine,
     warp_affine3d,
     warp_image_tps,
@@ -451,3 +454,75 @@ class TestHalfSampling(BaseTester):
             output = _torch_grid_sample(image, grid)
         assert seen == [torch.float32]
         assert output.dtype == half
+
+    @pytest.mark.applies_to(dtypes=("float16", "bfloat16"), reason="Plan A internal float32 matrix construction (#6615)")
+    @pytest.mark.parametrize("operation", ["rotate", "affine", "scale", "rotate3d"])
+    def test_affwarp_half_matrix_precision_6615(self, device, dtype, operation):
+        # Matrix-building warps promote same-dtype half inputs to float32 before constructing the internal affine
+        # matrix, avoiding half-precision rounding of sin/cos/center products while preserving the caller's dtype.
+        gen = torch.Generator(device="cpu").manual_seed(0)
+        if operation == "rotate3d":
+            if not supports_bilinear_3d_grid_sample(device, torch.float32):
+                pytest.skip("3D bilinear grid_sample unsupported on this device")
+            base = torch.rand(1, 1, 8, 16, 16, generator=gen).to(device=device)
+            vol = F.interpolate(base, size=(32, 64, 64), mode="trilinear", align_corners=False).clamp(0, 1)
+            yaw = torch.tensor([15.0], device=device, dtype=dtype)
+            pitch = torch.tensor([20.0], device=device, dtype=dtype)
+            roll = torch.tensor([33.0], device=device, dtype=dtype)
+            ref = rotate3d(vol, yaw.float(), pitch.float(), roll.float())
+            out = rotate3d(vol.to(dtype), yaw, pitch, roll)
+        else:
+            base = torch.rand(1, 1, 32, 32, generator=gen).to(device=device)
+            img = F.interpolate(base, size=(512, 512), mode="bicubic", align_corners=False).clamp(0, 1)
+            if operation == "rotate":
+                angle = torch.tensor([33.0], device=device, dtype=dtype)
+                ref = rotate(img, angle.float())
+                out = rotate(img.to(dtype), angle)
+            elif operation == "affine":
+                angle = torch.tensor([33.0], device=device, dtype=dtype)
+                sf = torch.tensor([[1.25, 1.25]], device=device, dtype=dtype)
+                ref = Affine(angle=angle.float(), scale_factor=sf.float())(img)
+                out = Affine(angle=angle, scale_factor=sf)(img.to(dtype))
+            else:
+                sf = torch.tensor([1.15], device=device, dtype=dtype)
+                ref = scale(img, sf.float())
+                out = scale(img.to(dtype), sf)
+
+        assert out.dtype == dtype
+        assert out.device == device
+        mae = (out.float() - ref).abs().mean().item()
+        max_mae = 2e-4 if dtype == torch.float16 else 1.5e-3
+        assert mae < max_mae, f"{operation} ({dtype}) MAE {mae:.5f} >= {max_mae}"
+
+    @pytest.mark.applies_to(dtypes=("float16", "bfloat16"), reason="Mixed half/float32 warps stay rejected (#6615)")
+    @pytest.mark.parametrize("operation", ["rotate", "affine", "scale", "rotate3d"])
+    def test_affwarp_half_mismatched_parameter_dtype_6615(self, device, dtype, operation):
+        if not self._rejects_mismatched_grid(device, dtype):
+            pytest.skip("this backend accepts a mismatched grid dtype")
+        img = torch.rand(1, 1, 8, 8, device=device, dtype=dtype)
+        with pytest.raises(RuntimeError):
+            if operation == "rotate":
+                rotate(img, torch.tensor([33.0], device=device, dtype=torch.float32))
+            elif operation == "affine":
+                Affine(angle=torch.tensor([33.0], device=device, dtype=torch.float32))(img)
+            elif operation == "scale":
+                scale(img, torch.tensor([1.15], device=device, dtype=torch.float32))
+            else:
+                vol = torch.rand(1, 1, 4, 8, 8, device=device, dtype=dtype)
+                a = torch.tensor([15.0], device=device, dtype=torch.float32)
+                rotate3d(vol, a, a, a)
+
+    @pytest.mark.applies_to(dtypes=("float16", "bfloat16"), reason="Half affwarp gradients and compile (#6615)")
+    def test_affwarp_half_gradients_and_compile_6615(self, device, dtype, torch_optimizer):
+        img = torch.rand(2, 3, 16, 16, device=device, dtype=dtype, requires_grad=True)
+        ang = torch.tensor([15.0, -20.0], device=device, dtype=dtype, requires_grad=True)
+        out = rotate(img, ang)
+        assert out.dtype == dtype
+        out.sum().backward()
+        assert img.grad is not None and torch.isfinite(img.grad).all()
+        assert ang.grad is not None and torch.isfinite(ang.grad).all()
+
+        compiled = torch_optimizer(rotate)
+        c_out = compiled(img.detach(), ang.detach())
+        assert c_out.dtype == dtype
+        self.assert_close(c_out, out.detach())
