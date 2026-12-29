@@ -1956,18 +1956,27 @@ class Boxes3D:
             upper = boxes[..., :3] + boxes[..., 3:]
 
         # Value validation reads the data, which graph capture cannot do; skip it under any capture (torch.compile,
-        # torch.export).
+        # torch.export). Read every check in one host transfer so CUDA costs one device synchronization instead of five.
         if validate_boxes and not is_compiling():
-            if not torch.isfinite(boxes).all():
-                raise ValueError("Some boxes have non-finite coordinates.")
-            if (width <= 0).any():
-                raise ValueError("Some boxes have negative widths or 0.")
-            if (height <= 0).any():
-                raise ValueError("Some boxes have negative heights or 0.")
-            if (depth <= 0).any():
-                raise ValueError("Some boxes have negative depths or 0.")
             stored = upper - boxes[..., :3]
-            if ((stored[..., 0] <= 0) | (stored[..., 1] <= 0) | (stored[..., 2] <= 0)).any():
+            non_finite, bad_width, bad_height, bad_depth, collapsed = torch.stack(
+                [
+                    (~torch.isfinite(boxes)).any(),
+                    (width <= 0).any(),
+                    (height <= 0).any(),
+                    (depth <= 0).any(),
+                    (stored <= 0).any(),
+                ]
+            ).tolist()
+            if non_finite:
+                raise ValueError("Some boxes have non-finite coordinates.")
+            if bad_width:
+                raise ValueError("Some boxes have negative widths or 0.")
+            if bad_height:
+                raise ValueError("Some boxes have negative heights or 0.")
+            if bad_depth:
+                raise ValueError("Some boxes have negative depths or 0.")
+            if collapsed:
                 raise ValueError(
                     f"Some boxes have a positive extent that rounds to 0 in {boxes.dtype} at their position; import"
                     " them in float32."
