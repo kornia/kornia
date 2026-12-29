@@ -97,7 +97,7 @@ class UnsharpMask(nn.Module):
         - Output: ``(B, C, H, W)``
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/unsharp_mask.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/filters-unsharp_mask/>`__.
 
     See Also:
         - :func:`unsharp_mask`: the one-call form.

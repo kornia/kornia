@@ -16,6 +16,7 @@
 #
 
 import math
+import warnings
 from typing import Any, Dict, Optional, Tuple, Union
 
 import torch
@@ -24,12 +25,19 @@ from kornia.augmentation import random_generator as rg
 from kornia.augmentation._3d.geometric.base import GeometricAugmentationBase3D
 from kornia.constants import Resample
 from kornia.core.check import _check_async
-from kornia.core.utils import _to_device_nonblocking, _torch_grid_sample
+from kornia.core.utils import _to_device_nonblocking, _torch_grid_sample, is_compiling
 from kornia.geometry.transform.imgwarp import (
+    _get_affine_matrix3d,
     _pad_one_pixel_axes,
     _warp_affine3d_with_grid,
-    get_affine_matrix3d,
     warp_affine3d,
+)
+
+_RANDOM_AFFINE3D_ROTATION_SIGN_MESSAGE = (
+    "Constructing `RandomAffine3D` with an asymmetric `degrees` range currently negates the sampled angles relative "
+    "to `RandomRotation3D` and `rotate3d`. A future minor release will drop the negation so positive angles follow "
+    "the right-hand rule like `RandomRotation3D` and `rotate3d`; replace each asymmetric `(a, b)` range with "
+    "`(-b, -a)` after the flip to keep the current direction (kornia#4408)."
 )
 
 
@@ -96,6 +104,13 @@ class RandomAffine3D(GeometricAugmentationBase3D):
         - in :class:`~kornia.augmentation.container.AugmentationSequential` with ``data_keys=["input", "mask"]``,
           a categorical mask of shape ``(B, 1, D, H, W)`` follows the volume's sampling grid with nearest
           interpolation. Replaying the pair with ``params=`` uses the same per-sample decisions.
+
+    .. warning::
+        Constructing ``RandomAffine3D`` with an asymmetric ``degrees`` range emits a ``FutureWarning``: a future minor
+        release will drop the internal angle negation so positive angles follow the right-hand rule like
+        :class:`RandomRotation3D` and :func:`~kornia.geometry.transform.rotate3d`
+        (`#4408 <https://github.com/kornia/kornia/issues/4408>`_). Symmetric ranges draw the same distribution before
+        and after the flip and do not warn.
 
     See Also:
         - :class:`RandomRotation3D`: samples a 3D rotation without translation, scale or shear.
@@ -174,6 +189,14 @@ class RandomAffine3D(GeometricAugmentationBase3D):
 
         self.flags = {"resample": Resample.get(resample), "align_corners": align_corners}
         self._param_generator = rg.AffineGenerator3D(degrees, translate, scale, shears)
+        if not torch.jit.is_scripting() and not torch.jit.is_tracing() and not is_compiling():
+            samplers = (
+                self._param_generator.yaw_sampler,
+                self._param_generator.pitch_sampler,
+                self._param_generator.roll_sampler,
+            )
+            if any(s.low.device.type != "meta" and bool((s.low + s.high != 0).any()) for s in samplers):
+                warnings.warn(_RANDOM_AFFINE3D_ROTATION_SIGN_MESSAGE, FutureWarning, stacklevel=2)
 
     def compute_transformation(
         self, input: torch.Tensor, params: Dict[str, torch.Tensor], flags: Dict[str, Any]
@@ -181,7 +204,7 @@ class RandomAffine3D(GeometricAugmentationBase3D):
         # Inline ``deg2rad`` so the trace lowers to plain multiply (legacy ONNX has
         # no symbolic for ``aten::deg2rad`` at opset 20).
         deg2rad_factor: float = math.pi / 180.0
-        transform: torch.Tensor = get_affine_matrix3d(
+        transform: torch.Tensor = _get_affine_matrix3d(
             params["translations"],
             params["center"],
             params["scale"],

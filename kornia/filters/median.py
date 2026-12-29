@@ -141,7 +141,7 @@ def median_blur(input: torch.Tensor, kernel_size: tuple[int, int] | int, border_
         the blurred image with shape ``(B, C, H, W)``.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/filtering_operators.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/filters-median_blur/>`__.
 
     See Also:
         - :class:`MedianBlur`: the module form.

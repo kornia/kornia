@@ -21,6 +21,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from kornia.core.utils import _needs_derivatives
+
 INF = 1e9
 
 
@@ -31,6 +33,17 @@ def _masked_similarity(dtype: torch.dtype) -> float:
     uniform softmax, where ``-inf`` would give ``-inf - (-inf) = nan``.
     """
     return -min(INF, torch.finfo(dtype).max)
+
+
+def _native_dual_softmax(sim: torch.Tensor) -> torch.Tensor:
+    """Multiply native softmaxes, reusing the temporary similarity matrix during inference."""
+    # Rounding the exponentials to FP16 before normalization can change the mutual nearest neighbour.
+    # Both grad modes must use the same kernels. An out= call bypasses autocast, so use it only
+    # when the row softmax kept the input dtype and neither backward nor forward AD needs the logits.
+    rows = F.softmax(sim, dim=2)
+    if rows.dtype != sim.dtype or _needs_derivatives(sim):
+        return rows * F.softmax(sim, dim=1)
+    return rows.mul_(torch.softmax(sim, dim=1, out=sim))
 
 
 def mask_border(m: torch.Tensor, b: int, v: Union[torch.Tensor, float, bool]) -> None:
@@ -187,9 +200,7 @@ class CoarseMatching(nn.Module):
             if invalid is not None:
                 sim_matrix.masked_fill_(invalid, _masked_similarity(sim_matrix.dtype))
             if sim_matrix.dtype == torch.float16:
-                # Native softmax normalizes without returning the column sum in float16, where long columns can
-                # overflow. Check the similarity dtype as autocast can produce float16 from float32 features.
-                conf_matrix = F.softmax(sim_matrix, 1) * F.softmax(sim_matrix, 2)
+                conf_matrix = _native_dual_softmax(sim_matrix)
             else:
                 # softmax(dim=1) as exp(sim - column max) / column sum: PyTorch's dim-1 softmax kernel is several
                 # times slower on (L, S) similarity matrices than these contiguous passes.

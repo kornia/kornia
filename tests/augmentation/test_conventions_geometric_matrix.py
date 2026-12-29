@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import pickle
+import warnings
 
 import pytest
 import torch
@@ -384,11 +385,75 @@ class TestConventionGeometricMatrices(BaseTester):
         x = torch.zeros(1, 1, 7, 7, device=device, dtype=dtype)
         x[..., 1, 4] = 1
         rotation = K.RandomRotation((90.0, 90.0), p=1.0)(x)
-        affine = K.RandomAffine((90.0, 90.0), p=1.0)(x)
+        with pytest.warns(FutureWarning, match=r"RandomAffine.*kornia#4408"):
+            affine_op = K.RandomAffine((90.0, 90.0), p=1.0)
+        affine = affine_op(x)
+        with pytest.warns(FutureWarning, match=r"RandomAffine.*kornia#4408"):
+            negated_affine_op = K.RandomAffine((-90.0, -90.0), p=1.0)
+        negated_affine = negated_affine_op(x)
 
         # Positive RandomRotation is visually counter-clockwise, while the affine composer is clockwise.
+        # Negating the range previews the future counter-clockwise direction.
         assert rotation[0, 0].argmax().item() == 2 * 7 + 1
         assert affine[0, 0].argmax().item() == 4 * 7 + 5
+        assert negated_affine[0, 0].argmax().item() == 2 * 7 + 1
+
+    def test_random_affine_rotation_sign_warning_4408(self, device, dtype):
+        x = torch.zeros(2, 1, 7, 7, device=device, dtype=dtype)
+        x[..., 1, 4] = 1.0
+
+        # Symmetric ranges draw the same distribution before and after the flip and stay silent.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", FutureWarning)
+            for degrees in (
+                0,
+                0.0,
+                15.0,
+                (0.0, 0.0),
+                (-15.0, 15.0),
+                torch.tensor(15.0),
+                torch.tensor([-15.0, 15.0]),
+            ):
+                aug = K.RandomAffine(degrees, p=1.0)
+                aug(x)
+            # Sibling augmentations whose turn does not change stay silent.
+            K.RandomRotation((30.0, 30.0), p=1.0)(x)
+            K.RandomShear((30.0, 30.0), p=1.0)(x)
+            K.RandomTranslate((0.1, 0.1), p=1.0)(x)
+        assert not [w for w in caught if issubclass(w.category, FutureWarning)]
+
+        # Asymmetric ranges warn once at construction, not on forward or sampler migration.
+        warning = r"RandomAffine.*preserve the current rotation distribution.*kornia#4408"
+        for degrees in ((-15.0, 20.0), (30.0, 30.0), (-90.0, -90.0), (-30.0, 0.0), torch.tensor([10.0, 20.0])):
+            with pytest.warns(FutureWarning, match=warning):
+                aug = K.RandomAffine(degrees, p=1.0)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", FutureWarning)
+                aug(x)
+                aug.set_rng_device_and_dtype(torch.device("cpu"), torch.float64)
+                aug(x)
+            assert not [w for w in caught if issubclass(w.category, FutureWarning)]
+
+        # Invalid ranges raise without emitting the FutureWarning.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", FutureWarning)
+            with pytest.raises(ValueError):
+                K.RandomAffine((20.0, 10.0), p=1.0)
+        assert not [w for w in caught if issubclass(w.category, FutureWarning)]
+
+    def test_random_affine_asymmetric_dynamo_4408(self, device, dtype, torch_optimizer, optimizer_backend):
+        if optimizer_backend == "jit":
+            pytest.skip("TorchScript does not compile RandomAffine")
+        with pytest.warns(FutureWarning, match=r"RandomAffine.*kornia#4408"):
+            aug = K.RandomAffine((30.0, 30.0), p=1.0)
+        x = torch.rand(2, 1, 8, 8, device=device, dtype=dtype)
+        expected = aug(x)
+        compiled = torch_optimizer(aug)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", FutureWarning)
+            actual = compiled(x)
+        assert not [w for w in caught if issubclass(w.category, FutureWarning)]
+        self.assert_close(actual, expected)
 
     # Rounding a continuous draw on `[lo, hi]` gave the two end points half the weight of the others, so
     # `times=(-1, 1)` drew 0 about twice as often as -1 or 1 (25% / 50% / 25%). The draw is now floored on

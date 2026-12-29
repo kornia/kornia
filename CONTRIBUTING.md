@@ -107,6 +107,22 @@ the locked docs dependencies. Public classes/functions must appear in the corres
 `responses` list and matching visualization branch in `docs/generate_examples.py`,
 following DISK/ALIKED/XFeat and preserving `(B, 3, H, W)` images.
 
+### Publishing documentation
+
+Read the Docs builds `latest` from `main` and `stable` from the `stable` branch.
+Versioned URLs such as `/en/v0.10.0/` keep the original release snapshot.
+For a design change or correction that applies to the released API, merge it into
+`main` and backport the relevant changes in a PR targeting `stable`. Leave unreleased
+APIs and examples on `main`.
+
+When GitHub publishes a new stable release, [Sync stable documentation](.github/workflows/stable-docs.yml)
+opens a PR from the release commit into `stable`. To retry, run the workflow manually
+on `main`. It selects the latest published release. Approve workflow runs if GitHub
+requests it, review the combined docs build and resolve any conflicts with backports.
+Use **Create a merge commit** so the next sync can identify the previous release.
+Verify the [stable homepage](https://kornia.readthedocs.io/en/stable/) and
+[API index](https://kornia.readthedocs.io/en/stable/api.html) after deployment.
+
 ### Docstring style
 
 A docstring is how a reader, human or agent, decides which function to call, so it states the choice before the details. `kornia/geometry/depth.py` is the worked example. Docstrings are reST: write literals with double backticks, as in ``` ``(B, 1, H, W)`` ```, and keep single backticks for roles such as `` :func:`name` ``.

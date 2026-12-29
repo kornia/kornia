@@ -56,8 +56,12 @@ def _patch_conv_layout(x: torch.Tensor, cpu_has_onednn: bool = _CPU_HAS_ONEDNN) 
       1.08-1.44x faster; on 512 patches the result is mixed (0.83-1.30x across runs, the losses in float16).
     - CPU float32 with oneDNN: channels-last, which avoids oneDNN's activation reorders: 1.2-1.5x on an x86 i7-14700K,
       except HardNet8, which gains at the default thread count and is 0.95x on 8 threads. A CPU build without oneDNN,
-      such as the macOS arm64 wheels, convolves with NNPACK, which takes only the default layout, so the input is left
-      alone instead of paying a copy that changes nothing.
+      such as the macOS arm64 wheels before torch 2.16, convolves with NNPACK, which takes only the default layout, so
+      the input is left alone instead of paying a copy that changes nothing. From torch 2.16 the macOS arm64 wheels
+      report oneDNN, so the input is converted there too, but the kernels HardNet's convolutions select there
+      (``Winograd3x3Depthwise``, then ``Slow2d``) return the default layout: only the first convolution receives
+      channels-last, and the forward on 2048 patches changes by 0.93-1.01x for HardNet and 1.04-1.10x for HardNet8 on an
+      Apple M5 Pro (#7158).
     - Everything else keeps the input's layout. CUDA float32 is among them: under cuDNN's default TF32 convolutions,
       six of the seven bodies are 0.87-1.00x in channels-last at 2048 patches and more.
 

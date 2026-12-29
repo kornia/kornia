@@ -16,6 +16,7 @@
 #
 
 import math
+import warnings
 from typing import Any, Dict, Optional, Tuple, Union
 
 import torch
@@ -23,8 +24,15 @@ import torch
 from kornia.augmentation import random_generator as rg
 from kornia.augmentation._2d.geometric.base import GeometricAugmentationBase2D
 from kornia.constants import Resample, SamplePadding
-from kornia.core.utils import _as_tensor_nonblocking
-from kornia.geometry.transform import get_affine_matrix2d, warp_affine
+from kornia.core.utils import _as_tensor_nonblocking, is_compiling
+from kornia.geometry.transform.imgwarp import _get_affine_matrix2d, warp_affine
+
+_RANDOM_AFFINE_ROTATION_SIGN_MESSAGE = (
+    "Constructing `RandomAffine` with an asymmetric `degrees` range currently rotates clockwise for positive angles, "
+    "opposite to `RandomRotation` and `rotate`. A future minor release will flip the sign so positive angles rotate "
+    "counter-clockwise as displayed. After the flip, replace `degrees=(a, b)` with `(-b, -a)` to preserve the current "
+    "rotation distribution (kornia#4408)."
+)
 
 
 class RandomAffine(GeometricAugmentationBase2D):
@@ -83,6 +91,12 @@ class RandomAffine(GeometricAugmentationBase2D):
           element pads only the image: masks are padded with zero, forward and inverse, unless
           ``extra_args[DataKey.MASK]`` sets their ``fill_value``; a one-element ``fill_value`` applies to both.
 
+    .. warning::
+        Constructing ``RandomAffine`` with an asymmetric ``degrees`` range emits a ``FutureWarning``: a future minor
+        release will flip the rotation sign so positive ``degrees`` rotate counter-clockwise as displayed
+        (`#4408 <https://github.com/kornia/kornia/issues/4408>`_). Symmetric ranges draw the same distribution before
+        and after the flip and do not warn.
+
     .. note::
         This function internally uses :func:`kornia.geometry.transform.warp_affine`.
 
@@ -136,6 +150,10 @@ class RandomAffine(GeometricAugmentationBase2D):
     ) -> None:
         super().__init__(p=p, same_on_batch=same_on_batch, keepdim=keepdim)
         self._param_generator: rg.AffineGenerator = rg.AffineGenerator(degrees, translate, scale, shear)
+        if not torch.jit.is_scripting() and not torch.jit.is_tracing() and not is_compiling():
+            degree_sampler = self._param_generator.degree_sampler
+            if degree_sampler.low.device.type != "meta" and bool((degree_sampler.low + degree_sampler.high != 0).any()):
+                warnings.warn(_RANDOM_AFFINE_ROTATION_SIGN_MESSAGE, FutureWarning, stacklevel=2)
 
         if fill_value is not None and not isinstance(fill_value, torch.Tensor):
             fill_value = torch.as_tensor(fill_value)
@@ -156,7 +174,7 @@ class RandomAffine(GeometricAugmentationBase2D):
         deg2rad_factor: float = math.pi / 180.0
         shear_x = _as_tensor_nonblocking(params["shear_x"], input.device, input.dtype) * deg2rad_factor
         shear_y = _as_tensor_nonblocking(params["shear_y"], input.device, input.dtype) * deg2rad_factor
-        return get_affine_matrix2d(
+        return _get_affine_matrix2d(
             _as_tensor_nonblocking(params["translations"], input.device, input.dtype),
             _as_tensor_nonblocking(params["center"], input.device, input.dtype),
             _as_tensor_nonblocking(params["scale"], input.device, input.dtype),

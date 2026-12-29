@@ -1317,7 +1317,7 @@ class Boxes:
 
             # Flatten mask to (BxN, H, W) and boxes to (BxN, 4) to iterate over all of them. ``flatten`` rather than
             # ``view(-1, height, width)``, which cannot infer BxN when a side of the image is 0.
-            for mask_channel, box_xyxy in zip(mask.flatten(0, -3), clipped_boxes_xyxy.view(-1, 4).int()):
+            for mask_channel, box_xyxy in zip(mask.flatten(0, -3), clipped_boxes_xyxy.view(-1, 4).int().tolist()):
                 # Mask channel dimensions: (height, width)
                 mask_channel[box_xyxy[1] : box_xyxy[3], box_xyxy[0] : box_xyxy[2]] = 1
 
@@ -1956,18 +1956,27 @@ class Boxes3D:
             upper = boxes[..., :3] + boxes[..., 3:]
 
         # Value validation reads the data, which graph capture cannot do; skip it under any capture (torch.compile,
-        # torch.export).
+        # torch.export). Read every check in one host transfer so CUDA costs one device synchronization instead of five.
         if validate_boxes and not is_compiling():
-            if not torch.isfinite(boxes).all():
-                raise ValueError("Some boxes have non-finite coordinates.")
-            if (width <= 0).any():
-                raise ValueError("Some boxes have negative widths or 0.")
-            if (height <= 0).any():
-                raise ValueError("Some boxes have negative heights or 0.")
-            if (depth <= 0).any():
-                raise ValueError("Some boxes have negative depths or 0.")
             stored = upper - boxes[..., :3]
-            if ((stored[..., 0] <= 0) | (stored[..., 1] <= 0) | (stored[..., 2] <= 0)).any():
+            non_finite, bad_width, bad_height, bad_depth, collapsed = torch.stack(
+                [
+                    (~torch.isfinite(boxes)).any(),
+                    (width <= 0).any(),
+                    (height <= 0).any(),
+                    (depth <= 0).any(),
+                    (stored <= 0).any(),
+                ]
+            ).tolist()
+            if non_finite:
+                raise ValueError("Some boxes have non-finite coordinates.")
+            if bad_width:
+                raise ValueError("Some boxes have negative widths or 0.")
+            if bad_height:
+                raise ValueError("Some boxes have negative heights or 0.")
+            if bad_depth:
+                raise ValueError("Some boxes have negative depths or 0.")
+            if collapsed:
                 raise ValueError(
                     f"Some boxes have a positive extent that rounds to 0 in {boxes.dtype} at their position; import"
                     " them in float32."
@@ -2174,7 +2183,8 @@ class Boxes3D:
 
         # Flatten mask to (BxN, D, H, W) to iterate over the (BxN, 6) boxes. ``flatten`` rather than
         # ``view(-1, depth, height, width)``, which cannot infer BxN when a side of the volume is 0.
-        for mask_channel, box_xyzxyz in zip(mask.flatten(0, -4), xyzxyz):
+        # Read all the bounds at once: a tensor used as a slice bound makes the host wait for the device.
+        for mask_channel, box_xyzxyz in zip(mask.flatten(0, -4), xyzxyz.tolist()):
             # Mask channel dimensions: (depth, height, width)
             mask_channel[
                 box_xyzxyz[2] : box_xyzxyz[5], box_xyzxyz[1] : box_xyzxyz[4], box_xyzxyz[0] : box_xyzxyz[3]
