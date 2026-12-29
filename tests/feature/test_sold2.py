@@ -166,6 +166,17 @@ class TestSOLD2_detector(BaseTester):
         weights = sold2.model.state_dict()
         detector.model.load_state_dict(weights)
         assert any(key.startswith("descriptor_decoder.") for key in weights)  # the caller's dict is left as it was
+        # Overlapping blocks can accumulate in a different order on MPS and CUDA. Even a last-bit
+        # difference in the refined heatmap can change the winning endpoint by a full perturbation step.
+        refined_maps = []
+        refine_expected = sold2.line_detector.refine_heatmap_local
+
+        def record_refinement(*args, **kwargs):
+            refined = refine_expected(*args, **kwargs)
+            refined_maps.append(refined)
+            return refined
+
+        monkeypatch.setattr(sold2.line_detector, "refine_heatmap_local", record_refinement)
         # two images: SOLD2_detector.forward is separate from SOLD2.forward, and must keep every image of the batch
         img = torch.rand(2, 1, 64, 64, device=device, dtype=dtype)
         with torch.no_grad():
@@ -174,12 +185,21 @@ class TestSOLD2_detector(BaseTester):
         assert len(actual["line_segments"]) == 2
         self.assert_close(actual["junction_heatmap"], expected["junction_heatmap"])
         self.assert_close(actual["line_heatmap"], expected["line_heatmap"])
-        # Small differences between close heatmaps can change the argmax during endpoint refinement.
-        # Compare the two postprocessing paths on identical maps while checking the real CNN outputs above.
+        # Compare both real refinements on shared CNN outputs, then compare the segments on identical refined maps.
+        assert len(refined_maps) == 2
+        refine_actual = detector.line_detector.refine_heatmap_local
+
+        def check_refinement(*args, **kwargs):
+            reference = refined_maps.pop(0)
+            self.assert_close(refine_actual(*args, **kwargs), reference)
+            return reference
+
+        monkeypatch.setattr(detector.line_detector, "refine_heatmap_local", check_refinement)
         shared_maps = {"junctions": expected["junction_heatmap"], "heatmap": expected["line_heatmap"]}
         monkeypatch.setattr(detector.model, "forward", lambda img: shared_maps)
         with torch.no_grad():
             segments_by_image = detector(img)["line_segments"]
+        assert not refined_maps
         assert len(segments_by_image) == len(expected["line_segments"]) == 2
         for segments, expected_segments in zip(segments_by_image, expected["line_segments"]):
             self.assert_close(segments, expected_segments)
