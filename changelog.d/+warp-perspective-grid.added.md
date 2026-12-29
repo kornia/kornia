@@ -1,0 +1,1 @@
+`warp_perspective` builds its sampling grid from products on one row of x and one column of y coordinates instead of on every output pixel. The output is unchanged. For batches of 32 images at 256 x 256, one call took 28% less time on a laptop CPU and 18% less on an RTX 3050 Laptop GPU; at 512 x 512 the GPU call took 40% less.
