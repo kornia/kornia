@@ -193,9 +193,21 @@ class TestRgbToHls(BaseTester):
         # and the saturation denominator are both n/255, so S = n / (n + 255 * 1e-8).
         levels = torch.tensor([250, 252, 254, 255], device=device, dtype=dtype)
         image = torch.stack([torch.full_like(levels, 255), levels, levels]).view(1, 3, 1, 4) / 255
-        saturation = kornia.color.rgb_to_hls(image)[0, 2, 0]
+        hls = kornia.color.rgb_to_hls(image)
+        mask = kornia.filters.in_range(hls, (0.0, 0.0, 0.9), (0.1, 1.0, 1.0), return_mask=True)
+        self.assert_close(mask, image.new_tensor([[[[1, 1, 1, 0]]]]), rtol=0, atol=0)
+
         expected = image.new_tensor([0.99999949, 0.99999915, 0.99999745, 0.0])
-        self.assert_close(saturation, expected)
+        self.assert_close(hls[0, 2, 0], expected)
+
+    def test_saturation_of_complementary_colors_7179(self, device, dtype):
+        # Both colors have chroma q and denominator q + eps = 2q. The near-white gray has zero chroma.
+        q = torch.finfo(dtype).eps / 2
+        bright = torch.tensor([1.0, 1.0 - q, 1.0 - q], device=device, dtype=dtype).view(3, 1, 1)
+        gray = torch.full_like(bright, 1.0 - q)
+        image = torch.cat([bright, 1.0 - bright, gray], dim=-1)
+        saturation = kornia.color.rgb_to_hls(image, eps=q)[2, 0]
+        self.assert_close(saturation, image.new_tensor([0.5, 0.5, 0.0]), rtol=0, atol=0)
 
     def test_saturation_near_white_with_eps_7179(self, device, dtype):
         # q is the spacing just below 1. Chroma is 3q and the denominator is 5q plus eps.
