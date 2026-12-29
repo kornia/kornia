@@ -455,7 +455,9 @@ class TestHalfSampling(BaseTester):
         assert seen == [torch.float32]
         assert output.dtype == half
 
-    @pytest.mark.applies_to(dtypes=("float16", "bfloat16"), reason="Plan A internal float32 matrix construction (#6615)")
+    @pytest.mark.applies_to(
+        dtypes=("float16", "bfloat16"), reason="Plan A internal float32 matrix construction (#6615)"
+    )
     @pytest.mark.parametrize("operation", ["rotate", "affine", "scale", "rotate3d"])
     def test_affwarp_half_matrix_precision_6615(self, device, dtype, operation):
         # Matrix-building warps promote same-dtype half inputs to float32 before constructing the internal affine

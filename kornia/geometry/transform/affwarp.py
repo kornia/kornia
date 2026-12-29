@@ -406,9 +406,7 @@ def rotate(
 
     out_dtype = tensor.dtype
     promote_half = (
-        _samples_half_in_float32(tensor)
-        and angle.dtype == out_dtype
-        and (center is None or center.dtype == out_dtype)
+        _samples_half_in_float32(tensor) and angle.dtype == out_dtype and (center is None or center.dtype == out_dtype)
     )
     if promote_half:
         tensor = tensor.float()
