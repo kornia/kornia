@@ -906,8 +906,8 @@ def adjust_log(image: torch.Tensor, gain: float = 1, inv: bool = False, clip_out
             image = image.float()
         # exp(x) - 1 = tanh(x / 2) * (exp(x) + 1): unlike subtracting 1, this retains dark pixels.
         # These operators also export through TorchScript, where expm1 is unsupported by the legacy ONNX exporter.
-        # Use the same formulation on every backend. The extra tanh/arithmetic and half upcast cost about 1.5-2.4x
-        # the old eager forward at 1 x 3 x 1024 x 1024 on M5 CPU/MPS; this trades throughput for stable shadows.
+        # Use the same formulation on every backend. The extra tanh/arithmetic and half upcast cost about 1.5-2.5x
+        # the old eager forward at 1 x 3 x 1024 x 1024 on Apple Silicon CPU/MPS, trading throughput for stable shadows.
         img_adjust = (torch.tanh(image * (log(2.0) / 2.0)) * (2**image + 1)).to(image_dtype) * gain
     else:
         image_dtype = image.dtype
