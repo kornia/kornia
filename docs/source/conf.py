@@ -235,7 +235,7 @@ if rtd_version and os.environ.get("READTHEDOCS_VERSION_TYPE") == "external":
 rst_epilog += f"\n.. |docs-version| replace:: {docs_version}"
 
 # Git ref that the "view/edit source" links and the ``linkcode`` extension point at.
-code_ref = rtd_version if rtd_version and rtd_version not in {"latest", "stable"} else "main"
+code_ref = rtd_version if rtd_version and rtd_version != "latest" else "main"
 
 # Changing sidebar title to Kornia
 html_title = "Kornia"
