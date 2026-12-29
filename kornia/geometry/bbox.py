@@ -1015,29 +1015,44 @@ def nms(boxes: torch.Tensor, scores: torch.Tensor, iou_threshold: float) -> torc
     boxes = boxes.detach()[order]
 
     # Which boxes are kept depends on the boxes kept before them, so testing one kept box at a time makes the host wait
-    # for the device at every step. Take the highest-scored remaining boxes in blocks instead: compare a block with
+    # for the device at every step. Instead, take the highest-scored remaining boxes in blocks: compare a block with
     # itself on the device, pick its kept boxes on the host, then drop everything they suppress in one step.
     #
-    # The first boxes often suppress most of the others, so a small first block saves work and memory when there are
-    # many overlapping boxes. Each next block doubles, up to a maximum, to wait for the device less often. Comparing a
-    # block with the remaining boxes holds up to ``block_size * N`` values. The sizes are local because TorchScript
-    # cannot read a global int.
+    # A block costs more than a single box, so it only pays off when it keeps several boxes. The first boxes are
+    # therefore tested one at a time, which is all that a few objects need. A block that keeps few boxes, e.g. when the
+    # scores are grouped by object, returns to single boxes for twice as long as before.
+    #
+    # Comparing a block with the remaining boxes holds up to ``block_size * N`` values, so blocks start small and
+    # double while they pay off. The sizes are local because TorchScript cannot read a global int.
     keep = []
     block_size = 16
     max_block_size = 128
+    single_steps = 8
+    singles_left = single_steps
     while order.shape[0] > 0:
         if order.shape[0] == 1:  # nothing is left to compare it with
             keep.append(order)
             break
 
+        if singles_left > 0:
+            singles_left -= 1
+            keep.append(order[:1])
+            remaining = torch.where(~_iou_above(boxes[:1], boxes[1:], iou_threshold)[0])[0]
+            order, boxes = order[1:].index_select(0, remaining), boxes[1:].index_select(0, remaining)
+            continue
+
         block, boxes = boxes[:block_size], boxes[block_size:]
         compatible = (~_iou_above(block, block, iou_threshold)).cpu()
         candidates = torch.ones(block.shape[0], dtype=torch.bool, device="cpu")
         kept_list: list[int] = []
-        for i in range(block.shape[0]):
-            if candidates[i]:
-                kept_list.append(i)
-                candidates &= compatible[i]
+        i = 0
+        while i < block.shape[0]:
+            kept_list.append(i)
+            candidates &= compatible[i]
+            is_candidate: list[bool] = candidates.tolist()  # reading a list is faster than indexing the tensor
+            i += 1
+            while i < block.shape[0] and not is_candidate[i]:
+                i += 1
         kept = _to_device_nonblocking(torch.tensor(kept_list, dtype=torch.long, device="cpu"), order.device)
         keep.append(order[kept])
         if boxes.shape[0] == 0:
@@ -1045,7 +1060,12 @@ def nms(boxes: torch.Tensor, scores: torch.Tensor, iou_threshold: float) -> torc
 
         order = order[block_size:]
         remaining = torch.where(~_iou_above(block[kept], boxes, iou_threshold).any(0))[0]
-        order, boxes = order[remaining], boxes[remaining]
-        block_size = min(2 * block_size, max_block_size)
+        order, boxes = order.index_select(0, remaining), boxes.index_select(0, remaining)
+        if len(kept_list) < 4:
+            single_steps *= 2
+            singles_left = single_steps
+            block_size = 16
+        else:
+            block_size = min(2 * block_size, max_block_size)
 
     return torch.cat(keep)
