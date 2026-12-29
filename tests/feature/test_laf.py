@@ -1918,6 +1918,15 @@ class TestGetLAFFrom3pts(BaseTester):
 
 
 class TestTransformLAFs(BaseTester):
+    def test_translation_preserves_padding(self, device, dtype):
+        # Both centres are at the origin, but only the identity frame is a detection.
+        lafs = torch.zeros(1, 2, 2, 3, device=device, dtype=dtype)
+        lafs[0, 0] = torch.eye(2, 3, device=device, dtype=dtype)
+        transform = lafs.new_tensor([[[1, 0, 8], [0, 1, 5], [0, 0, 1]]])
+        expected = lafs.new_tensor([[[[1, 0, 8], [0, 1, 5]], [[0, 0, 0], [0, 0, 0]]]])
+
+        self.assert_close(kornia.feature.perspective_transform_lafs(transform, lafs), expected)
+
     def test_transform_points(self, device, dtype):
         # Each LAF and each homography is distinct, so a mix-up of the batch or LAF order changes the output.
         lafs_src = torch.tensor(
