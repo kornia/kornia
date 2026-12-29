@@ -1767,6 +1767,45 @@ class TestSharpness(BaseTester):
         self.assert_close(TestSharpness.f(inputs, 1.0), inputs, low_tolerance=True)
         self.assert_close(TestSharpness.f(inputs, 0.8), expected, low_tolerance=True)
 
+    def test_filters_the_interior_and_keeps_the_border(self, device, dtype):
+        # Every image and channel has its own values, v / 101 with whole numbers v. The filter weights a pixel by 5/13
+        # and each of its eight neighbours by 1/13, so with factor 0.25 an interior pixel becomes
+        # 0.75 * s / 1313 + 0.25 * v / 101 = (3 * s + 13 * v) / 5252, where s = 4 * v + (sum of the 3x3 window).
+        # The literals are 3 * s + 13 * v, computed with Python integers.
+        img = ((torch.arange(120, device=device) * 37 % 101) / 101).view(2, 3, 4, 5).to(dtype)
+        before = img.clone()
+        interior = torch.tensor(
+            [
+                [
+                    [[1646, 2661, 3676], [1368, 2383, 3398]],
+                    [[2756, 3468, 1958], [2478, 3190, 1680]],
+                    [[3260, 1750, 2765], [2982, 1472, 2487]],
+                ],
+                [
+                    [[1845, 2557, 3572], [1264, 2279, 3294]],
+                    [[2652, 3364, 1854], [2374, 3086, 1576]],
+                    [[3156, 1646, 2661], [2878, 1368, 2383]],
+                ],
+            ],
+            device=device,
+        )
+
+        actual = TestSharpness.f(img, 0.25)
+        self.assert_close(actual[..., 1:-1, 1:-1], (interior / 5252).to(dtype))
+        # A border pixel is blended with itself, which leaves it as it was.
+        border = torch.ones(4, 5, dtype=torch.bool, device=device)
+        border[1:-1, 1:-1] = False
+        self.assert_close(actual[..., border], img[..., border], rtol=0, atol=0)
+        self.assert_close(img, before, rtol=0, atol=0)
+
+    def test_nan_reaches_a_filtered_neighbour(self, device, dtype):
+        img = torch.full((1, 1, 5, 5), 0.5, device=device, dtype=dtype)
+        img[..., 0, 0] = float("nan")
+        actual = TestSharpness.f(img, 0.25)
+        # (1, 1) is filtered, so its window sees the NaN. (0, 1) is on the border and keeps its value.
+        assert actual[0, 0, 1, 1].isnan()
+        assert actual[0, 0, 0, 1] == 0.5
+
     def test_value_batch(self, device, dtype):
         torch.manual_seed(0)
 
