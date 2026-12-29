@@ -454,3 +454,22 @@ class TestZCA(BaseTester):
         actual = kornia.enhance.zca_whiten(data, unbiased=unbiased)
 
         self.assert_close(actual, expected, low_tolerance=True)
+
+
+class TestLinearTransform(BaseTester):
+    @pytest.mark.parametrize("dim", [0, -3])
+    def test_convention_flattens_the_other_axes_in_row_major_order(self, dim, device, dtype):
+        # Two samples of six features, one per position in the (2, 2, 3) input.
+        data = torch.arange(1.0, 13.0, device=device, dtype=dtype).reshape(2, 2, 3)
+        mean = torch.zeros(1, 6, device=device, dtype=dtype)
+        identity = torch.eye(6, device=device, dtype=dtype)
+        self.assert_close(kornia.enhance.linear_transform(data, identity, mean, dim), data)
+
+        # Column i + 1 takes feature i, so the result names the flattened order.
+        shift = torch.roll(identity, 1, dims=1)
+        expected = torch.tensor(
+            [[[6.0, 1.0, 2.0], [3.0, 4.0, 5.0]], [[12.0, 7.0, 8.0], [9.0, 10.0, 11.0]]],
+            device=device,
+            dtype=dtype,
+        )
+        self.assert_close(kornia.enhance.linear_transform(data, shift, mean, dim), expected)
