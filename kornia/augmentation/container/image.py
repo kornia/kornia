@@ -32,7 +32,7 @@ from kornia.core.utils import is_exporting
 from kornia.geometry.transform.affwarp import _side_to_image_size
 
 from .base import ImageSequentialBase, _chain_transform_matrices
-from .ops import _filter_child_options, _validate_extra_args
+from .ops import _filter_child_options, _resolve_transform_params, _validate_extra_args
 from .params import ParamItem, PatchParamItem
 
 __all__ = ["ImageSequential"]
@@ -434,7 +434,8 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
             recompute: whether to reconstruct each occurrence's matrix from its recorded parameters. Set to True
                 for parameters from an older call or when the same module instance occurs more than once in the
                 selected sequence. The default False uses each module's latest cached matrix.
-            extra_args: Optional dictionary of extra arguments with specific options for different input types.
+            extra_args: Runtime options for recomputation. For 3D geometry, pass the same parameter and flag
+                overrides as in the image call. For 2D geometry only flag overrides affect recomputation.
 
         Returns:
             the chained matrix, or ``None`` if no geometric module contributes one. Chaining preserves float32
@@ -442,12 +443,21 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
         """
         if params is None:
             raise NotImplementedError("requires params to be provided.")
+        matrix, _ = self._matrix_and_canvas(input, params, recompute, extra_args)
+        return matrix
+
+    def _matrix_and_canvas(
+        self,
+        input: torch.Tensor,
+        params: List[ParamItem],
+        recompute: bool,
+        extra_args: Optional[Dict[str, Any]],
+    ) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
+        """Carry the working volume through nested crops so each matrix uses its own input canvas."""
         extra_args = _validate_extra_args(self, extra_args, params)
         named_modules: Iterator[Tuple[str, nn.Module]] = self.get_forward_sequence(params)
-
-        # Define as 1 for broadcasting
         res_mat: Optional[torch.Tensor] = None
-        for (_, module), param in zip(named_modules, params if params is not None else []):
+        for (_, module), param in zip(named_modules, params):
             child_args = _filter_child_options(module, extra_args, param)
             if isinstance(module, (K.GeometricAugmentationBase2D, K.GeometricAugmentationBase3D)) and isinstance(
                 param.data, dict
@@ -462,7 +472,17 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
                 # Standardize shape
                 if recompute:
                     flags = override_parameters(module.flags, child_args, in_place=False)
-                    mat = module.generate_transformation_matrix(input, param.data, flags)
+                    draw = param.data
+                    if isinstance(module, K.GeometricAugmentationBase3D):
+                        draw = _resolve_transform_params(draw, child_args)
+                    mat = module.generate_transformation_matrix(input, draw, flags)
+                    # A 3D crop changes the canvas only when applied. The static path avoids a device read,
+                    # and an empty gate takes the crop just as it does in the forward pass.
+                    if isinstance(module, (K.CenterCrop3D, K.RandomCrop3D)) and (
+                        (module.p == 1.0 and module.p_batch == 1.0) or bool(module._gate(draw).all())
+                    ):
+                        size = module.size if isinstance(module, K.CenterCrop3D) else flags["size"]
+                        input = input.new_empty(()).expand(*input.shape[:-3], *size)
                 elif module.transform_matrix is not None:
                     mat = module.transform_matrix.to(device=input.device)
                 else:
@@ -472,11 +492,20 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
                 if module.keepdim and ori_shape != input.shape:
                     res_mat = res_mat.squeeze()
             elif isinstance(module, ImageSequentialBase):
-                # If not augmentationSequential
                 if isinstance(module, K.AugmentationSequential) and not recompute:
                     _mat = module.transform_matrix
                     if _mat is not None:
                         _mat = _mat.to(device=input.device)
+                elif (
+                    recompute
+                    and isinstance(module, ImageSequential)
+                    and type(module).get_transformation_matrix is ImageSequential.get_transformation_matrix
+                    and isinstance(param.data, list)
+                ):
+                    # Reuse the canvas from this draw, including nested overrides. Respect custom matrix methods.
+                    _mat, canvas = module._matrix_and_canvas(input, param.data, recompute, child_args)
+                    if _mat is not None and _mat.shape[-1] == 4:
+                        input = canvas
                 else:
                     maybe_param_data = cast(Optional[List[ParamItem]], param.data)
                     _mat = module.get_transformation_matrix(
@@ -486,12 +515,7 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
                 # with a 3D crop, and an absent transform leaves the chain unchanged.
                 if _mat is not None:
                     res_mat = _mat if res_mat is None else _chain_transform_matrices(_mat, res_mat)
-            if recompute and res_mat is not None and res_mat.shape[-1] == 4:
-                # A following 3D flip uses the cropped canvas. Only the shape is needed for matrix generation.
-                shape = _get_new_batch_shape(param, input.shape, module)
-                if shape != input.shape:
-                    input = input.new_empty(()).expand(shape)
-        return res_mat
+        return res_mat, input
 
     def inverse_inputs(
         self, input: torch.Tensor, params: List[ParamItem], extra_args: Optional[Dict[str, Any]] = None
