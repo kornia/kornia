@@ -2695,6 +2695,19 @@ class TestRectangleRandomErasing(BaseTester):
             expected[:, y : y + box_height, x : x + box_width] = params["values"][index].to(input)
             assert torch.equal(output[index], expected)
 
+    @pytest.mark.parametrize(
+        "scale, ratio, height, width", [(0.25, 1.0, 256, 256), (0.125, 2.0, 256, 128), (0.125, 0.5, 128, 256)]
+    )
+    def test_float16_erasing_area(self, device, dtype, scale, ratio, height, width):
+        # A quarter of 512 x 512 overflows float16. At an eighth, only the squared longer side overflows.
+        aug = RandomErasing(scale=torch.tensor([scale, scale], dtype=torch.float16), ratio=(ratio, ratio), p=1.0)
+        image = torch.ones(1, 1, 512, 512, device=device, dtype=dtype)
+        erased = aug(image) == 0
+
+        assert erased.sum() == height * width
+        assert erased.any(dim=-1).sum() == height
+        assert erased.any(dim=-2).sum() == width
+
     @pytest.mark.device_agnostic
     @pytest.mark.parametrize("parameter_dtype,image_size", [(torch.bfloat16, 299), (torch.float16, 2051)])
     def test_half_precision_erasing_positions_are_nonnegative_for_rounded_extents(self, parameter_dtype, image_size):
