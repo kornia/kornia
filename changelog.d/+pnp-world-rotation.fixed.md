@@ -1,0 +1,1 @@
+Rotating the world axes no longer changes the camera pose that `solve_pnp_dlt` finds from noisy correspondences: the scale of the pose now comes from the two image axes of the camera instead of the world x axis. Poses from noisy data differ from earlier releases.

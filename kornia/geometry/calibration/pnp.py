@@ -101,8 +101,9 @@ def solve_pnp_dlt(
     extrinsics ``[R | t]`` of each set, ``(B, 3, 4)``: the Hartley-normalized, optionally weighted, linear
     (Direct Linear Transform) solution of the Perspective-n-Point problem, with ``R`` projected onto the nearest
     proper rotation.
-    Orthonormalization is performed about the centroid of the world points so that re-expressing them in a
-    translated world frame does not change their camera-space coordinates, up to rounding. It is not robust to
+    Orthonormalization is performed about the centroid of the world points, and the scale is taken from the two image
+    axes of the camera, so that re-expressing the points in a translated or rotated world frame does not change their
+    camera-space coordinates, up to rounding. It is not robust to
     outliers and does not refine the pose nonlinearly. For 2D-2D correspondences of a plane,
     use :func:`~kornia.geometry.homography.find_homography_dlt`; for two views with no known 3D points,
     :func:`~kornia.geometry.epipolar.find_essential`.
@@ -308,10 +309,12 @@ def solve_pnp_dlt(
         )
         linear = solution[:, :, :3] * world_scale[:, None, None]
 
-        # Choose the sign and scale of the homogeneous solution using the rotation.
+        # Choose the sign and scale of the homogeneous solution using the rotation. The scale comes from rows, which
+        # belong to the camera axes: a column belongs to a world axis, so turning the world frame would move the pose.
+        # The depth row is left out because noisy pixels constrain it least for points that are small in the image.
         det = torch.det(linear)
         sign = torch.where(det < 0, -torch.ones_like(det), torch.ones_like(det))
-        factor = (sign / linear[:, :, 0].norm(dim=1))[:, None, None]
+        factor = (sign * 2**0.5 / linear[:, :2].flatten(1).norm(dim=1))[:, None, None]
 
         rotation = _closest_rotation(linear * factor)
         translation = solution[:, :, 3:] * factor - rotation @ world_center.mT
