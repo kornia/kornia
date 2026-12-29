@@ -24,23 +24,36 @@ from kornia.models.small_sr import SmallSRNet, SmallSRNetWrapper
 from kornia.models.small_sr import url as small_sr_url
 
 from testing.base import BaseTester
+from testing.default_device import default_device
 
 
 class TestSmallSRNet(BaseTester):
     """Test suite for SmallSRNet - the core super-resolution model."""
 
-    def test_orthogonal_init(self, dtype):
+    def test_orthogonal_init(self, device, dtype):
+        init_device = device
+        if device.type == "mps":
+            # Exercise the documented CPU construction path only on builds without native MPS QR.
+            try:
+                torch.linalg.qr(torch.eye(2, device=device, dtype=torch.float32))
+            except NotImplementedError:
+                init_device = torch.device("cpu")
+
         # At 8x, conv4 has 64 outputs like conv1 and conv2, but no ReLU follows it.
         previous_dtype = torch.get_default_dtype()
         try:
             torch.set_default_dtype(dtype)
-            model = SmallSRNet(upscale_factor=8, pretrained=False)
+            with default_device(init_device):
+                model = SmallSRNet(upscale_factor=8, pretrained=False)
+            assert model.conv1.weight.device == init_device
+            model.to(device)
         finally:
             torch.set_default_dtype(previous_dtype)
 
         # Orthogonal initialization gives gain**2 times the identity on the narrower side.
         for layer, gain_sq in ((model.conv1, 2), (model.conv2, 2), (model.conv3, 2), (model.conv4, 1)):
             weight = layer.weight.detach().flatten(1)
+            assert weight.device == device
             assert weight.dtype == dtype
             if weight.size(0) > weight.size(1):
                 weight = weight.T

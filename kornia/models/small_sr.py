@@ -41,7 +41,9 @@ class SmallSRNet(nn.Module):
     Taken from https://pytorch.org/tutorials/advanced/super_resolution_with_onnxruntime.html.
 
     With ``pretrained=False``, convolution weights are initialized orthogonally with ReLU gain for the
-    first three layers and unit gain for the output layer.
+    first three layers and unit gain for the output layer. On PyTorch builds without MPS QR support
+    (including 2.5.1 and 2.9.1), construct the untrained model on CPU and then move it to MPS with
+    ``SmallSRNet(3, pretrained=False).to("mps")``.
 
     The pretrained weights are that tutorial's, trained for ``upscale_factor=3``; with ``pretrained=True`` any other
     factor raises a size-mismatch :class:`RuntimeError`. Through :class:`~kornia.contrib.SmallSRBuilder` every input
