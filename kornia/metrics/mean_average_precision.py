@@ -47,10 +47,11 @@ def mean_average_precision(
           the default format of :func:`~kornia.metrics.mean_iou_bbox`, which computes the overlaps.
         - Class 0 is background: its objects and detections are never scored, and ``n_classes`` counts it, so the
           classes ``1`` to ``n_classes - 1`` are scored.
-        - The detections of a class are ranked by score over all images at once, so the AP is not a mean of
-          per-image APs. In that order, a detection takes the object of its image and class that it overlaps most;
-          it is a true positive when that IoU is strictly greater than ``threshold`` and the object is not taken
-          yet, and a false positive otherwise. A class with objects and no detection has AP 0.
+        - The detections of a class are pooled across images and ranked by descending score. Equal scores retain
+          the input image order, then the detection order within each image. In that order, a detection takes the
+          object of its image and class that it overlaps most. It is a true positive when that IoU is strictly
+          greater than ``threshold`` and the object is still available, and a false positive otherwise. A class
+          with objects and no detection has AP 0.
         - A class without objects in any image has no AP: its entry is ``-1.0`` and it stays out of the mean, so
           neither a larger ``n_classes`` nor detections of such a class change the mAP. Without any foreground
           object the mAP is ``-1.0`` too.
@@ -174,8 +175,8 @@ def mean_average_precision(
         if n_class_detections == 0:
             continue
 
-        # Sort detections in decreasing order of confidence/scores
-        pred_class_scores, sort_ind = torch.sort(pred_class_scores, dim=0, descending=True)  # (n_class_detections)
+        # Equal scores retain their input order so the backend cannot change which detection matches first.
+        sort_ind = torch.argsort(pred_class_scores, dim=0, descending=True, stable=True)
         pred_class_images = pred_class_images[sort_ind]  # (n_class_detections)
         pred_class_boxes = pred_class_boxes[sort_ind]  # (n_class_detections, 4)
 

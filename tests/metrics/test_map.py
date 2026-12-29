@@ -54,6 +54,22 @@ class TestMeanAveragePrecision(BaseTester):
         self.assert_close(ap[1], 1.0)
         self.assert_close(ap[2], 1.0)
 
+    @pytest.mark.parametrize("repeats", [2, 8])
+    def test_equal_scores_keep_detection_order(self, device, dtype, repeats):
+        pattern = [0.5, 0.875, 0.625, 0.0, 0.375, 0.375, 0.375, 0.875]
+        scores = torch.tensor(pattern * repeats, device=device, dtype=dtype)
+        target = torch.tensor([[0.0, 0.0, 5.0, 5.0]], device=device, dtype=dtype)
+        false_positive = torch.tensor([[10.0, 10.0, 15.0, 15.0]], device=device, dtype=dtype)
+        boxes = false_positive.repeat(scores.numel(), 1)
+        boxes[1] = target[0]
+        labels = torch.ones(scores.numel(), device=device, dtype=torch.long)
+
+        mean_ap, ap = kornia.metrics.mean_average_precision([boxes], [labels], [scores], [target], [labels[:1]], 2)
+
+        # The first highest-scoring detection is the only match, so precision is 1 at full recall.
+        self.assert_close(mean_ap, scores.new_tensor(1.0))
+        self.assert_close(ap[1], 1.0)
+
     def test_recall_per_class_over_images(self, device, dtype):
         # Two images. Class 1 has 3 objects and 2 exact detections: recall 1/3, 2/3 at precision 1, so 7 of the 11
         # recall thresholds (0 to 0.6) are reached and AP = 7/11. Class 2 has 2 objects, the higher-scored detection
