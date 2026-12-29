@@ -40,7 +40,8 @@ jobs:
             exit 1
           fi
 
-          sha=$(gh api "$repo/commits/tags/$tag" --jq .sha)
+          # The full ref resolves both annotated and lightweight tags to their commit.
+          sha=$(gh api "$repo/commits/refs/tags/$tag" --jq .sha)
           if [[ -n "$EVENT_TAG" && "$sha" != "$GITHUB_SHA" ]]; then
             echo "::error::The release tag no longer points to the published commit."
             exit 1
