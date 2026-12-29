@@ -364,8 +364,8 @@ def _warp_perspective_grid(
     # Eager fast path: inline the per-point projective map, avoiding transform_points'
     # repeat_interleave of the matrix to B*H copies + homogeneous round-trip. x is the same in every
     # row of the grid and y in every column, so the products run on W and H values, for the three
-    # matrix rows at once, and only the sums and divisions run on H*W. Two products rather than six
-    # keep the number of kernels under torch.compile, which a single small image would notice.
+    # matrix rows at once, and only the sums and divisions run on H*W. Two products add fewer kernels
+    # than six under torch.compile, which matters for a single image.
     m = src_norm_trans_dst_norm  # (B, 3, 3)
     mx = m[:, :, :1] * grid[0, 0, :, 0]  # (B, 3, W)
     my = m[:, :, 1:2] * grid[0, :, 0, 1]  # (B, 3, H)
