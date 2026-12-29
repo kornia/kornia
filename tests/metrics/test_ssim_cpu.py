@@ -29,7 +29,7 @@ from kornia.losses import ssim_loss
 from kornia.metrics import ssim
 from kornia.metrics.ssim import _ssim_cpu, _ssim_cpu_eligible
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available
+from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, requires_torchscript
 
 ssim_module = importlib.import_module("kornia.metrics.ssim")
 
@@ -332,6 +332,7 @@ class TestSsimCpu(BaseTester):
         assert actual.dtype == torch.float32
         self.assert_close(actual, _nchw_reference(img1, img2, 11))
 
+    @requires_torchscript
     @CPU_FLOAT32
     def test_jit_trace_keeps_the_nchw_path(self, monkeypatch, device, dtype):
         _forbid_helper(monkeypatch)

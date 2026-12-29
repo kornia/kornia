@@ -70,8 +70,10 @@ from typing import Any, get_args, get_type_hints
 from urllib.parse import urlparse
 
 import pytest
+import torch
 
 from kornia.contrib import super_resolution
+from kornia.core import download
 from kornia.feature import affine_shape, defmo, hardnet, hynet, keynet, mkd, orientation, sosnet, tfeat, xfeat
 from kornia.feature import lightglue as lightglue_mod
 from kornia.feature.aliked import aliked
@@ -148,7 +150,7 @@ WEIGHT_REGISTRIES: dict[str, tuple[ModuleType, dict[str, Any]]] = {
     "rt_detr": (rt_detr, rt_detr.URLs),
     "keynet": (keynet, {"keynet": keynet.KeyNet_URL}),
     "yunet": (yunet, {"yunet": yunet._url}),
-    "small_sr": (small_sr, {"small_sr": small_sr.url}),
+    "small_sr": (small_sr, {"small_sr": small_sr.urls}),
     "super_resolution": (super_resolution, super_resolution._URLs),
     # kornia.filters.dexined re-exports kornia.models.dexined, so both entries
     # read one list; the filters entry keeps the old import path's ``url`` alias,
@@ -220,15 +222,15 @@ _DOWNLOAD_CALL_ALLOWLIST = {
 # leave a checkpoint being fetched live on every documentation build.
 NOT_PREFETCHED: dict[str, str] = {
     # Alternative training sets -- tests only ever build the liberty variants.
-    "HardNetPP.pth": "HardNet++ weights; no test or doctest requests them",
-    "HyNet_ND.pth": "notredame variant; tests use the liberty default",
-    "HyNet_YOS.pth": "yosemite variant; tests use the liberty default",
-    "sosnet_32x32_hpatches_a.pth": "hpatches variant; tests use the liberty default",
-    "tfeat-notredame.params": "notredame variant; tests use the liberty default",
-    "tfeat-yosemite.params": "yosemite variant; tests use the liberty default",
+    "HardNetPP.safetensors": "HardNet++ weights; no test or doctest requests them",
+    "HyNet_ND.safetensors": "notredame variant; tests use the liberty default",
+    "HyNet_YOS.safetensors": "yosemite variant; tests use the liberty default",
+    "sosnet_32x32_hpatches_a.safetensors": "hpatches variant; tests use the liberty default",
+    "tfeat-notredame.safetensors": "notredame variant; tests use the liberty default",
+    "tfeat-yosemite.safetensors": "yosemite variant; tests use the liberty default",
     # Model variants no test selects.
     "loftr_indoor_ds_new.ckpt": "tests instantiate LoFTR('indoor') and LoFTR('outdoor') only",
-    "epipolar-save.pth": "tests call DISK.from_pretrained(checkpoint='depth')",
+    "epipolar-save.safetensors": "tests call DISK.from_pretrained(checkpoint='depth')",
     # LightGlue heads: tests build the disk and doghardnet matchers, and the
     # suite also reaches the superpoint head. The rest are unused.
     "aliked_lightglue_v0-1_arxiv-pth": "no test selects the aliked LightGlue head",
@@ -412,6 +414,51 @@ _CHECKPOINT_IDS = [label for label, _, _ in _CHECKPOINTS]
 
 
 class TestWeightsPrefetchCoverage:
+    @pytest.mark.parametrize("cached", [False, True])
+    def test_safetensors_prefetch_cannot_publish_legacy_weights(self, monkeypatch, tmp_path, cached):
+        # Even a pre-2.16 producer must build a cache that a 2.16 reader can use offline (#7127).
+        monkeypatch.setattr(torch.hub, "get_dir", lambda: str(tmp_path))
+        name = "model.safetensors"
+        path = tmp_path / "checkpoints" / name
+        path.parent.mkdir()
+        primary, legacy = "https://example.org/" + name, "https://example.org/old.pth"
+        requests = []
+
+        def fetch(url, dst, *args, **kwargs):
+            requests.append(url)
+            if url == primary and not cached:
+                raise ValueError("safetensors unavailable")
+            if url == primary:
+                Path(dst).write_bytes((8).to_bytes(8, "little") + b"{}      ")
+            else:
+                torch.save({"epoch": 3}, dst, _use_new_zipfile_serialization=False)
+
+        monkeypatch.setattr(download, "_download_url_to_file", fetch)
+        prefetch = _load_prefetch_script()._prefetch
+        if cached:
+            torch.save({"epoch": 3}, path, _use_new_zipfile_serialization=False)
+            prefetch(name, [primary, legacy])
+            assert path.read_bytes() == (8).to_bytes(8, "little") + b"{}      "
+        else:
+            with pytest.raises(RuntimeError, match="safetensors unavailable"):
+                prefetch(name, [primary, legacy])
+            assert not path.exists()
+        assert requests == [primary]
+
+    @pytest.mark.parametrize("truncated", [True, False])
+    def test_every_pytorch_prefetch_requires_a_loadable_zip(self, monkeypatch, tmp_path, truncated):
+        monkeypatch.setattr(torch.hub, "get_dir", lambda: str(tmp_path))
+
+        def fetch(url, dst, *args, **kwargs):
+            if truncated:
+                Path(dst).write_bytes(b"PK\x03\x04")
+            else:
+                torch.save({"epoch": 3}, dst, _use_new_zipfile_serialization=False)
+
+        monkeypatch.setattr(download, "_download_url_to_file", fetch)
+        with pytest.raises(RuntimeError):
+            _load_prefetch_script()._prefetch("model.pt", "https://example.org/model.pt")
+
     def test_script_is_importable(self) -> None:
         assert _SCRIPT.is_file(), f"{_SCRIPT} is missing"
         assert _load_prefetch_script().MODELS

@@ -22,7 +22,14 @@ from kornia.geometry.calibration.distort import distort_points, tilt_projection
 from kornia.geometry.calibration.undistort import undistort_points
 from kornia.geometry.camera.distortion_affine import distort_points_affine
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, skip_unsupported_autocast
+from testing.base import (
+    DYNAMO_UNAVAILABLE_REASON,
+    BaseTester,
+    dynamo_is_available,
+    requires_torchscript,
+    skip_unsupported_autocast,
+    torchscript_is_available,
+)
 from testing.geometry.linalg import euler_angles_to_rotation_matrix
 
 
@@ -117,14 +124,15 @@ class TestZeroTiltGradients(BaseTester):
         points = torch.tensor([[[0.3, 0.2]]], device=device, dtype=dtype)
         K = torch.eye(3, device=device, dtype=dtype)[None]
         dist = torch.zeros(1, 14, device=device, dtype=dtype, requires_grad=True)
-        scripted = torch.jit.script(op)
         eager_gradient = torch.autograd.grad(op(points, K, dist).sum(), dist)[0]
-        scripted_gradient = torch.autograd.grad(scripted(points, K, dist).sum(), dist)[0]
         expected = torch.tensor([[0.1, -0.15]], device=device, dtype=dtype)
         if op is undistort_points:
             expected = -expected
         self.assert_close(eager_gradient[..., 12:], expected)
-        self.assert_close(scripted_gradient, eager_gradient)
+        if torchscript_is_available():
+            scripted = torch.jit.script(op)
+            scripted_gradient = torch.autograd.grad(scripted(points, K, dist).sum(), dist)[0]
+            self.assert_close(scripted_gradient, eager_gradient)
 
     def test_dynamo(self, op, device, dtype, torch_optimizer):
         points = torch.tensor([[[0.3, 0.2]]], device=device, dtype=dtype)
@@ -446,6 +454,7 @@ class TestDistortPoints(BaseTester):
         wrong = (p_z @ r.transpose(-1, -2)) @ inverse
         assert (wrong - identity).abs().max().item() > 0.1
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         # A random K has fx, fy < 1, and with random coefficients the distortion polynomial
         # overflows float16 on some draws, so eager and scripted both return nan and cannot be

@@ -57,6 +57,8 @@ from testing.base import (
     assert_close,
     assert_deepcopy_copies_state_as_leaves,
     dynamo_is_available,
+    requires_torchscript,
+    torchscript_is_available,
 )
 
 
@@ -64,6 +66,14 @@ class _DeepcopyState(torch.nn.Module):
     """A module holding registered state, with the deep copy of the geometry modules (module level, so it pickles)."""
 
     __deepcopy__ = _deepcopy_module_state
+
+
+def _eager_and_traced(fn, *args):
+    """``fn`` and, where PyTorch still has TorchScript, its trace."""
+    fns = [fn]
+    if torchscript_is_available():
+        fns.append(torch.jit.trace(fn, args, check_trace=False))
+    return fns
 
 
 def _issue_5476_batch(device, dtype):
@@ -248,6 +258,7 @@ class TestInverseCast:
 
         assert_close(y, y_expected)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         x = torch.rand(1, 3, 4, 4, device=device, dtype=dtype)
         op = _torch_inverse_cast
@@ -274,6 +285,7 @@ class TestInverseCast:
         assert_close(adj / det[..., None, None], torch.linalg.inv(x_ref).to(dtype), atol=tol, rtol=tol)
         assert_close(det, torch.linalg.det(x_ref).to(dtype), atol=tol, rtol=tol)
 
+    @requires_torchscript
     @pytest.mark.applies_to(
         dtypes=("float32", "float64"), reason="tracing under half precision is not a supported surface"
     )
@@ -306,6 +318,7 @@ class TestInverseCast:
         assert torch.isfinite(det).all()
         assert torch.equal(_closed_form_inverse(x), adj / det[..., None, None])
 
+    @requires_torchscript
     @pytest.mark.applies_to(
         dtypes=("float32", "float64"), reason="tracing under half precision is not a supported surface"
     )
@@ -325,6 +338,7 @@ class TestInverseCast:
         assert_close(inverse[:-1], _torch_inverse_cast(A[:-1]), atol=0.0, rtol=rtol)
         assert torch.equal(inverse[-1], vanishing_inverse)
 
+    @requires_torchscript
     @pytest.mark.applies_to(
         dtypes=("float32", "float64"), reason="tracing under half precision is not a supported surface"
     )
@@ -357,6 +371,7 @@ class TestExportHelpers:
     def test_is_exporting_eager(self):
         assert is_exporting() is False
 
+    @requires_torchscript
     def test_is_exporting_scripted(self):
         # The guard is called from TorchScript-compiled functions (matching, calibration); it
         # must compile and evaluate to False there rather than being an unused stub that raises.
@@ -1020,7 +1035,7 @@ class TestInverseWithMask:
     def test_singular_matrix_is_identity_in_eager_and_trace(self, device, dtype):
         A = torch.stack([2 * torch.eye(3), torch.zeros(3, 3)]).to(device, dtype)
         expected = torch.stack([0.5 * torch.eye(3), torch.eye(3)]).to(device, dtype)
-        for fn in (safe_inverse_with_mask, torch.jit.trace(safe_inverse_with_mask, (A,), check_trace=False)):
+        for fn in _eager_and_traced(safe_inverse_with_mask, A):
             inverse, mask = fn(A)
             assert mask.tolist() == [True, False]
             assert_close(inverse, expected)
@@ -1028,7 +1043,7 @@ class TestInverseWithMask:
     def test_overflowing_inverse_is_invalid(self, device):
         # The inverse of 1e-5 * I is 1e5 * I, which float16 cannot hold, in eager mode and under capture.
         A = torch.eye(2, device=device, dtype=torch.float16) * 1e-5
-        for fn in (safe_inverse_with_mask, torch.jit.trace(safe_inverse_with_mask, (A,), check_trace=False)):
+        for fn in _eager_and_traced(safe_inverse_with_mask, A):
             inverse, mask = fn(A)
             assert not mask.item()
             assert torch.equal(inverse, torch.eye(2, device=device, dtype=torch.float16))
@@ -1039,7 +1054,7 @@ class TestInverseWithMask:
         # is kornia's rule in both modes, so it is the same one everywhere.
         A = _issue_5476_batch(device, dtype)
         expected = [True, False, False, False, True]
-        for fn in (safe_inverse_with_mask, torch.jit.trace(safe_inverse_with_mask, (A,), check_trace=False)):
+        for fn in _eager_and_traced(safe_inverse_with_mask, A):
             inverse, mask = fn(A)
             assert mask.tolist() == expected
             assert_close(inverse[0], A[0])
@@ -1053,7 +1068,7 @@ class TestInverseWithMask:
         A = torch.tensor(_DEPENDENT_ROWS[n], device=device, dtype=dtype)
         scales = _scales(dtype)
         A = A * torch.tensor(scales, device=device, dtype=dtype)[:, None, None]
-        for fn in (safe_inverse_with_mask, torch.jit.trace(safe_inverse_with_mask, (A,), check_trace=False)):
+        for fn in _eager_and_traced(safe_inverse_with_mask, A):
             inverse, mask = fn(A)
             assert not mask.any()
             assert torch.equal(inverse, torch.eye(n, device=device, dtype=dtype).expand_as(A))
@@ -1063,7 +1078,7 @@ class TestInverseWithMask:
         # the most common matrix kornia inverts singular in float32.
         A = _issue_5476_batch(device, dtype)[4]
         expected = torch.tensor([[1.0, 0.0, -4096.0], [0.0, 1.0, 2048.0], [0.0, 0.0, 1.0]], device=device, dtype=dtype)
-        for fn in (safe_inverse_with_mask, torch.jit.trace(safe_inverse_with_mask, (A,), check_trace=False)):
+        for fn in _eager_and_traced(safe_inverse_with_mask, A):
             inverse, mask = fn(A)
             assert mask.item()
             assert torch.equal(inverse, expected)
@@ -1081,18 +1096,25 @@ class TestInverseWithMask:
         # The rule has to compile under TorchScript, as the functions did before it.
         A = _issue_5476_batch(device, dtype)
         B = torch.ones(5, 3, device=device, dtype=dtype)
-        inverse, mask = torch.jit.script(safe_inverse_with_mask)(A)
-        X, _, valid = torch.jit.script(safe_solve_with_mask)(B, A)
-        assert mask.tolist() == valid.tolist() == [True, False, False, False, True]
-        assert_close(inverse, safe_inverse_with_mask(A)[0])
-        assert_close(X, safe_solve_with_mask(B, A)[0])
+        expected = [True, False, False, False, True]
+        eager_inverse, eager_mask = safe_inverse_with_mask(A)
+        eager_X, _, eager_valid = safe_solve_with_mask(B, A)
+        assert eager_mask.tolist() == eager_valid.tolist() == expected
+        if torchscript_is_available():
+            inverse, mask = torch.jit.script(safe_inverse_with_mask)(A)
+            X, _, valid = torch.jit.script(safe_solve_with_mask)(B, A)
+            assert mask.tolist() == valid.tolist() == expected
+            assert_close(inverse, eager_inverse)
+            assert_close(X, eager_X)
         if dtype in (torch.float32, torch.float64):
             # the scripted threshold reads the eps and the floor of the dtype, as the eager one does
             eps = torch.finfo(dtype).eps
             edges = torch.tensor([[[1.0, 1.0], [1.0, 1.0 + k * eps]] for k in (24, 64)], device=device, dtype=dtype)
             zero_row = torch.tensor([[1.0, 2.0], [0.0, 0.0]], device=device, dtype=dtype)
             edges = torch.cat([edges, zero_row[None]])
-            assert torch.jit.script(_is_singular)(edges).tolist() == _is_singular(edges).tolist() == [True, False, True]
+            assert _is_singular(edges).tolist() == [True, False, True]
+            if torchscript_is_available():
+                assert torch.jit.script(_is_singular)(edges).tolist() == [True, False, True]
 
     @pytest.mark.applies_to(dtypes=("float32", "float64"), reason="half input is decided in float32")
     def test_regular_matrix_is_regular_at_a_scale_whose_products_overflow(self, device, dtype):
@@ -1105,6 +1127,7 @@ class TestInverseWithMask:
         assert safe_inverse_with_mask(A)[1].all()
         assert safe_solve_with_mask(torch.ones(len(A), 4, device=device, dtype=dtype), A)[2].all()
 
+    @requires_torchscript
     @pytest.mark.applies_to(dtypes=("float32", "float64"), reason="half input is decided in float32")
     def test_regular_matrix_at_an_extreme_scale_is_valid_under_trace_5507(self, device, dtype):
         # Under capture the inverse is the adjugate over the determinant, and their entries overflow or underflow
@@ -1135,13 +1158,17 @@ class TestInverseWithMask:
             exponents.append(exponent)
             return times_power_of_two(x, exponent)
 
-        monkeypatch.setattr(utils, "_times_power_of_two", spy)
         eye = torch.eye(n, device=device, dtype=dtype)
         A = torch.stack([eye * 2, eye, eye])
         A[1, 0, 1] = float("nan")
         A[2, 0, 1] = float("inf")
+        assert safe_inverse_with_mask(A)[1].tolist() == [True, False, False]
+        if not torchscript_is_available():
+            return
+
+        monkeypatch.setattr(utils, "_times_power_of_two", spy)
         inverse, mask = torch.jit.trace(safe_inverse_with_mask, (A,), check_trace=False)(A)
-        assert mask.tolist() == safe_inverse_with_mask(A)[1].tolist() == [True, False, False]
+        assert mask.tolist() == [True, False, False]
         assert torch.equal(inverse[1:], eye.expand(2, n, n))
         assert exponents
         assert all(torch.isfinite(e).all() for e in exponents)

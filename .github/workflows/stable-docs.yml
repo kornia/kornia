@@ -1,0 +1,76 @@
+name: Sync stable documentation
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: stable-docs-release
+
+jobs:
+  propose:
+    if: >-
+      (github.event_name == 'release' && !github.event.release.prerelease) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Create a branch at the published commit without running release code with a write token.
+      - name: Propose the latest release for stable
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GH_REPO"
+          tag=$(gh api "$repo/releases/latest" --jq .tag_name)
+          if [[ -n "$EVENT_TAG" && "$EVENT_TAG" != "$tag" ]]; then
+            echo "Skipping a release superseded by $tag."
+            exit 0
+          fi
+          if [[ ! "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected a published Kornia release tag (vX.Y.Z)."
+            exit 1
+          fi
+
+          # The full ref resolves both annotated and lightweight tags to their commit.
+          sha=$(gh api "$repo/commits/refs/tags/$tag" --jq .sha)
+          if [[ -n "$EVENT_TAG" && "$sha" != "$GITHUB_SHA" ]]; then
+            echo "::error::The release tag no longer points to the published commit."
+            exit 1
+          fi
+          ahead=$(gh api "$repo/compare/stable...$sha?per_page=1" --jq .ahead_by)
+          if [[ "$ahead" == 0 ]]; then
+            echo "stable already contains $tag."
+            exit 0
+          fi
+
+          branch="sync/stable-$tag"
+          ref="refs/heads/$branch"
+          existing=$(gh api "$repo/git/matching-refs/heads/$branch" --jq ".[] | select(.ref == \"$ref\") | .object.sha")
+          if [[ -z "$existing" ]]; then
+            gh api --method POST "$repo/git/refs" -f ref="$ref" -f sha="$sha" --silent
+          elif [[ "$existing" != "$sha" ]]; then
+            echo "::error::$branch has diverged from $tag. Inspect it before retrying."
+            exit 1
+          fi
+
+          owner=${GH_REPO%/*}
+          pr=$(gh api "$repo/pulls?state=open&base=stable&head=$owner:$branch" --jq '.[0].html_url // empty')
+          if [[ -n "$pr" ]]; then
+            echo "Already open: $pr"
+            exit 0
+          fi
+          gh api --method POST "$repo/pulls" --jq .html_url \
+            -f base=stable -f head="$branch" \
+            -f title="docs: advance stable to $tag" \
+            -f body="Update the released API and examples to [$tag]($GITHUB_SERVER_URL/$GH_REPO/releases/tag/$tag) ($sha).
+
+          Check the docs build and any independent stable edits. Use **Create a merge commit** to preserve release ancestry. After merging, verify the [stable docs](https://kornia.readthedocs.io/en/stable/) and [API](https://kornia.readthedocs.io/en/stable/api.html)."

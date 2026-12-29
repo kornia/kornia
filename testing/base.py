@@ -39,6 +39,7 @@ Dtype = Union[torch.dtype, None]
 Tensor = torch.Tensor
 
 DYNAMO_UNAVAILABLE_REASON = "torch.compile requires torch>=2.4 on Python>=3.12 and torch>=2.6 on Python>=3.13"
+TORCHSCRIPT_UNAVAILABLE_REASON = "PyTorch 2.16 removed torch.jit.script and torch.jit.trace"
 DYNAMIC_EXPORT_UNAVAILABLE_REASON = (
     f"named torch.export dynamic shapes require torch>=2.2, and {DYNAMO_UNAVAILABLE_REASON}"
 )
@@ -156,6 +157,16 @@ def skip_unsupported_autocast(device: torch.device, autocast_dtype: str) -> None
         pytest.skip("CPU, CUDA and MPS autocast")
     if device.type == "cuda" and autocast_dtype == "bfloat16" and not torch.cuda.is_bf16_supported():
         pytest.skip("this CUDA device does not support bfloat16")
+
+
+def torchscript_is_available() -> bool:
+    """Whether this PyTorch still has ``torch.jit.script`` and ``torch.jit.trace``, which 2.16 removed."""
+    return hasattr(torch.jit, "script") and hasattr(torch.jit, "trace")
+
+
+# For a test, or a parameter value, that checks nothing without TorchScript. A test that also checks eager behaviour
+# guards only its TorchScript lines with ``torchscript_is_available()``, so the rest keeps running.
+requires_torchscript = pytest.mark.skipif(not torchscript_is_available(), reason=TORCHSCRIPT_UNAVAILABLE_REASON)
 
 
 def dynamo_is_available() -> bool:

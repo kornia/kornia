@@ -29,7 +29,13 @@ from kornia.core.check import are_checks_enabled, disable_checks, enable_checks
 from kornia.core.exceptions import AsyncCheckError, BaseError
 from kornia.enhance.adjust import _clip_unit_fresh
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, raises_value_check
+from testing.base import (
+    DYNAMO_UNAVAILABLE_REASON,
+    BaseTester,
+    dynamo_is_available,
+    raises_value_check,
+    requires_torchscript,
+)
 
 
 def _sync(device) -> None:
@@ -91,6 +97,7 @@ class TestInvert(BaseTester):
         max_val = torch.tensor(1.0, device=device, dtype=torch.float64, requires_grad=True)
         self.gradcheck(kornia.enhance.invert, (img, max_val))
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         B, C, H, W = 2, 3, 4, 4
         img = torch.ones(B, C, H, W, device=device, dtype=dtype)
@@ -471,6 +478,7 @@ class TestAdjustGamma(BaseTester):
         exported = torch.export.export(module, (image,), strict=True).module()
         self.assert_close(exported(image), module(image))
 
+    @requires_torchscript
     def test_scalar_jit(self, device, dtype):
         image = torch.full((1, 2, 2), 0.4, device=device, dtype=dtype)
         module = kornia.enhance.AdjustGamma(0.7, 0.9)
@@ -1031,7 +1039,7 @@ class TestAdjustBrightness(BaseTester):
 class TestAdjustSigmoid(BaseTester):
     @pytest.mark.parametrize("half_dtype", [torch.float16])
     @pytest.mark.parametrize("inv", [False, True])
-    @pytest.mark.parametrize("scripted", [False, True])
+    @pytest.mark.parametrize("scripted", [False, pytest.param(True, marks=requires_torchscript)])
     def test_half_default_mean_loss_derivatives(self, device, half_dtype, inv, scripted):
         image = torch.zeros(1, 1, 256, 256, device=device, dtype=half_dtype, requires_grad=True)
         op = kornia.enhance.AdjustSigmoid(gain=10.0, inv=inv)
@@ -1056,7 +1064,7 @@ class TestAdjustSigmoid(BaseTester):
     )
     @pytest.mark.parametrize("gain_sign", [1.0, -1.0])
     @pytest.mark.parametrize("inv", [False, True])
-    @pytest.mark.parametrize("scripted", [False, True])
+    @pytest.mark.parametrize("scripted", [False, pytest.param(True, marks=requires_torchscript)])
     def test_half_high_gain_grid_derivatives(self, device, half_dtype, gain, cutoff, gain_sign, inv, scripted):
         # Use the actual half-rounded inputs in the independent Python-double reference.
         values = torch.linspace(0, 1, 1001, dtype=half_dtype).tolist()
@@ -1342,6 +1350,7 @@ class TestAdjustLog(BaseTester):
             torch_optimizer(op, fullgraph=True)(image), op(image), atol=0, rtol=4 * torch.finfo(dtype).eps
         )
 
+    @requires_torchscript
     @pytest.mark.parametrize("inv", [False, True])
     @pytest.mark.parametrize("method", ["script", "trace"])
     def test_jit_dark_pixels(self, device, dtype, inv, method):
@@ -1352,7 +1361,7 @@ class TestAdjustLog(BaseTester):
 
     @pytest.mark.device_agnostic
     @pytest.mark.parametrize("inv", [False, True])
-    @pytest.mark.parametrize("scripted", [False, True])
+    @pytest.mark.parametrize("scripted", [False, pytest.param(True, marks=requires_torchscript)])
     def test_onnx_exports(self, tmp_path, inv, scripted):
         onnx = pytest.importorskip("onnx")
         image = torch.tensor([[[[0.0, 1 / 255, 1 / 4095, 1 / 65535, 1.0]]]], dtype=torch.float32)
@@ -1590,6 +1599,7 @@ class TestEqualize(BaseTester):
         with torch.autograd.graph.saved_tensors_hooks(lambda tensor: tensor, lambda tensor: tensor):
             pass
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         batch_size, channels, height, width = 1, 2, 3, 3
         inp = torch.ones(batch_size, channels, height, width, device=device, dtype=dtype)
@@ -1688,6 +1698,7 @@ class TestEqualize3D(BaseTester):
         inputs3d = torch.ones(bs, channels, depth, height, width, device=device, dtype=torch.float64)
         self.gradcheck(kornia.enhance.equalize3d, (inputs3d,), fast_mode=False)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         batch_size, channels, depth, height, width = 1, 2, 1, 3, 3
         inp = torch.ones(batch_size, channels, depth, height, width, device=device, dtype=dtype)
@@ -1755,6 +1766,45 @@ class TestSharpness(BaseTester):
         # assert_close(TestSharpness.f(inputs, 0.), inputs, rtol=1e-4, atol=1e-4)
         self.assert_close(TestSharpness.f(inputs, 1.0), inputs, low_tolerance=True)
         self.assert_close(TestSharpness.f(inputs, 0.8), expected, low_tolerance=True)
+
+    def test_filters_the_interior_and_keeps_the_border(self, device, dtype):
+        # Every image and channel has its own values, v / 101 with whole numbers v. The filter weights a pixel by 5/13
+        # and each of its eight neighbours by 1/13, so with factor 0.25 an interior pixel becomes
+        # 0.75 * s / 1313 + 0.25 * v / 101 = (3 * s + 13 * v) / 5252, where s = 4 * v + (sum of the 3x3 window).
+        # The literals are 3 * s + 13 * v, computed with Python integers.
+        img = ((torch.arange(120, device=device) * 37 % 101) / 101).view(2, 3, 4, 5).to(dtype)
+        before = img.clone()
+        interior = torch.tensor(
+            [
+                [
+                    [[1646, 2661, 3676], [1368, 2383, 3398]],
+                    [[2756, 3468, 1958], [2478, 3190, 1680]],
+                    [[3260, 1750, 2765], [2982, 1472, 2487]],
+                ],
+                [
+                    [[1845, 2557, 3572], [1264, 2279, 3294]],
+                    [[2652, 3364, 1854], [2374, 3086, 1576]],
+                    [[3156, 1646, 2661], [2878, 1368, 2383]],
+                ],
+            ],
+            device=device,
+        )
+
+        actual = TestSharpness.f(img, 0.25)
+        self.assert_close(actual[..., 1:-1, 1:-1], (interior / 5252).to(dtype))
+        # A border pixel is blended with itself, which leaves it as it was.
+        border = torch.ones(4, 5, dtype=torch.bool, device=device)
+        border[1:-1, 1:-1] = False
+        self.assert_close(actual[..., border], img[..., border], rtol=0, atol=0)
+        self.assert_close(img, before, rtol=0, atol=0)
+
+    def test_nan_reaches_a_filtered_neighbour(self, device, dtype):
+        img = torch.full((1, 1, 5, 5), 0.5, device=device, dtype=dtype)
+        img[..., 0, 0] = float("nan")
+        actual = TestSharpness.f(img, 0.25)
+        # (1, 1) is filtered, so its window sees the NaN. (0, 1) is on the border and keeps its value.
+        assert actual[0, 0, 1, 1].isnan()
+        assert actual[0, 0, 0, 1] == 0.5
 
     def test_value_batch(self, device, dtype):
         torch.manual_seed(0)
@@ -2031,6 +2081,29 @@ class TestPosterize(BaseTester):
         self.assert_close(TestPosterize.f(inputs, 1), expected)
         self.assert_close(TestPosterize.f(inputs, 0), torch.zeros_like(inputs))
         self.assert_close(TestPosterize.f(inputs, 8), inputs)
+
+    @pytest.mark.parametrize("as_float_tensor", [False, True])
+    @pytest.mark.parametrize("bits", range(9))
+    def test_every_level(self, bits, as_float_tensor, device, dtype):
+        # Zero the lowest 8 - bits bits of each of the 256 levels.
+        level = torch.arange(256, device=device).view(1, 1, 16, 16)
+        img = (level.to(torch.float32) / 255.0).to(dtype)
+        step = 2 ** (8 - bits)
+        value = torch.tensor([float(bits)], device=device, dtype=torch.float32) if as_float_tensor else bits
+        # Compare whole levels: two neighbours are closer than the default tolerance of bfloat16.
+        out = TestPosterize.f(img, value)
+        assert out.dtype == dtype
+        assert torch.equal((out.float() * 255).round().long(), level // step * step)
+
+    @pytest.mark.parametrize("bits_dtype", [torch.int8, torch.uint8, torch.int32, torch.int64, torch.float32])
+    def test_bits_per_image_and_channel(self, bits_dtype, device, dtype):
+        img = torch.full((2, 3, 2, 2), 215 / 255, device=device, dtype=dtype)  # 215 is 0b11010111
+        bits = torch.tensor([[0, 1, 3], [4, 7, 8]], device=device, dtype=bits_dtype)
+        expected = torch.tensor([[0, 128, 192], [208, 214, 215]], device=device)
+        level = (TestPosterize.f(img, bits).float() * 255).round().long()
+        assert torch.equal(level, expected[..., None, None].expand_as(img))
+        level = (TestPosterize.f(img, bits[:, 1]).float() * 255).round().long()
+        assert torch.equal(level, expected[:, 1].view(2, 1, 1, 1).expand_as(img))
 
     def test_dynamo(self, device, dtype, torch_optimizer):
         img = torch.rand(2, 3, 4, 4, device=device, dtype=dtype)
@@ -2378,6 +2451,7 @@ class TestClipUnitFreshBuffer(BaseTester):
             functorch._set_vmap_fallback_enabled(fallback_enabled)
         self.assert_close(out, fn(image, 0.2))
 
+    @requires_torchscript
     @pytest.mark.parametrize("op", sorted(_REFERENCE))
     def test_jit(self, device, dtype, op):
         # TorchScript cannot compile the functorch query, so the scripted functions and modules skip the in-place clamp.
@@ -2621,6 +2695,7 @@ class TestUnitRangeClampGradient(BaseTester):
         self.assert_close(values, image)
         self.assert_close(actual, tangent)
 
+    @requires_torchscript
     @pytest.mark.parametrize(
         "name", ["adjust_brightness", "adjust_contrast", "adjust_gamma", "adjust_log", "shift_rgb"]
     )
@@ -2655,6 +2730,7 @@ class TestUnitRangeClampGradient(BaseTester):
         "solarize": lambda x: enhance.solarize(x, 0.5, 0.1),
     }
 
+    @requires_torchscript
     @pytest.mark.parametrize("op", sorted(_CAPTURED))
     def test_trace_of_a_module_with_parameters_passes_its_check(self, device, dtype, op):
         # A parameter gives the op an input that requires grad, and torch.jit.trace checks its graph again under

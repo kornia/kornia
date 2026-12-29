@@ -44,7 +44,16 @@ from kornia.core.utils import _autocast_disabled, _reconcile_under_autocast, is_
 from kornia.geometry.boxes import Boxes
 from kornia.geometry.keypoints import Keypoints
 
-from .ops import BoxSequentialOps, InputSequentialOps, KeypointSequentialOps, MaskSequentialOps, _validate_extra_args
+from .ops import (
+    BoxSequentialOps,
+    InputSequentialOps,
+    KeypointSequentialOps,
+    MaskSequentialOps,
+    _tps_state_from_extra_args,
+    _TPSFrameState,
+    _validate_extra_args,
+    _with_tps_state,
+)
 from .params import ParamItem
 
 __all__ = ["BasicSequentialBase", "ImageSequentialBase", "SequentialBase"]
@@ -339,18 +348,29 @@ class ImageSequentialBase(SequentialBase):
             Transformed tensor.
         """
         extra_args = _validate_extra_args(self, extra_args, params)
+        tps_state = _tps_state_from_extra_args(extra_args)
+        publish_tps = False
+        if tps_state is None and any(isinstance(child, K.RandomThinPlateSpline) for child in self.modules()):
+            tps_state = _TPSFrameState()
+            extra_args = _with_tps_state(extra_args, tps_state)
+            publish_tps = True
         if not is_exporting():
-            self._sequence_matrices: List[Optional[torch.Tensor]] = []
+            self._sequence_matrices: List[_MatrixPair] = []
         for param in params:
             module = self.get_submodule(param.name)
             input = InputSequentialOps.transform(input, module=module, param=param, extra_args=extra_args)
             if not is_exporting():
-                if isinstance(module, K.AugmentationSequential):
+                if isinstance(module, TransformMatrixMinIn):
                     # A repeated child can replace or mutate its matrix on the next invocation.
-                    matrix = module.transform_matrix
-                    self._sequence_matrices.append(None if matrix is None else matrix.clone())
+                    matrix, replay_matrix = module.transform_matrix, module._replay_matrix()
+                    snapshot = None if matrix is None else matrix.clone()
+                    if replay_matrix is not None:
+                        replay_matrix = snapshot if replay_matrix is matrix else replay_matrix.clone()
+                    self._sequence_matrices.append((snapshot, replay_matrix))
                 elif type(module) is K.ImageSequential:
                     self._sequence_matrices.extend(module._sequence_matrices)
+        if publish_tps:
+            tps_state.publish()
         return input
 
     def inverse_inputs(
@@ -566,6 +586,10 @@ def _materialize_matrix(matrix: Any) -> Optional[torch.Tensor]:
     return matrix.materialize() if isinstance(matrix, _DeferredMatrix) else matrix
 
 
+# The matrix of a child in an image call, and the one a replay of that call with no image reports for it.
+_MatrixPair = Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]
+
+
 class TransformMatrixMinIn:
     """Enables computation matrix computation."""
 
@@ -592,10 +616,18 @@ class TransformMatrixMinIn:
         # So that it was None in the beginning. We hereby use lazy computation here.
         if self._transform_matrix is None and len(self._transform_matrices) != 0:
             matrices = [_materialize_matrix(mat) for mat in self._transform_matrices]
+            if any(mat is None for mat in matrices):
+                # A step without a matrix, such as an elastic warp in a policy, leaves the chain undefined. Chaining
+                # ``None`` raised instead, and a container reads a policy's matrix on every image call.
+                return None
             self._transform_matrix = matrices[0]
             for mat in matrices[1:]:
                 self._update_transform_matrix(mat)
         return self._transform_matrix
+
+    def _replay_matrix(self) -> Optional[torch.Tensor]:
+        """Get what a replay with no image reports for the last image call: nothing for an auto-augment policy."""
+        return None
 
     def _update_transform_matrix_for_valid_op(self, module: nn.Module) -> None:
         raise NotImplementedError(module)

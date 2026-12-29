@@ -19,7 +19,7 @@ import torch
 
 import kornia
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 class TestProjectPoints(BaseTester):
@@ -63,6 +63,7 @@ class TestProjectPoints(BaseTester):
         # evaluate function gradient
         self.gradcheck(kornia.geometry.camera.project_points, (points_3d, camera_matrix))
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         points_3d = torch.zeros(1, 3, device=device, dtype=dtype)
         camera_matrix = torch.eye(3, device=device, dtype=dtype).expand(1, -1, -1)
@@ -173,6 +174,7 @@ class TestUnprojectPoints(BaseTester):
         # evaluate function gradient
         self.gradcheck(kornia.geometry.camera.unproject_points, (points_2d, depth, camera_matrix))
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         points_2d = torch.zeros(1, 2, device=device, dtype=dtype)
         depth = torch.ones(1, 1, device=device, dtype=dtype)

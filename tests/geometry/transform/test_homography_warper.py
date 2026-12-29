@@ -24,7 +24,7 @@ from kornia.core.exceptions import ShapeError
 from kornia.core.ops import eye_like
 from kornia.core.utils import _torch_grid_sample, _torch_inverse_cast
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 from testing.error import compute_patch_abs_error
 
 
@@ -673,6 +673,7 @@ class TestHomographyWarper(BaseTester):
         self.assert_close(cached_inside, expected, rtol=0, atol=0)
         self.assert_close(expected[..., 1:-1], image[..., 1:-1])
 
+    @requires_torchscript
     @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="CPU and CUDA autocast")
     @pytest.mark.parametrize("autocast_dtype,width", [(torch.bfloat16, 640), (torch.float16, 4096)])
     @pytest.mark.parametrize("align_corners", [True, False])
@@ -703,6 +704,7 @@ class TestHomographyWarper(BaseTester):
         assert actual.dtype == image.dtype
         self.assert_close(actual, expected, rtol=0, atol=0)
 
+    @requires_torchscript
     def test_pixel_coordinates_torchscript(self, device, dtype):
         # A scripted call computes the eager pixel grid, bit for bit.
         image = (torch.arange(2 * 5 * 7, device=device) % 11 / 11).to(dtype).view(1, 2, 5, 7)
@@ -715,6 +717,7 @@ class TestHomographyWarper(BaseTester):
         expected = kornia.geometry.transform.homography_warp(image, src_homo_dst, (4, 6), normalized_coordinates=False)
         self.assert_close(actual, expected, rtol=0, atol=0)
 
+    @requires_torchscript
     @pytest.mark.parametrize("scale", [1.0, -0.5, 8.0])
     def test_pixel_coordinates_torchscript_backward(self, scale, device, dtype):
         # A scripted call keeps the eager values and gradients for scaled homographies.

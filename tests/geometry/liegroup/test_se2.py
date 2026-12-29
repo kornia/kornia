@@ -32,6 +32,7 @@ from testing.base import (
     BaseTester,
     assert_deepcopy_copies_state_as_leaves,
     dynamo_is_available,
+    requires_torchscript,
 )
 
 NO_COMPLEX_BFLOAT16 = pytest.mark.applies_to(
@@ -139,6 +140,7 @@ class TestSe2(BaseTester):
         Se2.exp(v).log().sum().backward()
         self.assert_close(v.grad, torch.tensor([[1.0, 1.0, 1.0]], device=device, dtype=dtype))
 
+    @requires_torchscript
     @NO_COMPLEX_BFLOAT16
     def test_jit(self, device, dtype):
         # Scripting is not part of the contract, so the graph is traced. It is evaluated on another input, with an

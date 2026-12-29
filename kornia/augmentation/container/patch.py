@@ -35,7 +35,7 @@ from kornia.geometry.keypoints import Keypoints
 
 from .base import SequentialBase
 from .image import ImageSequential
-from .ops import InputSequentialOps
+from .ops import _TPS_IMAGE_OPTIONS, InputSequentialOps, _tps_state_from_extra_args, _TPSFrameState, _TPSImageOptions
 from .params import ParamItem, PatchParamItem
 
 __all__ = ["PatchSequential"]
@@ -490,29 +490,39 @@ class PatchSequential(ImageSequential):
                 else:
                     yield ParamItem(nchild[0], None), i
 
-    def forward_by_params(self, input: torch.Tensor, params: List[PatchParamItem]) -> torch.Tensor:
+    def forward_by_params(
+        self, input: torch.Tensor, params: List[PatchParamItem], _tps_state: Optional[_TPSFrameState] = None
+    ) -> torch.Tensor:
         """Apply module parameters to selected patch indices.
 
         Args:
             input: Tensor of extracted patches.
             params: Patch operation payloads with ``indices`` and per-module params.
+            _tps_state: Optional transaction owned by the enclosing image call.
 
         Returns:
             Augmented patch tensor.
         """
         in_shape = input.shape
         input = input.reshape(-1, *in_shape[-3:])
+        tps_state = _tps_state
+        if tps_state is None and any(isinstance(child, K.RandomThinPlateSpline) for child in self.modules()):
+            tps_state = _TPSFrameState()
+        extra_args = {} if tps_state is None else {_TPS_IMAGE_OPTIONS: _TPSImageOptions({}, state=tps_state)}
 
         for patch_param in params:
             # input, out_param = self.apply_by_param(input, params=patch_param)
             module = self.get_submodule(patch_param.param.name)
             indices = _patch_indices(patch_param.indices, input.device)
             _input = input[indices]
-            output = InputSequentialOps.transform(_input, module, patch_param.param, extra_args={})
+            output = InputSequentialOps.transform(_input, module, patch_param.param, extra_args=extra_args)
             # Mix operations may promote to their parameter dtype; the patch buffer retains the image dtype.
             input[indices] = output.to(input)
 
-        return input.reshape(in_shape)
+        output = input.reshape(in_shape)
+        if tps_state is not None and _tps_state is None:
+            tps_state.publish()
+        return output
 
     def transform_inputs(
         self, input: torch.Tensor, params: Optional[List[PatchParamItem]], extra_args: Optional[Dict[str, Any]] = None
@@ -522,7 +532,7 @@ class PatchSequential(ImageSequential):
         Args:
             input: Input image tensor.
             params: Patch-level parameters from :meth:`forward_parameters`, or ``None`` to generate them.
-            extra_args: Optional runtime overrides (unused in this implementation).
+            extra_args: Optional runtime options; the internal TPS transaction is shared with the enclosing call.
 
         Returns:
             Augmented image tensor after extract-transform-restore.
@@ -537,11 +547,21 @@ class PatchSequential(ImageSequential):
         if draw is not None and draw.used:
             self._check_size(draw, image_size, "an image")
         input = self.extract_patches(input, self.grid_size, pad)
-        input = self.forward_by_params(input, params)
+        tps_state = _tps_state_from_extra_args(extra_args)
+        publish_tps = False
+        if tps_state is None and any(isinstance(child, K.RandomThinPlateSpline) for child in self.modules()):
+            tps_state = _TPSFrameState()
+            publish_tps = True
+        if tps_state is None:
+            input = self.forward_by_params(input, params)
+        else:
+            input = self.forward_by_params(input, params, _tps_state=tps_state)
         input = self.restore_from_patches(input, self.grid_size, pad=pad)
         if draw is not None and not draw.used:
             draw.image_size = image_size
             draw.used = True
+        if publish_tps and tps_state is not None:
+            tps_state.publish()
         self._params = params
 
         return input

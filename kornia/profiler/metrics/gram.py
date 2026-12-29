@@ -21,6 +21,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from kornia.core.utils import _at_least_float32, _autocast_disabled
+
 
 def gram_matrix(fmap: Tensor) -> Tensor:
     r"""Compute the Gram matrix for a feature map.
@@ -56,6 +58,8 @@ def gram_similarity(
     flattened Gram matrices of the corresponding feature maps.
 
     Only 4D feature maps are considered. Non-4D entries will return ``None``.
+    Computations are promoted to at least ``float32`` so ``float16`` and
+    ``bfloat16`` feature maps do not overflow.
 
     Args:
         f1: Dictionary mapping layer names to feature tensors.
@@ -80,8 +84,9 @@ def gram_similarity(
             results[layer] = None
             continue
 
-        G1 = gram_matrix(x)
-        G2 = gram_matrix(y)
+        with _autocast_disabled(x.device.type):
+            G1 = gram_matrix(_at_least_float32(x))
+            G2 = gram_matrix(_at_least_float32(y))
 
         G1_flat = G1.reshape(G1.size(0), -1)
         G2_flat = G2.reshape(G2.size(0), -1)

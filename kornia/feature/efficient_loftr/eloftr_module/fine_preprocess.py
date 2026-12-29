@@ -22,6 +22,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from kornia.feature.loftr.backbone.resnet_fpn import conv1x1, conv3x3
+from kornia.feature.loftr.loftr_module.fine_preprocess import _unfold_at
 
 
 class FinePreprocess(nn.Module):
@@ -120,21 +121,7 @@ class FinePreprocess(nn.Module):
             # 1. fine feature extraction
             feat_f0, feat_f1 = self.inter_fpn(feat_c0, x2_0, x1_0, stride), self.inter_fpn(feat_c1, x2_1, x1_1, stride)
 
-        # 2. unfold(crop) all local windows
-        feat_f0 = F.unfold(feat_f0, kernel_size=(W, W), stride=stride, padding=0)
-        # feat_f0 = rearrange(feat_f0, 'n (c ww) l -> n l ww c', ww=W**2)
-        n0, cww0, l0 = feat_f0.shape
-        c0 = cww0 // W**2
-        feat_f0 = feat_f0.reshape(n0, c0, -1, l0).permute(0, 3, 2, 1)
-
-        feat_f1 = F.unfold(feat_f1, kernel_size=(W + 2, W + 2), stride=stride, padding=1)
-        # feat_f1 = rearrange(feat_f1, 'n (c ww) l -> n l ww c', ww=(W+2)**2)
-        n1, cww1, l1 = feat_f1.shape
-        c1 = cww1 // (W + 2) ** 2
-        feat_f1 = feat_f1.reshape(n1, c1, -1, l1).permute(0, 3, 2, 1)
-
-        # 3. select only the predicted matches
-        feat_f0 = feat_f0[data["b_ids"], data["i_ids"]]  # [n, ww, cf]
-        feat_f1 = feat_f1[data["b_ids"], data["j_ids"]]
-
+        # The second window includes a one-pixel margin for subpixel refinement.
+        feat_f0 = _unfold_at(feat_f0, data["b_ids"], data["i_ids"], W, stride, pad=0)
+        feat_f1 = _unfold_at(feat_f1, data["b_ids"], data["j_ids"], W + 2, stride, pad=1)
         return feat_f0, feat_f1

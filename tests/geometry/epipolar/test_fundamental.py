@@ -35,7 +35,13 @@ from kornia.geometry.epipolar.fundamental import (
 )
 from kornia.geometry.solvers.homogeneous import _null_space_lu
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, script_uncached
+from testing.base import (
+    DYNAMO_UNAVAILABLE_REASON,
+    BaseTester,
+    dynamo_is_available,
+    requires_torchscript,
+    script_uncached,
+)
 from testing.geometry.create import create_random_fundamental_matrix, generate_two_view_random_scene
 from testing.two_view import (
     ONE_ROUNDING_EPS,
@@ -692,6 +698,7 @@ class TestFundamentalAutocast(BaseTester):
 
 
 class TestComputeCorrespondEpilines(BaseTester):
+    @requires_torchscript
     def test_scripted_empty_after_nonempty_keeps_dtype(self, device, dtype):
         # TorchScript's CUDA fuser used to compile ``cat([a * nu, b * nu, c * nu])`` into a group that, once it had
         # specialized on non-empty calls, returned an int32 tensor for N = 0.
@@ -1647,6 +1654,7 @@ class TestClosestPointOnEpipolarLineMixedPrecision(BaseTester):
         assert actual.dtype == dtype
         self.assert_close(actual, expected, atol=0, rtol=0)
 
+    @requires_torchscript
     def test_still_scriptable_6177(self, device, dtype):
         # TorchScript has no context managers, so a scripted call skips the autocast guard; it must keep scripting.
         points1, points2, Fm = self._inputs(device, dtype)

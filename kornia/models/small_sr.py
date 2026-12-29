@@ -21,9 +21,15 @@ import torch
 from torch import nn
 
 from kornia.color.ycbcr import RgbToYcbcr, YcbcrToRgb
-from kornia.core.download import load_state_dict_from_url
+from kornia.core.download import _checkpoint_urls, load_state_dict_from_url
+from kornia.core.safetensors import load_safetensors
 
-url = "https://s3.amazonaws.com/pytorch/test_data/export/superres_epoch100-44c6958e.pth"
+urls = _checkpoint_urls(
+    "small_sr",
+    "superres_epoch100-44c6958e.pth",
+    "https://s3.amazonaws.com/pytorch/test_data/export/superres_epoch100-44c6958e.pth",
+)
+url = urls[0]
 
 
 class SmallSRNet(nn.Module):
@@ -50,7 +56,8 @@ class SmallSRNet(nn.Module):
         self.pixel_shuffle = nn.PixelShuffle(upscale_factor)
 
         if pretrained:
-            self.load_from_file(url)
+            self.load_state_dict(load_state_dict_from_url(urls, map_location=torch.device("cpu")))
+            self.eval()
         else:
             with torch.no_grad():
                 weight_init(self)
@@ -61,7 +68,8 @@ class SmallSRNet(nn.Module):
         Args:
             path_file: path of a local checkpoint file, or a URL accepted by
                 :func:`kornia.core.download.load_state_dict_from_url`. A string naming an existing file (a leading
-                ``~`` is expanded) is read with :func:`torch.load` and ``weights_only=True``; a URL (a string with
+                ``~`` is expanded) is read with :func:`~kornia.core.load_safetensors` for ``.safetensors`` or
+                :func:`torch.load` with ``weights_only=True`` otherwise. A URL (a string with
                 ``://``) goes through the torch hub cache. The state dictionary is loaded strictly.
 
         Raises:
@@ -69,8 +77,11 @@ class SmallSRNet(nn.Module):
         """
         local = os.path.expanduser(path_file)
         if os.path.isfile(local):
-            with open(local, "rb") as f:
-                pretrained_dict = torch.load(f, map_location=torch.device("cpu"), weights_only=True)
+            if local.endswith(".safetensors"):
+                pretrained_dict = load_safetensors(local)
+            else:
+                with open(local, "rb") as f:
+                    pretrained_dict = torch.load(f, map_location=torch.device("cpu"), weights_only=True)
         elif "://" not in str(path_file):
             # Not a URL either: name the missing file instead of load_state_dict_from_url's "not a URL" error.
             raise FileNotFoundError(f"No checkpoint file at {local!r}.")

@@ -86,20 +86,20 @@ jobs:
           pixi-version: v0.40.0
           cache: true
 
+      - name: Hash the prefetch list and checkpoint revisions
+        id: hashid
+        run: echo "weights-hash=${{ hashFiles('.github/download-models-weights.py', 'kornia/core/download.py') }}" >> "$GITHUB_OUTPUT"
+
       - uses: actions/cache@v6
         id: cache-weights
         with:
           path: weights/
-          key: model-weights-${{ hashFiles('.github/download-models-weights.py') }}
+          key: model-weights-${{ steps.hashid.outputs.weights-hash }}
           enableCrossOsArchive: true
 
       - name: Download models weights...
         if: steps.cache-weights.outputs.cache-hit != 'true'
         run: pixi run uv run python .github/download-models-weights.py -t weights/
-
-      - name: write hashid
-        id: hashid
-        run: echo "weights-hash=${{ hashFiles('.github/download-models-weights.py') }}" >> "$GITHUB_OUTPUT"
 
   tests:
     needs: [pre-tests]
@@ -178,9 +178,6 @@ jobs:
       skip-onnx: ${{ matrix.skip-onnx == true }}
       cache-path: weights/
       cache-key: model-weights-${{ needs.pre-tests.outputs.hash }}
-      cache-restore-keys: |
-        model-weights-${{ needs.pre-tests.outputs.hash }}
-        model-weights-
 
   half-precision:
     needs: [pre-tests]
@@ -201,9 +198,6 @@ jobs:
       pytest-extra: --timeout=600 --timeout-method=thread -o faulthandler_timeout=300
       cache-path: weights/
       cache-key: model-weights-${{ needs.pre-tests.outputs.hash }}
-      cache-restore-keys: |
-        model-weights-${{ needs.pre-tests.outputs.hash }}
-        model-weights-
 
   # Runs only the torch.compile / dynamo tests under the inductor backend, which the main
   # `tests` matrix deselects (KORNIA_TEST_OPTIMIZER=""). Keeps the compile-clean core a
@@ -225,9 +219,6 @@ jobs:
       pytest-extra: 'tests/augmentation tests/enhance tests/feature tests/filters tests/color tests/geometry tests/losses tests/morphology tests/models tests/core tests/utils -k "dynamo or compile"'
       cache-path: weights/
       cache-key: model-weights-${{ needs.pre-tests.outputs.hash }}
-      cache-restore-keys: |
-        model-weights-${{ needs.pre-tests.outputs.hash }}
-        model-weights-
 
   # Single blocking MPS leg: newest Python, float32, on an Apple-silicon image.
   # The exact known-failure baseline is pinned as strict xfails: a new failure,
@@ -235,25 +226,13 @@ jobs:
   # Changing the torch pin means re-recording the manifest in the same change, because a
   # release that adds MPS kernels turns recorded failures into strict XPASSes.
   #
-  # The torch pin stays at 2.14.0, behind the CPU matrix (#6390): torch 2.15 uses only a GPU
-  # in MTLGPUFamilyApple7, and the paravirtual GPU of every GitHub-hosted arm64 image reports
-  # Mac2 and Common3 only, so on 2.15 `Verify MPS device` finds no MPS device. Move the pin
-  # only to a release that accepts this GPU again, or together with a runner that has one.
+  # PyTorch 2.15 rejected the paravirtual GPU on GitHub-hosted arm64 runners (#6390).
+  # PyTorch 2.16 restores support. Keep the device check and strict failure manifest enabled.
   #
-  # The image is pinned to macos-15 rather than macos-latest, and that is not cosmetic.
-  # macos-latest is macos-26-arm64, whose GPU is paravirtualized; on macOS 26 torch 2.14
-  # emits Metal 4 `mpp::tensor_ops::matmul2d` cooperative-tensor shaders, and that virtual
-  # GPU cannot compile them. One shader specialization (matmul2d_descriptor<64,64,-1>) took
-  # 664 tests down across every subpackage -- `linalg.inv`, `linalg.solve`, `inv_ex`,
-  # `lu_factor_ex` and `F.conv3d` all route through it -- where the same runner on torch
-  # 2.9.1 had 200 failures. The blocker is the *virtual* GPU and not macOS 26: a physical M1
-  # on macOS 26.5 compiled those shaders in the #4202 comparison.
-  # The macOS 15 image is Metal 3 and takes the older kernel path, which is the path that
-  # works on the runner fleet. Two consequences: no job here exercises the Metal 4 path that
-  # users on current macOS run, and when GitHub retires macos-15 this leg stops scheduling
-  # and `collector` goes red with no fallback -- so re-test macos-latest once upstream guards
-  # those kernels by device capability, rather than waiting for the image to be retired.
-  # Measured in https://github.com/kornia/kornia/issues/4159#issuecomment-5532655834.
+  # Keep macos-15. On the hosted macos-26 GPU, PyTorch 2.16 compiles the shaders that
+  # failed on 2.14, but 15 tests still get wrong values in addition to #7157.
+  # See https://github.com/kornia/kornia/issues/6390#issuecomment-8089872737.
+  # Recheck the full suite before macos-15 retires. There is no fallback for collector.
   # macos-14 segfaults inside MPS kernels and must not be used.
   tests-mps:
     needs: [pre-tests]
@@ -261,15 +240,12 @@ jobs:
     with:
       os: macos-15
       python-version: '["3.13"]'
-      pytorch-version: '["2.14.0"]'
+      pytorch-version: '["2.16.0"]'
       pytorch-dtype: float32
       device: mps
       pytest-extra: --xfail-known-failures
       cache-path: weights/
       cache-key: model-weights-${{ needs.pre-tests.outputs.hash }}
-      cache-restore-keys: |
-        model-weights-${{ needs.pre-tests.outputs.hash }}
-        model-weights-
 
   # ONNX conformance (#5819): every promised operator of the packages this PR can affect must export with the dynamo
   # exporter and match eager in onnxruntime, and a legacy export that succeeds must not give wrong values. The

@@ -52,7 +52,7 @@ from kornia.feature.matching import (
 )
 from kornia.feature.steerers import DiscreteSteerer
 
-from testing.base import BaseTester, host_synchronizations, supports_matmul
+from testing.base import BaseTester, host_synchronizations, requires_torchscript, supports_matmul
 from testing.casts import dict_to
 
 
@@ -373,6 +373,7 @@ class TestReductionsOverRowBlocks(BaseTester):
         self.gradcheck(lambda x: _min_over_rows(x, block=4)[0], (dm,))
         self.gradcheck(lambda x: _nearest_neighbour_ratio_over_rows(x, block=4)[0], (dm,))
 
+    @requires_torchscript
     @pytest.mark.parametrize("traced_rows, rows", [(12, 13), (13, 12)])
     def test_traced_graph_keeps_one_reduction(self, device, traced_rows, rows):
         # A trace records whether the last block is partial: traced with 12 rows, blocks of 4 would drop the 13th
@@ -550,6 +551,7 @@ class TestMatchSMNN(BaseTester):
         self.gradcheck(match_smnn, (desc1, desc2, 0.8), nondet_tol=1e-4)
         self.gradcheck(matcher, (desc1, desc2), nondet_tol=1e-4)
 
+    @requires_torchscript
     @pytest.mark.parametrize("match_type", ["nn", "snn", "mnn", "smnn"])
     def test_jit(self, match_type, device, dtype):
         desc1 = torch.rand(5, 8, device=device, dtype=dtype)
@@ -1276,7 +1278,7 @@ class TestCDist(BaseTester):
     )
     @pytest.mark.parametrize("desc_dtype", [torch.float16, torch.bfloat16])
     @pytest.mark.parametrize("use_autocast", [False, True])
-    @pytest.mark.parametrize("scripted", [False, True])
+    @pytest.mark.parametrize("scripted", [False, pytest.param(True, marks=requires_torchscript)])
     def test_half_precision_nearby_descriptors(self, device, desc_dtype, use_autocast, scripted):
         desc1 = torch.full((1, 128), 0.0625, device=device, dtype=desc_dtype)
         desc2 = desc1.repeat(2, 1)
@@ -1335,6 +1337,7 @@ class TestCDist(BaseTester):
         assert actual.dtype == torch.float32
         self.assert_close(actual, torch.tensor(_NEARBY_DISTANCES, device=device))
 
+    @requires_torchscript
     @pytest.mark.applies_to(devices=("mps",), reason="the documented limitation is on MPS only")
     @pytest.mark.xfail(strict=True, reason="a scripted call on MPS ignores the autocast guard; see stability.rst")
     def test_scripted_fallback_under_mixed_precision_on_mps_7022(self, device):

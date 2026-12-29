@@ -18,10 +18,10 @@
 from typing import Any, Dict, Optional
 
 import torch
-import torch.nn.functional as F
 from torch import Tensor, nn
 
 from kornia.feature.loftr.utils.coarse_matching import CoarseMatching as _LoFTRCoarseMatching
+from kornia.feature.loftr.utils.coarse_matching import _native_dual_softmax
 
 INF = 1e9
 
@@ -76,18 +76,18 @@ class CoarseMatching(nn.Module):
         feat_c0, feat_c1 = (feat / feat.shape[-1] ** 0.5 for feat in [feat_c0, feat_c1])
 
         if self.fp16matmul:
-            sim_matrix = torch.einsum("nlc,nsc->nls", feat_c0, feat_c1) / self.temperature
+            sim_matrix = torch.einsum("nlc,nsc->nls", feat_c0, feat_c1).div_(self.temperature)
             del feat_c0, feat_c1
             if mask_c0 is not None and mask_c1 is not None:
                 sim_matrix = sim_matrix.masked_fill(~(mask_c0[..., None] * mask_c1[:, None]).bool(), -1e4)
         else:
             with torch.autocast(enabled=False, device_type="cuda"):
-                sim_matrix = torch.einsum("nlc,nsc->nls", feat_c0, feat_c1) / self.temperature
+                sim_matrix = torch.einsum("nlc,nsc->nls", feat_c0, feat_c1).div_(self.temperature)
                 del feat_c0, feat_c1
                 if mask_c0 is not None and mask_c1 is not None:
                     sim_matrix = sim_matrix.float().masked_fill(~(mask_c0[..., None] * mask_c1[:, None]).bool(), -INF)
         if not self.skip_softmax:
-            sim_matrix = F.softmax(sim_matrix, 1) * F.softmax(sim_matrix, 2)
+            sim_matrix = _native_dual_softmax(sim_matrix)
 
         data.update({"conf_matrix": sim_matrix})
 

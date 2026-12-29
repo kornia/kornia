@@ -314,7 +314,7 @@ def blur_pool2d(input: torch.Tensor, kernel_size: tuple[int, int] | int, stride:
         the blurred, downsampled map.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/filtering_operators.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/filters-blur_pool2d/>`__.
 
     See Also:
         - :class:`BlurPool2D`: the module form.
@@ -386,7 +386,7 @@ def max_blur_pool2d(
         the pooled, blurred, downsampled map.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/filtering_operators.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/filters-max_blur_pool2d/>`__.
 
     See Also:
         - :class:`MaxBlurPool2D`: the module form.

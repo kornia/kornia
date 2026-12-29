@@ -91,7 +91,7 @@ def rgb_to_grayscale(image: torch.Tensor, rgb_weights: Optional[torch.Tensor] = 
         Grayscale image with shape ``(*, 1, H, W)``.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/color_conversions.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/color-rgb_to_grayscale/>`__.
 
     See Also:
         - :func:`bgr_to_grayscale`: takes a BGR image, with the default weights only.

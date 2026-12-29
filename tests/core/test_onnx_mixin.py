@@ -67,8 +67,8 @@ def _cache_of(module):
 
 # What a module keeps from its last call and reads back afterwards (#6140): the output cache of ``show()`` / ``save()``;
 # the parameters ``inverse()`` replays; the transformation matrix, built or lazy, and the params dict and values it was
-# computed from, which the containers' annotation handlers match against; a container's per-child matrices; and
-# ``AugmentationSequential``'s input and mask dtypes.
+# computed from, which the containers' annotation handlers match against; a container's per-child matrices, and what a
+# replay with no image reads in place of some of them; and ``AugmentationSequential``'s input and mask dtypes.
 _CALL_STATE = (
     "_output_image",
     "_params",
@@ -77,6 +77,7 @@ _CALL_STATE = (
     "_transform_matrix_params",
     "_transform_matrix_params_snapshot",
     "_transform_matrices",
+    "_replay_matrices",
     "input_dtype",
     "mask_dtype",
 )
@@ -133,6 +134,11 @@ _NOT_CALL_STATE = {
         ("_sequence_matrices",),
         "the enclosing AugmentationSequential reads it right after this image call, in the same call",
     ),
+    "_MaskList.add": (
+        ("first",),
+        "the first sample's working copy; a _MaskList lives for one call and is not stored on the module",
+    ),
+    "_MaskList.finish": (("first",), "clears that working copy at the end of the same call"),
     "_BasicAugmentationBase.set_rng_device_and_dtype": (("device", "dtype"), "called by .to(), not by a call"),
     "RandomGeneratorBase.set_rng_device_and_dtype": (
         ("device", "dtype", "_sampler_attrs"),
@@ -328,6 +334,51 @@ class TestONNXExportMixin(BaseTester):
         assert aug._params is params
         assert all(_same_objects(_call_state_of(m), state) for m, state in zip(modules, before))
         self.assert_close(aug.inverse(y), expected)
+
+    @pytest.mark.parametrize("exporter", _EXPORTERS)
+    def test_export_keeps_the_image_gate_for_annotation_replay_6140(self, exporter):
+        import kornia.augmentation as K
+        from kornia.constants import DataKey
+
+        class _ContentAwareFlip(K.RandomHorizontalFlip):
+            # Force the matrix lookup to reuse the actual image's content-dependent matrix.
+            # Reconstructing it from a synthetic input cannot distinguish the two image samples.
+            def compute_transformation(self, input, params, flags):
+                matrix = super().compute_transformation(input, params, flags)
+                selected = input.mean(dim=(1, 2, 3)) > 0.5
+                return torch.where(selected[:, None, None], matrix, self.identity_matrix(input))
+
+            def apply_transform(self, input, params, flags, transform=None):
+                selected = input.mean(dim=(1, 2, 3)) > 0.5
+                return torch.where(selected[:, None, None, None], input.flip(-1), input)
+
+        flip = _ContentAwareFlip(p=1.0)
+        gate = torch.ones(2)
+        seq = K.AugmentationSequential(
+            flip, data_keys=["input", "keypoints"], extra_args={DataKey.INPUT: {"batch_prob": gate}}
+        )
+        dark = torch.linspace(0, 0.4, 3 * 4 * 6).reshape(1, 3, 4, 6)
+        image = torch.cat([dark, dark + 0.6])
+        points = torch.tensor([[[1.0, 2.0]], [[1.0, 2.0]]])
+        expected = torch.tensor([[[1.0, 2.0]], [[4.0, 2.0]]])
+        params = seq.forward_parameters(image.shape)
+        params[0].data["batch_prob"] = torch.zeros_like(gate)
+        output, moved = seq(image, points, params=params)
+        self.assert_close(output, torch.cat([dark, (dark + 0.6).flip(-1)]))
+        self.assert_close(moved, expected)
+        self.assert_close(seq(points, params=params, data_keys=["keypoints"]), expected)
+        before = flip._transform_matrix_params_snapshot
+
+        # Export the same child on 4 x 4 dummies without an INPUT gate override.
+        model = ImageSequential().to_onnx(save=False, model=flip, output_shape=[2, 3, 4, 4], **self._STATIC, **exporter)
+        dummy_dark = torch.linspace(0, 0.4, 3 * 4 * 4).reshape(1, 3, 4, 4)
+        dummy = torch.cat([dummy_dark, dummy_dark + 0.6])
+        self.assert_close(_run(model, dummy), torch.cat([dummy_dark, (dummy_dark + 0.6).flip(-1)]))
+
+        self.assert_close(seq(points, params=params, data_keys=["keypoints"]), expected)
+        self.assert_close(seq.inverse(moved, params=params, data_keys=["keypoints"]), points)
+        assert flip._transform_matrix_params_snapshot is before
+        assert params[0].data["batch_prob"].tolist() == [0, 0]
 
     @pytest.mark.parametrize("exporter", _EXPORTERS)
     def test_export_leaves_no_state_on_a_module_never_called_6140(self, exporter):

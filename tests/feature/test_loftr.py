@@ -24,6 +24,7 @@ import torch
 import torch.nn.functional as F
 
 from kornia.feature import LoFTR
+from kornia.feature.efficient_loftr.utils.coarse_matching import CoarseMatching as EfficientCoarseMatching
 from kornia.feature.loftr import loftr as loftr_module
 from kornia.feature.loftr.backbone import ResNetFPN_8_2
 from kornia.feature.loftr.loftr import default_cfg
@@ -35,7 +36,7 @@ from kornia.feature.loftr.utils.fine_matching import FineMatching
 from kornia.feature.loftr.utils.position_encoding import PositionEncodingSine
 from kornia.geometry import resize, transform_points, warp_perspective
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 from testing.casts import dict_to
 
 
@@ -857,6 +858,29 @@ class TestCoarseMatchingSelection(BaseTester):
         for name, value in zip(("b_ids", "i_ids", "j_ids", "mconf"), expected):
             self.assert_close(data[name], value, rtol=0.0, atol=0.0)
 
+    @pytest.mark.applies_to(dtypes=("float16",), reason="FP16 intermediate rounding can break a mutual tie")
+    @pytest.mark.parametrize("matcher", [CoarseMatching, EfficientCoarseMatching])
+    def test_half_matching_keeps_native_softmax_pairs_across_grad_modes(self, device, dtype, matcher):
+        # The first two rows compete for column zero. Rounding exp(logit - max) to half before
+        # normalization changes which rows survive. Four channels make the feature divisor exactly two.
+        logits = torch.tensor(
+            [[[0.5498, -1.3105, -0.5967], [0.3921, -1.6758, -1.6367], [-1.8125, 1.0156, 0.2346]]],
+            device=device,
+            dtype=dtype,
+        )
+        feat0 = F.pad(logits, (0, 1)).mul(2).requires_grad_()
+        feat1 = torch.eye(4, device=device, dtype=dtype)[:3].mul(2).unsqueeze(0)
+        cfg = {**self.CFG, "thr": 0.2, "dsmax_temperature": 1.0, "fp16matmul": False, "skip_softmax": False}
+        cm = matcher(cfg).eval()
+        reference = logits.softmax(1) * logits.softmax(2)
+        for enabled in (True, False):
+            data = {"hw0_c": (1, 3), "hw1_c": (1, 3), "stride_c": 8}
+            with torch.set_grad_enabled(enabled):
+                cm(feat0, feat1, data)
+            expected = self._reference_selection(cm, reference, data)
+            for name, value in zip(("b_ids", "i_ids", "j_ids", "mconf"), expected):
+                self.assert_close(data[name], value, rtol=0, atol=0)
+
     @pytest.mark.parametrize("requires_grad", [False, True])
     @pytest.mark.parametrize("masked", [False, True])
     def test_dual_softmax_is_the_product_of_both_softmaxes(self, device, dtype, requires_grad, masked):
@@ -1184,6 +1208,7 @@ class TestLinearAttention(BaseTester):
         for grad in torch.autograd.grad(out.sum(), (q, k, v)):
             self.assert_close(grad, torch.zeros_like(grad), rtol=0.0, atol=0.0)
 
+    @requires_torchscript
     @pytest.mark.parametrize("kv_len", [5, 1024])
     def test_jit_uniform_average(self, device, dtype, kv_len):
         q = torch.ones(1, 3, 8, 32, device=device, dtype=dtype)

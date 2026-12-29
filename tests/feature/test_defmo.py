@@ -21,7 +21,7 @@ import torch
 from kornia.feature import DeFMO
 from kornia.feature.defmo import RenderingDeFMO
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 class TestRenderingDeFMOTimesBuffer(BaseTester):
@@ -102,6 +102,7 @@ class TestDeFMO(BaseTester):
         defmo = DeFMO(pretrained=False).to(patches.device, patches.dtype).eval()
         self.gradcheck(defmo, (patches,), eps=1e-4, atol=1e-4, nondet_tol=1e-8)
 
+    @requires_torchscript
     @pytest.mark.slow
     def test_jit(self, device, dtype):
         B, C, H, W = 1, 6, 128, 160

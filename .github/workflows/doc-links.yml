@@ -4,7 +4,9 @@ on:
   pull_request:
     paths:
       - '**.md'
+      - 'docs/source/**.rst'
       - 'docs/source/_extra/llms*.txt'
+      - 'kornia/**.py'
       - '.github/scripts/check_doc_links.py'
       - '.github/workflows/doc-links.yml'
   schedule:

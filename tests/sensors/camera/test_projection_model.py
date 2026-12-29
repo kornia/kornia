@@ -15,8 +15,10 @@
 # limitations under the License.
 #
 
+import pytest
 import torch
 
+from kornia.core.exceptions import ShapeError
 from kornia.geometry.camera import project_points_orthographic, unproject_points_orthographic
 from kornia.geometry.vector import Vector2, Vector3
 from kornia.sensors.camera.projection_model import OrthographicProjection, Z1Projection
@@ -104,6 +106,70 @@ class TestProjection(BaseTester):
             assert out.data.device.type == device.type, f"expected device {device.type}, got {out.data.device.type}"
             assert out.data.dtype == dtype, f"expected dtype {dtype}, got {out.data.dtype}"
             self.assert_close(out.data, expected, atol=0.0, rtol=0.0)
+
+    def test_unproject_broadcast_depth(self, device, dtype):
+        """Python scalars and broadcastable tensor depths work for batched and empty points."""
+        projection = Z1Projection()
+        # Non-unit batch (N = 4): scalar float/int, 0-d tensor, and (1,) tensor all broadcast across points.
+        points = torch.tensor([[0.0, 2.0], [1.0, -1.0], [3.0, 2.0], [3.0, -1.0]], device=device, dtype=dtype)
+        expected = torch.tensor(
+            [[0.0, 4.0, 2.0], [2.0, -2.0, 2.0], [6.0, 4.0, 2.0], [6.0, -2.0, 2.0]],
+            device=device,
+            dtype=dtype,
+        )
+        for depth in (
+            2,
+            2.0,
+            torch.tensor(2.0, device=device, dtype=dtype),
+            torch.tensor([2.0], device=device, dtype=dtype),
+        ):
+            out = projection.unproject(Vector2(points), depth)
+            assert out.data.device.type == device.type
+            assert out.data.dtype == dtype
+            self.assert_close(out.data, expected, atol=0.0, rtol=0.0)
+
+        # Batched (B, N, 2) with Python scalar and per-camera (B, 1) depth.
+        batched_points = points[None].repeat(2, 1, 1)
+        self.assert_close(projection.unproject(Vector2(batched_points), 2.0).data, expected[None].repeat(2, 1, 1))
+        per_cam_depth = torch.tensor([[2.0], [3.0]], device=device, dtype=dtype)
+        expected_per_cam = torch.stack(
+            [
+                expected,
+                torch.tensor(
+                    [[0.0, 6.0, 3.0], [3.0, -3.0, 3.0], [9.0, 6.0, 3.0], [9.0, -3.0, 3.0]],
+                    device=device,
+                    dtype=dtype,
+                ),
+            ],
+            dim=0,
+        )
+        self.assert_close(projection.unproject(Vector2(batched_points), per_cam_depth).data, expected_per_cam)
+
+        # Empty batch (0, 2) with Python scalar depth.
+        empty_out = projection.unproject(Vector2(torch.empty(0, 2, device=device, dtype=dtype)), 2.0)
+        assert empty_out.data.shape == (0, 3)
+        assert empty_out.data.dtype == dtype
+
+        # Round-trip property: project(unproject(points, depth)) == points.
+        if dtype in (torch.float32, torch.float64):
+            unproj = projection.unproject(Vector2(batched_points), per_cam_depth)
+            self.assert_close(projection.project(unproj).data, batched_points)
+
+    def test_unproject_rejects_extra_depth_axes(self, device, dtype):
+        points = Vector2(torch.ones(3, 2, device=device, dtype=dtype))
+        # Multiplying (3,) by (2, 3, 1) would silently create a (2, 3, 3) grid of depths.
+        with pytest.raises(ShapeError, match="depth"):
+            Z1Projection().unproject(points, torch.ones(2, 3, 1, device=device, dtype=dtype))
+
+        single = Vector2(torch.tensor([1.0, 2.0], device=device, dtype=dtype))
+        expected = torch.tensor([[3.0, 6.0, 3.0]], device=device, dtype=dtype)
+        self.assert_close(Z1Projection().unproject(single, 3.0).data, expected)
+
+    def test_unproject_broadcast_depth_gradcheck(self, device):
+        projection = Z1Projection()
+        points = torch.tensor([[0.5, -1.0], [2.0, 1.5], [-0.5, 0.25]], device=device, dtype=torch.float64)
+        depth_0d = torch.tensor(2.5, device=device, dtype=torch.float64)
+        self.gradcheck(lambda p, d: projection.unproject(Vector2(p), d).data, (points, depth_0d))
 
 
 class TestOrthographicProjection(BaseTester):

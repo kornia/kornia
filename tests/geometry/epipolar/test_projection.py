@@ -25,7 +25,7 @@ import kornia.geometry.epipolar as epi
 from kornia.core.exceptions import ShapeError, ValueCheckError
 from kornia.geometry.camera import PinholeCamera
 
-from testing.base import BaseTester, skip_unsupported_autocast
+from testing.base import BaseTester, requires_torchscript, skip_unsupported_autocast
 from testing.two_view import two_view_scene
 
 
@@ -183,6 +183,7 @@ class TestProjectionFromKRt(BaseTester):
         self.assert_close(P, expected_P, rtol=0.0, atol=0.0)
         self.assert_close(_project(P, X_world), expected_uv, rtol=0.0, atol=1e-4)
 
+    @requires_torchscript
     def test_still_scriptable(self, device, dtype):
         K = torch.tensor([[[10.0, 0.0, 30.0], [0.0, 20.0, 40.0], [0.0, 0.0, 1.0]]], device=device, dtype=dtype)
         R = torch.eye(3, device=device, dtype=dtype)[None]
@@ -227,6 +228,7 @@ class TestDepthFromPoint(BaseTester):
         assert actual.dtype == torch.float64
         self.assert_close(actual, expected, rtol=0.0, atol=0.0)
 
+    @requires_torchscript
     def test_still_scriptable(self, device, dtype):
         R = torch.eye(3, device=device, dtype=dtype)[None]
         t = torch.tensor([[[1.0], [2.0], [3.0]]], device=device, dtype=dtype)
@@ -387,6 +389,7 @@ class TestKRtFromProjection(BaseTester):
             assert a.dtype == torch.float32
             self.assert_close(a, e, atol=0, rtol=0)
 
+    @requires_torchscript
     def test_still_scriptable(self, device, dtype):
         # TorchScript has no context managers, so a scripted call skips the autocast guard (#6174); it must keep
         # scripting and give the eager result.
