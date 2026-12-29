@@ -623,6 +623,28 @@ class Test3DAugmentationConventions(BaseTester):
         volume = torch.arange(120, device=device, dtype=dtype).reshape(1, 1, 4, 5, 6).repeat(batch_size, 1, 1, 1, 1)
         self.assert_close(augmentation(size, p=1.0, resample="nearest")(volume), volume, atol=0, rtol=0)
 
+    @pytest.mark.parametrize("crop_first", [False, True])
+    def test_crop3d_chained_with_flip(self, crop_first, device, dtype):
+        work_dtype = torch.promote_types(dtype, torch.float32)
+        if not supports_nearest_3d_grid_sample(device, work_dtype):
+            pytest.skip("nearest 3D grid_sample is unavailable for this device and dtype")
+        # A two-slice crop starting at 257 (bfloat16) or 2049 (float16) needs a float32 translation.
+        start = 2049 if dtype == torch.float16 else 257
+        depth = 2 * start + 2
+        # Distinguish both the depth slices and the columns reversed by the flip.
+        volume = (torch.arange(depth * 6, device=device) % 7).to(dtype).view(1, 1, depth, 2, 3)
+        crop = K.CenterCrop3D((2, 2, 3), resample="nearest")
+        flip = K.RandomHorizontalFlip3D(p=1.0)
+        sequence = K.AugmentationSequential(crop, flip) if crop_first else K.AugmentationSequential(flip, crop)
+        out = sequence(volume)
+        self.assert_close(out, volume[:, :, start : start + 2].flip(-1), rtol=0, atol=0)
+        # Flip x about the middle column and translate z to the crop origin.
+        expected = torch.tensor(
+            [[-1, 0, 0, 2], [0, 1, 0, 0], [0, 0, 1, -start], [0, 0, 0, 1]], device=device, dtype=work_dtype
+        )
+        self.assert_close(sequence.transform_matrix[0], expected, rtol=0, atol=0)
+        self.assert_close(sequence(volume, params=sequence._params), out, rtol=0, atol=0)
+
     @pytest.mark.parametrize(
         "padding,size,marker",
         [(1, (5, 5, 5), (2, 2, 2)), ((1, 2, 3), (9, 7, 5), (4, 3, 2))],
@@ -639,8 +661,9 @@ class Test3DAugmentationConventions(BaseTester):
         expected = torch.zeros_like(output)
         expected[..., marker[0], marker[1], marker[2]] = 1
         self.assert_close(output, expected)
-        mapped = augmentation.transform_matrix[0] @ volume.new_tensor([1, 1, 1, 1])
-        self.assert_close(mapped[:3], volume.new_tensor(marker[::-1]), rtol=0, atol=0)
+        matrix = augmentation.transform_matrix[0]
+        mapped = matrix @ matrix.new_tensor([1, 1, 1, 1])
+        self.assert_close(mapped[:3], matrix.new_tensor(marker[::-1]), rtol=0, atol=0)
 
     @pytest.mark.device_agnostic
     def test_convention_motion_blur3d_kernel_range_is_drawn_once_per_call_bounds_included(self):

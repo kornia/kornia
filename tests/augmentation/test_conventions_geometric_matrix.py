@@ -141,7 +141,7 @@ class TestContainerAutocast(BaseTester):
     @pytest.mark.parametrize("matrix_half", [True, False], ids=["half-new", "half-chained"])
     @pytest.mark.parametrize("autocast_dtype", ["bfloat16", "float16"])
     def test_mixed_dtypes_chain_in_float32_in_a_region_6601(self, matrix_half, autocast_dtype, device):
-        # Autocast reconciled a half matrix with a float32 one, so leaving the region must too; the mix raises outside.
+        # Chaining a half matrix with a float32 one must preserve float32 precision even inside autocast.
         skip_unsupported_autocast(device, autocast_dtype)
         half = getattr(torch, autocast_dtype)
         new = torch.tensor([[[0.9, -0.4, 50.0], [0.4, 0.9, 20.0], [0.0, 0.0, 1.0]]], device=device)

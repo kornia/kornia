@@ -40,7 +40,7 @@ from kornia.augmentation.utils.helpers import (
     _detach_recorded_graph_tensors,
     _raise_input_rank_error,
 )
-from kornia.core.utils import _autocast_disabled, _reconcile_under_autocast, is_exporting
+from kornia.core.utils import _autocast_disabled, is_exporting
 from kornia.geometry.boxes import Boxes
 from kornia.geometry.keypoints import Keypoints
 
@@ -192,10 +192,12 @@ class BasicSequentialBase(nn.Sequential):
 def _chain_transform_matrices(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """Return ``a @ b`` outside a caller's autocast region, which would round the chained matrix to half precision.
 
-    Up to 0.34 off in bfloat16 for two ``RandomAffine`` on float32 input, and returned in that dtype (#6601). Operands
-    of different half and float32 dtypes, which autocast would have reconciled, meet in float32.
+    A 3D crop keeps its matrix in float32 even on a half volume. Compose it with other half-precision
+    transforms in float32, including outside autocast. Same-dtype chains keep their dtype.
     """
-    a, b = _reconcile_under_autocast(a, b)
+    dtypes = (torch.float16, torch.bfloat16, torch.float32)
+    if a.dtype != b.dtype and a.dtype in dtypes and b.dtype in dtypes:
+        a, b = a.float(), b.float()
     with _autocast_disabled(a.device.type):
         return a @ b
 

@@ -1,0 +1,1 @@
+`CenterCrop3D` and `RandomCrop3D` now sample the requested slices even when their coordinates would round in float16 or bfloat16. Their transformation matrices use float32 for these inputs, and the cropped volumes keep the input dtype.
