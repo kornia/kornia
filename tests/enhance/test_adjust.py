@@ -1269,6 +1269,17 @@ class TestAdjustLog(BaseTester):
         )
 
     @pytest.mark.parametrize("module", [False, True])
+    def test_inverse_shadow_pixels(self, device, dtype, module):
+        image = torch.tensor([0.0, 1 / 4095, 1 / 255, 1.0], device=device, dtype=dtype).reshape(1, 1, 2, 2)
+        # Reference values use scalar math to avoid cancellation in 2**x - 1.
+        import math
+
+        values = [math.expm1(v * math.log(2.0)) for v in image.flatten().tolist()]
+        reference = image.new_tensor(values).reshape_as(image)
+        result = enhance.AdjustLog(inv=True)(image) if module else enhance.adjust_log(image, inv=True)
+        self.assert_close(result, reference, atol=0, rtol=4 * torch.finfo(dtype).eps)
+
+    @pytest.mark.parametrize("module", [False, True])
     def test_dark_pixels(self, device, dtype, module):
         # All pixels are exactly representable in every floating dtype. The expected values were generated with:
         # [math.log1p(x) / math.log(2) for x in pixels]
