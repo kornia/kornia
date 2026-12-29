@@ -43,7 +43,7 @@ def rgb_to_hsv(image: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
         HSV image with shape ``(*, 3, H, W)``.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/color_conversions.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/color-rgb_to_hsv/>`__.
 
     See Also:
         - :func:`hsv_to_rgb`: the inverse.

@@ -53,6 +53,18 @@ def test_list_of_images_to_tensor(num_of_images, image_shape):
 
 
 class TestImageListViews(BaseTester):
+    @pytest.mark.applies_to(
+        when=lambda p: p["optimizer_backend"] != "jit", reason="torch.jit.script does not accept backend or fullgraph"
+    )
+    def test_dynamo_image_to_tensor_before_first_numpy_use(self, torch_optimizer, monkeypatch):
+        # A first access through LazyLoader would import NumPy inside the graph.
+        from kornia.core.external import numpy
+
+        monkeypatch.setattr(numpy, "module", None)
+        image = np.arange(24, dtype=np.float32).reshape(2, 4, 3)
+        compiled = torch_optimizer(kornia.image.image_to_tensor, backend="eager", fullgraph=True)
+        self.assert_close(compiled(image), torch.from_numpy(image).permute(2, 0, 1))
+
     @pytest.mark.parametrize("shape", [(2, 4, 3), (1, 4, 1)])
     @pytest.mark.parametrize("axis", [0, 1, 2, None])
     @pytest.mark.parametrize("input_dtype", [np.uint8, np.float32, np.float64])

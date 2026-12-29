@@ -37,7 +37,7 @@ def connected_components(image: torch.Tensor, num_iterations: int = 100) -> torc
         This is an experimental API subject to changes and optimization improvements.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/connected_components.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/contrib-connected_components/>`__.
 
     Convention:
         - Components are 8-connected: pixels that touch at a corner are connected. :ref:`labeling-method` maps this

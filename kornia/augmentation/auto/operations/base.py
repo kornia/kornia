@@ -201,13 +201,20 @@ class OperationBase(nn.Module):
 
         return params
 
-    def forward(self, input: torch.Tensor, params: Optional[Dict[str, torch.Tensor]] = None) -> torch.Tensor:
+    def forward(
+        self,
+        input: torch.Tensor,
+        params: Optional[Dict[str, torch.Tensor]] = None,
+        *,
+        _flags: Optional[Dict[str, Any]] = None,
+    ) -> torch.Tensor:
         """Apply the operation with soft probabilistic blending.
 
         Args:
             input: Input tensor.
             params: Optional precomputed parameters. If omitted, parameters are
                 sampled from ``input.shape``.
+            _flags: Internal runtime flag overrides from the container.
 
         Returns:
             Tensor blended with the wrapped augmentation's output according to
@@ -226,7 +233,7 @@ class OperationBase(nn.Module):
         wrapped_params = params.copy()
         wrapped_params["batch_prob"] = (params["batch_prob"] > 0).to(params["batch_prob"].dtype)
 
-        return batch_prob * self.op(input, params=wrapped_params) + (1 - batch_prob) * input
+        return batch_prob * self.op(input, params=wrapped_params, **(_flags or {})) + (1 - batch_prob) * input
 
     @property
     def transform_matrix(self) -> Optional[torch.Tensor]:

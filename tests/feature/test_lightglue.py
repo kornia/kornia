@@ -789,6 +789,32 @@ class TestLightGluePruningDtype(BaseTester):
         assert out["scores"][0].dtype == score_dtype
         assert out["scores"][0].shape == (0,)
 
+    def test_convention_lightglue_device_type_without_threshold_prunes_above_1024(self, device, dtype):
+        # A device type without an entry in pruning_keypoint_thresholds, such as "xpu", gets the threshold of CUDA
+        # without flash instead of a KeyError. The test device's entry is removed; its 16 points do not reach 1024, so
+        # the layer-0 pruning this scene sets up does not run (it would leave the points with matchability -20
+        # unmatched) and the model gives its width_confidence=-1 matches.
+        data, _ = self._scene(device, dtype)
+        model = self._model(device, dtype, flash=False)
+        with torch.no_grad():
+            expected = self._model(device, dtype, flash=False, width_confidence=-1)(data)
+            with unittest.mock.patch.dict(LightGlue.pruning_keypoint_thresholds, clear=True):
+                out = model(data)
+        assert (out["matches0"] > -1).all()
+        for key in ("matches0", "matches1", "matching_scores0", "matching_scores1"):
+            self.assert_close(out[key], expected[key])
+
+    @pytest.mark.parametrize("device_type", ["xpu", "hpu", "xla"])
+    @pytest.mark.parametrize("flash", [True, False])
+    def test_convention_lightglue_pruning_threshold_of_other_device_types_is_1024(self, device_type, flash):
+        # flash concerns CUDA only. The listed device types get their own entry, unchanged.
+        with unittest.mock.patch("kornia.feature.lightglue.load_state_dict_from_url", return_value={}):
+            model = LightGlue("disk", n_layers=2, flash=flash)
+        assert model.pruning_min_kpts(torch.device(device_type)) == 1024
+        assert model.pruning_min_kpts(torch.device("cpu")) == -1
+        assert model.pruning_min_kpts(torch.device("mps")) == -1
+        assert model.pruning_min_kpts(torch.device("cuda")) == (1536 if flash else 1024)
+
 
 class _PositionalEncodingInputs(Exception):
     """Ends a forward pass once both images' keypoint encodings have been recorded."""

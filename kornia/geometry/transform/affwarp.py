@@ -51,7 +51,7 @@ from kornia.core.ops import _device_literal, eye_like
 from kornia.core.utils import _extract_device_dtype, is_exporting
 from kornia.filters import gaussian_blur2d
 
-from .imgwarp import get_affine_matrix2d, get_projective_transform, get_rotation_matrix2d, warp_affine, warp_affine3d
+from .imgwarp import _get_affine_matrix2d, get_projective_transform, get_rotation_matrix2d, warp_affine, warp_affine3d
 
 __all__ = [
     "Affine",
@@ -1341,7 +1341,7 @@ class Affine(nn.Module):
             _compute_tensor_center(input, self.angle).expand(params_batch, -1) if self.center is None else self.center
         )
 
-        matrix = get_affine_matrix2d(self.translation, center, self.scale_factor, -self.angle, sx=sx, sy=sy)
+        matrix = _get_affine_matrix2d(self.translation, center, self.scale_factor, -self.angle, sx=sx, sy=sy)
         if params_batch not in (batch, 1) and batch != 1:
             raise ValueError(
                 f"Affine has {params_batch} parameter sets for an input batch of {batch}: the two must match, or one "

@@ -561,13 +561,14 @@ Augmentations
   intensity and non-rigid children are skipped, so their effect
   stays. Tensor box outputs are axis-aligned enclosures, so a rotation round
   trip does not restore a box.
-- Non-rigid children cannot move coordinate annotations, so a pipeline that
-  contains :class:`kornia.augmentation.RandomElasticTransform`,
-  :class:`kornia.augmentation.RandomThinPlateSpline` or
+- :class:`kornia.augmentation.RandomThinPlateSpline` moves keypoints and boxes with the image.
+  A pipeline that contains :class:`kornia.augmentation.RandomElasticTransform`,
+  :class:`kornia.augmentation.RandomGridDistortion` or
   :class:`kornia.augmentation.RandomFisheye` raises ``NotImplementedError`` on
-  a keypoint or box data key, even at ``p=0``. Elastic and fisheye warps support
-  masks. Fisheye uses nearest sampling with zero padding for masks. Thin-plate
-  spline raises on masks (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
+  a keypoint or box data key, even at ``p=0``. Elastic, grid distortion and
+  fisheye warps support masks. Fisheye uses nearest sampling with zero padding
+  for masks. Thin-plate spline raises on masks
+  (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
 - Intensity augmentations leave masks unchanged, except
   :class:`kornia.augmentation.RandomErasing`, which erases the same rectangle
   in the mask and fills it with ``0`` (background) whatever ``value`` fills
@@ -674,7 +675,12 @@ Augmentations
   :class:`kornia.augmentation.RandomRotation`, matching
   :func:`kornia.geometry.transform.rotate`, and clockwise with
   :class:`kornia.augmentation.RandomAffine`
-  (`#4408 <https://github.com/kornia/kornia/issues/4408>`_).
+  (`#4408 <https://github.com/kornia/kornia/issues/4408>`_). Constructing
+  :class:`~kornia.augmentation.RandomAffine` or
+  :class:`~kornia.augmentation.RandomAffine3D` with an asymmetric ``degrees``
+  range, or calling :func:`~kornia.geometry.transform.get_affine_matrix2d` or
+  :func:`~kornia.geometry.transform.get_affine_matrix3d` directly with non-zero
+  angles, emits a ``FutureWarning`` ahead of the planned sign flip.
 - A 2D intensity augmentation whose arithmetic assumes unit-range images clamps
   its input into ``[0, 1]`` before operating, and clamps its output too. This
   includes colour adjustments, illumination, snow, JPEG and histogram
@@ -1523,8 +1529,8 @@ Quick self-review for generated code, most common first:
 15. Assuming one rotation direction across the augmentations — a positive
     ``degrees`` on ``RandomAffine`` turns the image clockwise, on
     ``RandomRotation`` counter-clockwise.
-16. Expecting ``RandomElasticTransform``, ``RandomThinPlateSpline`` or
-    ``RandomFisheye`` to move boxes and keypoints with the image — they do not.
+16. Expecting ``RandomElasticTransform`` or ``RandomFisheye`` to move boxes
+    and keypoints with the image — they raise on those keys.
 17. Feeding mean/std-normalized or otherwise out-of-``[0, 1]`` tensors
     through a range-dependent intensity augmentation — input clamping discards
     out-of-range information and can produce zeros for an all-negative image.

@@ -21,6 +21,7 @@ from typing import Any, Dict, Iterator, List, Literal, Optional, Sequence, Tuple
 import torch
 from torch import nn
 
+import kornia.augmentation as K
 from kornia.augmentation._2d.base import RigidAffineAugmentationBase2D, _InputMetadata
 from kornia.augmentation._2d.geometric.elastic_transform import RandomElasticTransform
 from kornia.augmentation._2d.geometric.fisheye import RandomFisheye
@@ -55,8 +56,14 @@ from .ops import (
     DataType,
     InputSequentialOps,
     _filter_child_options,
+    _is_tps_module,
+    _MaskList,
+    _publish_label_saves,
     _remember_repeated_draws,
+    _tps_state_from_extra_args,
+    _TPSFrameState,
     _validate_extra_args,
+    _with_tps_state,
 )
 from .params import ParamItem, PatchParamItem
 from .patch import PatchSequential
@@ -72,7 +79,7 @@ _IMG_OPTIONS = (DataKey.INPUT, DataKey.IMAGE)
 _MSK_OPTIONS = (DataKey.MASK,)
 _CLS_OPTIONS = (DataKey.CLASS, DataKey.LABEL)
 # Warps without a transformation matrix: they move the image but not keypoints or boxes (#4420).
-_NON_RIGID_WARPS = (RandomElasticTransform, RandomFisheye, RandomGridDistortion, RandomThinPlateSpline)
+_NON_RIGID_WARPS = (RandomElasticTransform, RandomFisheye, RandomGridDistortion)
 
 _FISHEYE_REPLAY_DTYPE_PREFIX = "_fisheye_replay_dtype_"
 
@@ -165,11 +172,16 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         extra_args: a dict keyed by ``kornia.constants.DataKey`` that **replaces** the default
                     ``{DataKey.MASK: {'resample': Resample.NEAREST, 'align_corners': None}}`` rather than
                     merging into it, so an override that omits a key drops that key's default. An empty dict
-                    is falsy and restores the default. ``DataKey.IMAGE`` honours both entries and
-                    ``DataKey.KEYPOINTS`` honours neither. For ``DataKey.MASK`` on a 2D geometric augmentation
-                    that uses the base mask path the ``resample`` entry is honoured in both directions, and a
-                    dict without one resamples masks with nearest neighbour. ``align_corners`` is
-                    handler-dependent: some warps honor it, but resize mask paths replace it.
+                    is falsy and restores the default. ``DataKey.IMAGE`` honours both entries.
+                    :class:`~kornia.augmentation.RandomThinPlateSpline` uses the image's ``align_corners``,
+                    ``src``, ``dst`` and ``batch_prob`` overrides for its boxes and keypoints; pass those controls on
+                    ``DataKey.INPUT`` so the image and annotations share one warp. TPS controls on a box or keypoint
+                    key are ignored. Rigid 2D annotations inherit the image's parameter overrides by default;
+                    explicit mask parameter overrides take precedence, including during replay and inverse.
+                    For ``DataKey.MASK`` on a 2D geometric augmentation that uses the base mask path,
+                    ``resample`` is honoured in both
+                    directions; without it, masks use nearest neighbour. ``align_corners`` is handler-dependent:
+                    some warps honor it, but resize mask paths replace it.
                     :class:`~kornia.augmentation.RandomResizedCrop` in the default ``cropping_mode='slice'``
                     ignores it for nearest resampling.
                     :class:`~kornia.augmentation.RandomElasticTransform` has its own mask path and honours
@@ -250,10 +262,12 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           call's ``params``: the one the child recorded when it last transformed an image with those params, while no
           value in them has been replaced or edited in place, or else one recomputed from them, so a replay without
           the image, after a newer draw or after an edit follows ``params``. Inference tensors have no version
-          counter, so an in-place edit made inside ``torch.inference_mode`` is not seen; replace the value instead.
+          counter, so ordinary saved inference parameters must be replaced rather than edited in place.
+          Explicit inference parameter overrides are copied and compared on eager replay.
           The mask limitations above apply; a handler the subclass does not implement raises
-          ``NotImplementedError``. A non-rigid warp child has no matrix, so the coordinate keys are refused; see
-          the note below.
+          ``NotImplementedError``. A non-rigid warp child has no matrix:
+          :class:`~kornia.augmentation.RandomThinPlateSpline` moves the coordinate keys with its own spline and the
+          other warps refuse them; see the note below.
         - a direct :class:`~kornia.augmentation.RandomAffine3D` child accepts a ``(B, C, D, H, W)`` volume
           paired with one ``(B, 1, D, H, W)`` categorical mask on the same device. Forward and paired replay
           use one grid, the image's ``align_corners`` and nearest sampling for the mask. The mask keeps its
@@ -283,15 +297,17 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           and keypoints flipped while the pixels stay unchanged.
 
     .. note::
-        :class:`~kornia.augmentation.RandomElasticTransform`, :class:`~kornia.augmentation.RandomGridDistortion`,
-        :class:`~kornia.augmentation.RandomThinPlateSpline`
-        and :class:`~kornia.augmentation.RandomFisheye` warp the image without a transformation matrix, so a
-        keypoint or box data key raises ``NotImplementedError`` when any of them is in the pipeline, nested
-        containers included. The check reads the pipeline, not the sampled gates: it raises at ``p=0`` and when
+        :class:`~kornia.augmentation.RandomThinPlateSpline` warps keypoints and boxes with the image.
+        A keypoint or box data key raises ``NotImplementedError`` if
+        :class:`~kornia.augmentation.RandomElasticTransform`,
+        :class:`~kornia.augmentation.RandomGridDistortion` or :class:`~kornia.augmentation.RandomFisheye`
+        is in the pipeline, including nested containers. This check reads the pipeline, not the sampled gates:
+        it raises at ``p=0`` and when
         ``random_apply`` does not draw the warp. A ``mask`` key follows the image through
         :class:`~kornia.augmentation.RandomElasticTransform`, :class:`~kornia.augmentation.RandomGridDistortion`
         and :class:`~kornia.augmentation.RandomFisheye`. The last always samples masks with nearest neighbours.
-        :class:`~kornia.augmentation.RandomThinPlateSpline` raises on masks
+        A selected :class:`~kornia.augmentation.RandomThinPlateSpline` step raises on masks, including at ``p=0``;
+        a ``random_apply`` draw that does not select it keeps its mask path
         (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
 
     .. note::
@@ -543,16 +559,50 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             )
         if kind == "dict":
             return len(recorded[1]) == len(current[1]) and all(
-                k0 == k1 and v0 is v1 and n0 == n1 for (k0, v0, n0), (k1, v1, n1) in zip(recorded[1], current[1])
+                k0 == k1 and v0 is v1 and n0 == n1 for (k0, v0, n0, _), (k1, v1, n1, _) in zip(recorded[1], current[1])
             )
         return recorded[1] is current[1] and recorded[2] == current[2]
 
-    def _record_matrix_params(self, params: List[ParamItem]) -> None:
+    @staticmethod
+    def _extra_args_snapshot(extra_args: Optional[Dict[str, Any]]) -> Tuple[Tuple[str, Any, int], ...]:
+        if not extra_args:
+            return ()
+        return tuple(
+            (
+                key,
+                value,
+                value._version if isinstance(value, torch.Tensor) and not value.is_inference() else -1,
+            )
+            for key, value in sorted(extra_args.items())
+            if key != "_tps_image_options"
+        )
+
+    @staticmethod
+    def _extra_args_match(
+        recorded: Tuple[Tuple[str, Any, int], ...], current: Tuple[Tuple[str, Any, int], ...]
+    ) -> bool:
+        if len(recorded) != len(current):
+            return False
+        for (k0, v0, n0), (k1, v1, n1) in zip(recorded, current):
+            if k0 != k1:
+                return False
+            if isinstance(v0, torch.Tensor) or isinstance(v1, torch.Tensor):
+                if v0 is not v1 or n0 != n1:
+                    return False
+            elif v0 != v1:
+                return False
+        return True
+
+    def _record_matrix_params(self, params: List[ParamItem], extra_args: Optional[Dict[str, Any]] = None) -> None:
         if not is_exporting():
             self._matrix_params = params
-            self._matrix_params_snapshot = None if is_compiling() else self._param_value_snapshot(params)
+            self._matrix_params_snapshot = (
+                None if is_compiling() else (self._param_value_snapshot(params), self._extra_args_snapshot(extra_args))
+            )
 
-    def _replay_matrix_matches_params(self, params: List[ParamItem]) -> bool:
+    def _replay_matrix_matches_params(
+        self, params: List[ParamItem], extra_args: Optional[Dict[str, Any]] = None
+    ) -> bool:
         if getattr(self, "_matrix_params", None) is not params:
             return False
         recorded = getattr(self, "_matrix_params_snapshot", None)
@@ -560,7 +610,10 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             return is_compiling()
         if is_compiling():
             return False
-        return self._snapshots_match(recorded, self._param_value_snapshot(params))
+        recorded_params, recorded_extra = recorded
+        return self._snapshots_match(recorded_params, self._param_value_snapshot(params)) and self._extra_args_match(
+            recorded_extra, self._extra_args_snapshot(extra_args)
+        )
 
     def _replay_matrix(self) -> Optional[torch.Tensor]:
         """Get what a replay with no image reports for the last image call: its matrix without the policies."""
@@ -638,7 +691,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 return
             if AugmentationSequential._uses_default_replay_matrices(module):
                 seq_params = InputSequentialOps.get_sequential_module_param(param)
-                if module._replay_matrix_matches_params(seq_params):
+                if module._replay_matrix_matches_params(seq_params, extra_args=child_args):
                     matrix = module._replay_matrix()
                     yield matrix, matrix
                 else:
@@ -700,7 +753,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             return
         if DataKey.INPUT in original_data_keys:
             self._params = self._record_fisheye_replay_dtypes(self, params, replay_dtypes)
-            self._record_matrix_params(self._params)
+            self._record_matrix_params(self._params, extra_args=self.extra_args.get(DataKey.INPUT))
         else:
             self._params = params
 
@@ -709,7 +762,11 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         if DataKey.INPUT in original_data_keys:
             return outputs[0]
         for out, key in zip(outputs, self.transform_op.data_keys):
-            if key not in _CLS_OPTIONS and not (isinstance(out, list) and len(out) == 0):
+            if (
+                key not in _CLS_OPTIONS
+                and not (isinstance(out, list) and len(out) == 0)
+                and not (isinstance(out, _MaskList) and len(out.entries) == 0)
+            ):
                 return out
         return outputs[0]
 
@@ -772,15 +829,23 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             Transformed tensor.
         """
         extra_args = _validate_extra_args(self, extra_args, params)
+        tps_state = _tps_state_from_extra_args(extra_args)
+        publish_tps = False
+        if tps_state is None and any(isinstance(child, RandomThinPlateSpline) for child in self.modules()):
+            tps_state = _TPSFrameState()
+            extra_args = _with_tps_state(extra_args, tps_state)
+            publish_tps = True
         self.clear_state()
         input_dtype = input.dtype
         for param in params:
             module = self.get_submodule(param.name)
             input = InputSequentialOps.transform(input, module=module, param=param, extra_args=extra_args)
             self._update_image_sequence_matrix(module, param, input, extra_args=extra_args)
+        if publish_tps:
+            tps_state.publish()
         if not is_exporting():
             self._params = self._record_fisheye_replay_dtypes(self, params, [input_dtype])
-            self._record_matrix_params(self._params)
+            self._record_matrix_params(self._params, extra_args=extra_args)
         return input
 
     def identity_matrix(self, input: torch.Tensor) -> torch.Tensor:
@@ -830,6 +895,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     "or passing valid params into this function."
                 )
 
+            # INPUT options also gate annotation-only and mask-only inverse calls, mirroring forward.
             present = {*self.transform_op.data_keys, DataKey.INPUT}
             extra_args = {
                 key: _validate_extra_args(self, value, params)
@@ -837,14 +903,18 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 if key in present
             }
             outputs: List[DataType] = in_args
+            label_saves: list[tuple[Dict[str, Any], Dict[str, Any]]] = []
             for param in params[::-1]:
                 module = self.get_submodule(param.name)
-                outputs = self.transform_op.inverse(*outputs, module=module, param=param, extra_args=extra_args)
+                outputs = self.transform_op.inverse(
+                    *outputs, module=module, param=param, extra_args=extra_args, _label_saves=label_saves
+                )
                 if len(self.transform_op.data_keys) == 1 or not isinstance(outputs, (list, tuple)):
                     # One data key can itself hold a mask list; keep it as one argument for the next child.
                     outputs = [outputs]
 
             outputs = self._arguments_postproc(args, outputs, data_keys=self.transform_op.data_keys)
+            _publish_label_saves(label_saves)
 
         finally:
             self.transform_op.data_keys = original_data_keys
@@ -887,6 +957,69 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                         f"{type(module).__name__} does not support {key.name.lower()} inputs. "
                         "See https://github.com/kornia/kornia/issues/4420."
                     )
+
+    @staticmethod
+    def _params_select_tps(module: nn.Module, params: List[Any]) -> bool:
+        for param in params:
+            item = param.param if isinstance(param, PatchParamItem) else param
+            child = module.get_submodule(item.name)
+            if _is_tps_module(child):
+                return True
+            if isinstance(item.data, list) and AugmentationSequential._params_select_tps(child, item.data):
+                return True
+        return False
+
+    @staticmethod
+    def _deterministic_mask_path_has_tps(module: nn.Module) -> bool:
+        if _is_tps_module(module):
+            return True
+        # Do not enter an ordinary PyTorch module: mask dispatch leaves it image-only.
+        # For unknown or randomly selected containers, inspect the selected params instead.
+        if type(module) in (
+            AugmentationSequential,
+            ImageSequential,
+            VideoSequential,
+            PatchSequential,
+            K.auto.operations.PolicySequential,
+        ) and not getattr(module, "random_apply", False):
+            return any(AugmentationSequential._deterministic_mask_path_has_tps(child) for child in module.children())
+        return False
+
+    def _reject_masks_through_tps(self, data_keys: List[DataKey], params: Optional[List[ParamItem]] = None) -> None:
+        # Reject before any child runs so an INPUT override using save_kwargs cannot mutate the
+        # caller's replay parameters before the unsupported mask handler raises.
+        if DataKey.MASK not in data_keys:
+            return
+        if params is not None:
+            if self._params_select_tps(self, params):
+                raise NotImplementedError(
+                    f"{RandomThinPlateSpline.__name__} does not support mask inputs. "
+                    "See https://github.com/kornia/kornia/issues/4420."
+                )
+            return
+        # Without a draw, only a pipeline without random selection has a known set of selected children.
+        if self._deterministic_mask_path_has_tps(self):
+            raise NotImplementedError(
+                f"{RandomThinPlateSpline.__name__} does not support mask inputs. "
+                "See https://github.com/kornia/kornia/issues/4420."
+            )
+
+    def _recheck_masks_after_params(self, data_keys: List[DataKey], params: List[ParamItem], generated: bool) -> None:
+        if generated:
+            self._reject_masks_through_tps(data_keys, params)
+
+    def _tps_frame_state(self, data_keys: List[DataKey]) -> Optional[_TPSFrameState]:
+        if DataKey.INPUT not in data_keys:
+            return None
+        for child in self.modules():
+            if isinstance(child, RandomThinPlateSpline):
+                return _TPSFrameState()
+        return None
+
+    @staticmethod
+    def _publish_tps_state(state: Optional[_TPSFrameState]) -> None:
+        if state is not None:
+            state.publish()
 
     def _validate_args_datakeys(
         self, *args: DataType, data_keys: List[DataKey], params: Optional[List[ParamItem]] = None
@@ -1114,7 +1247,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 out.append(out_arg)
                 # TODO: may add the float to integer (for masks), etc.
             elif key in _MSK_OPTIONS:
-                _out_m = self._postproc_mask(cast(MaskDataType, out_arg), cast(MaskDataType, in_arg))
+                _out_m = self._postproc_mask(cast(Union[MaskDataType, _MaskList], out_arg), cast(MaskDataType, in_arg))
                 out.append(_out_m)
 
             elif key in _KEYPOINTS_OPTIONS:
@@ -1191,6 +1324,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         try:
             self._validate_args_datakeys(*args, data_keys=original_data_keys, params=params)
             self._reject_coordinates_through_non_rigid_warps(original_data_keys)
+            self._reject_masks_through_tps(original_data_keys, params)
 
             in_args, replay_dtypes = self._arguments_preproc(*args, data_keys=original_data_keys, params=params)
 
@@ -1211,6 +1345,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     # A 4D tensor is ambiguous next to 3D augmentations: (C, D, H, W) or a 2D batch.
                     _raise_input_rank_error(inp.shape, _VOLUME_BATCH_SHAPES)
 
+            params_generated = params is None
             if params is None:
                 # image data must exist if params is not provided.
                 if DataKey.INPUT in original_data_keys:
@@ -1225,6 +1360,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     params = self.forward_parameters(out_shape)
                 else:
                     raise ValueError("`params` must be provided whilst INPUT is not in data_keys.")
+            self._recheck_masks_after_params(original_data_keys, params, params_generated)
 
             # Validate only the options of data keys in this call; INPUT options also reach the matrix collection.
             present = {*original_data_keys, DataKey.INPUT}
@@ -1233,7 +1369,9 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 for key, value in self.extra_args.items()
                 if key in present
             }
+            tps_state = self._tps_frame_state(original_data_keys)
             outputs: Union[torch.Tensor, List[DataType]] = in_args
+            label_saves: list[tuple[Dict[str, Any], Dict[str, Any]]] = []
             for param in params:
                 module = self.get_submodule(param.name)
                 if (
@@ -1246,7 +1384,14 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     )
                 ):
                     param = _remember_repeated_draws(module, param, set())
-                outputs = self.transform_op.transform(*outputs, module=module, param=param, extra_args=extra_args)
+                outputs = self.transform_op.transform(
+                    *outputs,
+                    module=module,
+                    param=param,
+                    extra_args=extra_args,
+                    _tps_state=tps_state,
+                    _label_saves=label_saves,
+                )
                 if len(self.transform_op.data_keys) == 1 or not isinstance(outputs, (list, tuple)):
                     # One data key can itself hold a mask list; keep it as one argument for the next child.
                     outputs = [outputs]
@@ -1264,6 +1409,9 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 self.transform_op.data_keys = original_data_keys
 
             outputs = self._arguments_postproc(args, outputs, data_keys=original_data_keys)
+            # Deferred list masks also finish in postprocessing. Only publish once all labels succeeded.
+            _publish_label_saves(label_saves)
+            self._publish_tps_state(tps_state)
         finally:
             self.transform_op.data_keys = self.data_keys
         self._commit_forward_params(params, original_data_keys, replay_dtypes)
@@ -1496,25 +1644,27 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
 
     def _preproc_mask(
         self, arg: MaskDataType, dtype: Optional[torch.dtype], image_batch: Optional[int] = None
-    ) -> MaskDataType:
+    ) -> Union[MaskDataType, _MaskList]:
         # ``dtype`` is the calling image's working dtype, resolved by ``_arguments_preproc``; ``float32`` when the
         # call has no image and no earlier call recorded one. ``image_batch`` is the batch size of a ``(B, C, H, W)``
         # image in the call, ``None`` when there is none.
         working = dtype if dtype is not None else torch.float
         if isinstance(arg, list):
             # A list holds one mask per sample (see the class docstring); it is not broadcast.
-            return [self._cast_mask(a, working) for a in arg]
-        return self._broadcast_single_mask(self._cast_mask(arg, working), image_batch)
+            # Keep the masks as given: a converted copy per sample is what ``_MaskList`` avoids.
+            return _MaskList([(mask, self._prepare_mask(mask, working)[1]) for mask in arg])
+        mask, working = self._prepare_mask(arg, working)
+        return self._broadcast_single_mask(mask.to(working), image_batch)
 
     @staticmethod
-    def _cast_mask(mask: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-        """Convert masks without silently rounding integer class labels."""
+    def _prepare_mask(mask: torch.Tensor, dtype: torch.dtype) -> Tuple[torch.Tensor, torch.dtype]:
+        """Resolve the working dtype and check label precision before drawing parameters or running any child."""
         if not mask.is_floating_point():
             dtype = _normalize_to_float32_or_float64(dtype)
-        converted = mask.to(dtype)
         # Smaller integer types (and bool) are exactly representable in float32. For wider types, even float64
         # cannot represent every int64 label, so check the actual round trip instead of a conservative bound.
         if mask.dtype in (torch.int32, torch.int64, torch.uint32, torch.uint64):
+            converted = mask.to(dtype)
             limits = torch.iinfo(mask.dtype)
             # The exclusive upper bound is an exact power of two. limits.max itself can round up to that bound.
             # The minimum is exact too, so integer-to-float conversion cannot round below it. Replace overflow
@@ -1527,7 +1677,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 "Use a float64 image where supported or remap labels to smaller integers."
             )
             _check_async(exact, message)
-        return converted
+            return converted, dtype
+        return mask, dtype
 
     @staticmethod
     def _broadcast_single_mask(mask: torch.Tensor, image_batch: Optional[int]) -> torch.Tensor:
@@ -1598,10 +1749,12 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 return batch
         return None
 
-    def _postproc_mask(self, arg: MaskDataType, like: MaskDataType) -> MaskDataType:
+    def _postproc_mask(self, arg: Union[MaskDataType, _MaskList], like: MaskDataType) -> MaskDataType:
         # Each mask output goes back to the dtype of its own argument, per element for a list. A single shared
         # dtype would cast every mask to whichever mask came last: an integer semantic mask followed by a boolean
         # one came back boolean, and its labels collapsed to ``True``.
+        if isinstance(arg, _MaskList):
+            return arg.finish(cast(List[torch.Tensor], like))
         if isinstance(arg, list):
             likes = like if isinstance(like, list) else [like] * len(arg)
             return [a.to(ref.dtype) for a, ref in zip(arg, likes)]

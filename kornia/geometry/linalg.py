@@ -321,10 +321,10 @@ def transform_points(trans_01: torch.Tensor, points_1: torch.Tensor) -> torch.Te
           point mapped to exactly ``w = 0`` is returned undivided.
         - Integer and boolean operands are promoted, not rejected, because a transform moves integer coordinates
           (pixel indices from ``torch.nonzero`` or ``argmax``) to fractional ones. Integer points return in the
-          floating dtype of ``trans_01``, or in the default floating dtype when both operands are integer, and an
-          integer ``trans_01`` is applied in the dtype of the result. Floating points keep their dtype; the product
-          is computed in the dtype of ``trans_01``, so ``float64`` points under a ``float32`` matrix are transformed
-          in ``float32``.
+          floating dtype of ``trans_01``, or in the default floating dtype when both operands are integer; floating
+          points keep their dtype. The homogeneous product and division are computed in the promoted dtype of
+          ``trans_01`` and the output (at least ``float32``, so ``float16`` and ``bfloat16`` intermediates are
+          widened), before rounding once to the output dtype.
         - A caller's autocast region does not change the product, outside TorchScript, where a scripted call keeps the
           caller's precision. Under ``torch.compile`` on MPS it still does (torch ignores the nested guard there).
 
@@ -362,8 +362,6 @@ def transform_points(trans_01: torch.Tensor, points_1: torch.Tensor) -> torch.Te
     if not (points_1.is_floating_point() or points_1.is_complex()):
         floating_trans = trans_01.is_floating_point() or trans_01.is_complex()
         out_dtype = trans_01.dtype if floating_trans else torch.empty(0, device=points_1.device).dtype
-    if not (trans_01.is_floating_point() or trans_01.is_complex()):
-        trans_01 = trans_01.to(out_dtype)
     if trans_01.ndim == 2:
         trans_01 = trans_01.unsqueeze(0)
     # A 2-D ``points_1`` is (N, D) with no batch axis, so N equal to a transform batch B > 1 is a
@@ -401,13 +399,12 @@ def transform_points(trans_01: torch.Tensor, points_1: torch.Tensor) -> torch.Te
     # batch alongside it, so skip the division rather than computing ``0 // 0``.
     repeats = points_1.shape[0] // trans_01.shape[0] if trans_01.shape[0] > 0 else 0
     trans_01 = torch.repeat_interleave(trans_01, repeats=int(repeats), dim=0)
-    # to homogeneous
-    points_1_h = convert_points_to_homogeneous(points_1)  # BxNxD+1
-    # `torch.bmm` requires both operands to share a scalar type. Callers may pass coordinate
-    # tensors in a different dtype than the transform matrix (e.g. fp32 bbox + fp16 image), so
-    # harmonise at the bmm site and return in ``out_dtype``.
-    points_1_h = points_1_h.to(trans_01.dtype)
-    trans_01 = trans_01.permute(0, 2, 1)
+    # `torch.bmm` requires both operands to share a scalar type. Compute in the promoted dtype of both operands, and
+    # in at least float32 whenever half precision is involved, so wider points are not narrowed to the matrix dtype
+    # and half-precision intermediates do not overflow or round before the divide (#6615).
+    work_dtype = torch.promote_types(torch.promote_types(trans_01.dtype, out_dtype), torch.float32)
+    points_1_h = convert_points_to_homogeneous(points_1.to(work_dtype))  # BxNxD+1
+    trans_01 = trans_01.to(work_dtype).permute(0, 2, 1)
     # transform coordinates, outside a caller's autocast region: it would run this product in half precision and the
     # result would still come back in ``out_dtype``, up to 1.36 px off in bfloat16 at 256 px (#6601). The ``to`` above
     # already gives both operands one dtype, so the guard needs no reconciliation. TorchScript has no context managers;

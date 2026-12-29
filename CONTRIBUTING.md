@@ -96,12 +96,32 @@ branch under [the benchmark methodology](benchmarks/README.md).
 
 ## Contributing to Documentation
 
+Building the docs from `uv.lock` requires Python 3.11.5 or later because the theme
+uses Soup Sieve for CSS selectors. The default Pixi environment provides a compatible
+Python version. This minimum applies only to the locked docs build.
+
 Edit `docs/`, build with `pixi run -e default build-docs`, and preview
 `docs/build/html/index.html`. Read the Docs treats Sphinx warnings as failures and uses
 the locked docs dependencies. Public classes/functions must appear in the corresponding
 `docs/source/*.rst` API page. For a new feature detector or descriptor, also update the
 `responses` list and matching visualization branch in `docs/generate_examples.py`,
 following DISK/ALIKED/XFeat and preserving `(B, 3, H, W)` images.
+
+### Publishing documentation
+
+Read the Docs builds `latest` from `main` and `stable` from the `stable` branch.
+Versioned URLs such as `/en/v0.10.0/` keep the original release snapshot.
+For a design change or correction that applies to the released API, merge it into
+`main` and backport the relevant changes in a PR targeting `stable`. Leave unreleased
+APIs and examples on `main`.
+
+When GitHub publishes a new stable release, [Sync stable documentation](.github/workflows/stable-docs.yml)
+opens a PR from the release commit into `stable`. To retry, run the workflow manually
+on `main`. It selects the latest published release. Approve workflow runs if GitHub
+requests it, review the combined docs build and resolve any conflicts with backports.
+Use **Create a merge commit** so the next sync can identify the previous release.
+Verify the [stable homepage](https://kornia.readthedocs.io/en/stable/) and
+[API index](https://kornia.readthedocs.io/en/stable/api.html) after deployment.
 
 ### Docstring style
 
