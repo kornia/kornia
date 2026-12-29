@@ -462,6 +462,23 @@ class TestBlobHessian(BaseTester):
         assert grad.isfinite().all()
         self.assert_close((grad / 120.0).cpu().float(), (ref_grad / 120.0).float(), rtol=5e-2, atol=5e-2)
 
+    @pytest.mark.parametrize("autocast_dtype", [torch.float16])
+    def test_autocast_float16_impulse_backward_finite_6601(self, device, autocast_dtype):
+        # At the center of a height-a impulse, second differences are -2a and the mixed difference is 0,
+        # so loss = 120 * 5**4 * 4 * a**2 has center gradient 37,500 (< float16 max 65,504), while the
+        # intermediate 120 * 5**4 = 75,000 overflows float16 unless hessian_response promotes to float32.
+        _skip_without_half_padding(device, autocast_dtype)
+        x = torch.zeros(1, 1, 9, 9, device=device, dtype=torch.float32)
+        x[0, 0, 4, 4] = 1.0 / 16.0
+        x.requires_grad_()
+        sigmas = torch.tensor([5.0], device=device, dtype=torch.float32)
+        with torch.autocast(device.type, dtype=autocast_dtype):
+            y = kornia.feature.hessian_response(x, "diff", sigmas)
+        assert y.dtype == torch.float32
+        grad = torch.autograd.grad(120.0 * y[0, 0, 4, 4], x)[0]
+        assert grad.isfinite().all()
+        self.assert_close(grad[0, 0, 4, 4].cpu().float(), torch.tensor(37500.0), rtol=1e-3, atol=64.0)
+
 
 class TestBlobDoGSingle(BaseTester):
     def test_blobs_batch(self, device, dtype):
