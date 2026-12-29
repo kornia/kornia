@@ -1212,6 +1212,41 @@ class TestWarpPerspective(BaseTester):
         patch_warped = kornia.geometry.warp_perspective(patch, dst_trans_src, (dst_h, dst_w))
         self.assert_close(patch_warped, expected)
 
+    @pytest.mark.parametrize("align_corners", [True, False])
+    def test_projective_batch_on_a_wide_output(self, align_corners, device, dtype):
+        # Two different tilts and a 2x4 output, so mixing up the batch, x and y, or the rows of the matrix shows. The
+        # image holds its own x and y pixel coordinates, which bilinear sampling returns exactly: the output is the
+        # source position of every pixel. Expected values, in rational arithmetic without kornia or torch, for the nine
+        # entries m of each matrix and the output pixel (x, y):
+        #   from sympy import Matrix, Rational
+        #   p = Matrix(3, 3, [Rational(v) for v in m]).inv() * Matrix([x, y, 1]); p[0] / p[2], p[1] / p[2]
+        H = torch.tensor(
+            [
+                [[1.0, 0.25, -1.5], [0.125, 1.0, -1.0], [0.0625, 0.03125, 1.0]],
+                [[0.75, -0.125, -0.5], [0.125, 0.5, -1.0], [-0.03125, 0.0625, 1.0]],
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        xs = torch.arange(12, device=device, dtype=dtype).expand(12, 12)
+        img = torch.stack([xs, xs.mT]).expand(2, 2, 12, 12)
+        expected = torch.tensor(
+            [
+                [
+                    [[1.29032258, 2.50643777, 3.88990826, 5.47783251], [1.0, 2.21834061, 3.60747664, 5.20603015]],
+                    [[0.83870968, 0.68669528, 0.51376147, 0.31527094], [2.0, 1.92139738, 1.8317757, 1.72864322]],
+                ],
+                [
+                    [[0.96, 2.26415094, 3.42857143, 4.47457627], [1.34831461, 2.77894737, 4.03960396, 5.1588785]],
+                    [[1.76, 1.43396226, 1.14285714, 0.88135593], [4.08988764, 3.57894737, 3.12871287, 2.72897196]],
+                ],
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        actual = kornia.geometry.warp_perspective(img, H, (2, 4), align_corners=align_corners)
+        self.assert_close(actual, expected)
+
     def test_dynamo(self, device, dtype, torch_optimizer):
         img = torch.rand(1, 2, 3, 4, device=device, dtype=dtype)
         H_ab = kornia.core.ops.eye_like(3, img)
