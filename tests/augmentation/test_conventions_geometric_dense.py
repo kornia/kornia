@@ -89,6 +89,67 @@ class TestDenseGeometricConventions(BaseTester):
         ).reshape_as(image)
         self.assert_close(aug(image), expected)
 
+    @pytest.mark.parametrize("gamma", [0.5, 1.0, 2.0])
+    def test_fisheye_keypoints_invert_the_sampling_map(self, device, dtype, gamma):
+        # An annotation moves to the input position that the output pixel samples. Applying the image's sampling map
+        # to the moved keypoint must give the keypoint back.
+        height, width, batch = 48, 64, 8
+        torch.manual_seed(0)
+        seq = K.AugmentationSequential(
+            K.RandomFisheye(
+                torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
+                torch.tensor([-0.25, 0.35], device=device, dtype=dtype),
+                torch.full((2,), float(gamma), device=device, dtype=dtype),
+                p=1,
+            ),
+            data_keys=["input", "keypoints"],
+        )
+        params = seq.forward_parameters(torch.Size((batch, 1, height, width)))
+        far = torch.tensor([width - 1, height - 1], device=device)
+        keypoints = (torch.rand(batch, 16, 2, device=device) * far).to(dtype)
+        moved = seq(keypoints, data_keys=["keypoints"], params=params)
+        assert (moved - keypoints).abs().max() > 1
+        data = params[0].data
+        center = torch.stack((data["center_x"].view(batch), data["center_y"].view(batch)), dim=-1).to(moved)
+        span = moved.new_tensor([width - 1, height - 1])
+        q = 2 * moved / span - 1
+        distance = (q - center.unsqueeze(1)).norm(dim=-1, keepdim=True)
+        sampled = ((1 + distance ** data["gamma"].view(batch, 1, 1).to(moved)) * q + 1) * span / 2
+        tolerance = {torch.float16: 0.05, torch.bfloat16: 0.4, torch.float32: 1e-4, torch.float64: 1e-10}[dtype]
+        self.assert_close(sampled, keypoints, atol=tolerance, rtol=0)
+
+    def test_fisheye_box_encloses_a_bent_edge(self, device, dtype):
+        # The radial warp bends an edge, so its middle moves further than both corners. The box must enclose samples
+        # along each edge, not only the four corners.
+        height, width, batch = 256, 256, 2
+        warp = K.RandomFisheye(
+            torch.tensor([0.0, 0.0], device=device, dtype=dtype),
+            torch.tensor([0.0, 0.0], device=device, dtype=dtype),
+            torch.tensor([1.0, 1.0], device=device, dtype=dtype),
+            p=1,
+        )
+        box_seq = K.AugmentationSequential(warp, data_keys=["input", "bbox_xyxy"])
+        kp_seq = K.AugmentationSequential(warp, data_keys=["input", "keypoints"])
+        params = box_seq.forward_parameters(torch.Size((batch, 1, height, width)))
+        box = torch.tensor([1.0, 40.0, 200.0, 60.0], device=device, dtype=dtype).expand(batch, 4)
+        moved = box_seq(box.view(batch, 1, 4), data_keys=["bbox_xyxy"], params=params).view(batch, 4)
+        corners = torch.tensor([[1.0, 40.0], [200.0, 40.0], [200.0, 60.0], [1.0, 60.0]], device=device, dtype=dtype)
+        t = torch.linspace(0, 1, 33, device=device, dtype=dtype).view(1, -1, 1)
+        edges = [
+            torch.lerp(corners[start].view(1, 1, 2), corners[end].view(1, 1, 2), t)
+            for start, end in ((0, 1), (1, 2), (2, 3), (3, 0))
+        ]
+        samples = torch.cat(edges, dim=1).expand(batch, -1, 2)
+        moved_samples = kp_seq(samples, data_keys=["keypoints"], params=params)
+        limit = moved.new_tensor([width - 1, height - 1])
+        lower = moved_samples.amin(dim=1).clamp_min(0)
+        upper = moved_samples.amax(dim=1).clamp_max(limit)
+        expected = torch.cat((lower, upper), dim=-1)
+        self.assert_close(moved, expected, atol=1e-2, rtol=0)
+        moved_corners = kp_seq(corners.expand(batch, 4, 2), data_keys=["keypoints"], params=params)
+        corner_box = torch.cat((moved_corners.amin(dim=1), moved_corners.amax(dim=1)), dim=-1)
+        assert (expected - corner_box).abs().max() > 1
+
     @pytest.mark.device_agnostic
     def test_convention_tps_control_points_and_noise_sample_on_cpu(self):
         aug = K.RandomThinPlateSpline(scale=0.2, same_on_batch=True, p=1)

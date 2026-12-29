@@ -3916,7 +3916,7 @@ class TestConventionAugmentationSequential(BaseTester):
             p=p,
         )
 
-    @pytest.mark.parametrize("augmentation", ["RandomElasticTransform", "RandomFisheye"])
+    @pytest.mark.parametrize("augmentation", ["RandomElasticTransform"])
     @pytest.mark.parametrize("data_key", ["keypoints", "bbox", "bbox_xyxy", "bbox_xywh"])
     @pytest.mark.parametrize("p", [0.0, 1.0])
     def test_non_rigid_augmentation_refuses_keypoints_and_boxes_4420(self, augmentation, data_key, p, device, dtype):
@@ -3934,6 +3934,28 @@ class TestConventionAugmentationSequential(BaseTester):
             self._non_rigid_warp(augmentation, p, device, dtype), data_keys=["input", data_key]
         )
         with pytest.raises(NotImplementedError, match=rf"{augmentation} does not support {data_key} inputs.*4420"):
+            aug(image, coordinates)
+
+    @pytest.mark.parametrize("data_key", ["keypoints", "bbox_xyxy"])
+    @pytest.mark.parametrize("p", [0.0, 1.0])
+    def test_fisheye_nonpositive_gamma_still_refuses_coordinates_4420(self, data_key, p, device, dtype):
+        # Only a positive gamma range moves keypoints and boxes; a range that includes 0 or a negative value keeps
+        # the refusal, and it reads the configured range, not the sampled value.
+        image = torch.rand(2, 3, 6, 8, device=device, dtype=dtype)
+        if data_key == "keypoints":
+            coordinates = torch.tensor([[[1.0, 2.0]], [[3.0, 4.0]]], device=device, dtype=dtype)
+        else:
+            coordinates = torch.tensor([[[0.0, 0.0, 3.0, 2.0]], [[2.0, 1.0, 3.0, 3.0]]], device=device, dtype=dtype)
+        aug = K.AugmentationSequential(
+            K.RandomFisheye(
+                torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
+                torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
+                torch.tensor([0.0, 1.5], device=device, dtype=dtype),
+                p=p,
+            ),
+            data_keys=["input", data_key],
+        )
+        with pytest.raises(NotImplementedError, match=rf"RandomFisheye does not support {data_key} inputs.*4420"):
             aug(image, coordinates)
 
     @pytest.mark.parametrize("arrangement", ["random_apply", "nested", "video"])
@@ -3966,6 +3988,7 @@ class TestConventionAugmentationSequential(BaseTester):
             K.IntensityAugmentationBase2D,
             K.MixAugmentationBaseV2,
             K.RandomThinPlateSpline,
+            K.RandomFisheye,
         )
         unhandled = {
             cls
