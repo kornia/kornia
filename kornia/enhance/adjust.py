@@ -1131,22 +1131,26 @@ def posterize(input: torch.Tensor, bits: Union[int, torch.Tensor]) -> torch.Tens
     # Ref: https://github.com/tensorflow/tpu/blob/master/models/official/efficientnet/autoaugment.py#L222
     # Potential approach: implementing kornia.LUT with floating points
     # https://github.com/albumentations-team/albumentations/blob/master/albumentations/augmentations/functional.py#L472
-    # Both shifts read an 8-bit level by truncation; ``_level_scale`` keeps ``k / 255`` rounded a unit low at ``k``.
-    scale = _level_scale(input.dtype)
-
-    def _left_shift(input: torch.Tensor, shift: torch.Tensor) -> torch.Tensor:
-        return ((input * scale).to(torch.uint8) * (2**shift)).to(input.dtype) / 255.0
-
-    def _right_shift(input: torch.Tensor, shift: torch.Tensor) -> torch.Tensor:
-        return (input * scale).to(torch.uint8) / (2**shift).to(input.dtype) / 255.0
-
     def _posterize_one(input: torch.Tensor, bits: torch.Tensor) -> torch.Tensor:
-        # Branchless for torch.compile: the bits==0 / bits==8 special cases guard a uint8
-        # overflow in the shift math, so compute the shift unconditionally and select with
-        # torch.where (verified numerically identical to the branched version for bits 0..8).
+        # The 8-bit level is read by truncation, see ``_level_scale``.
+        level = (input * _level_scale(input.dtype)).to(torch.uint8)
+        # Dropping the low ``8 - bits`` bits rounds the level down to a multiple of ``step``. Unlike a bit mask, this
+        # exports to ONNX below opset 18.
         shift = 8 - bits
-        shifted = _left_shift(_right_shift(input, shift), shift)
-        out = torch.where(bits == 0, torch.zeros_like(input), shifted)
+        if shift.is_floating_point():
+            step = 2**shift
+        else:
+            # ``2**8`` overflows uint8 and ``2**7`` overflows int8.
+            step = (2 ** shift.to(torch.promote_types(shift.dtype, torch.int32))).to(input.dtype)
+        # A GPU may be a few units off in ``2**shift`` or in the division, and ``k * step`` must still give ``k``. The
+        # margin allows for up to four float32 units, as the one in ``_level_scale``.
+        out = level / (step.to(input.dtype) * (1.0 - 2.0**-21))
+        # With uint8, floating ``bits`` multiply in their own dtype: their gradient can overflow in float16.
+        out = out.to(torch.uint8) if shift.is_floating_point() else out.floor()
+        # One operation per line: a single expression would keep one more image-sized result alive.
+        out = out * step
+        out = out.to(input.dtype) / 255.0
+        # Branchless for torch.compile. ``bits=8`` returns the input itself, not its 8-bit level.
         return torch.where(bits == 8, input, out)
 
     if len(bits.shape) == 0 or (len(bits.shape) == 1 and len(bits) == 1):
