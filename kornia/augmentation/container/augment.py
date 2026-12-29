@@ -830,7 +830,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     "or passing valid params into this function."
                 )
 
-            present = set(self.transform_op.data_keys)
+            present = {*self.transform_op.data_keys, DataKey.INPUT}
             extra_args = {
                 key: _validate_extra_args(self, value, params)
                 for key, value in self.extra_args.items()

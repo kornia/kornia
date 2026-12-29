@@ -4189,14 +4189,51 @@ class TestAugmentationSequentialReplay:
             data_keys=["input", "keypoints"],
             extra_args={DataKey.INPUT: {"align_corners": False}},
         )
-        resize_seq(image, kp)
+        _, expected_kp = resize_seq(image, kp)
         resize_params = resize_seq._params
         resize_matrix = resize_seq.transform_matrix.clone()
         resize_seq(
             torch.rand(3, 3, 16, 16, device=device, dtype=dtype), torch.rand(3, 4, 2, device=device, dtype=dtype)
         )
-        resize_seq(kp, params=resize_params, data_keys=["keypoints"])
+        replayed_kp = resize_seq(kp, params=resize_params, data_keys=["keypoints"])
+        assert_close(replayed_kp, expected_kp)
         assert_close(resize_seq.transform_matrix, resize_matrix)
+        assert_close(
+            resize_seq.inverse(replayed_kp, params=resize_params, data_keys=["keypoints"]),
+            resize_seq.inverse(expected_kp, params=resize_params, data_keys=["keypoints"]),
+        )
+
+        # Direct, ImageSequential, and nested AugmentationSequential Resize keep INPUT align_corners=False on replay
+        # and annotation-only inverse even after another image call.
+        im_6x8 = torch.zeros(1, 1, 6, 8, device=device, dtype=dtype)
+        pts_edge = torch.tensor([[[0.0, 0.0], [7.0, 5.0]]], device=device, dtype=dtype)
+        box_edge = torch.tensor([[[0.0, 0.0, 8.0, 6.0]]], device=device, dtype=dtype)
+        for child in (
+            K.Resize((12, 16)),
+            K.ImageSequential(K.Resize((12, 16))),
+            K.AugmentationSequential(K.Resize((12, 16)), data_keys=["input"]),
+        ):
+            box_seq = K.AugmentationSequential(
+                child,
+                data_keys=["input", "keypoints_edge", "bbox_xyxy_edge"],
+                extra_args={DataKey.INPUT: {"align_corners": False}},
+            )
+            _, joint_pts, joint_box = box_seq(im_6x8, pts_edge, box_edge)
+            saved_resize = box_seq._params
+            expected_box_mat = box_seq.transform_matrix.clone()
+            box_seq(im_6x8, pts_edge, box_edge)
+            rep_pts, rep_box = box_seq(
+                pts_edge, box_edge, params=saved_resize, data_keys=["keypoints_edge", "bbox_xyxy_edge"]
+            )
+            assert_close(rep_pts, joint_pts)
+            assert_close(rep_box, joint_box)
+            # Edge-frame keypoints promote internally to at least float32, so the rebuilt matrix is at least float32.
+            assert_close(box_seq.transform_matrix.to(dtype), expected_box_mat)
+            inv_pts, inv_box = box_seq.inverse(
+                rep_pts, rep_box, params=saved_resize, data_keys=["keypoints_edge", "bbox_xyxy_edge"]
+            )
+            assert_close(inv_pts, pts_edge)
+            assert_close(inv_box, box_edge)
 
     def test_annotation_replay_matrix_modes_and_export(self, device, dtype):
         from copy import deepcopy
