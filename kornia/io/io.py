@@ -25,13 +25,14 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Union
 
-import numpy as np
 import torch
 from kornia_rs import io as _rs_io
 
 import kornia
 from kornia.core.check import KORNIA_CHECK, KORNIA_CHECK_IS_TENSOR
 from kornia.core.exceptions import ShapeError, TypeCheckError, ValueCheckError
+from kornia.core.external import _require_numpy
+from kornia.core.external import numpy as np
 from kornia.image.utils import image_to_tensor, tensor_to_image
 
 _WRITE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".tif", ".tiff")
@@ -220,7 +221,8 @@ def _load_image_to_tensor(path_file: Path, device: Union[str, torch.device, None
         Image torch.Tensor with shape ``(C, H, W)``, as decoded.
 
     """
-    # read image and return as `np.ndarray` with shape HxWxC
+    # The Rust decoder returns a NumPy array. Report a missing dependency separately from decoding errors.
+    _require_numpy()
     try:
         # open the file first so Python raises the specific OSError subclass
         # (FileNotFoundError, IsADirectoryError, PermissionError) naming the path
@@ -357,6 +359,7 @@ def load_image(
         Image torch.Tensor with shape ``(C, H, W)``.
 
     Raises:
+        ImportError: if NumPy is missing. Install ``kornia[io]``.
         TypeCheckError: if ``desired_type`` is not an :class:`ImageLoadType` (also a ``TypeError``).
         OSError: if the file cannot be read, for example ``FileNotFoundError`` when it does not exist.
         ValueError: if the file cannot be decoded; the message names the file.
@@ -447,6 +450,7 @@ def write_image(path_file: str | Path, image: torch.Tensor, quality: int = 80) -
         None.
 
     Raises:
+        ImportError: if NumPy is missing. Install ``kornia[io]``.
         TypeCheckError: if ``image`` is not a tensor or ``quality`` is not an integer (also a ``TypeError``).
         ValueCheckError: if ``quality`` is outside :math:`[0, 100]` (also a ``ValueError``).
         BaseError: if the extension is not one of the five above.

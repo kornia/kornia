@@ -28,7 +28,13 @@ from kornia.core._compat import torch_version_ge
 from kornia.core.check import are_checks_enabled, disable_checks, enable_checks
 from kornia.core.exceptions import DeviceError, ShapeError, TypeCheckError
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, supports_reflect_padding
+from testing.base import (
+    DYNAMO_UNAVAILABLE_REASON,
+    BaseTester,
+    dynamo_is_available,
+    requires_torchscript,
+    supports_reflect_padding,
+)
 
 
 class TestResize(BaseTester):
@@ -190,7 +196,7 @@ class TestResize(BaseTester):
             image = torch.rand(1, 1, *shape, device=device, dtype=dtype)
             self.assert_close(captured(image), op(image), atol=0, rtol=0)
 
-    @pytest.mark.skipif(not hasattr(torch.jit, "trace"), reason="this torch build has no TorchScript tracer")
+    @requires_torchscript
     @pytest.mark.parametrize("side", ["short", "long"])
     def test_integer_side_trace_does_not_fix_the_orientation(self, side, device, dtype):
         # torch.jit.trace would record the example's orientation and size the other one wrongly, so it must not succeed.
@@ -813,6 +819,7 @@ class TestRotate(BaseTester):
         exported = torch.export.export(module, (image,)).module()
         self.assert_close(exported(image), module(image))
 
+    @requires_torchscript
     def test_shared_angle_trace(self, device, dtype):
         image = torch.rand(3, 2, 5, 7, device=device, dtype=dtype)
         angle = torch.tensor([23.0], device=device, dtype=dtype)
@@ -829,6 +836,7 @@ class TestRotate(BaseTester):
             expected = kornia.geometry.transform.rotate(image, angle)
         self.assert_close(traced(image, angle), expected)
 
+    @requires_torchscript
     def test_trace_generalizes_over_image_and_angle_batches(self, device, dtype):
         image = torch.rand(1, 1, 5, 7, device=device, dtype=dtype)
         angle = torch.tensor([23.0], device=device, dtype=dtype)
@@ -845,6 +853,7 @@ class TestRotate(BaseTester):
             expected = kornia.geometry.transform.rotate(image, angle)
         self.assert_close(traced(image, angle), expected)
 
+    @requires_torchscript
     @pytest.mark.parametrize("op", ["rotate", "Rotate", "affine"])
     def test_shared_trace_generalizes_over_batch(self, device, dtype, op):
         # A trace (and the TorchScript ONNX export built on it) recorded at batch 1 must not bake in the batch.
@@ -928,6 +937,7 @@ class TestRotate(BaseTester):
         input = torch.rand(1, 2, 3, 4, device=device, dtype=torch.float64)
         self.gradcheck(kornia.geometry.transform.rotate, (input, angle))
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         angle = torch.tensor([90.0], device=device, dtype=dtype)
         batch_size, channels, height, width = 2, 3, 64, 64
@@ -1000,6 +1010,7 @@ class TestTranslate(BaseTester):
         input = torch.rand(1, 2, 3, 4, device=device, dtype=torch.float64)
         self.gradcheck(kornia.geometry.transform.translate, (input, translation), requires_grad=(True, False))
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         translation = torch.tensor([[1.0, 0.0]], device=device, dtype=dtype)
         batch_size, channels, height, width = 2, 3, 64, 64
@@ -1197,6 +1208,7 @@ class TestShear(BaseTester):
         input = torch.rand(1, 2, 3, 4, device=device, dtype=torch.float64)
         self.gradcheck(kornia.geometry.transform.shear, (input, shear), requires_grad=(True, False))
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         shear = torch.tensor([[0.5, 0.0]], device=device, dtype=dtype)
         batch_size, channels, height, width = 2, 3, 64, 64

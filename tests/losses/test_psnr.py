@@ -22,7 +22,7 @@ import torch
 
 import kornia
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 class TestPSNRLoss(BaseTester):
@@ -57,6 +57,7 @@ class TestPSNRLoss(BaseTester):
 
         self.assert_close(op(*args), op_optimized(*args))
 
+    @requires_torchscript
     @pytest.mark.parametrize("scalar_range", [True, False])
     def test_scripted_tensor_range(self, device, scalar_range):
         image = torch.tensor([32.0], device=device)
@@ -74,6 +75,7 @@ class TestPSNRLoss(BaseTester):
             (range_grad,) = torch.autograd.grad(actual.sum(), max_val)
             self.assert_close(range_grad, sign * 20 / (math.log(10) * max_val.detach()))
 
+    @requires_torchscript
     @pytest.mark.parametrize("max_val", [512, 512.0])
     def test_scripted_numeric_range(self, device, max_val):
         image = torch.tensor([32.0], device=device)

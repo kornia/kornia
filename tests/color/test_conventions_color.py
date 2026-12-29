@@ -25,7 +25,7 @@ import torch.nn.functional as F
 import kornia
 from kornia.core.utils import _clamp_range, _needs_derivatives
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 class TestColorConventions(BaseTester):
@@ -530,6 +530,7 @@ class TestClampGradientAtBounds(BaseTester):
         assert out.dtype == expected.dtype
         assert torch.equal(out, expected)
 
+    @requires_torchscript
     @pytest.mark.parametrize("name", sorted(_SITES))
     def test_scripted_call_keeps_the_gradient_at_the_bounds(self, device, dtype, name):
         scripted = torch.jit.script(self._SITES[name])
@@ -555,6 +556,7 @@ class TestClampGradientAtBounds(BaseTester):
         (grad,) = torch.autograd.grad(scripted(image).sum(), image)
         self.assert_close(grad[:, 0], expected)
 
+    @requires_torchscript
     @pytest.mark.parametrize("op", sorted(_SITES))
     def test_trace_of_a_module_with_parameters_passes_its_check(self, device, dtype, op):
         # A parameter gives the op an input that requires grad, and torch.jit.trace checks its graph again under

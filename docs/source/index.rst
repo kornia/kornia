@@ -11,19 +11,13 @@ Kornia: Differentiable Computer Vision for PyTorch
 .. raw:: html
 
    <style>
-     /* Landing page only. conf.py already gives this page no right-rail items, but pydata still
-        renders the (empty) rail column and its header toggle; hide both. */
+     /* Landing page only. conf.py gives this page no right-rail items, so hide the empty right rail;
+        keep the left primary sidebar visible with Getting started / API / Applications links. */
      #pst-secondary-sidebar, dialog#pst-secondary-sidebar-modal,
      button.sidebar-toggle.secondary-toggle { display: none !important; }
-     /* Room for the two-column hero; the theme caps articles at 960px. */
-     .bd-main .bd-content .bd-article-container { max-width: 1240px; }
-     /* Let the full-width bands (sponsor, features) escape the centred column: the article container
-        clips overflow by default, which would confine the bleed to 1240px. The container is already
-        viewport-centred, so visible overflow lets the negative-margin bands reach the viewport edges;
-        clip the outermost (full-width) wrapper so 100vw cannot add a horizontal scrollbar. */
-     .bd-main .bd-content .bd-article-container,
-     .bd-main .bd-content .bd-article-container .bd-article { overflow: visible; }
-     .bd-container { overflow-x: clip; }
+     /* Room for the two-column hero beside the left sidebar. */
+     .bd-main .bd-content .bd-article-container { max-width: 1180px; }
+     .kornia-hero { margin-top: 1rem; }
      /* The document title provides the semantic H1 and browser title; the hero is its visible presentation. */
      span#kornia-docs-home + h1 {
        border: 0; clip: rect(0 0 0 0); height: 1px; margin: -1px; overflow: hidden;
@@ -291,10 +285,11 @@ Kornia pays off where a hand-written version gets long or fragile, or where the 
 - **Local features on the GPU** — SIFT, HardNet, DISK, ALIKED, XFeat, DeDoDe, LoFTR and LightGlue.
 - **Compiles and exports** — nearly all probed operator configurations run under ``torch.compile``; see
   :doc:`get-started/export-support`.
-- **Fast on batched GPU tensors** — in the published 0.9.1 and 0.9.2 benchmarks (RTX 4090, batch 32), many filters,
-  warps, matching steps and metrics run about 10× to 70× faster in eager mode than per-image CPU OpenCV or
-  scikit-image, and more under ``torch.compile``. Results vary with hardware and workload; :doc:`get-started/performance` shows every
-  win and loss, including the small overlap with torchvision.
+- **Batched GPU performance** — in the 0.10.0 benchmarks (``7c7ec7bb3``), eager Kornia processed batches of 32 float32
+  images on an RTX 4090. Compared with per-image OpenCV on an i7-14700K, throughput was 11× higher
+  for ``warp_perspective`` (OpenCV uint8) and 64× higher for ``remap`` (OpenCV float32).
+  On the same GPU, eager Kornia was faster than torchvision for normalization and slower for Gaussian blur.
+  See :doc:`get-started/performance` for the full results.
 
 For a single fixed-parameter operation, such as one blur or one resize, a few lines of PyTorch or torchvision are
 just as good.

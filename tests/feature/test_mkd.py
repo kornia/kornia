@@ -36,7 +36,7 @@ from kornia.feature.mkd import (
     spatial_kernel_embedding,
 )
 
-from testing.base import BaseTester, supports_replicate_padding
+from testing.base import BaseTester, requires_torchscript, supports_replicate_padding
 
 
 @pytest.fixture(autouse=True)
@@ -200,6 +200,7 @@ class TestVonMisesKernel(BaseTester):
 
         self.gradcheck(vm_describe, (patches, ps), nondet_tol=1e-4)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         B, C, H, W = 2, 1, 13, 13
         patches = torch.rand(B, C, H, W, device=device, dtype=dtype)
@@ -252,6 +253,7 @@ class TestEmbedGradients(BaseTester):
 
         self.gradcheck(emb_grads_describe, (patches, ps), nondet_tol=1e-4)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         B, C, H, W = 2, 2, 13, 13
         patches = torch.rand(B, C, H, W, device=device, dtype=dtype)
@@ -330,6 +332,7 @@ class TestExplicitSpacialEncoding(BaseTester):
 
         self.gradcheck(explicit_spatial_describe, (patches, ps), nondet_tol=1e-4)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         B, C, H, W = 2, 2, 13, 13
         patches = torch.rand(B, C, H, W, device=device, dtype=dtype)
@@ -390,6 +393,7 @@ class TestWhitening(BaseTester):
 
         self.gradcheck(whitening_describe, (patches, in_dims), nondet_tol=1e-4)
 
+    @requires_torchscript
     def test_jit(self, device):
         batch_size, in_dims = 1, 175
         patches = torch.rand(batch_size, in_dims).to(device)

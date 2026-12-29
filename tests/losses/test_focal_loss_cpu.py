@@ -24,7 +24,13 @@ import torch
 
 from kornia.losses import FocalLoss, focal_loss
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available
+from testing.base import (
+    DYNAMO_UNAVAILABLE_REASON,
+    BaseTester,
+    dynamo_is_available,
+    requires_torchscript,
+    torchscript_is_available,
+)
 
 focal_module = importlib.import_module("kornia.losses.focal")
 
@@ -131,7 +137,8 @@ class TestFocalLossCpu(BaseTester):
     def test_captures_and_transforms_keep_log_softmax(self, monkeypatch, device, dtype):
         calls = _count_calls(monkeypatch)
         logits, labels = _inputs(LARGE, device, dtype)
-        torch.jit.trace(lambda x: focal_loss(x, labels, 0.25, 2.0, "mean"), (logits,), check_trace=False)
+        if torchscript_is_available():
+            torch.jit.trace(lambda x: focal_loss(x, labels, 0.25, 2.0, "mean"), (logits,), check_trace=False)
         torch.func.grad(lambda x: focal_loss(x, labels, 0.25, 2.0, "mean"))(logits)
         torch.vmap(lambda x: focal_loss(x[None], labels[:1], 0.25, 2.0, "mean"))(logits)
         with torch.autocast("cpu", dtype=torch.bfloat16):
@@ -360,6 +367,7 @@ class TestFocalLossCpu(BaseTester):
         expected = torch.stack([focal_loss(x[None], y[None], 0.25, 2.0, "mean") for x, y in zip(logits, labels)])
         self.assert_close(actual, expected)
 
+    @requires_torchscript
     @NATIVE_CPU
     def test_scripted_loss_matches(self, device, dtype):
         # TorchScript compiles focal_loss without the custom function: its branch is a static `is_scripting` if.

@@ -28,7 +28,7 @@ import torch.nn.functional as F
 import kornia
 from kornia.core.utils import is_exporting
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available
+from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, requires_torchscript
 
 one_hot_module = importlib.import_module("kornia.losses.one_hot")
 
@@ -128,6 +128,7 @@ class TestBinaryFocalLossWithLogits(BaseTester):
         expected_grad[0, 0] = -0.25 * 0.5 ** (gamma + 1) * (1 + gamma * math.log(2.0))
         self.assert_close(logits.grad, expected_grad)
 
+    @requires_torchscript
     def test_jit_script(self, device, dtype):
         # TorchScript compiles the loss with its weight checks, whose messages format shapes rather than a lambda
         logits = torch.rand(2, 3, 2, device=device, dtype=dtype)
@@ -555,6 +556,7 @@ class TestFocalLoss(BaseTester):
         expected = op(logits, labels, *args)
         self.assert_close(actual, expected)
 
+    @requires_torchscript
     def test_jit_script(self, device, dtype):
         # TorchScript compiles the loss with its class and weight checks, whose messages format shapes
         num_classes = 3

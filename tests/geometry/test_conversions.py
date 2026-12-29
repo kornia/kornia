@@ -62,6 +62,7 @@ from testing.base import (
     assert_close,
     dynamic_export_is_available,
     dynamo_is_available,
+    requires_torchscript,
     skip_unsupported_autocast,
 )
 
@@ -2782,6 +2783,7 @@ class TestPolCartConversions(BaseTester):
         assert rho.dtype == phi.dtype == expected
         self.assert_close(rho, torch.full_like(rho, 5.0))
 
+    @requires_torchscript
     def test_cart2pol_torchscript_matches_eager(self, device, dtype):
         # cart2pol is reached from scripted code (kornia.feature.mkd), so it must stay scriptable. (300, 150) and
         # (1e4, 5e3) overflow a float16 square sum, 5e-5 lies inside eps, and (0, 0) is the origin.
@@ -3321,6 +3323,7 @@ class TestNormalizePixelCoordinates(BaseTester):
             with pytest.raises(ValueError, match="must be positive"):
                 op(coords, *bad_sizes)
 
+    @requires_torchscript
     def test_normalize_and_denormalize_trace_cross_singleton_boundary(self, device, dtype):
         class Convert(torch.nn.Module):
             def forward(self, image, coords):
@@ -3509,6 +3512,7 @@ class TestDenormalizePixelCoordinates(BaseTester):
         self.assert_close(actual, expected, atol=0.0, rtol=0.0)
 
 
+@requires_torchscript
 @pytest.mark.parametrize(
     ("op_name", "args"),
     [
@@ -3895,6 +3899,7 @@ class TestNormalTransformPixel(BaseTester):
                     sizes["depth"], sizes["height"], sizes["width"], device=device
                 )
 
+    @requires_torchscript
     @pytest.mark.parametrize("ndim", ["2d", "3d"])
     @pytest.mark.parametrize(
         ("default_dtype", "size"), [(torch.float16, 2049), (torch.bfloat16, 257)], ids=["float16", "bfloat16"]
@@ -4394,6 +4399,7 @@ class TestNormalizeHomography(BaseTester):
             "normalize_homography did not use float64 normalization constants"
         )
 
+    @requires_torchscript
     @pytest.mark.parametrize(
         ("op_name", "src", "dst"),
         [
@@ -4492,6 +4498,7 @@ class TestNormalizeHomography(BaseTester):
         self.assert_close(warped[0, 0, 0], control[0, 0, 0], atol=0.0, rtol=0.0)
         self.assert_close(cropped[0, 0, 0], control[0, 0, 0], atol=0.0, rtol=0.0)
 
+    @requires_torchscript
     @pytest.mark.parametrize(("trace_height", "runtime_height"), [(5, 1), (1, 5)])
     def test_one_pixel_output_trace_crosses_singleton_source_boundary(self, trace_height, runtime_height, device):
         class WarpPerspective(torch.nn.Module):
@@ -5486,6 +5493,7 @@ class TestCamtoworldRtToPoseRt(BaseTester):
         with pytest.raises(ValueError, match="not a rotation matrix"):
             fn(rotation, translation, check_rotation=True)
 
+    @requires_torchscript
     @pytest.mark.parametrize("fn", [camtoworld_to_worldtocam_Rt, worldtocam_to_camtoworld_Rt])
     def test_check_rotation_scripts(self, fn, device, dtype):
         # Both functions stay scriptable with the new argument, checked path included.
@@ -6778,6 +6786,7 @@ class TestHomographyNormalizationAutocast(BaseTester):
         assert actual.dtype == torch.float32
         self.assert_close(actual, expected, rtol=0, atol=0)
 
+    @requires_torchscript
     @pytest.mark.parametrize("name", _names)
     def test_still_scriptable_6601(self, name, device, dtype):
         # TorchScript has no context managers, so a scripted call skips the autocast guard; it must keep scripting.

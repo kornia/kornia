@@ -22,6 +22,12 @@ import torch.nn.functional as F
 from torch import nn
 
 
+def _upsample_and_add(coarse: torch.Tensor, lateral: torch.Tensor) -> torch.Tensor:
+    """Crop the doubled map to the skip size and release it before the following convolutions."""
+    up = F.interpolate(coarse, scale_factor=2.0, mode="bilinear", align_corners=True)
+    return lateral + up[..., : lateral.shape[2], : lateral.shape[3]]
+
+
 def conv1x1(in_planes: int, out_planes: int, stride: int = 1) -> nn.Conv2d:
     """1x1 convolution without padding."""
     return nn.Conv2d(in_planes, out_planes, kernel_size=1, stride=stride, padding=0, bias=False)
@@ -140,28 +146,20 @@ class ResNetFPN_8_2(nn.Module):
             List containing coarse feature map with shape ``(B, C_c, H/8, W/8)``
             and fine feature map with shape ``(B, C_f, H/2, W/2)``.
         """
-        # ResNet Backbone
-        x0 = self.relu(self.bn1(self.conv1(x)))
-        x1 = self.layer1(x0)  # 1/2
+        x1 = self.relu(self.bn1(self.conv1(x)))
+        x1 = self.layer1(x1)  # 1/2
         x2 = self.layer2(x1)  # 1/4
-        x3 = self.layer3(x2)  # 1/8
-
-        # FPN
-        x3_out = self.layer3_outconv(x3)
+        x3_out = self.layer3_outconv(self.layer3(x2))  # 1/8
 
         # Upsample by 2 as the reference does, then crop to the skip size: the 1/4 map is one row / column smaller
         # than twice the 1/8 map when a side is 1-4 mod 8, the 1/2 map than twice the 1/4 map when it is 1, 2, 5 or
         # 6 mod 8, neither for 0 or 7. Cell i of the finer map then reads the coarser map at i * (n - 1) / (2n - 1),
         # the mapping the weights were trained with, for every image size.
-        x2_out = self.layer2_outconv(x2)
-        x3_out_2x = F.interpolate(x3_out, scale_factor=2.0, mode="bilinear", align_corners=True)
-        x2_out = self.layer2_outconv2(x2_out + x3_out_2x[..., : x2_out.shape[2], : x2_out.shape[3]])
-
-        x1_out = self.layer1_outconv(x1)
-        x2_out_2x = F.interpolate(x2_out, scale_factor=2.0, mode="bilinear", align_corners=True)
-        x1_out = self.layer1_outconv2(x1_out + x2_out_2x[..., : x1_out.shape[2], : x1_out.shape[3]])
-
-        return [x3_out, x1_out]
+        x2 = self.layer2_outconv(x2)
+        x2 = self.layer2_outconv2(_upsample_and_add(x3_out, x2))
+        x1 = self.layer1_outconv(x1)
+        x1 = _upsample_and_add(x2, x1)
+        return [x3_out, self.layer1_outconv2(x1)]
 
 
 class ResNetFPN_16_4(nn.Module):

@@ -30,7 +30,7 @@ from kornia.geometry.camera.utils import (
     create_pinhole_camera,
 )
 
-from testing.base import BaseTester, skip_unsupported_autocast
+from testing.base import BaseTester, requires_torchscript, skip_unsupported_autocast
 
 
 class TestCameraFactories(BaseTester):
@@ -1147,6 +1147,7 @@ class TestPinholeCamera(BaseTester):
         with pytest.raises(ValueError, match="leading batch axes of the points"):
             cam.project(torch.ones(1, 5, 3, device=device, dtype=dtype))
 
+    @requires_torchscript
     def test_rank4_construction_does_not_warn_under_trace_4266(self, device, dtype):
         k, e, h, w = self._rank4_cameras(device, dtype)
 

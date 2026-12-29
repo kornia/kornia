@@ -217,6 +217,8 @@ class EfficientLoFTR(nn.Module):
 
         # 3. match coarse-level
         self.coarse_matching(feat_c0, feat_c1, _data)
+        # Refinement only reads the selected matches. Free the dense scores before building the full-size maps.
+        del _data["conf_matrix"]
 
         # prevent fp16 overflow during mixed precision training
         # feat_c0, feat_c1 = map(lambda feat: feat / feat.shape[-1] ** 0.5, [feat_c0, feat_c1])

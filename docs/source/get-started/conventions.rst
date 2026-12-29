@@ -675,7 +675,12 @@ Augmentations
   :class:`kornia.augmentation.RandomRotation`, matching
   :func:`kornia.geometry.transform.rotate`, and clockwise with
   :class:`kornia.augmentation.RandomAffine`
-  (`#4408 <https://github.com/kornia/kornia/issues/4408>`_).
+  (`#4408 <https://github.com/kornia/kornia/issues/4408>`_). Constructing
+  :class:`~kornia.augmentation.RandomAffine` or
+  :class:`~kornia.augmentation.RandomAffine3D` with an asymmetric ``degrees``
+  range, or calling :func:`~kornia.geometry.transform.get_affine_matrix2d` or
+  :func:`~kornia.geometry.transform.get_affine_matrix3d` directly with non-zero
+  angles, emits a ``FutureWarning`` ahead of the planned sign flip.
 - A 2D intensity augmentation whose arithmetic assumes unit-range images clamps
   its input into ``[0, 1]`` before operating, and clamps its output too. This
   includes colour adjustments, illumination, snow, JPEG and histogram

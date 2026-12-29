@@ -11,6 +11,9 @@ Point clouds to and from PLY files. :func:`save_pointcloud_ply` and :func:`save_
 binary; :func:`load_pointcloud_ply` and :func:`load_pointcloud_ply_binary` read the vertex coordinates of an ASCII or a
 binary file, skipping normals, colours and faces, into a float32 ``(N, 3)`` tensor.
 
+Install ``kornia[io]`` to write nonempty binary files or read binary vertices with mixed property types,
+unsigned 16-bit integers or unsigned 32-bit integers. ASCII files work with the base installation.
+
 .. autofunction:: save_pointcloud_ply
 .. autofunction:: load_pointcloud_ply
 .. autofunction:: save_pointcloud_ply_binary

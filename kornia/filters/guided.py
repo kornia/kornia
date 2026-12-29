@@ -126,7 +126,8 @@ def _window_statistics(
     # ``nan_to_num`` and ``mean`` are used instead of ``nanmean``, which the TorchScript ONNX exporter does not have.
     x = _pad(g if p is None else torch.cat([g, p], 1), [(kx - 1) // 2, kx // 2, (ky - 1) // 2, ky // 2], border)
     shift = x.detach().nan_to_num(0.0, 0.0, 0.0).mean((-2, -1), keepdim=True)
-    shift = torch.where(shift.isfinite(), shift, 0.0)  # a sum of very large values can overflow
+    # A sum of very large values can overflow. One operation, where ``isfinite`` alone launches several kernels on CUDA.
+    shift = shift.nan_to_num(0.0, 0.0, 0.0)
     x = x - shift
     mean = window_mean(x)
     corr = window_mean((x[:, :n_g].unsqueeze(2) * x.unsqueeze(1)).flatten(1, 2)).unflatten(1, (n_g, x.shape[1]))

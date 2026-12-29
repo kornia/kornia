@@ -30,7 +30,9 @@ from testing.base import (
     deterministic_algorithms_on_cuda,
     dynamo_is_available,
     host_synchronizations,
+    requires_torchscript,
     supports_bilinear_2d_grid_sample,
+    torchscript_is_available,
 )
 
 
@@ -599,6 +601,7 @@ class TestCropByBoxes(BaseTester):
             warnings.simplefilter("error", DeprecationWarning)
             kornia.geometry.transform.crop_by_boxes(inp, src, dst, **kwargs)
 
+    @requires_torchscript
     def test_scriptable_with_the_validate_boxes_deprecation_6401(self, device, dtype):
         # The deprecation warning must not take `crop_by_boxes` out of TorchScript: it scripted before #6401, and
         # the scripted call matches eager.
@@ -808,13 +811,14 @@ class TestCropByBoxes(BaseTester):
         with pytest.raises(AssertionError, match="Cropping height, width and depth must be exact same in a batch"):
             kornia.geometry.transform.crop_by_boxes(inp, src, mismatched_dst)
 
-        scripted = torch.jit.script(kornia.geometry.transform.crop_by_boxes)
-        with pytest.raises(torch.jit.Error, match="Cropping height, width and depth must be exact same in a batch"):
-            scripted(inp, src, mismatched_dst)
-        uniform_dst = mismatched_dst[1:].repeat(2, 1, 1)
-        self.assert_close(
-            scripted(inp, src, uniform_dst), kornia.geometry.transform.crop_by_boxes(inp, src, uniform_dst)
-        )
+        if torchscript_is_available():
+            scripted = torch.jit.script(kornia.geometry.transform.crop_by_boxes)
+            with pytest.raises(torch.jit.Error, match="Cropping height, width and depth must be exact same in a batch"):
+                scripted(inp, src, mismatched_dst)
+            uniform_dst = mismatched_dst[1:].repeat(2, 1, 1)
+            self.assert_close(
+                scripted(inp, src, uniform_dst), kornia.geometry.transform.crop_by_boxes(inp, src, uniform_dst)
+            )
 
         nan_dst = torch.full((1, 4, 2), float("nan"), device=device, dtype=dtype)
         with pytest.raises(AssertionError, match="Cropping height, width and depth must be exact same in a batch"):

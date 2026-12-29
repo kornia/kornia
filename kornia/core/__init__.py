@@ -23,7 +23,7 @@ The device and autocast helpers and :func:`~kornia.core.utils.batched_forward` a
 
 Which function to use:
 
-- A checkpoint :func:`torch.load` reads, from one URL or a list of fallback URLs: :func:`load_state_dict_from_url`.
+- PyTorch or safetensors weights from a URL or list of sources: :func:`load_state_dict_from_url`.
 - A file downloaded into the cache and returned as a path, without loading it: :func:`download_file_from_url`; one
   file of a Hugging Face repository: :func:`download_hf_file`; only that file's URL: :func:`hf_url`.
 - A ``.safetensors`` checkpoint read into a state dict: :func:`load_safetensors`; its header checked without

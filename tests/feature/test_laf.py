@@ -29,7 +29,13 @@ import kornia
 import kornia.geometry.transform.imgwarp
 from kornia.core.check import ShapeError
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, skip_unsupported_autocast
+from testing.base import (
+    DYNAMO_UNAVAILABLE_REASON,
+    BaseTester,
+    dynamo_is_available,
+    requires_torchscript,
+    skip_unsupported_autocast,
+)
 from testing.geometry.create import create_random_homography
 
 
@@ -69,6 +75,7 @@ class TestGetLAFScale(BaseTester):
         img = torch.rand(batch_size, channels, height, width, device=device, dtype=torch.float64)
         self.gradcheck(kornia.feature.get_laf_scale, (img,))
 
+    @requires_torchscript
     def test_jit(self, device):
         batch_size, channels, height, width = 1, 2, 2, 3
         img = torch.rand(batch_size, channels, height, width, device=device)
@@ -102,6 +109,7 @@ class TestGetLAFCenter(BaseTester):
         img = torch.rand(batch_size, channels, height, width, device=device, dtype=torch.float64)
         self.gradcheck(kornia.feature.get_laf_center, (img,))
 
+    @requires_torchscript
     def test_jit(self, device):
         batch_size, channels, height, width = 1, 2, 2, 3
         img = torch.rand(batch_size, channels, height, width, device=device)
@@ -128,6 +136,7 @@ class TestGetLAFOri(BaseTester):
         img = torch.rand(batch_size, channels, height, width, device=device, dtype=torch.float64)
         self.gradcheck(kornia.feature.get_laf_orientation, (img,))
 
+    @requires_torchscript
     def test_jit(self, device):
         batch_size, channels, height, width = 1, 2, 2, 3
         img = torch.rand(batch_size, channels, height, width, device=device)
@@ -443,7 +452,7 @@ class TestELL2LAF(BaseTester):
         inp[..., 4] += 1.0
         return inp
 
-    @pytest.mark.jit
+    @requires_torchscript
     def test_jit(self, device):
         batch_size, channels, height = 1, 2, 5
         img = torch.rand(batch_size, channels, height, device=device).abs()
@@ -552,6 +561,7 @@ class TestLAFIsFilled(BaseTester):
         compiled = torch.compile(kornia.feature.laf_is_filled, fullgraph=True)
         assert torch.equal(compiled(laf), expected)
 
+    @requires_torchscript
     def test_jit(self, device, dtype):
         laf, _ = self._mixed(device, dtype)
         model_jit = torch.jit.script(kornia.feature.laf_is_filled)
@@ -597,6 +607,7 @@ class TestNormalizeLAF(BaseTester):
         img = torch.rand(batch_size, 3, 10, 32, device=device, dtype=torch.float64)
         self.gradcheck(kornia.feature.normalize_laf, (laf, img))
 
+    @requires_torchscript
     def test_jit(self):
         batch_size, channels, height, width = 1, 2, 2, 3
 
@@ -717,6 +728,7 @@ class TestLAF2pts(BaseTester):
         op = torch_optimizer(kornia.feature.laf_to_boundary_points)
         self.assert_close(op(laf), expected)
 
+    @requires_torchscript
     def test_jit(self, device):
         batch_size, channels, height, width = 3, 2, 2, 3
         laf = torch.rand(batch_size, channels, height, width, device=device)
@@ -764,6 +776,7 @@ class TestDenormalizeLAF(BaseTester):
         img = torch.rand(batch_size, 3, 10, 32, device=device, dtype=torch.float64)
         self.gradcheck(kornia.feature.denormalize_laf, (laf, img))
 
+    @requires_torchscript
     def test_jit(self):
         batch_size, channels, height, width = 1, 2, 2, 3
 
@@ -1777,6 +1790,7 @@ class TestLAFIsTouchingBoundary(BaseTester):
         torch._dynamo.reset()
         assert torch.equal(torch.compile(kornia.feature.laf_is_inside_image, fullgraph=True)(laf, img, 0), expected)
 
+    @requires_torchscript
     def test_jit(self, device):
         w, h = 10, 5
         img = torch.rand(1, 3, h, w, device=device)
@@ -1851,6 +1865,7 @@ class TestGetLAF3pts(BaseTester):
         inp = torch.rand(batch_size, channels, height, width, device=device, dtype=torch.float64)
         self.gradcheck(kornia.feature.laf_to_three_points, (inp,))
 
+    @requires_torchscript
     def test_jit(self, device):
         batch_size, channels, height, width = 3, 2, 2, 3
         inp = torch.rand(batch_size, channels, height, width, device=device)
@@ -1893,6 +1908,7 @@ class TestGetLAFFrom3pts(BaseTester):
         inp = torch.rand(batch_size, channels, height, width, device=device, dtype=torch.float64)
         self.gradcheck(kornia.feature.laf_from_three_points, (inp,))
 
+    @requires_torchscript
     def test_jit(self, device):
         batch_size, channels, height, width = 3, 2, 2, 3
         inp = torch.rand(batch_size, channels, height, width, device=device)
@@ -2375,6 +2391,7 @@ class TestExtractPatchesAutocast(BaseTester):
             actual = kornia.feature.extract_patches_from_pyramid(image, laf, 32)
         self.assert_close(actual, expected, rtol=0, atol=0)
 
+    @requires_torchscript
     def test_still_scriptable_6601(self, device):
         # TorchScript has no context managers, so a scripted call skips the autocast guard; it must keep scripting.
         image, laf = self._inputs(device, 20.3)

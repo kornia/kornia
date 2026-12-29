@@ -26,7 +26,7 @@ from kornia.geometry.camera.projection_orthographic import (
 )
 from kornia.geometry.camera.projection_z1 import dx_project_points_z1, project_points_z1, unproject_points_z1
 
-from testing.base import BaseTester, script_uncached
+from testing.base import BaseTester, requires_torchscript, script_uncached, torchscript_is_available
 
 
 class TestProjectionZ1(BaseTester):
@@ -111,7 +111,8 @@ class TestProjectionZ1(BaseTester):
         actual = unproject_points_z1(points, depth)
         self.assert_close(actual, expected)
         self.assert_close(project_points_z1(actual), points)
-        self.assert_close(torch.jit.script(unproject_points_z1)(points, depth), expected)
+        if torchscript_is_available():
+            self.assert_close(torch.jit.script(unproject_points_z1)(points, depth), expected)
 
     @pytest.mark.parametrize("depth_shape", [(3,), (2, 3, 3)])
     def test_unproject_rejects_a_depth_per_component(self, device, dtype, depth_shape):
@@ -123,6 +124,7 @@ class TestProjectionZ1(BaseTester):
         with pytest.raises(ShapeError):
             unproject_points_z1(points, depth)
 
+    @requires_torchscript
     @pytest.mark.parametrize("depth_form", ["none", "flat", "column"])
     def test_unproject_scripted_empty_after_nonempty_keeps_dtype(self, device, dtype, depth_form):
         # TorchScript's CUDA fuser used to compile ``cat([points * depth, depth])`` into a group that, once it had
@@ -194,6 +196,7 @@ class TestProjectionZ1(BaseTester):
         expected = project_points_z1(points)
         self.assert_close(actual, expected)
 
+    @requires_torchscript
     def test_jit(self, device, dtype) -> None:
         self._test_jit_project(device, dtype)
         self._test_jit_unproject(device, dtype)
@@ -375,6 +378,7 @@ class TestProjectionOrthographic(BaseTester):
         expected = unproject_points_orthographic(points, extension)
         self.assert_close(actual, expected)
 
+    @requires_torchscript
     def test_jit(self, device, dtype) -> None:
         self._test_jit_project(device, dtype)
         self._test_jit_unproject(device, dtype)

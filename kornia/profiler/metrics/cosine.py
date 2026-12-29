@@ -20,6 +20,8 @@ from typing import Dict
 import torch
 import torch.nn.functional as F
 
+from kornia.core.utils import _at_least_float32
+
 
 def cosine_similarity(
     f1: Dict[str, torch.Tensor],
@@ -43,8 +45,8 @@ def cosine_similarity(
     results = {}
 
     for layer, x in f1.items():
-        x = x.reshape(x.size(0), -1)
-        y = f2[layer].reshape(f2[layer].size(0), -1)
+        x = _at_least_float32(x).reshape(x.size(0), -1)
+        y = _at_least_float32(f2[layer]).reshape(f2[layer].size(0), -1)
 
         sim = F.cosine_similarity(x, y, dim=1).mean().item()
         results[layer] = sim

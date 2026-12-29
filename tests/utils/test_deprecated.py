@@ -43,7 +43,7 @@ import kornia.io
 import kornia.losses
 from kornia import utils
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 class TestDeprecatedWrappers:
@@ -645,6 +645,7 @@ def _invertible(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
 class TestShimsUnderScriptAndCompile(BaseTester):
     """Code that calls a shim scripts and compiles as it did with the 0.8.2 function (#5901)."""
 
+    @requires_torchscript
     @pytest.mark.parametrize("caller", _SCRIPTABLE_CALLERS, ids=lambda f: f.__name__[len("_call_") :])
     def test_jit_script_of_code_calling_a_shim(self, caller, device, dtype):
         x = _invertible(device, dtype)[None].repeat(2, 1, 1)
