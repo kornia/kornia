@@ -502,17 +502,23 @@ class TestHalfSampling(BaseTester):
         if not self._rejects_mismatched_grid(device, dtype):
             pytest.skip("this backend accepts a mismatched grid dtype")
         img = torch.rand(1, 1, 8, 8, device=device, dtype=dtype)
-        with pytest.raises(RuntimeError):
+        vol = torch.rand(1, 1, 4, 8, 8, device=device, dtype=dtype)
+        angle_f32 = torch.tensor([33.0], device=device, dtype=torch.float32)
+        scale_f32 = torch.tensor([1.15], device=device, dtype=torch.float32)
+        angle3d_f32 = torch.tensor([15.0], device=device, dtype=torch.float32)
+        aff = Affine(angle=angle_f32)
+
+        def call():
             if operation == "rotate":
-                rotate(img, torch.tensor([33.0], device=device, dtype=torch.float32))
-            elif operation == "affine":
-                Affine(angle=torch.tensor([33.0], device=device, dtype=torch.float32))(img)
-            elif operation == "scale":
-                scale(img, torch.tensor([1.15], device=device, dtype=torch.float32))
-            else:
-                vol = torch.rand(1, 1, 4, 8, 8, device=device, dtype=dtype)
-                a = torch.tensor([15.0], device=device, dtype=torch.float32)
-                rotate3d(vol, a, a, a)
+                return rotate(img, angle_f32)
+            if operation == "affine":
+                return aff(img)
+            if operation == "scale":
+                return scale(img, scale_f32)
+            return rotate3d(vol, angle3d_f32, angle3d_f32, angle3d_f32)
+
+        with pytest.raises(RuntimeError):
+            call()
 
     @pytest.mark.applies_to(dtypes=("float16", "bfloat16"), reason="Half affwarp gradients and compile (#6615)")
     def test_affwarp_half_gradients_and_compile_6615(self, device, dtype, torch_optimizer):
@@ -521,8 +527,10 @@ class TestHalfSampling(BaseTester):
         out = rotate(img, ang)
         assert out.dtype == dtype
         out.sum().backward()
-        assert img.grad is not None and torch.isfinite(img.grad).all()
-        assert ang.grad is not None and torch.isfinite(ang.grad).all()
+        assert img.grad is not None
+        assert torch.isfinite(img.grad).all()
+        assert ang.grad is not None
+        assert torch.isfinite(ang.grad).all()
 
         compiled = torch_optimizer(rotate)
         c_out = compiled(img.detach(), ang.detach())
