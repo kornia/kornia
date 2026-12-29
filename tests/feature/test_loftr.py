@@ -24,6 +24,7 @@ import torch
 import torch.nn.functional as F
 
 from kornia.feature import LoFTR
+from kornia.feature.efficient_loftr.utils.coarse_matching import CoarseMatching as EfficientCoarseMatching
 from kornia.feature.loftr import loftr as loftr_module
 from kornia.feature.loftr.backbone import ResNetFPN_8_2
 from kornia.feature.loftr.loftr import default_cfg
@@ -856,6 +857,29 @@ class TestCoarseMatchingSelection(BaseTester):
         assert len(expected[0]) >= 5  # border 2 on the padded samples leaves 10
         for name, value in zip(("b_ids", "i_ids", "j_ids", "mconf"), expected):
             self.assert_close(data[name], value, rtol=0.0, atol=0.0)
+
+    @pytest.mark.applies_to(dtypes=("float16",), reason="FP16 intermediate rounding can break a mutual tie")
+    @pytest.mark.parametrize("matcher", [CoarseMatching, EfficientCoarseMatching])
+    def test_half_matching_keeps_native_softmax_pairs_across_grad_modes(self, device, dtype, matcher):
+        # The first two rows compete for column zero. Rounding exp(logit - max) to half before
+        # normalization changes which rows survive. Four channels make the feature divisor exactly two.
+        logits = torch.tensor(
+            [[[0.5498, -1.3105, -0.5967], [0.3921, -1.6758, -1.6367], [-1.8125, 1.0156, 0.2346]]],
+            device=device,
+            dtype=dtype,
+        )
+        feat0 = F.pad(logits, (0, 1)).mul(2).requires_grad_()
+        feat1 = torch.eye(4, device=device, dtype=dtype)[:3].mul(2).unsqueeze(0)
+        cfg = {**self.CFG, "thr": 0.2, "dsmax_temperature": 1.0, "fp16matmul": False, "skip_softmax": False}
+        cm = matcher(cfg).eval()
+        reference = logits.softmax(1) * logits.softmax(2)
+        for enabled in (True, False):
+            data = {"hw0_c": (1, 3), "hw1_c": (1, 3), "stride_c": 8}
+            with torch.set_grad_enabled(enabled):
+                cm(feat0, feat1, data)
+            expected = self._reference_selection(cm, reference, data)
+            for name, value in zip(("b_ids", "i_ids", "j_ids", "mconf"), expected):
+                self.assert_close(data[name], value, rtol=0, atol=0)
 
     @pytest.mark.parametrize("requires_grad", [False, True])
     @pytest.mark.parametrize("masked", [False, True])

@@ -447,6 +447,56 @@ class Test3DAugmentationConventions(BaseTester):
         assert torch.sign(matrix[first, second]) == expected_sign
         self.assert_close(affine.transform_matrix[0, :3, :3], matrix.transpose(-1, -2))
 
+    def test_random_affine3d_rotation_sign_warning_4408(self, device, dtype):
+        if not supports_bilinear_3d_grid_sample(device, dtype):
+            pytest.skip("bilinear 3D grid_sample is unavailable for this device and dtype")
+        volume = torch.zeros(1, 1, 5, 5, 5, device=device, dtype=dtype)
+
+        # Symmetric ranges (scalar, 3-tuple of magnitudes, symmetric pairs) stay silent.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", FutureWarning)
+            for degrees in (
+                0,
+                0.0,
+                15.0,
+                (0.0, 0.0),
+                (-15.0, 15.0),
+                (15.0, 20.0, 20.0),
+                ((-10.0, 10.0), (-20.0, 20.0), (-30.0, 30.0)),
+                torch.tensor([-15.0, 15.0]),
+            ):
+                aug = K.RandomAffine3D(degrees, p=1.0)
+                aug(volume)
+            # RandomRotation3D does not change direction and stays silent.
+            K.RandomRotation3D(((0.0, 0.0), (0.0, 0.0), (90.0, 90.0)), p=1.0)(volume)
+        assert not [w for w in caught if issubclass(w.category, FutureWarning)]
+
+        # Any asymmetric axis warns once at construction, not on forward.
+        for degrees in (
+            (-15.0, 20.0),
+            ((0.0, 0.0), (0.0, 0.0), (90.0, 90.0)),
+            ((-10.0, 20.0), (0.0, 10.0), (5.0, 15.0)),
+            torch.tensor([10.0, 20.0]),
+        ):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", FutureWarning)
+                aug = K.RandomAffine3D(degrees, p=1.0)
+            future_warnings = [w for w in caught if issubclass(w.category, FutureWarning)]
+            assert len(future_warnings) == 1
+            assert "RandomAffine3D" in str(future_warnings[0].message)
+            assert "kornia#4408" in str(future_warnings[0].message)
+            with warnings.catch_warnings(record=True) as forward_caught:
+                warnings.simplefilter("always", FutureWarning)
+                aug(volume)
+            assert not [w for w in forward_caught if issubclass(w.category, FutureWarning)]
+
+        # Invalid ranges raise without emitting the FutureWarning.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", FutureWarning)
+            with pytest.raises(ValueError):
+                K.RandomAffine3D((20.0, 10.0), p=1.0)
+        assert not [w for w in caught if issubclass(w.category, FutureWarning)]
+
     @pytest.mark.device_agnostic
     def test_convention_random_crop3d_returns_the_unpadded_input_when_gated_off(self):
         # #4654: a gated-off call returns the input, not the padded volume.

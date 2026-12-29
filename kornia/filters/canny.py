@@ -228,7 +228,7 @@ def canny(
         - the edge map, with shape ``(B, 1, H, W)``, holding 0 and 1 with ``hysteresis=True``.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/canny.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/filters-canny/>`__.
 
     See Also:
         - :class:`Canny`: the module form.

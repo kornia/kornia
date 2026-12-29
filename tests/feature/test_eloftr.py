@@ -24,12 +24,40 @@ from kornia.core.exceptions import BaseError
 from kornia.feature import EfficientLoFTR
 from kornia.feature.efficient_loftr.backbone.repvgg import RepVGGBlock
 from kornia.feature.efficient_loftr.efficient_loftr import default_cfg, reparameter
+from kornia.feature.efficient_loftr.eloftr_module.fine_preprocess import FinePreprocess
 
 from testing.base import BaseTester
 from testing.reference_data import load_reference_data
 
 
 class TestELoFTR(BaseTester):
+    def test_matched_windows_at_image_edges(self, device, dtype, monkeypatch):
+        # A 2 x 3 coarse grid. The right window includes an extra pixel on each side, zero outside the image.
+        layer = FinePreprocess(default_cfg)
+        fine = torch.arange(4 * 16 * 24, device=device).reshape(4, 1, 16, 24).to(dtype).requires_grad_()
+        monkeypatch.setattr(layer, "inter_fpn", lambda *args: fine)
+        coarse = torch.zeros(2, 6, 1, device=device, dtype=dtype)
+        data = {
+            "hw0_i": (16, 24),
+            "hw1_i": (16, 24),
+            "hw0_c": (2, 3),
+            "hw0_f": (16, 24),
+            "feats_x1": None,
+            "feats_x2": None,
+            "b_ids": torch.tensor([1, 0, 1], device=device),
+            "i_ids": torch.tensor([0, 5, 1], device=device),
+            "j_ids": torch.tensor([5, 0, 4], device=device),
+        }
+        left, right = layer(coarse, coarse, data)
+        expected_left = torch.stack([fine[1, 0, :8, :8], fine[0, 0, 8:, 16:], fine[1, 0, :8, 8:16]])
+        padded = torch.nn.functional.pad(fine[:, 0], (1, 1, 1, 1))
+        expected_right = torch.stack([padded[3, 8:, 16:], padded[2, :10, :10], padded[3, 8:, 8:18]])
+        self.assert_close(left, expected_left.reshape(3, 64, 1), rtol=0, atol=0)
+        self.assert_close(right, expected_right.reshape(3, 100, 1), rtol=0, atol=0)
+        # The two overlapping windows in batch item 1 both contribute at the shared edge.
+        (grad,) = torch.autograd.grad(right.sum(), fine)
+        self.assert_close(grad[3, 0, 7:, 15:17], torch.full((9, 2), 2.0, device=device, dtype=dtype))
+
     @pytest.mark.parametrize("prefixed", [False, True])
     @pytest.mark.parametrize("assign", [False, True])
     @pytest.mark.parametrize("fused", [False, True])

@@ -328,6 +328,78 @@ class TestDenseGeometricConventions(BaseTester):
 
     @pytest.mark.parametrize("container", ["direct", "image", "augmentation"])
     @pytest.mark.parametrize("as_list", [False, True])
+    @pytest.mark.parametrize("image_alignment", [False, True, None])
+    @pytest.mark.parametrize("mask_alignment", [False, True, None])
+    @pytest.mark.parametrize("save_angle", [False, True])
+    def test_elastic_alignment_and_rigid_label_save_are_independent(
+        self, device, dtype, container, as_list, image_alignment, mask_alignment, save_angle
+    ):
+        # #7201 forwards only the elastic mask's sampling flag. It must not interfere with the
+        # rigid sibling's separate read-only image draw and explicit label-save transaction.
+        image = torch.zeros(2, 1, 5, 6, device=device, dtype=dtype)
+        image[..., 3] = 1
+        elastic = K.RandomElasticTransform(
+            kernel_size=(1, 1), alpha=(0.55, 0.0), resample="nearest", align_corners=True, p=1.0
+        )
+        rigid = K.RandomAffine((0.0, 0.0), resample="nearest", align_corners=True, p=1.0)
+        image_angle = image.new_tensor([180.0, 0.0])
+        mask_angle = image.new_tensor([0.0, 180.0])
+        label_opts = {"resample": "nearest", "align_corners": mask_alignment, "save_kwargs": True}
+        if save_angle:
+            label_opts["angle"] = mask_angle
+        modules = {
+            "direct": lambda: [elastic, rigid],
+            "image": lambda: [K.ImageSequential(elastic, rigid)],
+            "augmentation": lambda: [K.AugmentationSequential(elastic, rigid)],
+        }[container]()
+        seq = K.AugmentationSequential(
+            *modules,
+            data_keys=["input", "mask"],
+            extra_args={
+                DataKey.INPUT: {"align_corners": image_alignment, "angle": image_angle},
+                DataKey.MASK: label_opts,
+            },
+        )
+        params = seq.forward_parameters(image.shape)
+        leaves = params if container == "direct" else params[0].data
+        elastic_params, rigid_params = (leaf.data for leaf in leaves)
+        elastic_params["noise"].fill_(1.0)
+        original_angle = rigid_params["angle"].clone()
+        original_noise = elastic_params["noise"].clone()
+        # Independent stripe oracle: a .55 displacement moves x=3 to x=2 with aligned
+        # corners and x=1 otherwise. A 180-degree rotation flips the column about x=2.5.
+        image_col = 2 if image_alignment else 1
+        effective_mask_alignment = image_alignment if mask_alignment is None else mask_alignment
+        mask_col = 2 if effective_mask_alignment else 1
+        expected_image, expected_mask = torch.zeros_like(image), torch.zeros_like(image)
+        expected_image[0, ..., 5 - image_col] = 1
+        expected_image[1, ..., image_col] = 1
+        if save_angle:
+            expected_mask[0, ..., mask_col] = 1
+            expected_mask[1, ..., 5 - mask_col] = 1
+        else:
+            expected_mask[0, ..., 5 - mask_col] = 1
+            expected_mask[1, ..., mask_col] = 1
+        payload = list(image.clone()) if as_list else image.clone()
+
+        def comparable(value):
+            return torch.cat(value) if isinstance(value, list) else value
+
+        # Replay before any image call: the elastic flag is inherited from options, not child state.
+        replay = seq(payload, params=params, data_keys=["mask"])
+        self.assert_close(comparable(replay), expected_mask)
+        self.assert_close(rigid_params["angle"], mask_angle if save_angle else original_angle)
+        rigid_params["angle"] = original_angle
+        out, moved = seq(image, payload, params=params)
+        self.assert_close(out, expected_image)
+        self.assert_close(comparable(moved), expected_mask)
+        self.assert_close(rigid_params["angle"], mask_angle if save_angle else original_angle)
+        self.assert_close(elastic_params["noise"], original_noise)
+        assert elastic.flags["align_corners"] is True
+        assert rigid.flags["align_corners"] is True
+
+    @pytest.mark.parametrize("container", ["direct", "image", "augmentation"])
+    @pytest.mark.parametrize("as_list", [False, True])
     @pytest.mark.parametrize("image_first", [False, True])
     @pytest.mark.parametrize("saved_gate", [[0.0, 0.0], [1.0, 1.0]])
     @pytest.mark.parametrize("mask_gate", [None, [0.0, 1.0]])

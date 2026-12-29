@@ -16,6 +16,8 @@
 #
 
 
+import warnings
+
 import pytest
 import torch
 
@@ -2447,3 +2449,248 @@ class TestWarpOnePixelSourceAxis6433(BaseTester):
         for shape in [(1, 4), (4, 1), (1, 1), (5, 6)]:
             image = torch.rand(1, 2, *shape, device=device, dtype=dtype)
             self.assert_close(compiled(image, matrix), op(image, matrix))
+
+
+class TestAffineRotationSignWarning4408(BaseTester):
+    """Direct affine-composer calls with non-zero angles warn ahead of the sign flip (#4408)."""
+
+    @staticmethod
+    def _composer_inputs(dim, device, dtype):
+        fn = getattr(kornia.geometry.transform, f"get_affine_matrix{dim}d")
+        center = torch.zeros(1, dim, device=device, dtype=dtype)
+        angle = torch.tensor([30.0] if dim == 2 else [[0.0, 0.0, 30.0]], device=device, dtype=dtype)
+        return fn, (torch.zeros_like(center), center, torch.ones_like(center), angle)
+
+    @pytest.mark.applies_to(devices=("cpu",), reason="FX capture needs no accelerator")
+    @pytest.mark.parametrize("dim", [2, 3])
+    @pytest.mark.parametrize("mode", ["real", "fake", "symbolic"])
+    def test_fx_capture(self, device, dtype, dim, mode):
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        fn, args = self._composer_inputs(dim, device, dtype)
+        with pytest.warns(FutureWarning, match="4408"):
+            expected = fn(*args)
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", ".*4408", FutureWarning)
+
+            # Give FX exactly the four inputs being traced, omitting the optional shear arguments.
+            def compose(translations, center, scale, angles):
+                return fn(translations, center, scale, angles)
+
+            traced = make_fx(compose, tracing_mode=mode)(*args)
+        self.assert_close(traced(*args), expected)
+
+    @pytest.mark.applies_to(devices=("cpu",), reason="FakeTensorMode simulates CPU tensors")
+    @pytest.mark.parametrize("dim", [2, 3])
+    def test_fake_tensor_without_tracer(self, device, dtype, dim):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        with FakeTensorMode(), warnings.catch_warnings():
+            warnings.filterwarnings("error", ".*4408", FutureWarning)
+            fn, args = self._composer_inputs(dim, device, dtype)
+            assert fn(*args).shape == (1, dim + 1, dim + 1)
+
+    def test_vmap_over_3d_angles(self, device, dtype):
+        # Try different rotations about the same center without batching the other parameters.
+        center = torch.zeros(1, 3, device=device, dtype=dtype)
+        translations = torch.zeros_like(center)
+        scale = torch.ones_like(center)
+        angles = torch.tensor([[[10.0, 0.0, 0.0]], [[0.0, 0.0, -30.0]]], device=device, dtype=dtype)
+
+        def compose(angle):
+            return kornia.geometry.transform.get_affine_matrix3d(translations, center, scale, angle)
+
+        with pytest.warns(FutureWarning, match="4408"):
+            expected = torch.stack([compose(angle) for angle in angles])
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", ".*4408", FutureWarning)
+            actual = torch.vmap(compose)(angles)
+        self.assert_close(actual, expected)
+
+    @pytest.mark.applies_to(devices=("cuda",), reason="CUDA graphs need a CUDA device")
+    @pytest.mark.parametrize("dim", [2, 3])
+    def test_cuda_graph_capture(self, device, dtype, dim):
+        fn, args = self._composer_inputs(dim, device, dtype)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream), pytest.warns(FutureWarning, match="4408"):
+            expected = fn(*args)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = fn(*args)
+        graph.replay()
+        self.assert_close(captured, expected)
+
+    def test_get_affine_matrix2d_warns_only_for_nonzero_angle(self, device, dtype):
+        translations = torch.zeros(2, 2, device=device, dtype=dtype)
+        center = torch.zeros(2, 2, device=device, dtype=dtype)
+        scale = torch.ones(2, 2, device=device, dtype=dtype)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", FutureWarning)
+            zero_mat = kornia.geometry.transform.get_affine_matrix2d(
+                translations, center, scale, torch.tensor([0.0, -0.0], device=device, dtype=dtype)
+            )
+            empty_mat = kornia.geometry.transform.get_affine_matrix2d(
+                translations[:0], center[:0], scale[:0], torch.empty(0, device=device, dtype=dtype)
+            )
+        assert not [w for w in caught if issubclass(w.category, FutureWarning)]
+        self.assert_close(zero_mat, torch.eye(3, device=device, dtype=dtype).expand(2, 3, 3))
+        assert empty_mat.shape == (0, 3, 3)
+
+        with pytest.warns(FutureWarning, match=r"get_affine_matrix2d.*kornia#4408"):
+            mixed = kornia.geometry.transform.get_affine_matrix2d(
+                translations, center, scale, torch.tensor([0.0, 30.0], device=device, dtype=dtype)
+            )
+
+        # Independent reference vectors for +30 deg (current clockwise) vs -30 deg (future counter-clockwise).
+        # cos(30 deg) = sqrt(3)/2 = 0.8660254037844386, sin(30 deg) = 0.5.
+        expected_cw = torch.tensor(
+            [[0.8660254037844386, -0.5, 0.0], [0.5, 0.8660254037844386, 0.0], [0.0, 0.0, 1.0]],
+            device=device,
+            dtype=dtype,
+        )
+        expected_ccw = torch.tensor(
+            [[0.8660254037844386, 0.5, 0.0], [-0.5, 0.8660254037844386, 0.0], [0.0, 0.0, 1.0]],
+            device=device,
+            dtype=dtype,
+        )
+        self.assert_close(mixed[0], torch.eye(3, device=device, dtype=dtype))
+        self.assert_close(mixed[1], expected_cw)
+
+        with pytest.warns(FutureWarning, match=r"get_affine_matrix2d.*positive angles clockwise.*kornia#4408"):
+            negated = kornia.geometry.transform.get_affine_matrix2d(
+                translations[:1], center[:1], scale[:1], torch.tensor([-30.0], device=device, dtype=dtype)
+            )
+        self.assert_close(negated[0], expected_ccw)
+        rot = kornia.geometry.transform.get_rotation_matrix2d(
+            center[:1], torch.tensor([30.0], device=device, dtype=dtype), scale[:1]
+        )
+        self.assert_close(negated[0, :2], rot[0])
+
+    def test_get_affine_matrix3d_warns_only_for_nonzero_angles(self, device, dtype):
+        translations = torch.zeros(2, 3, device=device, dtype=dtype)
+        center = torch.zeros(2, 3, device=device, dtype=dtype)
+        scale = torch.ones(2, 3, device=device, dtype=dtype)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", FutureWarning)
+            zero_mat = kornia.geometry.transform.get_affine_matrix3d(
+                translations, center, scale, torch.zeros(2, 3, device=device, dtype=dtype)
+            )
+            empty_mat = kornia.geometry.transform.get_affine_matrix3d(
+                translations[:0], center[:0], scale[:0], torch.empty(0, 3, device=device, dtype=dtype)
+            )
+        assert not [w for w in caught if issubclass(w.category, FutureWarning)]
+        self.assert_close(zero_mat, torch.eye(4, device=device, dtype=dtype).expand(2, 4, 4))
+        assert empty_mat.shape == (0, 4, 4)
+
+        angles = torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, 30.0]], device=device, dtype=dtype)
+        with pytest.warns(FutureWarning, match=r"get_affine_matrix3d.*kornia#4408"):
+            mixed = kornia.geometry.transform.get_affine_matrix3d(translations, center, scale, angles)
+
+        # Independent reference vectors for Rz(-30 deg) (current) vs right-handed Rz(+30 deg) (future).
+        expected_current = torch.tensor(
+            [
+                [0.8660254037844386, 0.5, 0.0, 0.0],
+                [-0.5, 0.8660254037844386, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        expected_future = torch.tensor(
+            [
+                [0.8660254037844386, -0.5, 0.0, 0.0],
+                [0.5, 0.8660254037844386, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        self.assert_close(mixed[0], torch.eye(4, device=device, dtype=dtype))
+        self.assert_close(mixed[1], expected_current)
+
+        with pytest.warns(FutureWarning, match=r"get_affine_matrix3d.*kornia#4408"):
+            negated = kornia.geometry.transform.get_affine_matrix3d(
+                translations[:1],
+                center[:1],
+                scale[:1],
+                torch.tensor([[0.0, 0.0, -30.0]], device=device, dtype=dtype),
+            )
+        self.assert_close(negated[0], expected_future)
+        proj = kornia.geometry.transform.get_projective_transform(
+            center[:1], torch.tensor([[0.0, 0.0, 30.0]], device=device, dtype=dtype), scale[:1]
+        )
+        self.assert_close(negated[0, :3], proj[0])
+
+    def test_affine_module_and_rotate_do_not_warn(self, device, dtype):
+        img = torch.zeros(1, 1, 7, 7, device=device, dtype=dtype)
+        img[..., 1, 4] = 1.0
+        angle = torch.tensor([90.0], device=device, dtype=dtype)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", FutureWarning)
+            out_affine = kornia.geometry.transform.Affine(angle=angle)(img)
+            out_rotate = kornia.geometry.transform.rotate(img, angle)
+        assert not [w for w in caught if issubclass(w.category, FutureWarning)]
+        # Both stay counter-clockwise: (row 1, col 4) -> (row 2, col 1).
+        assert out_affine[0, 0].argmax().item() == 2 * 7 + 1
+        assert out_rotate[0, 0].argmax().item() == 2 * 7 + 1
+
+    def test_invalid_inputs_raise_without_warning(self, device, dtype):
+        bad = torch.zeros(2, 2, device=device, dtype=dtype)
+        angle2 = torch.tensor([30.0, 30.0], device=device, dtype=dtype)
+        angles3 = torch.tensor([[0.0, 0.0, 30.0]], device=device, dtype=dtype)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", FutureWarning)
+            with pytest.raises((ValueError, ShapeError)):
+                kornia.geometry.transform.get_affine_matrix2d(bad, bad[:1], bad, angle2)
+            with pytest.raises((ValueError, ShapeError)):
+                kornia.geometry.transform.get_affine_matrix3d(
+                    torch.zeros(1, 3, device=device, dtype=dtype),
+                    torch.zeros(1, 3, device=device, dtype=dtype),
+                    torch.ones(2, 2, device=device, dtype=dtype),
+                    angles3,
+                )
+        assert not [w for w in caught if issubclass(w.category, FutureWarning)]
+
+    @pytest.mark.device_agnostic
+    def test_meta_tensors_do_not_warn_or_fail(self):
+        translations2 = torch.empty(1, 2, device="meta")
+        center2 = torch.empty(1, 2, device="meta")
+        scale2 = torch.empty(1, 2, device="meta")
+        angle2 = torch.empty(1, device="meta")
+        translations3 = torch.empty(1, 3, device="meta")
+        center3 = torch.empty(1, 3, device="meta")
+        scale3 = torch.empty(1, 3, device="meta")
+        angles3 = torch.empty(1, 3, device="meta")
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", FutureWarning)
+            m2 = kornia.geometry.transform.get_affine_matrix2d(translations2, center2, scale2, angle2)
+            m3 = kornia.geometry.transform.get_affine_matrix3d(translations3, center3, scale3, angles3)
+        assert not [w for w in caught if issubclass(w.category, FutureWarning)]
+        assert m2.shape == (1, 3, 3)
+        assert m3.shape == (1, 4, 4)
+
+    @pytest.mark.parametrize("dim", [2, 3])
+    def test_dynamo(self, device, dtype, torch_optimizer, optimizer_backend, dim):
+        if optimizer_backend == "jit":
+            pytest.skip("TorchScript does not compile get_affine_matrix2d / angle_to_rotation_matrix")
+        fn, args = self._composer_inputs(dim, device, dtype)
+        with pytest.warns(FutureWarning, match="4408"):
+            expected = fn(*args)
+
+        op = torch_optimizer(fn)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", FutureWarning)
+            actual = op(*args)
+        self.assert_close(actual, expected)
+        # --optimizer=all includes "" and None, which leave the composer in eager mode.
+        sign_warnings = [w for w in caught if issubclass(w.category, FutureWarning) and "4408" in str(w.message)]
+        assert len(sign_warnings) == (0 if optimizer_backend else 1)

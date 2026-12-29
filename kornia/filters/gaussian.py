@@ -139,7 +139,7 @@ def gaussian_blur2d(
        used. The positivity check is skipped under ``torch.compile`` and after ``kornia.core.check.disable_checks()``.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/gaussian_blur.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/filters-gaussian_blur2d/>`__.
 
     See Also:
         - :class:`GaussianBlur2d`: the module form.
