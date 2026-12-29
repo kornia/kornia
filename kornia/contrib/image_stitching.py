@@ -21,7 +21,7 @@ import torch
 from torch import nn
 
 from kornia.color import rgb_to_grayscale
-from kornia.feature import LocalFeatureMatcher, LoFTR
+from kornia.feature import EfficientLoFTR, LocalFeatureMatcher, LoFTR
 from kornia.geometry.homography import find_homography_dlt_iterated
 from kornia.geometry.ransac import RANSAC
 from kornia.geometry.transform import warp_perspective
@@ -36,8 +36,14 @@ class ImageStitcher(nn.Module):
     to the panorama so far, and warped onto it with the homography of those matches.
 
     Convention:
-        - ``matcher`` is a :class:`~kornia.feature.LoFTR` or a :class:`~kornia.feature.LocalFeatureMatcher`, which gets
-          grayscale copies of the images; any other matcher raises ``NotImplementedError``.
+        - ``matcher`` is a :class:`~kornia.feature.LoFTR`, an :class:`~kornia.feature.EfficientLoFTR` or a
+          :class:`~kornia.feature.LocalFeatureMatcher`, which gets grayscale copies of the images; any other matcher
+          raises ``NotImplementedError``.
+        - :class:`~kornia.feature.EfficientLoFTR` needs every image side to be a multiple of
+          ``config["resolution"][0] * lcm(config["coarse"]["agg_size0"], config["coarse"]["agg_size1"])``, 32 with the
+          default configuration, and raises :exc:`~kornia.core.exceptions.BaseError` otherwise. The stitcher does not
+          pad or resize. Each image after the first is matched against the panorama so far, which is the previous
+          images side by side before the final crop, so the panorama meets the rule whenever every image does.
         - The panorama has the first image's height: content that maps left of its first column, or above or below
           its rows, is lost. Every sample needs 4 matches, or a ``RuntimeError`` names the sample.
         - ``"naive"`` blending keeps the warped image wherever it covers a pixel completely, so in an overlap the right
@@ -52,8 +58,8 @@ class ImageStitcher(nn.Module):
           transfer error after the first fit.
 
     Args:
-        matcher: image feature matching module, :class:`~kornia.feature.LoFTR` or
-            :class:`~kornia.feature.LocalFeatureMatcher`.
+        matcher: image feature matching module, :class:`~kornia.feature.LoFTR`,
+            :class:`~kornia.feature.EfficientLoFTR` or :class:`~kornia.feature.LocalFeatureMatcher`.
         estimator: method to compute homography, ``"ransac"`` or ``"vanilla"``; another value raises
             ``NotImplementedError``.
         blending_method: method to blend two images together.
@@ -160,8 +166,8 @@ class ImageStitcher(nn.Module):
     def preprocess(self, image_1: torch.Tensor, image_2: torch.Tensor) -> Dict[str, torch.Tensor]:
         """Preprocess input to the required format."""
         # TODO: probably perform histogram matching here.
-        if isinstance(self.matcher, (LoFTR, LocalFeatureMatcher)):
-            input_dict = {  # LofTR works on grayscale images only
+        if isinstance(self.matcher, (LoFTR, EfficientLoFTR, LocalFeatureMatcher)):
+            input_dict = {  # LoFTR and EfficientLoFTR work on grayscale images only
                 "image0": rgb_to_grayscale(image_1),
                 "image1": rgb_to_grayscale(image_2),
             }
