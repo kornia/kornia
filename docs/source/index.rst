@@ -14,6 +14,7 @@ Kornia for PyTorch
 
    <form class="kornia-search" action="search.html" role="search" aria-label="Documentation">
      <input type="search" name="q" placeholder="Search the docs and API" aria-label="Search the docs and API" required>
+     <button type="submit">Search all docs</button>
    </form>
 
 .. code-block:: shell

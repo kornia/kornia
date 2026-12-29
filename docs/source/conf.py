@@ -193,8 +193,8 @@ copyright = f"{datetime.now(tz=UTC).year}, {author}"
 # version = 'master (' + kornia.__version__ + ' )'
 version = ""
 
-if "READTHEDOCS" not in os.environ:
-    # if developing locally, use kornia.__version__ as version
+rtd_version = os.environ.get("READTHEDOCS_VERSION")
+if not rtd_version:
     from kornia import __version__
 
     version = __version__
@@ -229,9 +229,12 @@ html_theme = "pydata_sphinx_theme"
 # TODO(jian): make to work with https://docs.kornia.org
 html_baseurl = "https://kornia.readthedocs.io/en/latest/"
 
+docs_version = rtd_version or version
+if rtd_version and os.environ.get("READTHEDOCS_VERSION_TYPE") == "external":
+    docs_version = f"PR #{rtd_version}"
+rst_epilog += f"\n.. |docs-version| replace:: {docs_version}"
+
 # Git ref that the "view/edit source" links and the ``linkcode`` extension point at.
-rtd_version = os.environ.get("READTHEDOCS_VERSION")
-rst_epilog += f"\n.. |docs-version| replace:: {rtd_version or version}"
 code_ref = rtd_version if rtd_version and rtd_version not in {"latest", "stable"} else "main"
 
 # Changing sidebar title to Kornia
@@ -318,6 +321,7 @@ NAVBAR_MENUS = {
 
 # Feeds the "Edit this page" button and the source links.
 html_context = {
+    "default_mode": "auto",
     "github_user": "kornia",
     "github_repo": "kornia",
     "github_version": code_ref,

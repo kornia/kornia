@@ -119,7 +119,8 @@ kbd {
 
 /* Keep the same compact, sentence-case navigation as the public site. */
 .bd-header .bd-navbar-elements.navbar-nav > .nav-item > a,
-.bd-header .bd-navbar-elements.navbar-nav > .nav-item > button {
+.bd-header .bd-navbar-elements.navbar-nav > .nav-item > button,
+.kornia-navbar-dropdown__menu a.nav-link {
     font: 600 0.94rem/1.5 var(--pst-font-family-base);
 }
 
@@ -144,15 +145,6 @@ kbd,
 .bd-content .admonition,
 .bd-content .sd-card {
     border-radius: 3px !important;
-}
-
-/* dropdown menus use the navbar's mono font, size and the Blueprint 3px corners */
-.kornia-navbar-dropdown__menu a,
-.kornia-navbar-dropdown__menu .nav-link,
-.kornia-navbar-dropdown__group {
-    font-family: var(--pst-font-family-monospace);
-    font-size: 0.76rem;
-    letter-spacing: 0.04em;
 }
 
 .kornia-navbar-dropdown__menu {

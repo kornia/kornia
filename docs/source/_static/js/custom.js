@@ -118,20 +118,24 @@ document.addEventListener("DOMContentLoaded", function () {
   // Keep the full Sphinx search available for symbols beyond the module descriptions.
   const filter = document.querySelector("#api-reference .kornia-search input");
   if (filter) {
-    const groups = document.querySelectorAll("#api-reference section");
+    const groups = [];
+    for (const group of document.querySelectorAll("#api-reference section")) {
+      const rows = Array.from(group.querySelectorAll("tbody tr"));
+      if (!rows.length) continue;
+      const title = group.querySelector("h2")?.cloneNode(true);
+      title?.querySelector(".headerlink")?.remove();
+      groups.push({ group, rows, heading: title?.textContent || "" });
+    }
     function filterModules() {
       const terms = filter.value.trim().toLowerCase().split(/\s+/);
-      for (const group of groups) {
-        const heading = group.querySelector("h2").textContent;
-        const rows = group.querySelectorAll("tbody tr");
-        if (!rows.length) continue;
+      for (const { group, rows, heading } of groups) {
         for (const row of rows) {
           const text = (heading + " " + row.textContent).toLowerCase();
           row.hidden = !terms.every(term => text.includes(term));
         }
-        group.hidden = !Array.from(rows).some(row => !row.hidden);
+        group.hidden = !rows.some(row => !row.hidden);
       }
-      document.getElementById("module-empty").hidden = Array.from(groups).some(group => !group.hidden);
+      document.getElementById("module-empty").hidden = groups.some(({ group }) => !group.hidden);
     }
     filter.addEventListener("input", filterModules);
     window.addEventListener("pageshow", filterModules);
