@@ -1,8 +1,9 @@
 on:
   pull_request:
-    branches: [main]
+    branches: [main, stable]
     paths:
       - 'docs/**'
+      - 'kornia/__init__.py'  # release version bump
       - '*.rst'
       - '.github/workflows/docs.yml'
       # the support statement of the export-support page is rendered from the conformance promise and its manifests
@@ -57,7 +58,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          # Test the release together with any independent edits already on stable.
+          ref: ${{ github.base_ref == 'stable' && github.sha || github.event.pull_request.head.sha }}
 
       # Direct docs runs use the same revision-specific cache as the test workflows.
       # Without download-weights a miss skips pretrained doctests (#4005).
@@ -71,7 +73,7 @@ jobs:
       - name: Set pixi environment name
         id: pixi-env
         shell: bash
-        run: echo "name=py$(echo '${{ matrix.python-version }}' | tr -d '.')" >> $GITHUB_OUTPUT
+        run: echo "name=py$(echo '${{ matrix.python-version }}' | tr -d '.')" >> "$GITHUB_OUTPUT"
 
       - name: Setup pixi
         uses: prefix-dev/setup-pixi@v0.11.3
