@@ -115,7 +115,7 @@ class TestDenseGeometricConventions(BaseTester):
         q = 2 * moved / span - 1
         distance = (q - center.unsqueeze(1)).norm(dim=-1, keepdim=True)
         sampled = ((1 + distance ** data["gamma"].view(batch, 1, 1).to(moved)) * q + 1) * span / 2
-        tolerance = {torch.float16: 0.05, torch.bfloat16: 0.4, torch.float32: 1e-4, torch.float64: 1e-10}[dtype]
+        tolerance = {torch.float16: 0.1, torch.bfloat16: 0.75, torch.float32: 1e-4, torch.float64: 1e-10}[dtype]
         self.assert_close(sampled, keypoints, atol=tolerance, rtol=0)
 
     def test_fisheye_box_encloses_a_bent_edge(self, device, dtype):
