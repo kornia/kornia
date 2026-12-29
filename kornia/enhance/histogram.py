@@ -70,7 +70,11 @@ def marginal_pdf(
     denom = max(values.shape[1], 1)
     pdf = torch.sum(kernel_values, dim=1) / denom
     normalization = torch.sum(pdf, dim=1).unsqueeze(1) + epsilon
-    pdf = pdf / normalization
+    if epsilon > 0:
+        safe_norm = torch.where(normalization == 0, torch.ones_like(normalization), normalization)
+        pdf = pdf / safe_norm
+    else:
+        pdf = pdf / normalization
 
     return pdf, kernel_values
 
