@@ -69,7 +69,7 @@ def marginal_pdf(
 
     pdf = torch.mean(kernel_values, dim=1)
     if epsilon > 0:
-        is_empty = torch.ones_like(kernel_values).sum(dim=1) == 0
+        is_empty = torch.ones_like(values[..., 0]).sum(dim=1, keepdim=True) == 0
         pdf = torch.where(is_empty, torch.zeros_like(pdf), pdf)
         normalization = torch.sum(pdf, dim=1).unsqueeze(1) + epsilon
         safe_norm = torch.where(normalization == 0, torch.ones_like(normalization), normalization)
