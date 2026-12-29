@@ -890,6 +890,13 @@ class TestPatchSequentialAnnotations7154(BaseTester):
         boxes = torch.tensor([[[2.0, 3.0, 6.0, 7.0]]], device=device, dtype=dtype).repeat(batch, 1, 1)
         return image, image.clone(), keypoints, boxes
 
+    @staticmethod
+    def _window(image):
+        """Return the part of ``image`` that a (4, 4) grid keeps."""
+        height, width = image.shape[-2:]
+        top, left = height % 4 // 2, width % 4 // 2
+        return image[..., top : top + height // 4 * 4, left : left + width // 4 * 4]
+
     def _assert_cropped(self, output, image):
         out_image, out_mask, out_keypoints, out_boxes = output
         expected = image[..., 1:9, 1:9]
@@ -1046,6 +1053,72 @@ class TestPatchSequentialAnnotations7154(BaseTester):
             for actual, expected in zip(seq(*data[2:], params=params, data_keys=self.KEYS[2:]), output[2:]):
                 self.assert_close(actual, expected)
             self.assert_close(seq.inverse(output[2], params=params, data_keys=["keypoints"]), data[2])
+
+    @pytest.mark.parametrize(
+        "first,second,other",
+        [
+            ((8, 8), (12, 12), (10, 11)),  # nothing is cropped
+            ((10, 11), (14, 19), (11, 10)),  # one row at the top and bottom, one column left and two right
+        ],
+    )
+    def test_image_replay_on_another_size_with_the_same_crop(self, first, second, other, device, dtype):
+        patch = self._patch()
+        patch(self._data(device, dtype, 1, *first)[0])
+        saved = patch._params
+        image = self._data(device, dtype, 1, *second)[0]
+        output = patch(image, params=saved)
+        self.assert_close(output, self._window(image))
+        # The inverse pads by the cropped border, so it returns the size of the replayed image.
+        restored = patch.inverse(output, params=saved)
+        assert restored.shape == image.shape
+        self.assert_close(self._window(restored), output)
+        # Another crop is still rejected, and the draw keeps its first size.
+        with pytest.raises(ValueError, match=rf"image of size \({first[0]}, {first[1]}\)"):
+            patch(self._data(device, dtype, 1, *other)[0], params=saved)
+
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("children", [0, 1])
+    @pytest.mark.parametrize("first,second", [((8, 8), (12, 12)), ((10, 11), (14, 19))])
+    def test_paired_replay_on_another_size_with_the_same_crop(self, first, second, children, nested, device, dtype):
+        patch = K.PatchSequential(
+            *[K.RandomBrightness((1.0, 1.0), p=1.0)] * children,
+            grid_size=(4, 4),
+            padding="valid",
+            patchwise_apply=False,
+        )
+        seq = K.AugmentationSequential(K.ImageSequential(patch) if nested else patch, data_keys=self.KEYS)
+        data = self._data(device, dtype, 1, *first)
+        output = seq(*data)
+        saved = seq._params
+        other = self._data(device, dtype, 1, *second)
+        for params in (saved, deepcopy(saved), pickle.loads(pickle.dumps(saved))):  # noqa: S301
+            replayed = seq(*other, params=params)
+            self.assert_close(replayed[0], self._window(other[0]))
+            self.assert_close(replayed[1], replayed[0])
+            # Both sizes crop the same border, so the coordinates move as they did for the first image.
+            for actual, expected in zip(replayed[2:], output[2:]):
+                self.assert_close(actual, expected)
+            for actual, expected in zip(seq(*other[1:], params=params, data_keys=self.KEYS[1:]), replayed[1:]):
+                self.assert_close(actual, expected)
+            # One draw inverts the outputs of both sizes, each to its own size.
+            for source, result in ((data, output), (other, replayed)):
+                restored = seq.inverse(*result, params=params)
+                assert restored[0].shape == restored[1].shape == source[0].shape
+                self.assert_close(self._window(restored[0]), result[0])
+                self.assert_close(restored[1], restored[0])
+                self.assert_close(restored[2], source[2])
+                self.assert_close(restored[3], source[3])
+
+    def test_image_with_the_crop_that_annotations_used(self, device, dtype):
+        # 14 x 19 loses the same border as 10 x 11, so it fits a draw that only the keypoints have used.
+        seq = K.AugmentationSequential(self._patch(), data_keys=self.KEYS)
+        data = self._data(device, dtype, 1, 14, 19)
+        params = seq.forward_parameters(torch.Size((1, 1, 10, 11)))
+        keypoints = seq(data[2], params=params, data_keys=["keypoints"])
+        output = seq(*data, params=params)
+        self.assert_close(output[0], self._window(data[0]))
+        self.assert_close(output[1], output[0])
+        self.assert_close(output[2], keypoints)
 
     def test_draw_takes_the_size_of_its_first_image(self, device, dtype):
         # The container cannot know the output size of a plain module, so it draws for 20 x 22 and not for 10 x 11.

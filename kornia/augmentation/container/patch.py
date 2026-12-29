@@ -145,7 +145,7 @@ class PatchSequential(ImageSequential):
           crop of ``padding="valid"`` when every child is an intensity augmentation. The inverse moves them back and
           pads the image and the masks with zeros to the original size, as for
           :class:`~kornia.augmentation.CenterCrop`: the cropped pixels are lost. Parameters that were already used
-          then raise a ``ValueError`` for an image or a mask of another size, whose crop would differ.
+          then raise a ``ValueError`` for an image or a mask of a size that is cropped by other amounts.
 
     .. note::
         Transformation matrix returned only considers the transformation applied in ``kornia.augmentation`` module.
@@ -546,13 +546,14 @@ class PatchSequential(ImageSequential):
 
         return input
 
-    @staticmethod
-    def _check_size(params: _PatchDraw, size: Tuple[int, int], name: str) -> None:
+    def _check_size(self, params: _PatchDraw, size: Tuple[int, int], name: str) -> None:
         """Reject an image or a mask that the recorded crop does not fit.
 
         Its own shape would give one crop, and the recorded size another one for boxes, keypoints and the inverse.
+        Another size with the same crop fits: all of them use only the cropped border, not the size itself.
         """
-        if size != params.image_size:
+        recorded = self._compute_padding(torch.Size((1, 1, *params.image_size)), self.padding)
+        if self._compute_padding(torch.Size((1, 1, *size)), self.padding) != recorded:
             raise ValueError(
                 f'PatchSequential(padding="valid") parameters for an image of size {tuple(params.image_size)} cannot '
                 f"be used on {name} of size {size}: boxes, keypoints and the inverse would follow another crop. "
