@@ -312,6 +312,18 @@ class TestAugmentationCompile(BaseTester):
             torch_optimizer(aug, fullgraph=True)(input, params=params), aug(input, params=params), atol=0, rtol=0
         )
 
+    @pytest.mark.applies_to(devices=["cpu"], dtypes=["float64"], reason="CPU nearest-exact scale precision")
+    @pytest.mark.parametrize("width,size,channels", [(62, 7, 1), (320, 299, 4), (320, 299, 1)])
+    def test_compile_nearest_exact_cpu_scale(self, device, dtype, torch_optimizer, width, size, channels):
+        # At the centre column, float scales select the pixel just left of the boundary.
+        # Only the large single-channel case uses a double scale and selects the right pixel.
+        aug = K.RandomResizedCrop((size, size), scale=(1.0, 1.0), ratio=(1.0, 1.0), resample="nearest")
+        columns = torch.arange(width, device=device, dtype=dtype)
+        input = columns.expand(1, channels, width, width).contiguous(memory_format=torch.channels_last)
+        params = aug.forward_parameters(input.shape)
+        expected = aug(input, params=params)
+        self.assert_close(torch_optimizer(aug, fullgraph=True)(input, params=params), expected, atol=0, rtol=0)
+
     def test_compile_nearest_without_resize(self, device, dtype, torch_optimizer):
         aug = K.RandomResizedCrop((4, 4), scale=(1, 1), ratio=(1, 1), resample="nearest")
         input = torch.rand(1, 1, 4, 4, device=device, dtype=dtype)
