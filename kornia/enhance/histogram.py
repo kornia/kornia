@@ -67,13 +67,16 @@ def marginal_pdf(
     residuals = values - bins.unsqueeze(0).unsqueeze(0)
     kernel_values = torch.exp(-0.5 * (residuals / sigma).pow(2))
 
-    denom = max(values.shape[1], 1)
-    pdf = torch.sum(kernel_values, dim=1) / denom
-    normalization = torch.sum(pdf, dim=1).unsqueeze(1) + epsilon
+    pdf = torch.mean(kernel_values, dim=1)
     if epsilon > 0:
-        safe_norm = torch.where(normalization == 0, torch.ones_like(normalization), normalization)
+        pdf = torch.where(torch.isnan(pdf), torch.zeros_like(pdf), pdf)
+        normalization = torch.sum(pdf, dim=1).unsqueeze(1) + epsilon
+        safe_norm = torch.where(
+            normalization == 0, torch.ones_like(normalization), normalization
+        )
         pdf = pdf / safe_norm
     else:
+        normalization = torch.sum(pdf, dim=1).unsqueeze(1) + epsilon
         pdf = pdf / normalization
 
     return pdf, kernel_values
