@@ -623,8 +623,28 @@ class Test3DAugmentationConventions(BaseTester):
         volume = torch.arange(120, device=device, dtype=dtype).reshape(1, 1, 4, 5, 6).repeat(batch_size, 1, 1, 1, 1)
         self.assert_close(augmentation(size, p=1.0, resample="nearest")(volume), volume, atol=0, rtol=0)
 
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_crop3d_recompute_depth_flip(self, nested, device, dtype):
+        if not supports_nearest_3d_grid_sample(device, torch.promote_types(dtype, torch.float32)):
+            pytest.skip("nearest 3D grid_sample is unavailable for this device and dtype")
+        volume = torch.zeros(1, 1, 6, 2, 3, device=device, dtype=dtype)
+        crop = K.CenterCrop3D((2, 2, 3), resample="nearest")
+        sequence = K.AugmentationSequential(
+            K.AugmentationSequential(crop) if nested else crop,
+            K.ImageSequential(torch.nn.Identity()),
+            K.RandomDepthicalFlip3D(p=1.0),
+        )
+        sequence(volume)
+        # Crop z to z - 2, then flip about the two-slice output's midpoint to get 3 - z.
+        for recompute in (False, True):
+            matrix = sequence.get_transformation_matrix(volume, sequence._params, recompute=recompute)
+            self.assert_close(matrix, sequence.transform_matrix)
+            assert matrix[0, 2, 3].item() == 3
+
     @pytest.mark.parametrize("crop_first", [False, True])
-    def test_crop3d_chained_with_flip(self, crop_first, device, dtype):
+    @pytest.mark.parametrize("crop_type", [K.CenterCrop3D, K.RandomCrop3D])
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_crop3d_chained_with_flip(self, crop_first, crop_type, nested, device, dtype):
         work_dtype = torch.promote_types(dtype, torch.float32)
         if not supports_nearest_3d_grid_sample(device, work_dtype):
             pytest.skip("nearest 3D grid_sample is unavailable for this device and dtype")
@@ -633,16 +653,27 @@ class Test3DAugmentationConventions(BaseTester):
         depth = 2 * start + 2
         # Distinguish both the depth slices and the columns reversed by the flip.
         volume = (torch.arange(depth * 6, device=device) % 7).to(dtype).view(1, 1, depth, 2, 3)
-        crop = K.CenterCrop3D((2, 2, 3), resample="nearest")
+        crop = crop_type((2, 2, 3), resample="nearest")
+        if nested:
+            crop = K.AugmentationSequential(crop)
         flip = K.RandomHorizontalFlip3D(p=1.0)
         sequence = K.AugmentationSequential(crop, flip) if crop_first else K.AugmentationSequential(flip, crop)
-        out = sequence(volume)
+        params = sequence.forward_parameters(volume.shape)
+        if crop_type is K.RandomCrop3D:
+            data = params[0 if crop_first else 1].data
+            box = data[0].data if nested else data
+            box["src"][..., 2] = box["dst"][..., 2] + start
+        out = sequence(volume, params=params)
         self.assert_close(out, volume[:, :, start : start + 2].flip(-1), rtol=0, atol=0)
         # Flip x about the middle column and translate z to the crop origin.
         expected = torch.tensor(
             [[-1, 0, 0, 2], [0, 1, 0, 0], [0, 0, 1, -start], [0, 0, 0, 1]], device=device, dtype=work_dtype
         )
         self.assert_close(sequence.transform_matrix[0], expected, rtol=0, atol=0)
+        for recompute in (False, True):
+            matrix = sequence.get_transformation_matrix(volume, sequence._params, recompute=recompute)
+            assert matrix.dtype == work_dtype
+            self.assert_close(matrix, expected[None], rtol=0, atol=0)
         self.assert_close(sequence(volume, params=sequence._params), out, rtol=0, atol=0)
 
     @pytest.mark.parametrize(

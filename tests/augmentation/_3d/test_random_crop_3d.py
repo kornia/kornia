@@ -20,26 +20,32 @@ import torch
 
 from kornia.augmentation import AugmentationSequential, RandomCrop3D
 
-from testing.base import BaseTester, supports_nearest_3d_grid_sample
+from testing.base import BaseTester, supports_bilinear_3d_grid_sample, supports_nearest_3d_grid_sample
 
 
 class TestRandomCrop3D(BaseTester):
     @pytest.mark.parametrize("padding", [None, (0, 0, 0, 0, 1, 1)])
-    def test_far_crop(self, device, dtype, padding):
+    @pytest.mark.parametrize("resample", ["nearest", "bilinear"])
+    def test_far_crop(self, device, dtype, padding, resample):
         work_dtype = torch.promote_types(dtype, torch.float32)
-        if not supports_nearest_3d_grid_sample(device, work_dtype):
-            pytest.skip("nearest 3D grid_sample is unavailable for this device and dtype")
+        supports = supports_nearest_3d_grid_sample if resample == "nearest" else supports_bilinear_3d_grid_sample
+        if not supports(device, work_dtype):
+            pytest.skip(f"{resample} 3D grid_sample is unavailable for this device and dtype")
         start = 2049 if dtype == torch.float16 else 257
         depth = start + 4
         volume = (torch.arange(depth, device=device) % 5).to(dtype).view(1, 1, depth, 1, 1)
         volume = volume.expand(1, 1, depth, 2, 3).contiguous()
-        aug = RandomCrop3D((2, 2, 3), padding=padding, resample="nearest")
+        aug = RandomCrop3D((2, 2, 3), padding=padding, resample=resample)
         params = aug.forward_parameters(volume.shape)
         # Set the sampled box to the desired location in the padded input.
         z = start + (1 if padding else 0)
         params["src"][..., 2] = params["dst"][..., 2] + z
         out = aug(volume, params=params)
-        self.assert_close(out, volume[:, :, start : start + 2], rtol=0, atol=0)
+        expected = volume[:, :, start : start + 2]
+        if resample == "nearest":
+            self.assert_close(out, expected, rtol=0, atol=0)
+        else:
+            self.assert_close(out, expected)
         assert aug.transform_matrix.dtype == work_dtype
         assert aug.transform_matrix[0, 2, 3].item() == -start
         self.assert_close(aug(volume, params=aug._params), out, rtol=0, atol=0)

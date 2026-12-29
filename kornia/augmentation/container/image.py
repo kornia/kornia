@@ -437,8 +437,8 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
 
         Returns:
-            the chained matrix, or ``None`` if no geometric module contributes one. In a caller's autocast region it
-            keeps the input's dtype, and float32 input is computed in float32.
+            the chained matrix, or ``None`` if no geometric module contributes one. Chaining preserves float32
+            matrices under autocast, including 3D crop matrices for half-precision volumes.
         """
         if params is None:
             raise NotImplementedError("requires params to be provided.")
@@ -449,7 +449,9 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
         res_mat: Optional[torch.Tensor] = None
         for (_, module), param in zip(named_modules, params if params is not None else []):
             child_args = _filter_child_options(module, extra_args, param)
-            if isinstance(module, K.GeometricAugmentationBase2D) and isinstance(param.data, dict):
+            if isinstance(module, (K.GeometricAugmentationBase2D, K.GeometricAugmentationBase3D)) and isinstance(
+                param.data, dict
+            ):
                 ori_shape = input.shape
                 # Ignore error for 5-dim video. Keep try/except: Dynamo on torch 2.5.1 cannot trace
                 # contextlib.suppress, so it would break the graph under torch.compile.
@@ -462,7 +464,7 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
                     flags = override_parameters(module.flags, child_args, in_place=False)
                     mat = module.generate_transformation_matrix(input, param.data, flags)
                 elif module.transform_matrix is not None:
-                    mat = torch.as_tensor(module.transform_matrix, device=input.device, dtype=input.dtype)
+                    mat = module.transform_matrix.to(device=input.device)
                 else:
                     raise RuntimeError(f"{module}._transform_matrix is None while `recompute=False`.")
                 res_mat = mat if res_mat is None else _chain_transform_matrices(mat, res_mat)
@@ -474,14 +476,21 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
                 if isinstance(module, K.AugmentationSequential) and not recompute:
                     _mat = module.transform_matrix
                     if _mat is not None:
-                        _mat = torch.as_tensor(_mat, device=input.device, dtype=input.dtype)
+                        _mat = _mat.to(device=input.device)
                 else:
                     maybe_param_data = cast(Optional[List[ParamItem]], param.data)
                     _mat = module.get_transformation_matrix(
                         input, maybe_param_data, recompute=recompute, extra_args=child_args
                     )
-                mat = module.identity_matrix(input) if _mat is None else _mat
-                res_mat = mat if res_mat is None else _chain_transform_matrices(mat, res_mat)
+                # A nested ImageSequential without geometry has no matrix. Its 2D identity cannot compose
+                # with a 3D crop, and an absent transform leaves the chain unchanged.
+                if _mat is not None:
+                    res_mat = _mat if res_mat is None else _chain_transform_matrices(_mat, res_mat)
+            if recompute and res_mat is not None and res_mat.shape[-1] == 4:
+                # A following 3D flip uses the cropped canvas. Only the shape is needed for matrix generation.
+                shape = _get_new_batch_shape(param, input.shape, module)
+                if shape != input.shape:
+                    input = input.new_empty(()).expand(shape)
         return res_mat
 
     def inverse_inputs(
