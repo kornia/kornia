@@ -306,12 +306,12 @@ class BasicSequentialBase(_GeneratorMixin, nn.Sequential):
 def _chain_transform_matrices(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """Return ``a @ b`` outside a caller's autocast region, which would round the chained matrix to half precision.
 
-    A 3D crop keeps its matrix in float32 even on a half volume. Compose it with other half-precision
-    transforms in float32, including outside autocast. Same-dtype chains keep their dtype.
+    A 3D crop keeps its matrix in float32 on a half volume, and an intervening module can change the
+    image dtype. Promote mixed floating matrices before multiplying so neither loses precision.
     """
-    dtypes = (torch.float16, torch.bfloat16, torch.float32)
-    if a.dtype != b.dtype and a.dtype in dtypes and b.dtype in dtypes:
-        a, b = a.float(), b.float()
+    if a.dtype != b.dtype and a.is_floating_point() and b.is_floating_point():
+        dtype = torch.promote_types(a.dtype, b.dtype)
+        a, b = a.to(dtype), b.to(dtype)
     with _autocast_disabled(a.device.type):
         return a @ b
 

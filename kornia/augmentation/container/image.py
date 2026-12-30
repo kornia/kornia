@@ -467,8 +467,9 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
                 overrides as in the image call. For 2D geometry only flag overrides affect recomputation.
 
         Returns:
-            the chained matrix, or ``None`` if no geometric module contributes one. Chaining preserves float32
-            matrices under autocast, including 3D crop matrices for half-precision volumes.
+            the chained matrix, or ``None`` if no geometric module contributes one. Mixed floating matrices
+            use their promoted dtype, even under autocast. For example, a float32 crop matrix and a
+            float16 flip matrix compose in float32.
         """
         if params is None:
             raise NotImplementedError("requires params to be provided.")

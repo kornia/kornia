@@ -156,6 +156,20 @@ class TestContainerAutocast(BaseTester):
 
 
 class TestConventionGeometricMatrices(BaseTester):
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS has no float64")
+    def test_cached_flip_matrices_promote_to_float64(self, device, dtype):
+        class ChangeDtype(torch.nn.Module):
+            def forward(self, image):
+                return image.float() if image.dtype == torch.float64 else image.double()
+
+        image = torch.zeros(1, 1, 3, 4, device=device, dtype=dtype)
+        sequence = K.ImageSequential(K.RandomHorizontalFlip(p=1.0), ChangeDtype(), K.RandomVerticalFlip(p=1.0))
+        sequence(image)
+        # On a 3 x 4 image the two flips map (x, y) to (3 - x, 2 - y).
+        expected = torch.tensor([[[-1, 0, 3], [0, -1, 2], [0, 0, 1]]], device=device, dtype=torch.float64)
+        matrix = sequence.get_transformation_matrix(image, sequence._params)
+        self.assert_close(matrix, expected)
+
     def test_nearest_resize_uses_nearest_exact_and_half_pixel_matrix(self):
         image = torch.arange(49, dtype=torch.float64).view(1, 1, 7, 7)
         augmentation = K.Resize((14, 21), resample="nearest")
