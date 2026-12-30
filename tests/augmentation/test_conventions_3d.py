@@ -623,6 +623,123 @@ class Test3DAugmentationConventions(BaseTester):
         volume = torch.arange(120, device=device, dtype=dtype).reshape(1, 1, 4, 5, 6).repeat(batch_size, 1, 1, 1, 1)
         self.assert_close(augmentation(size, p=1.0, resample="nearest")(volume), volume, atol=0, rtol=0)
 
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_recompute_3d_flip_gate_override(self, nested, device, dtype):
+        volume = torch.zeros(2, 1, 4, 2, 3, device=device, dtype=dtype)
+        volume[:, :, 0] = 1
+        flip = K.RandomDepthicalFlip3D(p=0.5)
+        sequence = K.AugmentationSequential(K.AugmentationSequential(flip) if nested else flip)
+        params = sequence.forward_parameters(volume.shape)
+        draw = params[0].data[0].data if nested else params[0].data
+        draw["batch_prob"] = torch.tensor([1.0, 0.0], device=device)
+        options = {"batch_prob": torch.tensor([0.0, 1.0], device=device)}
+        out = sequence.transform_inputs(volume, params, extra_args=options)
+        self.assert_close(out, torch.stack((volume[0], volume[1].flip(-3))))
+        expected = torch.eye(4, device=device, dtype=dtype).repeat(2, 1, 1)
+        expected[1, 2, 2] = -1
+        expected[1, 2, 3] = 3
+        for recompute in (False, True):
+            matrix = sequence.get_transformation_matrix(volume, params, recompute=recompute, extra_args=options)
+            self.assert_close(matrix, expected)
+        # Recomputing with temporary overrides must leave the recorded draw available for replay.
+        self.assert_close(sequence.get_transformation_matrix(volume, params, recompute=True), expected.flip(0))
+
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("p,apply_crop", [(1.0, True), (0.5, False), (0.5, True)])
+    def test_recompute_3d_crop_overrides(self, nested, p, apply_crop, device, dtype):
+        if not supports_nearest_3d_grid_sample(device, torch.promote_types(dtype, torch.float32)):
+            pytest.skip("nearest 3D grid_sample is unavailable for this device and dtype")
+        volume = torch.arange(6, device=device).to(dtype).view(1, 1, 6, 1, 1).expand(1, 1, 6, 2, 3).contiguous()
+        crop = K.RandomCrop3D((2, 2, 3), resample="nearest", p=p)
+        sequence = K.AugmentationSequential(
+            K.AugmentationSequential(crop) if nested else crop, K.RandomDepthicalFlip3D(p=1.0)
+        )
+        params = sequence.forward_parameters(volume.shape)
+        draw = params[0].data[0].data if nested else params[0].data
+        draw["src"][..., 2] = draw["dst"][..., 2] + 1
+        options = {"size": (4, 2, 3)}
+        if p < 1:
+            draw["batch_prob"] = torch.tensor([float(not apply_crop)], device=device)
+            options["batch_prob"] = torch.tensor([float(apply_crop)], device=device)
+        out = sequence.transform_inputs(volume, params, extra_args=options)
+        self.assert_close(out, (volume[:, :, 1:5] if apply_crop else volume).flip(-3))
+        # The always-on flip maps z to 3 - (z - 1) after cropping, or 5 - z on the original canvas.
+        expected = torch.eye(4, device=device, dtype=torch.promote_types(dtype, torch.float32))[None]
+        expected[0, 2, 2] = -1
+        expected[0, 2, 3] = 4 if apply_crop else 5
+        for recompute in (False, True):
+            matrix = sequence.get_transformation_matrix(volume, params, recompute=recompute, extra_args=options)
+            self.assert_close(matrix, expected)
+        assert crop.flags["size"] == (2, 2, 3)
+
+    @pytest.mark.parametrize("shape", [(1, 1, 6, 2, 3), (6, 2, 3)])
+    def test_crop3d_keepdim_preserves_matrix_batch(self, shape, device, dtype):
+        work_dtype = torch.promote_types(dtype, torch.float32)
+        if not supports_nearest_3d_grid_sample(device, work_dtype):
+            pytest.skip("nearest 3D grid_sample is unavailable for this device and dtype")
+        volume = torch.zeros(shape, device=device, dtype=dtype)
+        sequence = K.AugmentationSequential(K.CenterCrop3D((2, 2, 3), resample="nearest", keepdim=True))
+        assert sequence(volume).shape == (*shape[:-3], 2, 2, 3)
+        # The crop starts at z = (6 - 2) / 2. Matrices stay batched even for an unbatched volume.
+        expected = torch.eye(4, device=device, dtype=work_dtype)[None]
+        expected[0, 2, 3] = -2
+        for recompute in (False, True):
+            matrix = sequence.get_transformation_matrix(volume, sequence._params, recompute=recompute)
+            self.assert_close(matrix, expected)
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_crop3d_recompute_depth_flip(self, nested, device, dtype):
+        if not supports_nearest_3d_grid_sample(device, torch.promote_types(dtype, torch.float32)):
+            pytest.skip("nearest 3D grid_sample is unavailable for this device and dtype")
+        volume = torch.zeros(1, 1, 6, 2, 3, device=device, dtype=dtype)
+        crop = K.CenterCrop3D((2, 2, 3), resample="nearest")
+        sequence = K.AugmentationSequential(
+            K.AugmentationSequential(crop) if nested else crop,
+            K.ImageSequential(torch.nn.Identity()),
+            K.RandomDepthicalFlip3D(p=1.0),
+        )
+        sequence(volume)
+        # Crop z to z - 2, then flip about the two-slice output's midpoint to get 3 - z.
+        for recompute in (False, True):
+            matrix = sequence.get_transformation_matrix(volume, sequence._params, recompute=recompute)
+            self.assert_close(matrix, sequence.transform_matrix)
+            assert matrix[0, 2, 3].item() == 3
+
+    @pytest.mark.parametrize("crop_first", [False, True])
+    @pytest.mark.parametrize("crop_type", [K.CenterCrop3D, K.RandomCrop3D])
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_crop3d_chained_with_flip(self, crop_first, crop_type, nested, device, dtype):
+        work_dtype = torch.promote_types(dtype, torch.float32)
+        if not supports_nearest_3d_grid_sample(device, work_dtype):
+            pytest.skip("nearest 3D grid_sample is unavailable for this device and dtype")
+        # A two-slice crop starting at 257 (bfloat16) or 2049 (float16) needs a float32 translation.
+        start = 2049 if dtype == torch.float16 else 257
+        depth = 2 * start + 2
+        # Distinguish both the depth slices and the columns reversed by the flip.
+        volume = (torch.arange(depth * 6, device=device) % 7).to(dtype).view(1, 1, depth, 2, 3)
+        crop = crop_type((2, 2, 3), resample="nearest")
+        if nested:
+            crop = K.AugmentationSequential(crop)
+        flip = K.RandomHorizontalFlip3D(p=1.0)
+        sequence = K.AugmentationSequential(crop, flip) if crop_first else K.AugmentationSequential(flip, crop)
+        params = sequence.forward_parameters(volume.shape)
+        if crop_type is K.RandomCrop3D:
+            data = params[0 if crop_first else 1].data
+            box = data[0].data if nested else data
+            box["src"][..., 2] = box["dst"][..., 2] + start
+        out = sequence(volume, params=params)
+        self.assert_close(out, volume[:, :, start : start + 2].flip(-1), rtol=0, atol=0)
+        # Flip x about the middle column and translate z to the crop origin.
+        expected = torch.tensor(
+            [[-1, 0, 0, 2], [0, 1, 0, 0], [0, 0, 1, -start], [0, 0, 0, 1]], device=device, dtype=work_dtype
+        )
+        self.assert_close(sequence.transform_matrix[0], expected, rtol=0, atol=0)
+        for recompute in (False, True):
+            matrix = sequence.get_transformation_matrix(volume, sequence._params, recompute=recompute)
+            assert matrix.dtype == work_dtype
+            self.assert_close(matrix, expected[None], rtol=0, atol=0)
+        self.assert_close(sequence(volume, params=sequence._params), out, rtol=0, atol=0)
+
     @pytest.mark.parametrize(
         "padding,size,marker",
         [(1, (5, 5, 5), (2, 2, 2)), ((1, 2, 3), (9, 7, 5), (4, 3, 2))],
@@ -639,8 +756,9 @@ class Test3DAugmentationConventions(BaseTester):
         expected = torch.zeros_like(output)
         expected[..., marker[0], marker[1], marker[2]] = 1
         self.assert_close(output, expected)
-        mapped = augmentation.transform_matrix[0] @ volume.new_tensor([1, 1, 1, 1])
-        self.assert_close(mapped[:3], volume.new_tensor(marker[::-1]), rtol=0, atol=0)
+        matrix = augmentation.transform_matrix[0]
+        mapped = matrix @ matrix.new_tensor([1, 1, 1, 1])
+        self.assert_close(mapped[:3], matrix.new_tensor(marker[::-1]), rtol=0, atol=0)
 
     @pytest.mark.device_agnostic
     def test_convention_motion_blur3d_kernel_range_is_drawn_once_per_call_bounds_included(self):
