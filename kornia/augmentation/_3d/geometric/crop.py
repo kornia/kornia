@@ -30,12 +30,16 @@ from kornia.core.utils import _to_device_nonblocking
 from kornia.geometry import crop_by_transform_mat3d
 
 
-def _crop_translation3d(src: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
+def _crop_translation3d(input: torch.Tensor, params: Dict[str, torch.Tensor]) -> torch.Tensor:
     """Return the matrix of a crop, which only moves the first ``src`` vertex onto the first ``dst`` vertex.
 
     Solving the perspective system from the eight vertices instead fails for a crop with a size-1 axis, whose
     vertices are coplanar (#4705).
     """
+    # Half precision would round voxel offsets such as 257 (bfloat16) or 2049 (float16) before sampling.
+    work_dtype = torch.promote_types(input.dtype, torch.float32)
+    src = _to_device_nonblocking(params["src"], input.device, work_dtype)
+    dst = _to_device_nonblocking(params["dst"], input.device, work_dtype)
     transform = torch.eye(4, device=src.device, dtype=src.dtype).repeat(src.shape[0], 1, 1)
     transform[:, :3, 3] = dst[:, 0] - src[:, 0]
     return transform
@@ -194,9 +198,7 @@ class RandomCrop3D(GeometricAugmentationBase3D):
     def compute_transformation(
         self, input: torch.Tensor, params: Dict[str, torch.Tensor], flags: Dict[str, Any]
     ) -> torch.Tensor:
-        src = _to_device_nonblocking(params["src"], input.device, input.dtype)
-        dst = _to_device_nonblocking(params["dst"], input.device, input.dtype)
-        transform = _crop_translation3d(src, dst)
+        transform = _crop_translation3d(input, params)
         for padding in self._compute_padding(tuple(input.shape), flags):
             transform[:, 0, 3] += padding[0]
             transform[:, 1, 3] += padding[2]
@@ -221,8 +223,12 @@ class RandomCrop3D(GeometricAugmentationBase3D):
             )
         input = self.precrop_padding(input, flags)
         return crop_by_transform_mat3d(
-            input, transform, flags["size"], mode=flags["resample"].name.lower(), align_corners=flags["align_corners"]
-        )
+            input.to(transform.dtype),
+            transform,
+            flags["size"],
+            mode=flags["resample"].name.lower(),
+            align_corners=flags["align_corners"],
+        ).to(input.dtype)
 
     @_with_generator
     def forward_parameters(

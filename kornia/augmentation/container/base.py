@@ -43,7 +43,7 @@ from kornia.augmentation.utils.helpers import (
     _raise_input_rank_error,
 )
 from kornia.augmentation.utils.random import _GeneratorMixin, _set_generator_on_tree, _with_generator
-from kornia.core.utils import _autocast_disabled, _reconcile_under_autocast, is_exporting
+from kornia.core.utils import _autocast_disabled, is_exporting
 from kornia.geometry.boxes import Boxes
 from kornia.geometry.keypoints import Keypoints
 
@@ -306,10 +306,12 @@ class BasicSequentialBase(_GeneratorMixin, nn.Sequential):
 def _chain_transform_matrices(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """Return ``a @ b`` outside a caller's autocast region, which would round the chained matrix to half precision.
 
-    Up to 0.34 off in bfloat16 for two ``RandomAffine`` on float32 input, and returned in that dtype (#6601). Operands
-    of different half and float32 dtypes, which autocast would have reconciled, meet in float32.
+    A 3D crop keeps its matrix in float32 on a half volume, and an intervening module can change the
+    image dtype. Promote mixed floating matrices before multiplying so neither loses precision.
     """
-    a, b = _reconcile_under_autocast(a, b)
+    if a.dtype != b.dtype and a.is_floating_point() and b.is_floating_point():
+        dtype = torch.promote_types(a.dtype, b.dtype)
+        a, b = a.to(dtype), b.to(dtype)
     with _autocast_disabled(a.device.type):
         return a @ b
 

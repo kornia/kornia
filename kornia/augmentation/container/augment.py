@@ -147,8 +147,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                                     If `rigid`, transformation matrix will be computed silently and the non-rigid
                                     modules will trigger errors.
                                     If `skip`, transformation matrix will be totally ignored.
-                                    In a caller's autocast region `.transform_matrix` keeps the input's dtype, and
-                                    float32 input is computed in float32.
+                                    Autocast does not lower matrix precision. A chain combining a float32
+                                    crop matrix with half-precision matrices produces a float32 matrix.
                                     The validator also accepts `silence`, an alias that behaves
                                     like `silent`; any other value raises ``ValueError``.
 
