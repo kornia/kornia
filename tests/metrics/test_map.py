@@ -530,6 +530,15 @@ class TestConventionsMeanAveragePrecision(BaseTester):
         self.assert_close(mean_ap, torch.tensor(0.0, device=device, dtype=dtype))
         self._assert_aps(ap, {1: 0.0}, device, dtype)
 
+    @pytest.mark.parametrize("threshold", [0.6, 0.7, 0.8, 0.9])
+    def test_iou_equal_to_threshold_is_not_a_match_7252(self, device, dtype, threshold):
+        # The predicted box covers exactly this fraction of the target, so the IoU equals the threshold.
+        prediction = [[[0.0, 0.0, round(threshold * 100), 100.0]]]
+        target = [[[0.0, 0.0, 100.0, 100.0]]]
+        mean_ap, ap = self._map(device, dtype, prediction, [[1]], [[0.9]], target, [[1]], 2, threshold)
+        self.assert_close(mean_ap, torch.tensor(0.0, device=device, dtype=dtype))
+        self._assert_aps(ap, {1: 0.0}, device, dtype)
+
     def test_convention_mean_average_precision_greedy_voc_matching(self, device, dtype):
         """A detection takes its highest-IoU object; if that one is already matched, it is a false positive."""
         objects = [[[0.0, 0.0, 10.0, 10.0], [0.0, 0.0, 10.0, 16.0]]]

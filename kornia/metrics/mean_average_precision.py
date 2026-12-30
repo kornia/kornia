@@ -213,7 +213,7 @@ def mean_average_precision(
             original_ind = ind + start
 
             # If the maximum overlap is greater than the threshold of 0.5, it's a match
-            if max_overlap.item() > threshold:
+            if max_overlap > threshold:
                 # If this object has already not been detected, it's a true positive
                 if gt_class_boxes_detected[original_ind] == 0:
                     gt_positives[d] = 1
