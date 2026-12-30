@@ -1043,3 +1043,32 @@ class TestConventionTriangulation(BaseTester):
         out = epi.triangulate_points(P1, P2, pts1, pts2, solver=solver)
         assert out.dtype == dtype
         self.assert_close(out, torch.tensor([[[0.0, 0.0, 2.0]]], device=device, dtype=dtype), atol=1e-5, rtol=0.0)
+
+    @pytest.mark.applies_to(dtypes=("float32",), reason="checks mixed-dtype view-swap symmetry across explicit pairs")
+    @pytest.mark.parametrize("solver", SOLVERS)
+    @pytest.mark.parametrize(
+        ("dtype1", "dtype2"),
+        [
+            (torch.float32, torch.float64),
+            (torch.float16, torch.float32),
+            (torch.bfloat16, torch.float32),
+        ],
+    )
+    def test_convention_triangulate_mixed_dtype_view_swap(self, solver, dtype1, dtype2, device, dtype):
+        expected_dtype = torch.promote_types(dtype1, dtype2)
+        P1 = torch.eye(3, 4, device=device, dtype=dtype1)[None]
+        P2 = torch.cat(
+            [
+                torch.eye(3, device=device, dtype=dtype2),
+                torch.tensor([[0.5], [0.1], [-0.1]], device=device, dtype=dtype2),
+            ],
+            dim=-1,
+        )[None]
+        x1 = torch.tensor([[[0.05, -0.075]]], device=device, dtype=dtype1)
+        x2 = torch.tensor([[[0.175, -0.05]]], device=device, dtype=dtype2)
+        out12 = epi.triangulate_points(P1, P2, x1, x2, solver=solver)
+        out21 = epi.triangulate_points(P2, P1, x2, x1, solver=solver)
+        assert out12.dtype == expected_dtype
+        assert out21.dtype == expected_dtype
+        atol = 1e-2 if torch.float16 in (dtype1, dtype2) or torch.bfloat16 in (dtype1, dtype2) else 1e-6
+        self.assert_close(out12, out21, atol=atol, rtol=0.0)
