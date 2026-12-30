@@ -517,9 +517,8 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
                 else:
                     raise RuntimeError(f"{module}._transform_matrix is None while `recompute=False`.")
                 res_mat = mat if res_mat is None else _chain_transform_matrices(mat, res_mat)
+                # keepdim restores the input rank of the canvas. Matrices always have a batch dimension.
                 input = module.transform_output_tensor(input, ori_shape)
-                if module.keepdim and ori_shape != input.shape:
-                    res_mat = res_mat.squeeze()
             elif isinstance(module, ImageSequentialBase):
                 if isinstance(module, K.AugmentationSequential) and not recompute:
                     _mat = module.transform_matrix

@@ -672,6 +672,21 @@ class Test3DAugmentationConventions(BaseTester):
             self.assert_close(matrix, expected)
         assert crop.flags["size"] == (2, 2, 3)
 
+    @pytest.mark.parametrize("shape", [(1, 1, 6, 2, 3), (6, 2, 3)])
+    def test_crop3d_keepdim_preserves_matrix_batch(self, shape, device, dtype):
+        work_dtype = torch.promote_types(dtype, torch.float32)
+        if not supports_nearest_3d_grid_sample(device, work_dtype):
+            pytest.skip("nearest 3D grid_sample is unavailable for this device and dtype")
+        volume = torch.zeros(shape, device=device, dtype=dtype)
+        sequence = K.AugmentationSequential(K.CenterCrop3D((2, 2, 3), resample="nearest", keepdim=True))
+        assert sequence(volume).shape == (*shape[:-3], 2, 2, 3)
+        # The crop starts at z = (6 - 2) / 2. Matrices stay batched even for an unbatched volume.
+        expected = torch.eye(4, device=device, dtype=work_dtype)[None]
+        expected[0, 2, 3] = -2
+        for recompute in (False, True):
+            matrix = sequence.get_transformation_matrix(volume, sequence._params, recompute=recompute)
+            self.assert_close(matrix, expected)
+
     @pytest.mark.parametrize("nested", [False, True])
     def test_crop3d_recompute_depth_flip(self, nested, device, dtype):
         if not supports_nearest_3d_grid_sample(device, torch.promote_types(dtype, torch.float32)):
