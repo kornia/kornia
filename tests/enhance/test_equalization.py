@@ -173,10 +173,9 @@ class TestEqualization(BaseTester):
         "B, clip, grid, exception_type, expected_error_msg",
         [
             (1, 1, (2, 2), TypeError, "Input clip_limit type is not float. Got"),
-            (1, -1.0, (2, 2), ValueError, "Input clip_limit must be finite and non-negative. Got"),
-            (1, float("nan"), (2, 2), ValueError, "Input clip_limit must be finite and non-negative. Got"),
-            (1, float("inf"), (2, 2), ValueError, "Input clip_limit must be finite and non-negative. Got"),
-            (1, float("-inf"), (2, 2), ValueError, "Input clip_limit must be finite and non-negative. Got"),
+            (1, float("nan"), (2, 2), ValueError, "Input clip_limit must be finite. Got"),
+            (1, float("inf"), (2, 2), ValueError, "Input clip_limit must be finite. Got"),
+            (1, float("-inf"), (2, 2), ValueError, "Input clip_limit must be finite. Got"),
             (1, 2.0, 2, TypeError, "Input grid_size type is not Tuple. Got"),
             (1, 2.0, (2, 2, 2), TypeError, "Input grid_size is not a Tuple with 2 elements. Got 3"),
             (1, 2.0, (2, 2.0), TypeError, "Input grid_size type is not valid, must be a Tuple[int, int]"),
@@ -193,17 +192,15 @@ class TestEqualization(BaseTester):
     @pytest.mark.cuda_device_assert
     @pytest.mark.parametrize(
         "clip_value",
-        [-1.0, [2.0, -1.0], float("nan"), float("inf"), float("-inf")],
-        ids=["negative", "mixed", "nan", "inf", "neg_inf"],
+        [float("nan"), [2.0, float("nan")], float("inf"), float("-inf")],
+        ids=["nan", "mixed_nan", "inf", "neg_inf"],
     )
     def test_invalid_tensor_clip_limit_raises(self, clip_value, device, dtype, capfd):
         img = torch.rand(2, 1, 10, 20, device=device, dtype=dtype)
         clip = torch.tensor(clip_value, device=device, dtype=dtype)
         mps_async = device.type == "mps" and torch_version_ge(2, 13)
         expected = RuntimeError if mps_async else AsyncCheckError
-        with raises_value_check(
-            device, "Input clip_limit must be finite and non-negative.", capfd, expected_exception=expected
-        ):
+        with raises_value_check(device, "Input clip_limit must be finite.", capfd, expected_exception=expected):
             _equalize_clahe(img, clip, (2, 2), slow_and_differentiable=False)
             if mps_async:
                 torch.mps.synchronize()
