@@ -360,8 +360,9 @@ class LineSegmentDetectionModule:
         transfer per shape group keeps Python's ceil and slice semantics for the selected fraction. Only active blocks
         are ranked, and topk retains the selected fraction. Packed values cover about four image areas at the default
         overlap. Indices and ranking intermediates can raise peak memory to a few dozen heatmap sizes. On CUDA and
-        MPS, overlap sums can differ in the last bit across calls. CUDA supports deterministic algorithms here.
-        On MPS, PyTorch 2.16 raises for the accumulation when strict deterministic algorithms are enabled.
+        MPS, overlapping blocks can be summed in different orders across calls, causing small rounding differences.
+        CUDA supports deterministic algorithms here. On MPS, PyTorch 2.16 raises for the accumulation when strict
+        deterministic algorithms are enabled.
         """
         # Get the shape of the heatmap
         H, W = heatmap.shape
