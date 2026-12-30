@@ -103,7 +103,11 @@ class GeometricAugmentationBase2D(RigidAffineAugmentationBase2D):
         raise NotImplementedError
 
     def compute_inverse_transformation(self, transform: torch.Tensor) -> torch.Tensor:
-        """Compute the inverse transform of given transformation matrices."""
+        """Invert the transformation matrices.
+
+        Raises:
+            TypeCheckError: if the transformation matrix has an integer or boolean dtype.
+        """
         return _torch_inverse_cast(transform)
 
     def get_transformation_matrix(

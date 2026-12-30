@@ -188,7 +188,10 @@ Intrinsics layout
   :func:`~kornia.geometry.depth.depth_warp` use both. So a non-zero ``intrinsics[0, 3]`` never enters a
   projection, and a ``3x3`` ``K`` zero-padded without ``intrinsics[3, 3] = 1`` behaves exactly like its
   homogeneous embedding (`#4771 <https://github.com/kornia/kornia/issues/4771>`_). Its class docstring documents
-  the layout and the zero-padded case.
+  the layout and the zero-padded case. If either matrix is ``int32`` or ``int64``, for example when
+  ``torch.tensor`` infers the dtype from integer calibration values, the camera stores floating copies
+  of both matrices. It uses the floating partner's dtype or, for two integer matrices, the default
+  floating dtype, with a minimum of ``float32``. The image height and width keep their original dtypes.
 - **Depth means two different things.** It is the camera-frame ``z`` by default, and the Euclidean ray length
   when :func:`kornia.geometry.camera.perspective.unproject_points` is called with ``normalize=True`` (the
   ``normalize_points`` flags of :func:`kornia.geometry.depth.depth_to_3d` and

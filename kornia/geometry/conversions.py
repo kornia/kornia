@@ -2754,11 +2754,6 @@ def normal_transform_pixel3d(
     return tr_mat.unsqueeze(0)  # 1x4x4
 
 
-def _is_floating_or_complex(x: torch.Tensor) -> bool:
-    """Whether ``x`` has a floating or complex dtype, the only dtypes in which a pixel normalization is invertible."""
-    return x.is_floating_point() or x.is_complex()
-
-
 def denormalize_homography(
     dst_pix_trans_src_pix: torch.Tensor,
     dsize_src: tuple[int, int],
@@ -2778,7 +2773,8 @@ def denormalize_homography(
           :func:`~kornia.geometry.conversions.normalize_homography`. The ``dsize``
           roles, the ``(x, y, 1)`` column vectors, per-sample batching, the
           ``align_corners``-selected frames and the shape guard are as
-          documented there, including its integer-input warning
+          documented there. An integer or boolean homography raises ``TypeCheckError`` when inverting
+          the normalization matrix
         - ``inv(N_dst)`` goes through ``torch.linalg.inv`` in eager mode (so
           ``cusolver`` on ``cuda``), not through the ``cross``-based adjugate
         - a caller's autocast region does not change the product or the returned dtype, outside TorchScript. Under
@@ -2847,10 +2843,8 @@ def denormalize_homography(
     ).to(dst_pix_trans_src_pix)
     # A floating pixel normalization is triangular with diagonal scales 2 / (size - 1), so it is invertible unless a
     # scale underflows to 0, which in float16 takes an axis longer than 2**26 pixels; that matrix gives non-finite
-    # values instead of an error. An integer one truncates its scales to 0 (kornia#3959) and keeps the error check.
-    dst_denorm_trans_dst_pix = _torch_inverse_cast(
-        dst_norm_trans_dst_pix, check_errors=not _is_floating_or_complex(dst_norm_trans_dst_pix)
-    )
+    # values instead of an error. The inverse helper rejects integer matrices before the solve.
+    dst_denorm_trans_dst_pix = _torch_inverse_cast(dst_norm_trans_dst_pix, check_errors=False)
     # compute chain transformations
     homography = _chain_outside_autocast(dst_denorm_trans_dst_pix, dst_pix_trans_src_pix, src_norm_trans_src_pix)
     return homography.to(out_dtype)
@@ -2872,6 +2866,7 @@ def normalize_homography3d(
     homographies, :func:`normalize_homography`.
 
     Convention:
+        - an integer or boolean homography raises ``TypeCheckError`` when inverting the normalization matrix
         - the 3-D counterpart of
           :func:`~kornia.geometry.conversions.normalize_homography`: same
           composition ``N_dst @ H @ inv(N_src)``, same source-to-destination
@@ -2948,11 +2943,8 @@ def normalize_homography3d(
         src_d, src_h, src_w, device=dst_pix_trans_src_pix.device, dtype=normalization_dtype, align_corners=align_corners
     ).to(dst_pix_trans_src_pix)
 
-    # A floating pixel normalization is invertible unless a scale underflows (see `denormalize_homography`); an
-    # integer one keeps the error check (kornia#3959).
-    src_pix_trans_src_norm = _torch_inverse_cast(
-        src_norm_trans_src_pix, check_errors=not _is_floating_or_complex(src_norm_trans_src_pix)
-    )
+    # A floating pixel normalization is invertible unless a scale underflows (see `denormalize_homography`).
+    src_pix_trans_src_norm = _torch_inverse_cast(src_norm_trans_src_pix, check_errors=False)
     dst_norm_trans_dst_pix: torch.Tensor = normal_transform_pixel3d(
         dst_d, dst_h, dst_w, device=dst_pix_trans_src_pix.device, dtype=normalization_dtype, align_corners=align_corners
     ).to(dst_pix_trans_src_pix)
@@ -3060,11 +3052,8 @@ def denormalize_homography3d(
     dst_norm_trans_dst_pix: torch.Tensor = normal_transform_pixel3d(
         dst_d, dst_h, dst_w, device=dst_pix_trans_src_pix.device, dtype=normalization_dtype, align_corners=align_corners
     ).to(dst_pix_trans_src_pix)
-    # A floating pixel normalization is invertible unless a scale underflows (see `denormalize_homography`); an
-    # integer one keeps the error check (kornia#3959).
-    dst_pix_trans_dst_norm = _torch_inverse_cast(
-        dst_norm_trans_dst_pix, check_errors=not _is_floating_or_complex(dst_norm_trans_dst_pix)
-    )
+    # A floating pixel normalization is invertible unless a scale underflows (see `denormalize_homography`).
+    dst_pix_trans_dst_norm = _torch_inverse_cast(dst_norm_trans_dst_pix, check_errors=False)
     # compute chain transformations
     homography = _chain_outside_autocast(dst_pix_trans_dst_norm, dst_pix_trans_src_pix, src_norm_trans_src_pix)
     return homography.to(out_dtype)

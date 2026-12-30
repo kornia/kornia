@@ -22,6 +22,7 @@ import pytest
 import torch
 
 import kornia
+from kornia.core.exceptions import TypeCheckError
 from kornia.geometry.camera.pinhole import PinholeCamerasList
 from kornia.geometry.camera.utils import (
     create_extrinsics_with_rotation,
@@ -1462,13 +1463,98 @@ class TestPinholeCameraHalfPrecision(BaseTester):
         self.assert_close(uv, torch.tensor([[[1200.0, 300.0]]], device=device))
         self.assert_close(points, torch.tensor([[[24.0, -9.0, 20.0]]], device=device), rtol=0.0, atol=1e-4)
 
-    @pytest.mark.applies_to(devices=("cpu",), reason="torch has no integer matrix product on every accelerator")
     def test_integer_camera_returns_fractional_pixels(self, device):
-        eye = torch.eye(4, device=device, dtype=torch.int64)[None]
+        eye = torch.eye(4, device=device).long()[None]
         size = torch.ones(1, device=device)
         camera = kornia.geometry.camera.PinholeCamera(eye, eye, 4 * size, 4 * size)
         uv = camera.project(torch.tensor([[[1, 2, 4]]], device=device))
         self.assert_close(uv, torch.tensor([[[0.25, 0.5]]], device=device))
+
+
+class TestIntegerCalibration(BaseTester):
+    @pytest.mark.parametrize("integer_dtype", [torch.int32, torch.int64])
+    def test_convention_integer_calibration(self, device, integer_dtype):
+        k = torch.tensor(
+            [[[500, 0, 320, 0], [0, 500, 240, 0], [0, 0, 1, 0], [0, 0, 0, 1]]], device=device, dtype=integer_dtype
+        )
+        e = torch.eye(4, device=device).to(integer_dtype)[None]
+        size = torch.tensor([640], device=device)
+        camera = kornia.geometry.camera.PinholeCamera(k, e, size, size)
+        assert camera.intrinsics.dtype == camera.extrinsics.dtype == torch.get_default_dtype()
+        assert camera.width.dtype == camera.height.dtype == size.dtype
+        pixels = torch.tensor([[[400.0, 300.0]]], device=device)
+        # (u - cx) * z / fx = 80 * 2 / 500, (v - cy) * z / fy = 60 * 2 / 500.
+        world = torch.tensor([[[0.32, 0.24, 2.0]]], device=device)
+        self.assert_close(camera.unproject(pixels, world[..., 2:]), world)
+        self.assert_close(camera.project(world), pixels)
+        # The first row of K^-1 is (1/fx, 0, -cx/fx, 0).
+        self.assert_close(camera.intrinsics_inverse()[0, 0], torch.tensor([0.002, 0, -0.64, 0], device=device))
+        camera.scale_(0.5)
+        self.assert_close(camera.cx, torch.tensor([160.0], device=device))
+        assert k[0, 0, 2].item() == 320
+
+    @pytest.mark.parametrize("integer_intrinsics", [False, True])
+    def test_mixed_camera_owns_both_matrices(self, device, dtype, integer_intrinsics):
+        eye = torch.eye(4, device=device, dtype=dtype)[None]
+        k, e = (eye.long(), eye) if integer_intrinsics else (eye, eye.long())
+        # 2051 would round to 2052 in float16 or 2048 in bfloat16.
+        if integer_intrinsics:
+            k[:, 0, 2] = 2051
+        size = torch.tensor([4096], device=device)
+        camera = kornia.geometry.camera.PinholeCamera(k, e, size, size)
+        assert camera.intrinsics.dtype == camera.extrinsics.dtype == torch.promote_types(dtype, torch.float32)
+        assert camera.cx.item() == (2051 if integer_intrinsics else 0)
+        camera.tx = 0.25
+        camera.scale_(0.5)
+        assert e[0, 0, 3].item() == 0
+        assert k[0, 0, 0].item() == 1
+
+    @pytest.mark.parametrize("default_dtype", [torch.float16, torch.float64])
+    @pytest.mark.applies_to(devices=("cpu",), reason="Check the process default without backend dtype restrictions.")
+    def test_integer_calibration_default_dtype(self, device, default_dtype):
+        eye = torch.eye(4, device=device).long()[None]
+        size = torch.tensor([4], device=device)
+        previous = torch.get_default_dtype()
+        try:
+            torch.set_default_dtype(default_dtype)
+            camera = kornia.geometry.camera.PinholeCamera(eye, eye, size, size)
+            expected = torch.float32 if default_dtype == torch.float16 else torch.float64
+            assert camera.intrinsics.dtype == camera.extrinsics.dtype == expected
+        finally:
+            torch.set_default_dtype(previous)
+
+    def test_mixed_camera_gradcheck(self, device):
+        k = torch.eye(4, device=device).long()[None]
+        e = torch.eye(4, device=device, dtype=torch.float64)[None].requires_grad_()
+        size = torch.tensor([4], device=device)
+        pixel = torch.ones(1, 1, 2, device=device, dtype=e.dtype)
+
+        def unproject(extrinsics):
+            camera = kornia.geometry.camera.PinholeCamera(k, extrinsics, size, size)
+            return camera.unproject(pixel, pixel[..., :1])
+
+        self.gradcheck(unproject, (e,))
+
+    @pytest.mark.parametrize("unsupported", [torch.bool, torch.uint8, torch.int16])
+    def test_unsupported_camera_dtype(self, device, unsupported):
+        eye = torch.eye(4, device=device)[None]
+        size = torch.tensor([4], device=device)
+        with pytest.raises(TypeCheckError, match=str(unsupported)):
+            kornia.geometry.camera.PinholeCamera(eye.to(unsupported), eye, size, size)
+
+    def test_dynamo_integer_calibration(self, device, torch_optimizer, optimizer_backend):
+        if not optimizer_backend or optimizer_backend == "jit":
+            pytest.skip("Full graph capture requires torch.compile")
+        eye = torch.eye(4, device=device).long()[None]
+        size = torch.tensor([4], device=device)
+
+        def unproject(k, e, pixel, depth):
+            return kornia.geometry.camera.PinholeCamera(k, e, size, size).unproject(pixel, depth)
+
+        k = eye.clone()
+        k[:, 0, 0] = 2
+        inputs = (k, eye, torch.ones(1, 1, 2, device=device), torch.ones(1, 1, 1, device=device))
+        self.assert_close(torch_optimizer(unproject, fullgraph=True)(*inputs), unproject(*inputs))
 
 
 class TestLegacyPinholeVectorApiRemoved:
