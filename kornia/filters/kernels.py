@@ -1386,6 +1386,9 @@ def get_pascal_kernel_1d(
     See Also:
         - :func:`get_pascal_kernel_2d`: the 2D kernel.
 
+    Raises:
+        BaseError: if ``kernel_size`` is not a positive integer (including ``bool``).
+
     Examples:
         >>> get_pascal_kernel_1d(1)
         tensor([1.])
@@ -1401,6 +1404,11 @@ def get_pascal_kernel_1d(
         tensor([ 1.,  5., 10., 10.,  5.,  1.])
 
     """
+    KORNIA_CHECK(
+        not isinstance(kernel_size, bool),
+        lambda: f"Kernel size must be a positive integer. Got {kernel_size!r}",
+    )
+    _check_kernel_size(kernel_size, allow_even=True)
     pre: list[float] = []
     cur: list[float] = []
     for i in range(kernel_size):

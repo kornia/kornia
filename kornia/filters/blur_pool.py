@@ -249,6 +249,7 @@ class EdgeAwareBlurPool2D(nn.Module):
         super().__init__()
         edge_dilation_kernel_size = operator.index(edge_dilation_kernel_size)
         _check_kernel_size(edge_dilation_kernel_size)
+        _check_kernel_size(kernel_size, allow_even=True)
         self.kernel_size = kernel_size
         self.edge_threshold = edge_threshold
         self.edge_dilation_kernel_size = edge_dilation_kernel_size
@@ -540,6 +541,7 @@ def edge_aware_blur_pool2d(
     _check_floating_feature_map(input, "edge_aware_blur_pool2d")
     edge_dilation_kernel_size = operator.index(edge_dilation_kernel_size)
     _check_kernel_size(edge_dilation_kernel_size)
+    _check_kernel_size(kernel_size, allow_even=True)
     KORNIA_CHECK(edge_threshold > 1.0, f"edge_threshold must be greater than 1. Got {edge_threshold}")
 
     # Keep the edge comparison's fixed 2-pixel halo separate from the blur halo. The

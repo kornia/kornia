@@ -20,6 +20,7 @@ import math
 import pytest
 import torch
 
+from kornia.core.exceptions import BaseError
 from kornia.filters.kernels import get_pascal_kernel_1d, get_pascal_kernel_2d
 
 from testing.base import BaseTester
@@ -45,6 +46,11 @@ class TestPascalKernel2d(BaseTester):
         expected = torch.tensor([[1, 3, 3, 1], [2, 6, 6, 2], [1, 3, 3, 1]], device=device, dtype=dtype)
         self.assert_close(actual, expected, atol=0, rtol=0)
 
+    @pytest.mark.parametrize("kernel_size", [0, -3, (0, 3), (3, -1)])
+    def test_non_positive_kernel_size(self, kernel_size):
+        with pytest.raises(BaseError, match="Kernel size must be"):
+            get_pascal_kernel_2d(kernel_size)
+
 
 class TestPascalKernel1d(BaseTester):
     @pytest.mark.parametrize("dtype", [torch.int64, torch.bool])
@@ -54,6 +60,11 @@ class TestPascalKernel1d(BaseTester):
         self.assert_close(get_pascal_kernel_1d(5, norm=True, device=device, dtype=dtype), expected)
         raw = row[:, None] * row
         self.assert_close(get_pascal_kernel_2d(5, device=device, dtype=dtype), raw / raw.sum())
+
+    @pytest.mark.parametrize("kernel_size", [0, -1, -3, False, True])
+    def test_non_positive_or_bool_kernel_size(self, kernel_size):
+        with pytest.raises(BaseError, match="Kernel size must be"):
+            get_pascal_kernel_1d(kernel_size)
 
     def test_default_float16(self, device):
         previous_dtype = torch.get_default_dtype()

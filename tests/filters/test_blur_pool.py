@@ -333,6 +333,19 @@ class TestBlurPool(BaseTester):
             BlurPool2D((3, 5))(data)
         assert "Invalid kernel shape. Expect CxC_(out, None)xNxN" in str(errinfo)
 
+    @pytest.mark.parametrize("kernel_size", [0, -3, (0, 3), (3, -1)])
+    @pytest.mark.parametrize("cls", [BlurPool2D, MaxBlurPool2D, EdgeAwareBlurPool2D])
+    def test_non_positive_kernel_size_module(self, cls, kernel_size):
+        with pytest.raises(BaseError, match="Kernel size must be"):
+            cls(kernel_size)
+
+    @pytest.mark.parametrize("kernel_size", [0, -3, (0, 3), (3, -1)])
+    @pytest.mark.parametrize("fn", [blur_pool2d, max_blur_pool2d, edge_aware_blur_pool2d])
+    def test_non_positive_kernel_size_functional(self, fn, kernel_size, device, dtype):
+        data = torch.ones(1, 1, 5, 5, device=device, dtype=dtype)
+        with pytest.raises(BaseError, match="Kernel size must be"):
+            fn(data, kernel_size)
+
     @pytest.mark.parametrize(
         "op",
         [
