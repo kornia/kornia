@@ -194,7 +194,10 @@ class RandomCutMixV2(MixAugmentationBaseV2):
             # indexing, without listing the coordinates of every masked value first. ``out_inputs`` comes before
             # ``input_permute`` because the result takes its memory format from the first image operand, and
             # ``index_select`` does not keep ``channels_last``.
-            mask = bbox_to_mask(_to_device_nonblocking(crop, input.device), size=(height, width)).bool().unsqueeze(1)
+            # A float64 ``beta`` or ``cut_size`` makes the crop float64, which MPS does not support. Crop corners are
+            # whole pixels, so float32 holds them exactly.
+            box = _to_device_nonblocking(crop, input.device, torch.float32)
+            mask = bbox_to_mask(box, size=(height, width)).bool().unsqueeze(1)
             out_inputs = torch.where(~mask, out_inputs, input_permute)
 
         return out_inputs

@@ -388,6 +388,18 @@ class TestRandomCutMixV2(BaseTester):
         assert not torch.equal(out_image, image)  # a cut was pasted, so this is not just the input's layout
         assert out_image.is_contiguous(memory_format=torch.channels_last)
 
+    def test_float64_beta_with_float32_image(self, device):
+        # MPS has no float64, so the float64 crop must be cast before it moves. No float64 tensor is made on the device.
+        torch.manual_seed(0)
+        image = torch.rand(4, 3, 8, 10, device=device, dtype=torch.float32)
+        aug = RandomCutMixV2(beta=torch.tensor(1.0, dtype=torch.float64), p=1.0, use_correct_lambda=True)
+        out_image = aug(image)
+        params = aug._params
+        assert params["crop_src"].dtype == torch.float64
+        assert not torch.equal(out_image, image)
+        replayed = aug(image, params={**params, "crop_src": params["crop_src"].to(torch.float32)})
+        self.assert_close(out_image, replayed, rtol=0.0, atol=0.0)
+
     def test_random_mixup_p0(self, device, dtype):
         torch.manual_seed(76)
         f = RandomCutMixV2(p=0.0, data_keys=["input", "class"], use_correct_lambda=True)
