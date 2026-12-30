@@ -2987,9 +2987,7 @@ def denormalize_homography3d(
           ``bfloat16``, ``float32``, ``float64``): an integer, bool or complex
           ``dst_pix_trans_src_pix`` raises ``TypeCheckError`` (also a
           ``TypeError``) instead of being promoted, so cast it first. Integers
-          would truncate the normalization matrices (the 2-D function still
-          does), and
-          complex dtypes would be inverted in ``float32``
+          would truncate the normalization matrices, and complex dtypes would be inverted in ``float32``
           (``_torch_inverse_cast``), losing ``complex128`` precision
         - ``float16`` and ``bfloat16`` are computed in ``float32`` and rounded once to the input dtype
 

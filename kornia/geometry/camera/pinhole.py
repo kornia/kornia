@@ -158,12 +158,20 @@ class PinholeCamera:
             self._intrinsics = intrinsics.clone()
             self._extrinsics = extrinsics.clone()
         else:
-            for matrix in (intrinsics, extrinsics):
-                if not matrix.is_floating_point() and matrix.dtype not in (torch.int32, torch.int64):
+            for name, matrix in (("intrinsics", intrinsics), ("extrinsics", extrinsics)):
+                if not (
+                    matrix.is_floating_point() or matrix.is_complex() or matrix.dtype in (torch.int32, torch.int64)
+                ):
                     raise TypeCheckError(
-                        f"Expected floating point, int32 or int64 camera matrices. Got {matrix.dtype}.",
+                        f"Unsupported {name} dtype {matrix.dtype}. Expected floating point, complex, int32 or int64.",
                         actual_type=matrix.dtype,
                     )
+            if intrinsics.is_complex() or extrinsics.is_complex():
+                raise TypeCheckError(
+                    "Cannot pair integer and complex camera matrices. "
+                    f"Got intrinsics {intrinsics.dtype} and extrinsics {extrinsics.dtype}.",
+                    actual_type=intrinsics.dtype if intrinsics.is_complex() else extrinsics.dtype,
+                )
             dtype = torch.promote_types(intrinsics.dtype, extrinsics.dtype)
             if not dtype.is_floating_point:
                 dtype = torch.get_default_dtype()

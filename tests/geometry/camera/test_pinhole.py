@@ -1535,12 +1535,29 @@ class TestIntegerCalibration(BaseTester):
 
         self.gradcheck(unproject, (e,))
 
-    @pytest.mark.parametrize("unsupported", [torch.bool, torch.uint8, torch.int16])
-    def test_unsupported_camera_dtype(self, device, unsupported):
+    @pytest.mark.parametrize("unsupported", [torch.bool, torch.uint8, torch.int8, torch.int16])
+    @pytest.mark.parametrize("name", ["intrinsics", "extrinsics"])
+    def test_unsupported_camera_dtype(self, device, unsupported, name):
         eye = torch.eye(4, device=device)[None]
         size = torch.tensor([4], device=device)
-        with pytest.raises(TypeCheckError, match=str(unsupported)):
-            kornia.geometry.camera.PinholeCamera(eye.to(unsupported), eye, size, size)
+        k, e = (eye.to(unsupported), eye) if name == "intrinsics" else (eye, eye.to(unsupported))
+        with pytest.raises(TypeCheckError, match=f"{name}.*{unsupported}") as exc:
+            kornia.geometry.camera.PinholeCamera(k, e, size, size)
+        assert exc.value.actual_type == unsupported
+
+    def test_complex_intrinsics_report_invalid_extrinsics(self, device):
+        eye = torch.eye(4, device=device)[None]
+        size = torch.tensor([4], device=device)
+        with pytest.raises(TypeCheckError, match=r"extrinsics.*torch\.bool") as exc:
+            kornia.geometry.camera.PinholeCamera(eye.cfloat(), eye.bool(), size, size)
+        assert exc.value.actual_type == torch.bool
+
+    @pytest.mark.parametrize("k_dtype, e_dtype", [(torch.complex64, torch.int64), (torch.int32, torch.complex64)])
+    def test_integer_complex_pair_rejected(self, device, k_dtype, e_dtype):
+        eye = torch.eye(4, device=device)[None]
+        size = torch.tensor([4], device=device)
+        with pytest.raises(TypeCheckError, match="integer and complex"):
+            kornia.geometry.camera.PinholeCamera(eye.to(k_dtype), eye.to(e_dtype), size, size)
 
     def test_dynamo_integer_calibration(self, device, torch_optimizer, optimizer_backend):
         if not optimizer_backend or optimizer_backend == "jit":
