@@ -150,7 +150,11 @@ class RandomElasticTransform(AugmentationBase2D):
         flags: Dict[str, Any],
         transform: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Process masks corresponding to the inputs that are transformed."""
+        """Warp masks with the module's corner alignment unless the caller overrides it."""
+        # The container sends None by default. Passing it on would scale x displacements by W/2
+        # even when the image uses (W - 1)/2, and likewise for y.
+        if flags["align_corners"] is None:
+            flags = {**flags, "align_corners": self.flags["align_corners"]}
         return self.apply_transform(input, params=params, flags=flags, transform=transform)
 
     def apply_transform_box(

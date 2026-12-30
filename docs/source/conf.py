@@ -121,85 +121,11 @@ spec.loader.exec_module(generate_export_support)
 generate_export_support.main()
 
 
-def _public_operator_count() -> int:
-    """Public functions and ``nn.Module`` classes defined across kornia's public modules.
-
-    Walks every ``kornia.*`` module without a private path component and counts the functions and
-    ``torch.nn.Module`` subclasses it defines under a public name. Model architecture internals
-    (``kornia.models.*.architecture``) and ``kornia.core`` are left out so the
-    figure is about operators rather than plumbing.
-    """
-    import contextlib
-    import io
-    import pkgutil
-    import warnings
-
-    import torch
-
-    import kornia
-
-    skip = re.compile(r"^kornia\.core(\.|$)|\.architecture(\.|$)")
-    seen: set[tuple[str, str]] = set()
-    with (
-        warnings.catch_warnings(),
-        contextlib.redirect_stdout(io.StringIO()),
-        contextlib.redirect_stderr(io.StringIO()),
-    ):
-        warnings.simplefilter("ignore")
-        for info in pkgutil.walk_packages(kornia.__path__, "kornia.", onerror=lambda name: None):
-            if skip.search(info.name) or any(part.startswith("_") for part in info.name.split(".")[1:]):
-                continue
-            try:
-                module = importlib.import_module(info.name)
-            except Exception as exc:  # noqa: BLE001 - an optional dependency is missing; nothing to count there
-                logger.debug("skipping %s while counting operators: %r", info.name, exc)
-                continue
-            for name, obj in vars(module).items():
-                # Type checks first: attribute access on a ``kornia.core.external.LazyLoader`` would
-                # try to import the optional dependency behind it (raising, or installing it in the "ask" and "auto"
-                # installation modes).
-                if not (inspect.isfunction(obj) or (inspect.isclass(obj) and issubclass(obj, torch.nn.Module))):
-                    continue
-                if name.startswith("_") or obj.__name__ != name:
-                    continue
-                defined_in = getattr(obj, "__module__", "") or ""
-                if defined_in.startswith("kornia.") and not skip.search(defined_in):
-                    seen.add((defined_in, obj.__qualname__))
-    return len(seen)
-
-
-def _landing_page_counts() -> dict[str, str]:
-    """Figures the landing and ONNX pages quote, derived from the library rather than typed in.
-
-    The public-name counts read the stable-core inventory that ``tests/test_api_surface.py`` pins;
-    ``kornia.feature`` and ``kornia.models`` are outside it, so they are counted from the live
-    package and from the model pages under ``docs/source/models/``. Each count names exactly the
-    module the card it appears on links to. ``operators-floor`` is the library-wide total from
-    :func:`_public_operator_count`, floored to the hundred below it so the page can say "1,000+"
-    and stay true between releases.
-    """
-    with open("../../tests/api_surface.json", encoding="utf-8") as handle:
-        surface = {name: len(names) for name, names in json.load(handle).items()}
-    import kornia.feature
-
-    operators = _public_operator_count()
-    model_pages = [entry for entry in os.listdir("models") if entry.endswith(".rst") and entry != "index.rst"]
-    # Every entry here is quoted by a page; a substitution nothing references is dead weight that
-    # reads as an available figure, so add one when a page needs it rather than ahead of time.
-    return {
-        "geometry": str(surface["kornia.geometry"]),
-        "feature": str(len(kornia.feature.__all__)),
-        "filters": str(surface["kornia.filters"]),
-        "augmentation": str(surface["kornia.augmentation"]),
-        "models": str(len(model_pages)),
-        "operators-floor": f"{operators // 100 * 100:,}",
-        "dependents": f"{_adoption['repositories']:,}",
-        "dependent-packages": f"{_adoption['packages']:,}",
-    }
-
-
-# Substitutions such as |count-geometry| and |count-operators-floor| for the landing page.
-rst_epilog = "\n".join(f".. |count-{key}| replace:: {value}" for key, value in _landing_page_counts().items())
+# The About page quotes the adoption snapshot.
+rst_epilog = (
+    f".. |count-dependents| replace:: {_adoption['repositories']:,}\n"
+    f".. |count-dependent-packages| replace:: {_adoption['packages']:,}"
+)
 
 # If extensions (or modules to document with autodoc) are in another directory,
 # add these directories to sys.path here. If the directory is relative to the
@@ -267,8 +193,8 @@ copyright = f"{datetime.now(tz=UTC).year}, {author}"
 # version = 'master (' + kornia.__version__ + ' )'
 version = ""
 
-if "READTHEDOCS" not in os.environ:
-    # if developing locally, use kornia.__version__ as version
+rtd_version = os.environ.get("READTHEDOCS_VERSION")
+if not rtd_version:
     from kornia import __version__
 
     version = __version__
@@ -303,9 +229,13 @@ html_theme = "pydata_sphinx_theme"
 # TODO(jian): make to work with https://docs.kornia.org
 html_baseurl = "https://kornia.readthedocs.io/en/latest/"
 
+docs_version = rtd_version or version
+if rtd_version and os.environ.get("READTHEDOCS_VERSION_TYPE") == "external":
+    docs_version = f"PR #{rtd_version}"
+rst_epilog += f"\n.. |docs-version| replace:: {docs_version}"
+
 # Git ref that the "view/edit source" links and the ``linkcode`` extension point at.
-rtd_version = os.environ.get("READTHEDOCS_VERSION")
-code_ref = rtd_version if rtd_version and rtd_version not in {"latest", "stable"} else "main"
+code_ref = rtd_version if rtd_version and rtd_version != "latest" else "main"
 
 # Changing sidebar title to Kornia
 html_title = "Kornia"
@@ -337,10 +267,12 @@ _PYDATA_THEME_OPTIONS = {
     "show_toc_level": 2,
     "collapse_navigation": False,
     # Right sidebar: page TOC and edit links, with the sponsor box (docs/source/_templates/sponsors.html)
-    # below. The landing page is a designed hero page and carries no right rail at all.
+    # below. The two indexes provide their own navigation.
     "secondary_sidebar_items": {
-        "index": [],
+        # PyData uses the last matching pattern.
         "**": ["page-toc", "edit-this-page", "sourcelink", "sponsors"],
+        "index": [],
+        "api": [],
     },
     "pygments_light_style": "friendly",
     "pygments_dark_style": "monokai",
@@ -389,13 +321,14 @@ NAVBAR_MENUS = {
 
 # Feeds the "Edit this page" button and the source links.
 html_context = {
+    "default_mode": "auto",
     "github_user": "kornia",
     "github_repo": "kornia",
     "github_version": code_ref,
     "doc_path": "docs/source",
 }
-# The landing page has its own card grid; a section sidebar next to it would be empty noise.
-html_sidebars = {"index": []}
+# Keep the regular navigation tree on deeper pages.
+html_sidebars = {"index": [], "api": []}
 
 # html_logo = '_static/img/kornia_logo.svg'
 # html_logo = '_static/img/kornia_logo_only.png'

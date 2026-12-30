@@ -30,4 +30,4 @@ Learn more: https://paperswithcode.com/task/image-stitching/
 .. image:: https://raw.githubusercontent.com/kornia/data/main/panorama/out_panorama.jpg
    :alt: Stitched panorama
 
-Explore with your data: https://colab.research.google.com/github/kornia/tutorials/blob/master/source/image_stitching.ipynb
+Explore with your data: https://colab.research.google.com/github/kornia/tutorials/blob/master/nbs/image_stitching.ipynb

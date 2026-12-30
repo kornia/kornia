@@ -4,10 +4,20 @@ API reference
 .. meta::
    :description: Reference documentation for every public Kornia module: augmentation, color, contrib, core, enhance, feature, filters, geometry, sensors, io, image, losses, models, metrics, morphology, onnx and tracking.
 
-One page per ``kornia`` module, grouped by what you are trying to do. Image operators take batched
-``(B, C, H, W)`` float tensors in ``[0, 1]`` and follow the :doc:`conventions </get-started/conventions>`
-(points, boxes, local features and camera matrices have their own layouts, documented on their pages);
-most functions also have an ``nn.Module`` counterpart.
+.. rst-class:: kornia-index-links
+
+|docs-version| · :doc:`Tensor conventions <get-started/conventions>` · :doc:`Camera conventions <get-started/camera-conventions>`
+
+.. raw:: html
+
+   <form class="kornia-search" action="search.html" role="search" aria-label="API">
+     <input type="search" name="q" placeholder="Find a module, function or task" aria-label="Find a module, function or task" required>
+     <button type="submit">Search all docs</button>
+   </form>
+   <p id="module-empty" role="status" hidden>No matching modules. Search all docs to find a function or class.</p>
+
+Most image operators take ``(B, C, H, W)`` float tensors in ``[0, 1]``.
+Points, boxes, local features and camera matrices have their own layouts.
 
 Image processing
 ----------------

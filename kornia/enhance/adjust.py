@@ -258,7 +258,7 @@ def adjust_saturation(image: torch.Tensor, factor: Union[float, torch.Tensor]) -
         Adjusted image with shape ``(*, 3, H, W)``.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/image_enhancement.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/enhance-adjust_saturation/>`__.
 
     See Also:
         - :func:`adjust_saturation_with_gray_subtraction`: blends with the gray image instead of scaling the HSV
@@ -387,7 +387,7 @@ def adjust_hue(image: torch.Tensor, factor: Union[float, torch.Tensor]) -> torch
         Adjusted image with shape ``(*, 3, H, W)``.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/image_enhancement.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/enhance-adjust_hue/>`__.
 
     See Also:
         - :func:`adjust_hue_raw`: the same shift on an HSV image.
@@ -447,7 +447,7 @@ def adjust_gamma(
         Adjusted image with the shape of ``input``.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/image_enhancement.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/enhance-adjust_gamma/>`__.
 
     .. note::
        The non-negativity check on ``gamma``/``gain`` reads a CPU value during the call and raises
@@ -575,7 +575,7 @@ def adjust_contrast(image: torch.Tensor, factor: Union[float, torch.Tensor], cli
         Adjusted image with the shape of ``image``.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/image_enhancement.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/enhance-adjust_contrast/>`__.
 
     .. note::
        The non-negativity check on ``factor`` reads a CPU value during the call and raises
@@ -709,7 +709,7 @@ def adjust_brightness(
         Adjusted image with the shape of ``image``.
 
     .. note::
-       See a working example `here <https://www.kornia.org/tutorials/nbs/image_enhancement.html>`__.
+       See a working example `here <https://www.kornia.org/playground/ops/enhance-adjust_brightness/>`__.
 
     See Also:
         - :func:`adjust_brightness_accumulative`: multiplies instead of adding.
@@ -1131,22 +1131,26 @@ def posterize(input: torch.Tensor, bits: Union[int, torch.Tensor]) -> torch.Tens
     # Ref: https://github.com/tensorflow/tpu/blob/master/models/official/efficientnet/autoaugment.py#L222
     # Potential approach: implementing kornia.LUT with floating points
     # https://github.com/albumentations-team/albumentations/blob/master/albumentations/augmentations/functional.py#L472
-    # Both shifts read an 8-bit level by truncation; ``_level_scale`` keeps ``k / 255`` rounded a unit low at ``k``.
-    scale = _level_scale(input.dtype)
-
-    def _left_shift(input: torch.Tensor, shift: torch.Tensor) -> torch.Tensor:
-        return ((input * scale).to(torch.uint8) * (2**shift)).to(input.dtype) / 255.0
-
-    def _right_shift(input: torch.Tensor, shift: torch.Tensor) -> torch.Tensor:
-        return (input * scale).to(torch.uint8) / (2**shift).to(input.dtype) / 255.0
-
     def _posterize_one(input: torch.Tensor, bits: torch.Tensor) -> torch.Tensor:
-        # Branchless for torch.compile: the bits==0 / bits==8 special cases guard a uint8
-        # overflow in the shift math, so compute the shift unconditionally and select with
-        # torch.where (verified numerically identical to the branched version for bits 0..8).
+        # The 8-bit level is read by truncation, see ``_level_scale``.
+        level = (input * _level_scale(input.dtype)).to(torch.uint8)
+        # Dropping the low ``8 - bits`` bits rounds the level down to a multiple of ``step``. Unlike a bit mask, this
+        # exports to ONNX below opset 18.
         shift = 8 - bits
-        shifted = _left_shift(_right_shift(input, shift), shift)
-        out = torch.where(bits == 0, torch.zeros_like(input), shifted)
+        if shift.is_floating_point():
+            step = 2**shift
+        else:
+            # ``2**8`` overflows uint8 and ``2**7`` overflows int8.
+            step = (2 ** shift.to(torch.promote_types(shift.dtype, torch.int32))).to(input.dtype)
+        # A GPU may be a few units off in ``2**shift`` or in the division, and ``k * step`` must still give ``k``. The
+        # margin allows for up to four float32 units, as the one in ``_level_scale``.
+        out = level / (step.to(input.dtype) * (1.0 - 2.0**-21))
+        # With uint8, floating ``bits`` multiply in their own dtype: their gradient can overflow in float16.
+        out = out.to(torch.uint8) if shift.is_floating_point() else out.floor()
+        # One operation per line: a single expression would keep one more image-sized result alive.
+        out = out * step
+        out = out.to(input.dtype) / 255.0
+        # Branchless for torch.compile. ``bits=8`` returns the input itself, not its 8-bit level.
         return torch.where(bits == 8, input, out)
 
     if len(bits.shape) == 0 or (len(bits.shape) == 1 and len(bits) == 1):
@@ -1242,11 +1246,10 @@ def sharpness(input: torch.Tensor, factor: Union[float, torch.Tensor]) -> torch.
     degenerate = torch.nn.functional.conv2d(input, kernel, bias=None, stride=1, groups=input.size(1))
     degenerate = _clamp_unit_range(degenerate)
 
-    # For the borders of the resulting image, fill in the values of the original image.
-    mask = torch.ones_like(degenerate)
-    padded_mask = F.pad(mask, [1, 1, 1, 1])
-    padded_degenerate = F.pad(degenerate, [1, 1, 1, 1])
-    result = torch.where(padded_mask == 1, padded_degenerate, input)
+    # For the borders of the resulting image, fill in the values of the original image. The filtered values were
+    # clamped to [0, 1], so padding with -1 marks the border. A filtered NaN is not negative and stays.
+    degenerate = F.pad(degenerate, [1, 1, 1, 1], value=-1.0)
+    result = torch.where(degenerate < 0, input, degenerate)
 
     # Blend the sharpened result with the input. factor may be 0-dim (whole batch) or
     # 1-d (per-sample); reshape to broadcast, then blend branchlessly so the op stays

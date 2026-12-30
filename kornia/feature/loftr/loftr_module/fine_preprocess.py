@@ -18,24 +18,30 @@
 from typing import Any, Dict, Tuple
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 
-def _unfold_at(feat: torch.Tensor, b_ids: torch.Tensor, ids: torch.Tensor, window: int, stride: int) -> torch.Tensor:
-    """Windows ``ids`` of ``F.unfold(feat, window, stride=stride, padding=window // 2)``, as ``(M, window**2, C)``.
+def _unfold_at(
+    feat: torch.Tensor, b_ids: torch.Tensor, ids: torch.Tensor, window: int, stride: int, pad: int
+) -> torch.Tensor:
+    """Gather matched windows of ``F.unfold(feat, window, stride=stride, padding=pad)`` as ``(M, window**2, C)``.
 
-    Gathers only the windows of the matched cells, with the same values and layout as unfolding the whole map and
-    indexing it; the unfolded map is ``window**2`` times larger than ``feat``.
+    Index the feature map directly to avoid copying windows for unmatched cells.
     """
-    pad = window // 2
-    padded = F.pad(feat, (pad, pad, pad, pad))
-    # cell ids index the unfolded grid row-major
-    w_out = (feat.shape[3] + 2 * pad - window) // stride + 1
-    offsets = torch.arange(window, device=ids.device)
+    h, w = feat.shape[-2:]
+    w_out = (w + 2 * pad - window) // stride + 1
+    offsets = torch.arange(window, device=ids.device) - pad
     rows = ((ids // w_out) * stride)[:, None] + offsets
     cols = ((ids % w_out) * stride)[:, None] + offsets
-    windows = padded[b_ids[:, None, None], :, rows[:, :, None], cols[:, None, :]]  # (M, window, window, C)
+    # Pad the selected windows instead of copying the entire feature map. Clamp only for the read,
+    # then zero the out-of-image entries so they contribute no gradient to the edge pixels.
+    valid: torch.Tensor | None = None
+    if pad:
+        valid = ((rows >= 0) & (rows < h))[:, :, None] & ((cols >= 0) & (cols < w))[:, None, :]
+        rows, cols = rows.clamp(0, h - 1), cols.clamp(0, w - 1)
+    windows = feat[b_ids[:, None, None], :, rows[:, :, None], cols[:, None, :]]  # (M, window, window, C)
+    if valid is not None:
+        windows.masked_fill_(~valid[..., None], 0)
     return windows.reshape(ids.shape[0], window * window, feat.shape[1])
 
 
@@ -101,8 +107,8 @@ class FinePreprocess(nn.Module):
             return feat0, feat1
 
         # 1. crop the local windows of the predicted matches
-        feat_f0_unfold = _unfold_at(feat_f0, data["b_ids"], data["i_ids"], W, stride)  # [n, ww, cf]
-        feat_f1_unfold = _unfold_at(feat_f1, data["b_ids"], data["j_ids"], W, stride)
+        feat_f0_unfold = _unfold_at(feat_f0, data["b_ids"], data["i_ids"], W, stride, W // 2)
+        feat_f1_unfold = _unfold_at(feat_f1, data["b_ids"], data["j_ids"], W, stride, W // 2)
 
         # option: use coarse-level loftr feature as context: concat and linear
         if self.cat_c_feat:

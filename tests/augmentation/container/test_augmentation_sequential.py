@@ -3714,6 +3714,22 @@ class TestConventionAugmentationSequential(BaseTester):
         with pytest.raises(NotImplementedError, match=r"RandomThinPlateSpline.*mask.*4420"):
             K.AugmentationSequential(K.RandomThinPlateSpline(p=p), data_keys=["input", "mask"])(image, mask)
 
+    def test_tps_mask_precheck_follows_selected_draw(self, device, dtype):
+        image = torch.zeros(1, 1, 6, 8, device=device, dtype=dtype)
+        mask = torch.zeros(1, 1, 6, 8, device=device, dtype=dtype)
+        mask[..., 0] = 1
+        tps = K.RandomThinPlateSpline(p=1)
+        flip = K.RandomHorizontalFlip(p=1)
+        nested = K.ImageSequential(tps, flip, random_apply=1, random_apply_weights=[1.0, 0.0])
+        seq = K.AugmentationSequential(nested, data_keys=["input", "mask"])
+        with pytest.raises(NotImplementedError, match=r"RandomThinPlateSpline.*mask.*4420"):
+            seq(image, mask)
+        # A supplied draw that selects only the flip must not be rejected by the configured TPS child.
+        flip_params = ParamItem("RandomHorizontalFlip_1", flip.forward_parameters(image.shape))
+        params = [ParamItem("ImageSequential_0", [flip_params])]
+        _, output_mask = seq(image, mask, params=params)
+        self.assert_close(output_mask, mask.flip(-1), atol=0, rtol=0)
+
     @pytest.mark.parametrize("method", ["apply_transform_mask", "apply_non_transform_mask"])
     def test_unsupported_non_rigid_mask_hooks_report_augmentation_4420(self, method, device, dtype):
         # The container calls the transform hook first even at p=0, so exercise the skipped-input hook directly.
@@ -3900,7 +3916,7 @@ class TestConventionAugmentationSequential(BaseTester):
             p=p,
         )
 
-    @pytest.mark.parametrize("augmentation", ["RandomElasticTransform", "RandomThinPlateSpline", "RandomFisheye"])
+    @pytest.mark.parametrize("augmentation", ["RandomElasticTransform", "RandomFisheye"])
     @pytest.mark.parametrize("data_key", ["keypoints", "bbox", "bbox_xyxy", "bbox_xywh"])
     @pytest.mark.parametrize("p", [0.0, 1.0])
     def test_non_rigid_augmentation_refuses_keypoints_and_boxes_4420(self, augmentation, data_key, p, device, dtype):
@@ -3943,9 +3959,14 @@ class TestConventionAugmentationSequential(BaseTester):
             aug(image, keypoints)
 
     def test_non_rigid_refusal_lists_every_unhandled_augmentation_4420(self):
-        # The container moves keypoints and boxes through rigid, intensity and mix children only; a shipped 2D
-        # augmentation outside them would return the coordinates unchanged, so it must be refused.
-        handled = (K.RigidAffineAugmentationBase2D, K.IntensityAugmentationBase2D, K.MixAugmentationBaseV2)
+        # The container moves keypoints and boxes through these children only; a shipped 2D augmentation outside them
+        # would return the coordinates unchanged, so it must be refused.
+        handled = (
+            K.RigidAffineAugmentationBase2D,
+            K.IntensityAugmentationBase2D,
+            K.MixAugmentationBaseV2,
+            K.RandomThinPlateSpline,
+        )
         unhandled = {
             cls
             for cls in vars(K).values()
@@ -3962,6 +3983,86 @@ class TestConventionAugmentationSequential(BaseTester):
         boxes = Boxes.from_tensor(torch.tensor([[[0.0, 0.0, 3.0, 2.0]]], device=device, dtype=dtype))
         with pytest.raises(NotImplementedError, match=r"RandomElasticTransform does not support box inputs.*4420"):
             aug.apply_transform_box(boxes, {}, aug.flags)
+
+    @pytest.mark.parametrize(
+        "align_corners,image_override,mask_override,image_col,mask_col",
+        [
+            (True, None, None, 2, 2),
+            (False, None, None, 1, 1),
+            (True, None, False, 2, 1),
+            (False, None, True, 1, 2),
+            (True, False, None, 1, 1),
+            (False, True, None, 2, 2),
+            (True, False, True, 1, 2),
+            (False, True, False, 2, 1),
+        ],
+    )
+    def test_convention_elastic_mask_align_corners(
+        self, align_corners, image_override, mask_override, image_col, mask_col, device, dtype
+    ):
+        # With width 6 a displacement of 0.55 samples 1.375 pixels to the right for aligned corners
+        # and 1.65 otherwise. Nearest moves the stripe at x=3 left by one or two pixels respectively.
+        image = torch.zeros(1, 1, 5, 6, device=device, dtype=dtype)
+        image[..., 3] = 1
+        extra_args = None
+        if image_override is not None or mask_override is not None:
+            extra_args = {DataKey.MASK: {"resample": "nearest", "align_corners": mask_override}}
+            if image_override is not None:
+                extra_args[DataKey.INPUT] = {"align_corners": image_override}
+        aug = K.AugmentationSequential(
+            K.RandomElasticTransform(
+                kernel_size=(1, 1), alpha=(0.55, 0.0), resample="nearest", align_corners=align_corners, p=1.0
+            ),
+            data_keys=["input", "mask"],
+            extra_args=extra_args,
+        )
+        params = aug.forward_parameters(image.shape)
+        params[0].data["noise"].fill_(1.0)
+        output, mask = aug(image, image.clone(), params=params)
+        expected = torch.zeros_like(image)
+        expected[..., image_col] = 1
+        self.assert_close(output, expected)
+        expected_mask = torch.zeros_like(image)
+        expected_mask[..., mask_col] = 1
+        self.assert_close(mask, expected_mask)
+
+    def test_nested_elastic_masks_replay_image_alignment(self, device, dtype):
+        # The image override reaches the elastic child even in mask-only replay before the first image call.
+        child = K.RandomElasticTransform(
+            kernel_size=(1, 1), alpha=(0.55, 0.0), resample="nearest", align_corners=True, p=1.0
+        )
+        # The affine sibling keeps its own mask alignment. Reflection makes the two settings differ at (0, 0).
+        sibling = K.RandomAffine(
+            degrees=(45.0, 45.0), padding_mode="reflection", resample="nearest", align_corners=True, p=1.0
+        )
+        aug = K.AugmentationSequential(
+            K.ImageSequential(child, sibling),
+            data_keys=["input", "mask"],
+            extra_args={DataKey.INPUT: {"align_corners": False}, DataKey.MASK: {"resample": "nearest"}},
+        )
+        image = torch.zeros(1, 1, 5, 6, device=device, dtype=dtype)
+        image[..., 3] = 1
+        params = aug.forward_parameters(image.shape)
+        params[0].data[0].data["noise"].fill_(1.0)
+        replay = aug(image, data_keys=["mask"], params=params)
+        output, masks = aug(image, [image[0]], params=params)
+
+        # The elastic shift puts the stripe at x = 3 - round(0.55 * 6 / 2) = 1. Undo the clockwise
+        # 45-degree rotation about (2.5, 2): the source column is u = 2.5 + (x + y - 4.5) / sqrt(2).
+        # round(u) == 1 for x + y in {2, 3}. At (0, 0), u = -0.682 reflects about -0.5 to -0.318
+        # for the image (column 0) and about 0 to 0.682 for the mask (column 1).
+        expected_image = image.new_tensor(
+            [[0, 0, 1, 1, 0, 0], [0, 1, 1, 0, 0, 0], [1, 1, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0]]
+        ).reshape_as(image)
+        expected_mask = image.new_tensor(
+            [[1, 0, 1, 1, 0, 0], [0, 1, 1, 0, 0, 0], [1, 1, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0]]
+        ).reshape_as(image)
+        self.assert_close(output, expected_image)
+        self.assert_close(replay, expected_mask)
+        self.assert_close(masks[0], expected_mask)
+        assert child.flags["align_corners"] is True
+        assert sibling.flags["align_corners"] is True
+        assert "align_corners" not in aug.extra_args[DataKey.MASK]
 
     def test_convention_non_rigid_augmentation_masks_4420(self, device, dtype):
         # Seed zero and a checkerboard with a stronger displacement expose both the image and mask warp.

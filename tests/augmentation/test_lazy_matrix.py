@@ -29,6 +29,7 @@ import pytest
 import torch
 
 import kornia.augmentation as K
+from kornia.constants import DataKey
 
 from testing.base import BaseTester
 
@@ -142,6 +143,107 @@ class TestLazyMatrixState(BaseTester):
             dtype=dtype,
         )
         self.assert_close(augmentation.transform_matrix, expected)
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_container_pixel_dependent_matrix_with_image_gate(self, device, dtype, nested):
+        augmentation = ContentAwareFlip(p=1.0)
+        dark = torch.linspace(0, 0.4, 24, device=device, dtype=dtype).reshape(1, 1, 4, 6)
+        image = torch.cat([dark, dark + 0.6])
+        points = image.new_tensor([[[1.0, 2.0]], [[1.0, 2.0]]])
+        gate = torch.ones(2, device=device)
+        seq = K.AugmentationSequential(
+            K.ImageSequential(augmentation) if nested else augmentation,
+            data_keys=["input", "keypoints"],
+            extra_args={DataKey.INPUT: {"batch_prob": gate}},
+        )
+        params = seq.forward_parameters(image.shape)
+        leaf = params[0].data[0].data if nested else params[0].data
+        leaf["batch_prob"] = torch.zeros_like(gate)
+        output, moved = seq(image, points, params=params)
+        expected = points.new_tensor([[[1.0, 2.0]], [[4.0, 2.0]]])
+        self.assert_close(output, torch.cat([dark, (dark + 0.6).flip(-1)]))
+        self.assert_close(moved, expected)
+        self.assert_close(seq(points, params=params, data_keys=["keypoints"]), expected)
+        self.assert_close(seq.inverse(moved, params=params, data_keys=["keypoints"]), points)
+        assert leaf["batch_prob"].tolist() == [0, 0]
+
+    @pytest.mark.parametrize("layout", ["direct", "nested", "repeated"])
+    @pytest.mark.parametrize("explicit_annotation", [False, True])
+    @pytest.mark.parametrize("as_list", [False, True])
+    def test_pixel_dependent_matrix_with_non_gate_override(self, device, dtype, layout, explicit_annotation, as_list):
+        class ContentAwareAffine(K.RandomAffine):
+            def compute_transformation(self, input, params, flags):
+                matrix = super().compute_transformation(input, params, flags)
+                selected = input.mean(dim=(1, 2, 3)) > 0.5
+                return torch.where(selected[:, None, None], matrix, self.identity_matrix(input))
+
+        dark = torch.zeros(1, 1, 7, 7, device=device, dtype=dtype)
+        dark[:, :, 3, 1] = 0.4
+        image = torch.cat([dark, dark + 0.6])
+        points = image.new_tensor([[[1.0, 3.0]], [[1.0, 3.0]]])
+        center = image.new_tensor([[3.0, 3.0], [3.0, 3.0]])
+        child = ContentAwareAffine((90.0, 90.0), p=0.5)
+        options = {DataKey.INPUT: {"center": center}}
+        if explicit_annotation:
+            options[DataKey.KEYPOINTS] = {"center": center}
+            options[DataKey.MASK] = {"center": center}
+        seq = K.AugmentationSequential(
+            (
+                K.ImageSequential(child, random_apply=2)
+                if layout == "repeated"
+                else K.ImageSequential(child)
+                if layout == "nested"
+                else child
+            ),
+            data_keys=["input", "keypoints", "mask"],
+            extra_args=options,
+        )
+        params = seq.forward_parameters(image.shape)
+        leaves = [params[0].data] if layout == "direct" else [item.data for item in params[0].data]
+        assert len(leaves) == (2 if layout == "repeated" else 1)
+        for leaf in leaves:
+            leaf["batch_prob"].fill_(1.0)
+            leaf["center"].zero_()
+        mask = torch.zeros_like(image)
+        mask[:, :, 3, 1] = 1.0
+        out, moved, labels = seq(image, points, list(mask) if as_list else mask, params=params)
+        expected_index = 26 if layout == "repeated" else 10
+        expected_point = [5.0, 3.0] if layout == "repeated" else [3.0, 1.0]
+        assert out.flatten(1).argmax(-1).tolist() == [22, expected_index]
+        self.assert_close(moved, points.new_tensor([[[1.0, 3.0]], [expected_point]]))
+        assert (torch.cat(labels) if as_list else labels).flatten(1).argmax(-1).tolist() == [22, expected_index]
+        if layout != "repeated":
+            self.assert_close(seq(points, params=params, data_keys=["keypoints"]), moved)
+            self.assert_close(seq.inverse(moved, params=params, data_keys=["keypoints"]), points)
+        assert all(torch.count_nonzero(leaf["center"]) == 0 for leaf in leaves)
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_inference_override_edit_invalidates_effective_matrix(self, device, dtype, nested):
+        with torch.inference_mode():
+            image = torch.zeros(1, 1, 7, 7, device=device, dtype=dtype)
+            image[:, 0, 3, 1] = 1
+            angle = image.new_tensor([90.0])
+            points = image.new_tensor([[[1.0, 3.0]]])
+            child = K.RandomAffine((0.0, 0.0), p=0.5)
+            seq = K.AugmentationSequential(
+                K.ImageSequential(child) if nested else child,
+                data_keys=["input", "mask", "keypoints"],
+                extra_args={
+                    DataKey.INPUT: {"angle": angle},
+                    DataKey.MASK: {"angle": angle},
+                    DataKey.KEYPOINTS: {"angle": angle},
+                },
+            )
+            params = seq.forward_parameters(image.shape)
+            leaf = params[0].data[0].data if nested else params[0].data
+            leaf["batch_prob"].fill_(1.0)
+            _, mask, moved = seq(image, image.clone(), points, params=params)
+            assert mask.flatten().argmax().item() == 10
+            self.assert_close(moved, points.new_tensor([[[3.0, 1.0]]]))
+            angle.fill_(-90.0)
+            mask, moved = seq(image.clone(), points, params=params, data_keys=["mask", "keypoints"])
+            assert mask.flatten().argmax().item() == 38
+            self.assert_close(moved, points.new_tensor([[[3.0, 5.0]]]))
 
     @pytest.mark.parametrize(
         "method_name",

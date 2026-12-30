@@ -27,7 +27,7 @@ from typing import Any, ClassVar, Optional
 import torch
 
 from kornia.core.download import hf_url, load_state_dict_from_url
-from kornia.core.mixin.onnx import ONNXExportMixin
+from kornia.core.mixin.onnx import ONNXExportMixin, _uses_dynamic_shapes
 from kornia.models.base import ModelBase
 from kornia.models.rt_detr.architecture.hgnetv2 import PPHGNetV2
 from kornia.models.rt_detr.architecture.hybrid_encoder import HybridEncoder
@@ -339,8 +339,8 @@ class RTDETR(ONNXExportMixin, ModelBase[RTDETRConfig]):
         RT-DETR's :meth:`forward` returns ``(logits, boxes)`` — a two-output model.
         The base :class:`~kornia.core.mixin.onnx.ONNXExportMixin` defaults to a single
         ``"output"`` name, which mismatches the actual graph. This override provides
-        ``output_names=["pred_logits", "pred_boxes"]`` and sets per-output dynamic axes
-        for the batch dimension.
+        ``output_names=["pred_logits", "pred_boxes"]`` and exports a dynamic batch. On the
+        legacy exporter, the batch axes of both outputs use the input's batch name.
 
         Args:
             onnx_name: Path for the saved ``.onnx`` file. Defaults to
@@ -358,11 +358,9 @@ class RTDETR(ONNXExportMixin, ModelBase[RTDETRConfig]):
         """
         if kwargs.get("output_names") is None:  # absent, or ``torch.onnx.export``'s own default of None
             kwargs["output_names"] = list(self.ONNX_OUTPUT_NAMES)
-        # keyed by the names the graph gets, the caller's if given
-        kwargs.setdefault(
-            "dynamic_axes",
-            {"input": {0: "batch"}, **{name: {0: "batch"} for name in kwargs["output_names"]}},
-        )
+        if not _uses_dynamic_shapes(kwargs) and "dynamic_axes" not in kwargs and "dynamic_shapes" not in kwargs:
+            # keyed by the names the graph gets, the caller's if given
+            kwargs["dynamic_axes"] = {"input": {0: "batch"}, **{name: {0: "batch"} for name in kwargs["output_names"]}}
         if pseudo_shape is None:
             pseudo_shape = [1, 3, 640, 640]
         return super().to_onnx(

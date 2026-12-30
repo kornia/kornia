@@ -101,6 +101,7 @@ def _dims(value_info) -> list:
 
 
 @pytest.mark.timeout(120)
+@pytest.mark.filterwarnings("error:.*dynamic_axes")
 @pytest.mark.parametrize("export_kwargs", _EXPORTERS)
 def test_rtdetr_onnx_matches_eager_at_other_batches(tmp_path, export_kwargs):
     """``RTDETR.to_onnx`` writes the model it returns, with its two outputs by name, and keeps the batch dynamic.
@@ -111,13 +112,39 @@ def test_rtdetr_onnx_matches_eager_at_other_batches(tmp_path, export_kwargs):
     onnx = pytest.importorskip("onnx")
     model = _small_rtdetr()
     onnx_path = tmp_path / "rtdetr.onnx"
+    # Dynamo warns when it has to convert legacy dynamic_axes to dynamic_shapes (#6754).
     op = model.to_onnx(save=True, onnx_name=str(onnx_path), pseudo_shape=[1, 3, 96, 128], **export_kwargs)
 
     assert isinstance(op, onnx.ModelProto)
     assert onnx.load(str(onnx_path)) == op
     assert [o.name for o in op.graph.output] == ["pred_logits", "pred_boxes"]
+    batch = _dims(op.graph.input[0])[0]
+    assert isinstance(batch, str)
+    assert [_dims(output)[0] for output in op.graph.output] == [batch, batch]
     for images in _images([(1, 96, 128), (3, 96, 128)]):
         _check_onnx_against_eager(op, model, images)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"dynamic_axes": {"input": {0: "custom"}}},
+        {"dynamic_shapes": ({0: "custom"},)},
+    ],
+)
+@pytest.mark.parametrize("dynamo", [False, True])
+def test_rtdetr_onnx_preserves_caller_dynamic_options(monkeypatch, override, dynamo):
+    """Explicit dynamic settings are forwarded without adding a conflicting default."""
+    from kornia.core.mixin.onnx import ONNXExportMixin
+
+    received = {}
+
+    def capture(self, **kwargs):
+        received.update(kwargs)
+
+    monkeypatch.setattr(ONNXExportMixin, "to_onnx", capture)
+    _small_rtdetr().to_onnx(save=False, dynamo=dynamo, **override)
+    assert {key: received[key] for key in ("dynamic_axes", "dynamic_shapes") if key in received} == override
 
 
 @pytest.mark.timeout(120)

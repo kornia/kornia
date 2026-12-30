@@ -64,7 +64,7 @@ class ZCAWhitening(nn.Module):
     .. note::
        The fit takes an SVD of the covariance, whose backward step yields NaNs if the singular values are not unique,
        see :func:`torch.svd`. A working example is in the `ZCA whitening tutorial
-       <https://colab.sandbox.google.com/github/kornia/tutorials/blob/master/source/zca_whitening.ipynb>`__.
+       <https://colab.research.google.com/github/kornia/tutorials/blob/master/nbs/zca_whitening.ipynb>`__.
 
     See Also:
         - :func:`zca_whiten`: fits and whitens in one call.
