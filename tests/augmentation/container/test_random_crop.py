@@ -44,9 +44,13 @@ class TestRandomCropAnnotations(BaseTester):
         params = [ParamItem(name, oversized_random_crop_params(crop, x.shape)) for name, crop in seq.named_children()]
 
         out, out_boxes = seq(x, boxes, params=params)
-        x_offset = out[0, 0, 0, 0]
-
-        self.assert_close(out_boxes[0, 0, [0, 2]], boxes[0, 0, [0, 2]] - x_offset)
+        # Slice mode crops at the integer start. The ramp and the boxes are stored in the image dtype, so a
+        # bfloat16 start such as 439 is checked in float32 and rounded back, rather than against the ramp
+        # value 440 that the half pixel holds.
+        start = params[0].data["src"][0, 0, 0]
+        self.assert_close(out[0, 0, 0, 0], x[0, 0, 0, int(start.item())])
+        expected_x = (boxes[0, 0, [0, 2]].float() - start.float()).to(dtype)
+        self.assert_close(out_boxes[0, 0, [0, 2]], expected_x)
 
     @pytest.mark.parametrize(
         ("input_size", "size"),
@@ -179,7 +183,10 @@ class TestRandomCropAnnotations(BaseTester):
 
         for actual, expected in zip(output, originals):
             self.assert_close(actual, expected, rtol=0, atol=0)
-        self.assert_close(crop.transform_matrix, torch.eye(3, device=device, dtype=dtype).expand(batch_size, 3, 3))
+        self.assert_close(
+            crop.transform_matrix,
+            torch.eye(3, device=device, dtype=crop.transform_matrix.dtype).expand(batch_size, 3, 3),
+        )
         replay = seq(*inputs, params=saved_params)
         for actual, expected in zip(replay, originals):
             self.assert_close(actual, expected, rtol=0, atol=0)
@@ -430,7 +437,9 @@ class TestRandomCropPaddingMatrix(BaseTester):
         expected = padded[..., 1 : size[0] + 1, 1 : size[1] + 1].clone()
         expected[0] = image[0]
         self.assert_close(output, expected, rtol=0, atol=0)
-        matrix = image.new_tensor([[[1, 0, 0], [0, 1, 0], [0, 0, 1]], [[1, 0, 0], [0, 1, 1], [0, 0, 1]]])
+        matrix = image.new_tensor([[[1, 0, 0], [0, 1, 0], [0, 0, 1]], [[1, 0, 0], [0, 1, 1], [0, 0, 1]]]).to(
+            crop.transform_matrix.dtype
+        )
         self.assert_close(crop.transform_matrix, matrix, rtol=0, atol=0)
 
     @pytest.mark.parametrize("mode", ["slice", "resample"])
@@ -460,17 +469,17 @@ class TestRandomCropPaddingMatrix(BaseTester):
         output, out_points, out_boxes = seq(image, points, boxes)
         matrix = seq.transform_matrix.clone()
         params = deepcopy(seq._params)
-        homogeneous = torch.cat([points, torch.ones_like(points[..., :1])], -1)
+        homogeneous = torch.cat([points, torch.ones_like(points[..., :1])], -1).to(matrix.dtype)
         mapped = (homogeneous @ matrix.transpose(-1, -2))[..., :2]
-        self.assert_close(out_points, mapped)
-        box_homogeneous = torch.cat([boxes[:, 0], torch.ones_like(boxes[:, 0, :, :1])], -1)
+        self.assert_close(out_points, mapped.to(out_points.dtype))
+        box_homogeneous = torch.cat([boxes[:, 0], torch.ones_like(boxes[:, 0, :, :1])], -1).to(matrix.dtype)
         mapped_boxes = (box_homogeneous @ matrix.transpose(-1, -2))[..., :2]
         # Tensor-form boxes reorder corners after a flip; compare their coordinate bounds.
-        self.assert_close(out_boxes[:, 0].amin(1), mapped_boxes.amin(1))
-        self.assert_close(out_boxes[:, 0].amax(1), mapped_boxes.amax(1))
+        self.assert_close(out_boxes[:, 0].amin(1), mapped_boxes.amin(1).to(out_boxes.dtype))
+        self.assert_close(out_boxes[:, 0].amax(1), mapped_boxes.amax(1).to(out_boxes.dtype))
         for row in range(2):
             y, x = divmod(output[row, 0].argmax().item(), size[1])
-            self.assert_close(mapped[row, 0], image.new_tensor([x, y]), rtol=0, atol=0)
+            self.assert_close(mapped[row, 0].to(dtype), image.new_tensor([x, y]), rtol=0, atol=0)
             assert output[row, 0, y, x] == 1
         if same_on_batch:
             self.assert_close(crop.transform_matrix[0], crop.transform_matrix[1], rtol=0, atol=0)

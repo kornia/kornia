@@ -22,7 +22,7 @@ import torch
 from kornia.augmentation import random_generator as rg
 from kornia.augmentation._2d.geometric.base import GeometricAugmentationBase2D
 from kornia.constants import Resample
-from kornia.core.utils import _to_device_nonblocking
+from kornia.core.utils import _samples_half_in_float32, _to_device_nonblocking
 from kornia.geometry.transform import crop_by_transform_mat
 from kornia.geometry.transform.crop2d import _crop_translation
 
@@ -133,8 +133,10 @@ class CenterCrop(GeometricAugmentationBase2D):
         self, input: torch.Tensor, params: Dict[str, torch.Tensor], flags: Dict[str, Any]
     ) -> torch.Tensor:
         if flags["cropping_mode"] in ("resample", "slice"):
-            src = _to_device_nonblocking(params["src"], input.device, input.dtype)
-            dst = _to_device_nonblocking(params["dst"], input.device, input.dtype)
+            # Half corners cannot hold a start past 256 (bfloat16) or 2048 (float16), so the matrix stays float32.
+            coord_dtype = torch.promote_types(input.dtype, torch.float32)
+            src = _to_device_nonblocking(params["src"], input.device, coord_dtype)
+            dst = _to_device_nonblocking(params["dst"], input.device, coord_dtype)
             transform = _crop_translation(src, dst)
             return transform.expand(input.shape[0], -1, -1)
         raise NotImplementedError(f"Not supported type: {flags['cropping_mode']}.")
@@ -150,6 +152,10 @@ class CenterCrop(GeometricAugmentationBase2D):
             if not isinstance(transform, torch.Tensor):
                 raise TypeError(f"Expected the `transform` be a torch.Tensor. Got {type(transform)}.")
 
+            # crop_by_transform_mat casts the matrix to the image dtype, which would round the float32 crop again.
+            out_dtype = input.dtype
+            if _samples_half_in_float32(input):
+                input = input.float()
             return crop_by_transform_mat(
                 input,
                 transform[:, :2, :],
@@ -157,7 +163,7 @@ class CenterCrop(GeometricAugmentationBase2D):
                 flags["resample"].name.lower(),
                 "zeros",
                 flags["align_corners"],
-            )
+            ).to(out_dtype)
         if flags["cropping_mode"] == "slice":  # uses advanced slicing to crop
             # A centered crop of a static size is deterministic: the crop box is uniform across
             # the batch and depends only on the (symbolic) input shape, so slice directly instead
@@ -186,6 +192,9 @@ class CenterCrop(GeometricAugmentationBase2D):
             size = self.size
         if not isinstance(transform, torch.Tensor):
             raise TypeError(f"Expected the `transform` be a torch.Tensor. Got {type(transform)}.")
+        out_dtype = input.dtype
+        if _samples_half_in_float32(input):
+            input = input.float()
         return crop_by_transform_mat(
             input,
             transform[:, :2, :],
@@ -193,4 +202,4 @@ class CenterCrop(GeometricAugmentationBase2D):
             flags["resample"].name.lower(),
             flags["padding_mode"],
             flags["align_corners"],
-        )
+        ).to(out_dtype)

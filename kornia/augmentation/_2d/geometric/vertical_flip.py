@@ -20,7 +20,7 @@ from typing import Any, Dict, Optional, Tuple
 import torch
 
 from kornia.augmentation._2d.base import _input_metadata_only
-from kornia.augmentation._2d.geometric.base import GeometricAugmentationBase2D
+from kornia.augmentation._2d.geometric.base import GeometricAugmentationBase2D, _flip_matrix_dtype
 from kornia.core.ops import _device_literal
 from kornia.core.utils import _to_device_nonblocking
 from kornia.geometry.transform import vflip
@@ -87,15 +87,12 @@ class RandomVerticalFlip(GeometricAugmentationBase2D):
     def compute_transformation(
         self, input: torch.Tensor, params: Dict[str, torch.Tensor], flags: Dict[str, Any]
     ) -> torch.Tensor:
-        # Build the 3x3 flip matrix as a literal filled on the device plus the (tensor) height, rather than
-        # `int(h)`, which lowers to `.item()` and breaks torch.compile fullgraph, or a `torch.tensor` literal,
-        # which copies from the host and waits for the queued kernels. Entry [1, 2] becomes `-1 + h` in the input
-        # dtype, as before.
-        h = _to_device_nonblocking(params["forward_input_shape"][-2], input.device, input.dtype)
+        height = params["forward_input_shape"][-2]
+        coord_dtype = _flip_matrix_dtype(input, height)
         flip_mat: torch.Tensor = _device_literal(
-            [[1.0, 0.0, 0.0], [0.0, -1.0, -1.0], [0.0, 0.0, 1.0]], device=input.device, dtype=input.dtype
+            [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]], device=input.device, dtype=coord_dtype
         )
-        flip_mat[1, 2] = flip_mat[1, 2] + h
+        flip_mat[1, 2] = _to_device_nonblocking(height - 1, input.device, coord_dtype)
 
         return flip_mat.expand(input.shape[0], 3, 3)
 

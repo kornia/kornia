@@ -735,7 +735,8 @@ class TestAugmentationAudit(BaseTester):
         # Public matrices include padding; the dynamic gate leaves skipped rows as identity.
         public_shift = image.new_tensor([pad[0] - x, pad[2] - y]).expand(2, -1)
         public_shift = torch.where(selected[:, None], public_shift, 0)
-        self.assert_close(module.transform_matrix[:, :2, 2], public_shift)
+        # Half crop matrices stay float32 so a start the image dtype cannot hold is recorded exactly.
+        self.assert_close(module.transform_matrix[:, :2, 2], public_shift.to(module.transform_matrix.dtype))
         # Labels follow the same decision as the image and the matrix.
         self.assert_close(outputs[1], points + public_shift[:, None])
         self.assert_close(outputs[2].data, boxes.data + public_shift[:, None, None])

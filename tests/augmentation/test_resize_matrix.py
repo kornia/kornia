@@ -73,20 +73,22 @@ class TestResizeMatrix(BaseTester):
         out = aug(image, params=params)
         assert aug._transform_matrix is None  # construction remains lazy
         matrix = aug.transform_matrix
-        assert matrix.dtype == dtype
+        # Half crop matrices stay float32: bfloat16 cannot hold a start of 257, so -257 would record as -256.
+        matrix_dtype = torch.promote_types(dtype, torch.float32) if kind == "crop" else dtype
+        assert matrix.dtype == matrix_dtype
         assert matrix.device == image.device
         assert matrix.shape == (2, 3, 3)
         assert aug.transform_matrix is matrix
-        src = params["src"].to(image)
+        src = params["src"].to(device=device, dtype=matrix_dtype)
         origin = src[:, 0]
         extent = src[:, 2] - origin
         h, w = out.shape[-2:]
-        lengths = image.new_tensor([w, h])
+        lengths = torch.tensor([w, h], device=device, dtype=matrix_dtype)
         scales = (lengths - 1) / extent if align_corners else lengths / (extent + 1)
         offsets = -origin * scales
         if not align_corners:
             offsets = offsets + (scales - 1) / 2
-        expected = torch.eye(3, device=device, dtype=dtype).repeat(2, 1, 1)
+        expected = torch.eye(3, device=device, dtype=matrix_dtype).repeat(2, 1, 1)
         expected[:, 0, 0], expected[:, 1, 1] = scales.unbind(-1)
         expected[:, :2, 2] = offsets
         tolerance = {"atol": 1e-12, "rtol": 1e-12} if dtype == torch.float64 else {}
@@ -110,7 +112,13 @@ class TestResizeMatrix(BaseTester):
         params["src"] = image.new_tensor([[[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]]]).repeat(2, 1, 1)
         out = aug(image, params=params)
         sx, sy = size[1] / w, size[0] / h
-        expected = image.new_tensor([[sx, 0, (sx - 1) / 2], [0, sy, (sy - 1) / 2], [0, 0, 1]])
+        matrix_dtype = torch.promote_types(dtype, torch.float32) if kind == "crop" else dtype
+        assert aug.transform_matrix.dtype == matrix_dtype
+        expected = torch.tensor(
+            [[sx, 0, (sx - 1) / 2], [0, sy, (sy - 1) / 2], [0, 0, 1]],
+            device=device,
+            dtype=matrix_dtype,
+        )
         self.assert_close(aug.transform_matrix, expected.expand(2, -1, -1))
         self.assert_close(out, torch.nn.functional.interpolate(image, size, mode="bilinear", align_corners=False))
 
@@ -154,7 +162,12 @@ class TestResizeMatrix(BaseTester):
         aug = K.RandomResizedCrop((4, 6), cropping_mode="resample", align_corners=align_corners)
         params = aug.forward_parameters(image.shape)
         output = aug(image, params=params)
-        expected = get_perspective_transform(params["src"].to(image), params["dst"].to(image))
+        matrix_dtype = torch.promote_types(dtype, torch.float32)
+        assert aug.transform_matrix.dtype == matrix_dtype
+        expected = get_perspective_transform(
+            params["src"].to(device=device, dtype=matrix_dtype),
+            params["dst"].to(device=device, dtype=matrix_dtype),
+        )
         self.assert_close(aug.transform_matrix, expected, atol=0, rtol=0)
         # Slice/resample agree for corner alignment; False intentionally uses distinct grids.
         if align_corners and dtype in (torch.float32, torch.float64):
@@ -175,9 +188,13 @@ class TestResizeMatrix(BaseTester):
             )
         aug(image, params=params, resample=Resample.get(resample))
         src, dst = aug._params["src"], aug._params["dst"]
+        matrix_dtype = torch.promote_types(dtype, torch.float32) if kind == "crop" else dtype
+        assert aug.transform_matrix.dtype == matrix_dtype
         if kind == "crop":
-            src, dst = src.to(image), dst.to(image)
-        expected = get_perspective_transform(src, dst).to(image)
+            src, dst = src.to(device=device, dtype=matrix_dtype), dst.to(device=device, dtype=matrix_dtype)
+            expected = get_perspective_transform(src, dst)
+        else:
+            expected = get_perspective_transform(src, dst).to(image)
         self.assert_close(aug.transform_matrix, expected, atol=0, rtol=0)
 
     @pytest.mark.parametrize("kind", ["resize", "crop"])
