@@ -157,6 +157,41 @@ class TestVisionTransformer(BaseTester):
         assert {m.training for m in VisionTransformer.from_config("vit_ti/16", pretrained=False).modules()} == {True}
 
     @pytest.mark.device_agnostic
+    @pytest.mark.parametrize(
+        "kwargs, expected",
+        [
+            ({}, (16, 192, 12, 3)),
+            ({"patch_size": 8}, (8, 192, 12, 3)),
+            ({"embed_dim": 96}, (16, 96, 12, 3)),
+            ({"depth": 2}, (16, 192, 2, 3)),
+            ({"num_heads": 6}, (16, 192, 12, 6)),
+        ],
+        ids=["preset", "patch_size", "embed_dim", "depth", "num_heads"],
+    )
+    def test_from_config_overrides(self, kwargs, expected):
+        # The preset of vit_ti/16 only fills the arguments the caller leaves out.
+        vit = VisionTransformer.from_config("vit_ti/16", image_size=32, **kwargs)
+        patch_size, embed_dim, depth, num_heads = expected
+
+        assert vit.patch_embedding.backbone.kernel_size == (patch_size, patch_size)
+        assert len(vit.encoder.blocks) == depth
+        # The number of heads does not show in any output or parameter shape.
+        assert {m.num_heads for m in vit.modules() if hasattr(m, "num_heads")} == {num_heads}
+        assert vit(torch.rand(1, 3, 32, 32)).shape == (1, (32 // patch_size) ** 2 + 1, embed_dim)
+
+    @pytest.mark.device_agnostic
+    @pytest.mark.parametrize("kwargs", [{"num_heads": 6}, {"depth": 2}], ids=["same-shapes", "other-shapes"])
+    def test_from_config_pretrained_keeps_variant(self, monkeypatch, kwargs):
+        # num_heads changes no parameter shape, so the weights would load into a model that computes something else.
+        preset = VisionTransformer.from_config("vit_ti/16", image_size=32).eval()
+        monkeypatch.setattr("kornia.models.vit.load_state_dict_from_url", lambda *args, **kwargs: preset.state_dict())
+        vit = VisionTransformer.from_config("vit_ti/16", pretrained=True, image_size=32, **kwargs)
+
+        img = torch.rand(1, 3, 32, 32)
+        with torch.no_grad():
+            self.assert_close(vit(img), preset(img))
+
+    @pytest.mark.device_agnostic
     @pytest.mark.parametrize("grid", [1, 2])
     def test_backbone_probe_preserves_batchnorm(self, grid):
         bn = nn.BatchNorm2d(3)

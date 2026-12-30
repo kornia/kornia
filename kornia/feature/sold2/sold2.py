@@ -46,9 +46,10 @@ class SOLD2(nn.Module):
     Detector and Descriptor". See :cite:`SOLD22021` for more details.
 
     Convention:
-        - :meth:`forward` takes the input and returns the heatmaps and the ``(row, col)`` line segments of
-          :class:`~kornia.feature.SOLD2_detector`, whose Convention block gives their frame and order, and also
-          ``dense_desc``, ``(B, 128, H / 4, W / 4)``, which is not normalized.
+        - :meth:`forward` returns heatmaps and ``(row, col)`` line segments in the format described by
+          :class:`~kornia.feature.SOLD2_detector`. Its Convention block explains the coordinate frame, segment
+          order and how rounding can affect endpoint refinement. The additional ``dense_desc`` map has shape
+          ``(B, 128, H / 4, W / 4)`` and is not normalized.
         - ``match`` takes segments as :meth:`forward` returns them and the descriptor map of one image each. It
           returns an int64 tensor ``(N_1,)``: for each segment of ``line_seg1``, the index of its match in
           ``line_seg2``, or ``-1``. It is int64 also when either set of segments is empty: an empty tensor when
