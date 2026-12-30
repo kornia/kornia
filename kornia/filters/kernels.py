@@ -1326,7 +1326,7 @@ def _normalize_pascal_kernel_size(kernel_size: object) -> int:
         lambda: f"Kernel size must be a positive integer. Got {kernel_size!r}",
     )
     try:
-        size = operator.index(kernel_size)  # type: ignore[arg-type]
+        size = operator.index(kernel_size)
     except TypeError:
         KORNIA_CHECK(False, lambda: f"Kernel size must be a positive integer. Got {kernel_size!r}")
         raise
@@ -1385,7 +1385,10 @@ def get_pascal_kernel_2d(
                 [1., 3., 3., 1.]])
 
     """
-    ky, kx = _unpack_pascal_kernel_size_2d(kernel_size)
+    if not torch.jit.is_scripting():
+        ky, kx = _unpack_pascal_kernel_size_2d(kernel_size)
+    else:
+        ky, kx = _unpack_2d_ks(kernel_size)
     ax = get_pascal_kernel_1d(kx, norm=norm, device=device, dtype=dtype)
     ay = get_pascal_kernel_1d(ky, norm=norm, device=device, dtype=dtype)
 
@@ -1430,7 +1433,10 @@ def get_pascal_kernel_1d(
         tensor([ 1.,  5., 10., 10.,  5.,  1.])
 
     """
-    kernel_size = _normalize_pascal_kernel_size(kernel_size)
+    if not torch.jit.is_scripting():
+        kernel_size = _normalize_pascal_kernel_size(kernel_size)
+    else:
+        KORNIA_CHECK(kernel_size > 0, "Kernel size must be positive.")
     pre: list[float] = []
     cur: list[float] = []
     for i in range(kernel_size):
