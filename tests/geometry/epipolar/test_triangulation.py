@@ -1055,6 +1055,8 @@ class TestConventionTriangulation(BaseTester):
         ],
     )
     def test_convention_triangulate_mixed_dtype_view_swap(self, solver, dtype1, dtype2, device, dtype):
+        if device.type == "mps" and torch.float64 in (dtype1, dtype2):
+            pytest.skip("float64 is not supported on MPS")
         expected_dtype = torch.promote_types(dtype1, dtype2)
         P1 = torch.eye(3, 4, device=device, dtype=dtype1)[None]
         P2 = torch.cat(
