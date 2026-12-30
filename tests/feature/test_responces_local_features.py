@@ -23,7 +23,7 @@ import torch
 
 import kornia
 
-from testing.base import BaseTester, supports_reflect_padding, supports_replicate_padding
+from testing.base import BaseTester, supports_conv2d, supports_reflect_padding, supports_replicate_padding
 
 
 def _skip_without_half_padding(device: torch.device, dtype: torch.dtype) -> None:
@@ -445,7 +445,8 @@ class TestBlobHessian(BaseTester):
 
     @pytest.mark.parametrize("autocast_dtype", [torch.float16])
     def test_autocast_float16_sigmas_backward_finite_6601(self, device, autocast_dtype):
-        _skip_without_half_padding(device, autocast_dtype)
+        if not supports_conv2d(device, autocast_dtype):
+            pytest.skip(f"no conv2d kernel for {autocast_dtype} on {device.type}")
         base = torch.rand(1, 1, 16, 16, generator=torch.Generator().manual_seed(0), dtype=torch.float32)
         ref_x = base.double().requires_grad_()
         ref_sigmas = torch.tensor([5.0], dtype=torch.float64)
@@ -467,7 +468,8 @@ class TestBlobHessian(BaseTester):
         # At the center of a height-a impulse, second differences are -2a and the mixed difference is 0,
         # so loss = 120 * 5**4 * 4 * a**2 has center gradient 37,500 (< float16 max 65,504), while the
         # intermediate 120 * 5**4 = 75,000 overflows float16 unless hessian_response promotes to float32.
-        _skip_without_half_padding(device, autocast_dtype)
+        if not supports_conv2d(device, autocast_dtype):
+            pytest.skip(f"no conv2d kernel for {autocast_dtype} on {device.type}")
         x = torch.zeros(1, 1, 9, 9, device=device, dtype=torch.float32)
         x[0, 0, 4, 4] = 1.0 / 16.0
         x.requires_grad_()
