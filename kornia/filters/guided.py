@@ -294,8 +294,9 @@ def guided_blur(
         input: image to smooth, with shape ``(B, C_i, H, W)``.
         kernel_size: window ``(kH, kW)`` in pixels, or one integer for both.
         eps: non-negative regularization of the local variance; smaller values keep more edges. ``0`` is allowed when
-          every window has positive variance; on a constant window it divides by zero (``NaN`` for grayscale guidance,
-          ``_LinAlgError`` for multichannel guidance).
+          every window has positive variance for grayscale guidance, or a nonsingular local covariance matrix for
+          multichannel guidance (otherwise grayscale divides by zero and yields ``NaN``, and multichannel raises
+          ``_LinAlgError``).
         border_type: padding mode, ``'constant'``, ``'reflect'``, ``'replicate'`` or ``'circular'``.
         subsample: subsampling factor of the fast guided filter, a positive integer; ``1`` means none. Guidance and
           input are subsampled by nearest neighbour and the coefficient maps resized back to the input's size, so ``H``
