@@ -58,6 +58,9 @@ class SOLD2_detector(nn.Module):
           the same row, the smaller column, whatever the junction scores.
         - The endpoints are junction coordinates. The default junction refinement (``use_junction_refinement`` of
           ``LineDetectorCfg``) can produce sub-pixel endpoints in 0.25-pixel steps, up to one pixel per axis.
+          On MPS and CUDA, the default local heatmap refinement can sum overlapping blocks in different orders.
+          If two candidate endpoints score nearly equally, this rounding difference can change which one wins
+          across repeated calls, even with identical raw heatmaps.
         - After a float16 conversion (``.half()`` or ``.to(torch.float16)``), the BatchNorm that ends each hourglass
           stack keeps its running statistics in float32 and normalizes in float32 with float32 copies of its weight
           and bias: the pretrained running variances exceed float16's range. Global module hooks, such as those of
@@ -356,8 +359,10 @@ class LineSegmentDetectionModule:
         Pack equal-sized blocks together to avoid a scalar read and variable-length selection per block. One count
         transfer per shape group keeps Python's ceil and slice semantics for the selected fraction. Only active blocks
         are ranked, and topk retains the selected fraction. Packed values cover about four image areas at the default
-        overlap; indices and ranking intermediates can raise peak memory to a few dozen heatmap sizes. CUDA overlap
-        sums use atomics, so repeated outputs can differ in the last bit; deterministic algorithms remain supported.
+        overlap. Indices and ranking intermediates can raise peak memory to a few dozen heatmap sizes. On CUDA and
+        MPS, overlapping blocks can be summed in different orders across calls, causing small rounding differences.
+        CUDA supports deterministic algorithms here. On MPS, PyTorch 2.16 raises for the accumulation when strict
+        deterministic algorithms are enabled.
         """
         # Get the shape of the heatmap
         H, W = heatmap.shape

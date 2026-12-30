@@ -141,7 +141,7 @@ class TestContainerAutocast(BaseTester):
     @pytest.mark.parametrize("matrix_half", [True, False], ids=["half-new", "half-chained"])
     @pytest.mark.parametrize("autocast_dtype", ["bfloat16", "float16"])
     def test_mixed_dtypes_chain_in_float32_in_a_region_6601(self, matrix_half, autocast_dtype, device):
-        # Autocast reconciled a half matrix with a float32 one, so leaving the region must too; the mix raises outside.
+        # Chaining a half matrix with a float32 one must preserve float32 precision even inside autocast.
         skip_unsupported_autocast(device, autocast_dtype)
         half = getattr(torch, autocast_dtype)
         new = torch.tensor([[[0.9, -0.4, 50.0], [0.4, 0.9, 20.0], [0.0, 0.0, 1.0]]], device=device)
@@ -156,6 +156,20 @@ class TestContainerAutocast(BaseTester):
 
 
 class TestConventionGeometricMatrices(BaseTester):
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS has no float64")
+    def test_cached_flip_matrices_promote_to_float64(self, device, dtype):
+        class ChangeDtype(torch.nn.Module):
+            def forward(self, image):
+                return image.float() if image.dtype == torch.float64 else image.double()
+
+        image = torch.zeros(1, 1, 3, 4, device=device, dtype=dtype)
+        sequence = K.ImageSequential(K.RandomHorizontalFlip(p=1.0), ChangeDtype(), K.RandomVerticalFlip(p=1.0))
+        sequence(image)
+        # On a 3 x 4 image the two flips map (x, y) to (3 - x, 2 - y).
+        expected = torch.tensor([[[-1, 0, 3], [0, -1, 2], [0, 0, 1]]], device=device, dtype=torch.float64)
+        matrix = sequence.get_transformation_matrix(image, sequence._params)
+        self.assert_close(matrix, expected)
+
     def test_nearest_resize_uses_nearest_exact_and_half_pixel_matrix(self):
         image = torch.arange(49, dtype=torch.float64).view(1, 1, 7, 7)
         augmentation = K.Resize((14, 21), resample="nearest")
