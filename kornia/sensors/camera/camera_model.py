@@ -400,6 +400,31 @@ class BrownConradyModel(CameraModelBase):
         params: ``(12,)`` or ``(B, 12)`` parameters in the order above; another length, or a rank
             above 2, raises ``ValueError``.
 
+    .. note::
+        :meth:`~CameraModelBase.unproject` runs five fixed-point steps. With strong distortion this can leave more
+        than a pixel of round-trip error near the image corners. The size of the error depends on the calibration and
+        the pixel location. To choose the number of steps, call
+        :func:`~kornia.geometry.calibration.undistort_points` with an identity ``new_K``, which returns normalized
+        coordinates, then append a 1 and multiply by the camera-frame depth, as in the example.
+
+    Example:
+        >>> from kornia.geometry.calibration import undistort_points
+        >>> params = torch.tensor([984.2439, 980.8141, 690.0, 233.1966, -0.3728755, 0.2037299,
+        ...                        0.002219027, 0.001383707, -0.07233722, 0.0, 0.0, 0.0], dtype=torch.float64)
+        >>> K = torch.eye(3, dtype=params.dtype)
+        >>> K[0, 0], K[1, 1], K[0, 2], K[1, 2] = params[:4]
+        >>> pixels = torch.tensor([[1391.0, 511.0]], dtype=params.dtype)
+        >>> depth = torch.tensor([10.0], dtype=params.dtype)
+        >>> new_K = torch.eye(3, dtype=params.dtype)
+        >>> xy = undistort_points(pixels, K, params[4:], new_K=new_K, num_iters=10)
+        >>> xyz = torch.cat([xy, torch.ones_like(xy[:, :1])], dim=-1) * depth[:, None]
+        >>> cam = BrownConradyModel(ImageSize(512, 1392), params)
+        >>> for points in (cam.unproject(Vector2(pixels), depth), Vector3(xyz)):
+        ...     error = (cam.project(points).data - pixels).norm()
+        ...     print(f"{error.item():.2f} px")
+        1.52 px
+        0.03 px
+
     See Also:
         - :class:`PinholeModel`: the same projection with no lens distortion, in closed form both ways.
         - :class:`KannalaBrandtK3`: a fisheye model, whose radius is a polynomial of the ray angle instead of the
