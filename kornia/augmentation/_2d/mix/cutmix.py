@@ -190,8 +190,11 @@ class RandomCutMixV2(MixAugmentationBaseV2):
         out_inputs = input.clone()
         for pair, crop in zip(params["mix_pairs"], params["crop_src"]):
             input_permute = input.index_select(dim=0, index=_to_device_nonblocking(pair, input.device))
-            # compute mask to match input shape
-            mask = bbox_to_mask(crop, size=(height, width)).bool().unsqueeze(dim=1).repeat(1, input.size(1), 1, 1)
-            out_inputs[mask] = input_permute[mask]
+            # One mask per sample, broadcast over the channels: ``torch.where`` writes the same pixels as boolean
+            # indexing, without listing the coordinates of every masked value first. ``out_inputs`` comes before
+            # ``input_permute`` because the result takes its memory format from the first image operand, and
+            # ``index_select`` does not keep ``channels_last``.
+            mask = bbox_to_mask(_to_device_nonblocking(crop, input.device), size=(height, width)).bool().unsqueeze(1)
+            out_inputs = torch.where(~mask, out_inputs, input_permute)
 
         return out_inputs

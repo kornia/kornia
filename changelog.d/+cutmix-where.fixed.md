@@ -1,0 +1,1 @@
+`RandomCutMixV2` is faster on typical batches because it no longer lists the coordinates of every pasted value. Output values and gradients are unchanged; on the CPU, batches with only very small cuts are slower.

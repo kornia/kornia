@@ -380,6 +380,14 @@ class TestRandomCutMixV2(BaseTester):
         self.assert_close(out_image, image[pairs], rtol=0.0, atol=0.0)
         self.assert_close(out_label[0, :, 2], torch.zeros_like(out_label[0, :, 2]), rtol=0.0, atol=0.0)
 
+    @pytest.mark.parametrize("num_mix", [1, 3])
+    def test_channels_last_is_preserved(self, num_mix, device, dtype):
+        torch.manual_seed(0)
+        image = torch.rand(4, 3, 8, 10, device=device, dtype=dtype).contiguous(memory_format=torch.channels_last)
+        out_image = RandomCutMixV2(num_mix=num_mix, p=1.0, use_correct_lambda=True)(image)
+        assert not torch.equal(out_image, image)  # a cut was pasted, so this is not just the input's layout
+        assert out_image.is_contiguous(memory_format=torch.channels_last)
+
     def test_random_mixup_p0(self, device, dtype):
         torch.manual_seed(76)
         f = RandomCutMixV2(p=0.0, data_keys=["input", "class"], use_correct_lambda=True)
