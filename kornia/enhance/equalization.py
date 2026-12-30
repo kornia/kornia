@@ -510,7 +510,8 @@ def equalize_clahe(
     Args:
         input: image with values in :math:`[0, 1]` and shape ``(*, C, H, W)``.
         clip_limit: caps each bin at ``max(clip_limit * tile_pixels // 256, 1)`` counts and spreads the excess over all
-            bins. ``0.0`` disables clipping. A ``float``; an ``int`` raises ``TypeError``.
+            bins. ``0.0`` disables clipping. Must be a finite, non-negative ``float``; an ``int`` raises ``TypeError``
+            and a negative or non-finite value raises ``ValueError``.
         grid_size: number of tiles ``(GH, GW)`` along H and W, a tuple of ``int``. Each image axis must be larger than
             its grid size; the ``ValueError`` otherwise names the smallest image the grid admits.
         slow_and_differentiable: count with a soft histogram, so gradients reach ``input``; the default path has none.
@@ -566,6 +567,14 @@ def _equalize_clahe(
 
     if grid_size[0] <= 0 or grid_size[1] <= 0:
         raise ValueError(f"Input grid_size elements must be positive. Got {grid_size}")
+
+    if isinstance(clip_limit, torch.Tensor):
+        _check_async(
+            (torch.isfinite(clip_limit) & (clip_limit >= 0.0)).all(),
+            "Input clip_limit must be finite and non-negative.",
+        )
+    elif not math.isfinite(clip_limit) or clip_limit < 0.0:
+        raise ValueError(f"Input clip_limit must be finite and non-negative. Got {clip_limit}")
 
     # The tile LUTs are gathered below with ``(x * _level_scale(x.dtype)).long()``, which is in bounds
     # only while that product is in (-1, 256). Check that domain without ``.item()``, so there is no

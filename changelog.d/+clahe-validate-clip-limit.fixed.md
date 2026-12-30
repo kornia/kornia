@@ -1,0 +1,1 @@
+`equalize_clahe` (and `_equalize_clahe` for tensor `clip_limit`) now rejects negative and non-finite `clip_limit` values instead of silently treating negative/`NaN` values as `0.0` or returning `NaN` for `inf`.
