@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import math
+import operator
 from typing import Optional, Union
 
 import torch
@@ -1319,6 +1320,28 @@ def get_laplacian_kernel2d(
     return kernel
 
 
+def _normalize_pascal_kernel_size(kernel_size: object) -> int:
+    KORNIA_CHECK(
+        not isinstance(kernel_size, bool),
+        lambda: f"Kernel size must be a positive integer. Got {kernel_size!r}",
+    )
+    try:
+        size = operator.index(kernel_size)  # type: ignore[arg-type]
+    except TypeError:
+        KORNIA_CHECK(False, lambda: f"Kernel size must be a positive integer. Got {kernel_size!r}")
+        raise
+    _check_kernel_size(size, allow_even=True)
+    return size
+
+
+def _unpack_pascal_kernel_size_2d(kernel_size: tuple[int, int] | int) -> tuple[int, int]:
+    if isinstance(kernel_size, (tuple, list)):
+        KORNIA_CHECK(len(kernel_size) == 2, "2D Kernel size should have a length of 2.")
+        return (_normalize_pascal_kernel_size(kernel_size[0]), _normalize_pascal_kernel_size(kernel_size[1]))
+    size = _normalize_pascal_kernel_size(kernel_size)
+    return (size, size)
+
+
 def get_pascal_kernel_2d(
     kernel_size: tuple[int, int] | int,
     norm: bool = True,
@@ -1340,6 +1363,9 @@ def get_pascal_kernel_2d(
     Returns:
         the kernel, with shape ``(k_y, k_x)``.
 
+    Raises:
+        BaseError: if ``kernel_size`` contains a non-positive value, ``bool``, or non-integer.
+
     See Also:
         - :func:`get_pascal_kernel_1d`: one row of the triangle.
         - :func:`blur_pool2d`: the anti-aliased downsampling that applies it.
@@ -1359,7 +1385,7 @@ def get_pascal_kernel_2d(
                 [1., 3., 3., 1.]])
 
     """
-    ky, kx = _unpack_2d_ks(kernel_size)
+    ky, kx = _unpack_pascal_kernel_size_2d(kernel_size)
     ax = get_pascal_kernel_1d(kx, norm=norm, device=device, dtype=dtype)
     ay = get_pascal_kernel_1d(ky, norm=norm, device=device, dtype=dtype)
 
@@ -1404,11 +1430,7 @@ def get_pascal_kernel_1d(
         tensor([ 1.,  5., 10., 10.,  5.,  1.])
 
     """
-    KORNIA_CHECK(
-        not isinstance(kernel_size, bool),
-        lambda: f"Kernel size must be a positive integer. Got {kernel_size!r}",
-    )
-    _check_kernel_size(kernel_size, allow_even=True)
+    kernel_size = _normalize_pascal_kernel_size(kernel_size)
     pre: list[float] = []
     cur: list[float] = []
     for i in range(kernel_size):

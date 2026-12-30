@@ -46,7 +46,7 @@ class TestPascalKernel2d(BaseTester):
         expected = torch.tensor([[1, 3, 3, 1], [2, 6, 6, 2], [1, 3, 3, 1]], device=device, dtype=dtype)
         self.assert_close(actual, expected, atol=0, rtol=0)
 
-    @pytest.mark.parametrize("kernel_size", [0, -3, (0, 3), (3, -1)])
+    @pytest.mark.parametrize("kernel_size", [0, -3, (0, 3), (3, -1), False, True, (True, 3), 3.0, (2.9, 2.9), None])
     def test_non_positive_kernel_size(self, kernel_size):
         with pytest.raises(BaseError, match="Kernel size must be"):
             get_pascal_kernel_2d(kernel_size)
@@ -61,10 +61,22 @@ class TestPascalKernel1d(BaseTester):
         raw = row[:, None] * row
         self.assert_close(get_pascal_kernel_2d(5, device=device, dtype=dtype), raw / raw.sum())
 
-    @pytest.mark.parametrize("kernel_size", [0, -1, -3, False, True])
+    @pytest.mark.parametrize("kernel_size", [0, -1, -3, False, True, 3.0, None])
     def test_non_positive_or_bool_kernel_size(self, kernel_size):
         with pytest.raises(BaseError, match="Kernel size must be"):
             get_pascal_kernel_1d(kernel_size)
+
+    def test_index_compatible_kernel_size(self, device, dtype):
+        class _Three:
+            def __index__(self) -> int:
+                return 3
+
+        actual = get_pascal_kernel_1d(_Three(), device=device, dtype=dtype)
+        expected = torch.tensor([1, 2, 1], device=device, dtype=dtype)
+        self.assert_close(actual, expected, atol=0, rtol=0)
+        actual_2d = get_pascal_kernel_2d((_Three(), _Three()), norm=False, device=device, dtype=dtype)
+        expected_2d = expected[:, None] * expected[None, :]
+        self.assert_close(actual_2d, expected_2d, atol=0, rtol=0)
 
     def test_default_float16(self, device):
         previous_dtype = torch.get_default_dtype()
