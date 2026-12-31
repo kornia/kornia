@@ -1300,7 +1300,14 @@ class TestAdjustLog(BaseTester):
     @pytest.mark.device_agnostic
     @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
     @pytest.mark.parametrize(
-        "dynamo,scripted", [(False, False), pytest.param(False, True, marks=requires_torchscript), (True, False)]
+        "dynamo,scripted",
+        [
+            (False, False),
+            pytest.param(False, True, marks=requires_torchscript),
+            pytest.param(
+                True, False, marks=pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+            ),
+        ],
     )
     def test_inverse_onnx_runtime_dark_pixels_7175(self, tmp_path, dtype, dynamo, scripted):
         ort = pytest.importorskip("onnxruntime")
