@@ -664,3 +664,16 @@ class TestHistogram(BaseTester):
 
         out_zero_eps = kornia.enhance.histogram(x, bins, bandwidth, epsilon=0.0)
         assert torch.isnan(out_zero_eps).all()
+
+    def test_empty_input_traced(self, device, dtype):
+        bins = torch.linspace(0, 1, 5, device=device, dtype=dtype)
+        bandwidth = torch.tensor(0.1, device=device, dtype=dtype)
+
+        def fn(x):
+            return kornia.enhance.histogram(x, bins=bins, bandwidth=bandwidth)
+
+        traced = torch.jit.trace(fn, torch.rand(1, 5, device=device, dtype=dtype))
+        out = traced(torch.empty(1, 0, device=device, dtype=dtype))
+        assert out.shape == (1, 5)
+        assert not torch.isnan(out).any()
+        assert torch.all(out == 0)
