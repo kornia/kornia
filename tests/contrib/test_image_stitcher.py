@@ -477,10 +477,7 @@ def _efficient_loftr_correspondences(image_left, image_right, shift):
     keypoints1 = torch.stack([xs.flatten(), ys.flatten()], dim=-1)
     keypoints0 = keypoints1 + keypoints1.new_tensor([shift, 0.0])
 
-    keep = (
-        (keypoints0[:, 0] >= 0)
-        & (keypoints0[:, 0] <= image_left.shape[-1] - 1)
-    )
+    keep = (keypoints0[:, 0] >= 0) & (keypoints0[:, 0] <= image_left.shape[-1] - 1)
     keypoints0 = keypoints0[keep]
     keypoints1 = keypoints1[keep]
 
