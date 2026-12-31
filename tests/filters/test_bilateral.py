@@ -121,24 +121,24 @@ class TestBilateralBlur(BaseTester):
                 call()
 
     @pytest.mark.cuda_device_assert
+    @pytest.mark.parametrize("filter_name", ["bilateral", "joint_bilateral"])
     @pytest.mark.parametrize(
         "sigma_value",
         [[[-1.0, 1.0]], [[1.0, -0.5], [1.0, 1.0]], [[float("nan"), 1.0]]],
         ids=["neg_y", "mixed_neg_x", "nan"],
     )
-    def test_invalid_tensor_sigma_space_raises(self, sigma_value, device, dtype, capfd):
+    def test_invalid_tensor_sigma_space_raises(self, filter_name, sigma_value, device, dtype, capfd):
         image = torch.rand(len(sigma_value), 2, 5, 5, device=device, dtype=dtype)
         sigma_space = torch.tensor(sigma_value, device=device, dtype=dtype)
         mps_async = device.type == "mps" and torch_version_ge(2, 13)
         expected = RuntimeError if mps_async else AsyncCheckError
-        for call in (
-            lambda: bilateral_blur(image, 3, 0.5, sigma_space),
-            lambda: joint_bilateral_blur(image, image, 3, 0.5, sigma_space),
-        ):
-            with raises_value_check(device, "sigma_space must be non-negative", capfd, expected_exception=expected):
-                call()
-                if mps_async:
-                    torch.mps.synchronize()
+        with raises_value_check(device, "sigma_space must be non-negative", capfd, expected_exception=expected):
+            if filter_name == "bilateral":
+                bilateral_blur(image, 3, 0.5, sigma_space)
+            else:
+                joint_bilateral_blur(image, image, 3, 0.5, sigma_space)
+            if mps_async:
+                torch.mps.synchronize()
 
     @pytest.mark.parametrize("as_tensor", [False, True], ids=["tuple", "tensor"])
     def test_zero_sigma_space_unit_impulse(self, as_tensor, device, dtype):
