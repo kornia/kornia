@@ -219,9 +219,13 @@ class KMeans:
         Args:
             X: the ``(N, D)`` points to cluster, with the ``D`` of ``cluster_centers`` when those are given.
 
+        Raises:
+            BaseError: if ``X`` has no samples (or fewer than ``num_clusters`` when ``cluster_centers`` is ``None``).
+
         """
-        # X should have only 2 dimensions
+        # X should have only 2 dimensions and at least one sample: an empty input has no point to draw from.
         KORNIA_CHECK_SHAPE(X, ["N", "D"])
+        KORNIA_CHECK(len(X) > 0, "X must have at least one sample.")
 
         if self._initial_cluster_centers is None:
             # The starting centres are distinct samples of X, so there must be at least num_clusters of them.

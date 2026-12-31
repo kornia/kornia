@@ -156,6 +156,15 @@ class TestKMeans(BaseTester):
         centres = torch.zeros(5, 2, device=device, dtype=dtype)
         kornia.contrib.KMeans(5, centres, 1e-4, 10, seed=0).fit(X)
 
+    @pytest.mark.parametrize("explicit_centers", [False, True])
+    def test_empty_input_is_rejected_7211(self, device, dtype, explicit_centers):
+        # An empty input has no data point to reseed empty clusters with, so fail before torch.randint(0, ...).
+        X = torch.empty((0, 2), device=device, dtype=dtype)
+        centers = torch.tensor([[0.0, 0.0], [1.0, 1.0]], device=device, dtype=dtype) if explicit_centers else None
+        kmeans = kornia.contrib.KMeans(2, centers)
+        with pytest.raises(BaseError, match="X must have at least one sample"):
+            kmeans.fit(X)
+
     def test_exception(self, device, dtype):
         # case: cluster_center = 0:
         with pytest.raises(BaseError) as errinfo:

@@ -2782,3 +2782,11 @@ class TestUnitRangeClampGradient(BaseTester):
         (grad,) = torch.autograd.grad(out.sum(), image)
         self.assert_close(out, image)
         self.assert_close(grad, torch.ones_like(image))
+
+    @pytest.mark.parametrize("factor_shape", [(2, 3), (2, 3, 1, 1)])
+    @pytest.mark.parametrize("fn", [kornia.enhance.adjust_saturation_raw, kornia.enhance.adjust_hue_raw])
+    def test_factor_per_channel_raises(self, fn, factor_shape, device, dtype):
+        img = torch.rand(2, 3, 4, 4, device=device, dtype=dtype)
+        factor = torch.ones(factor_shape, device=device, dtype=dtype)
+        with pytest.raises(ValueError, match="one value per image"):
+            fn(img, factor)
