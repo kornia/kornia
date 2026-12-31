@@ -582,6 +582,29 @@ class TestRandomCutMixV2(BaseTester):
 
 
 class TestRandomMosaic(BaseTester):
+    def test_forward_accepts_a_generator(self, device, dtype):
+        image = torch.arange(256, device=device, dtype=dtype).reshape(4, 1, 8, 8)
+        boxes = torch.tensor([[[1.0, 1.0, 7.0, 7.0]]], device=device, dtype=dtype).repeat(4, 1, 1)
+        aug = RandomMosaic((6, 6), p=0.5, data_keys=["input", "bbox_xyxy_edge"])
+        state = torch.get_rng_state()
+
+        out, out_boxes = aug(image, boxes, generator=torch.Generator().manual_seed(7))
+        params = aug._params
+        again, again_boxes = aug(image, boxes, generator=torch.Generator().manual_seed(7))
+
+        assert out.shape == (4, 1, 6, 6)
+        self.assert_close(out, again, rtol=0, atol=0)
+        self.assert_close(out_boxes, again_boxes, rtol=0, atol=0)
+        assert torch.equal(torch.get_rng_state(), state)
+
+        # A replay draws nothing, so the generator it gets is left alone.
+        generator = torch.Generator().manual_seed(11)
+        generator_state = generator.get_state()
+        replayed, replayed_boxes = aug(image, boxes, params=params, generator=generator)
+        self.assert_close(replayed, out, rtol=0, atol=0)
+        self.assert_close(replayed_boxes, out_boxes, rtol=0, atol=0)
+        assert torch.equal(generator.get_state(), generator_state)
+
     @pytest.mark.parametrize("cropping_mode", ["slice", "resample"])
     @pytest.mark.parametrize("batch_prob, repeats", [([1.0, 1.0], [6.0, 2.0]), ([1.0, 0.0], [4.0, 1.0])])
     def test_image_gradients(self, device, dtype, cropping_mode, batch_prob, repeats):

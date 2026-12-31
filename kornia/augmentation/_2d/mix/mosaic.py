@@ -160,12 +160,13 @@ class RandomMosaic(MixAugmentationBaseV2):
         *input: torch.Tensor,
         params: Optional[Dict[str, torch.Tensor]] = None,
         data_keys: Optional[List[Union[str, int, DataKey]]] = None,
+        generator: torch.Generator | None = None,
     ) -> Union[torch.Tensor, List[torch.Tensor]]:
         if params is not None:
             keys = self.data_keys if data_keys is None else [DataKey.get(key) for key in data_keys]
             if DataKey.INPUT in keys:
                 params = self._params_for_image(params, input[keys.index(DataKey.INPUT)])
-        return super().forward(*input, params=params, data_keys=data_keys)
+        return super().forward(*input, params=params, data_keys=data_keys, generator=generator)
 
     def _params_for_image(self, params: Dict[str, torch.Tensor], image: torch.Tensor) -> Dict[str, torch.Tensor]:
         """Return params whose ``batch_shapes`` hold the size of ``image``, without changing the given ones.
