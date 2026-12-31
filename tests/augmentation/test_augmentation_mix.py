@@ -389,7 +389,7 @@ class TestRandomCutMixV2(BaseTester):
         assert out_image.is_contiguous(memory_format=torch.channels_last)
 
     def test_float64_beta_with_float32_image(self, device):
-        # MPS has no float64, so the float64 crop must be cast before it moves. No float64 tensor is made on the device.
+        # MPS has no float64, so a float64 crop must not be moved there. No float64 tensor is made on the device.
         torch.manual_seed(0)
         image = torch.rand(4, 3, 8, 10, device=device, dtype=torch.float32)
         aug = RandomCutMixV2(beta=torch.tensor(1.0, dtype=torch.float64), p=1.0, use_correct_lambda=True)
@@ -399,6 +399,23 @@ class TestRandomCutMixV2(BaseTester):
         assert not torch.equal(out_image, image)
         replayed = aug(image, params={**params, "crop_src": params["crop_src"].to(torch.float32)})
         self.assert_close(out_image, replayed, rtol=0.0, atol=0.0)
+
+    def test_empty_small_and_full_cuts(self, device, dtype):
+        torch.manual_seed(0)
+        image = torch.rand(4, 3, 8, 10, device=device, dtype=dtype)
+        aug = RandomCutMixV2(p=1.0, use_correct_lambda=True)
+        aug(image)
+        # Inclusive (x0, y0, x1, y1) per row: empty, one pixel, a 3x2 cut on the far corner, the whole image.
+        boxes = [(2, 3, 1, 2), (4, 5, 4, 5), (7, 6, 9, 7), (0, 0, 9, 7)]
+        corners = [[[x0, y0], [x1, y0], [x1, y1], [x0, y1]] for x0, y0, x1, y1 in boxes]
+        crop_src = torch.tensor([corners], dtype=aug._params["crop_src"].dtype)
+        pairs = torch.tensor([[1, 2, 3, 0]])
+        expected = image.clone()
+        for row, (x0, y0, x1, y1) in enumerate(boxes):
+            window = (slice(None), slice(y0, y1 + 1), slice(x0, x1 + 1))
+            expected[row][window] = image[pairs[0, row]][window]
+        out_image = aug(image, params={**aug._params, "mix_pairs": pairs, "crop_src": crop_src})
+        self.assert_close(out_image, expected, rtol=0.0, atol=0.0)
 
     def test_random_mixup_p0(self, device, dtype):
         torch.manual_seed(76)

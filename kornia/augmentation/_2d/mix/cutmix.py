@@ -189,15 +189,12 @@ class RandomCutMixV2(MixAugmentationBaseV2):
 
         out_inputs = input.clone()
         for pair, crop in zip(params["mix_pairs"], params["crop_src"]):
-            input_permute = input.index_select(dim=0, index=_to_device_nonblocking(pair, input.device))
-            # One mask per sample, broadcast over the channels: ``torch.where`` writes the same pixels as boolean
-            # indexing, without listing the coordinates of every masked value first. ``out_inputs`` comes before
-            # ``input_permute`` because the result takes its memory format from the first image operand, and
-            # ``index_select`` does not keep ``channels_last``.
-            # A float64 ``beta`` or ``cut_size`` makes the crop float64, which MPS does not support. Crop corners are
-            # whole pixels, so float32 holds them exactly.
-            box = _to_device_nonblocking(crop, input.device, torch.float32)
-            mask = bbox_to_mask(box, size=(height, width)).bool().unsqueeze(1)
-            out_inputs = torch.where(~mask, out_inputs, input_permute)
+            # List each cut pixel once, not once per channel, and read only those pixels from the paired image,
+            # so small cuts stay cheap. The listing runs where the crop is (the CPU by default), which keeps an
+            # accelerator from waiting for it.
+            cut_pixels = bbox_to_mask(crop, size=(height, width)).nonzero()
+            row, y, x = _to_device_nonblocking(cut_pixels, input.device).unbind(1)
+            source = _to_device_nonblocking(pair, input.device)[row]
+            out_inputs[row, :, y, x] = input[source, :, y, x]
 
         return out_inputs
