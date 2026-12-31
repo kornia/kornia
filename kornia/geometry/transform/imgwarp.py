@@ -2284,41 +2284,18 @@ def get_perspective_transform3d(src: torch.Tensor, dst: torch.Tensor) -> torch.T
         src, dst = src.to(work_dtype), dst.to(work_dtype)
 
     # we build the square matrix A from 5 point correspondences, 3 equations each, and solve it exactly
-    p = []
-
     # 000, 100, 110, 101, 011
-    for i in [0, 1, 2, 5, 7]:
-        p.append(_build_perspective_param3d(src[:, i], dst[:, i], "x"))
-        p.append(_build_perspective_param3d(src[:, i], dst[:, i], "y"))
-        p.append(_build_perspective_param3d(src[:, i], dst[:, i], "z"))
+    p = torch.cat([src[:, :3], src[:, 5:6], src[:, 7:8]], dim=1)  # Bx5x3
+    q = torch.cat([dst[:, :3], dst[:, 5:6], dst[:, 7:8]], dim=1)  # Bx5x3
 
-    # A is Bx15x15
-    A = torch.stack(p, 1)
+    # The x, y and z equations of a point hold (x, y, z, 1) in their own four columns and zeros in the other eight.
+    p_h = torch.cat([p, torch.ones_like(p[..., :1])], dim=-1)  # Bx5x4
+    axes = torch.eye(3, device=p.device, dtype=p.dtype)
+    linear = (axes[:, :, None] * p_h[:, :, None, None, :]).flatten(-2)  # Bx5x3x12
+    projective = -p[:, :, None, :] * q[:, :, :, None]  # Bx5x3x3
 
-    # b is a Bx15x1
-    b = torch.stack(
-        [
-            dst[:, 0:1, 0],
-            dst[:, 0:1, 1],
-            dst[:, 0:1, 2],
-            dst[:, 1:2, 0],
-            dst[:, 1:2, 1],
-            dst[:, 1:2, 2],
-            dst[:, 2:3, 0],
-            dst[:, 2:3, 1],
-            dst[:, 2:3, 2],
-            # dst[:, 3:4, 0], dst[:, 3:4, 1], dst[:, 3:4, 2],
-            # dst[:, 4:5, 0], dst[:, 4:5, 1], dst[:, 4:5, 2],
-            dst[:, 5:6, 0],
-            dst[:, 5:6, 1],
-            dst[:, 5:6, 2],
-            # dst[:, 6:7, 0], dst[:, 6:7, 1], dst[:, 6:7, 2],
-            dst[:, 7:8, 0],
-            dst[:, 7:8, 1],
-            dst[:, 7:8, 2],
-        ],
-        1,
-    )
+    A = torch.cat([linear, projective], dim=-1).flatten(1, 2)  # Bx15x15
+    b = q.flatten(1)[..., None]  # Bx15x1
 
     # solve the system Ax = b
     X: torch.Tensor = _torch_solve_cast(A, b)
@@ -2330,79 +2307,6 @@ def get_perspective_transform3d(src: torch.Tensor, dst: torch.Tensor) -> torch.T
     M[..., -1].fill_(1)
 
     return M.view(-1, 4, 4)  # Bx4x4
-
-
-def _build_perspective_param3d(p: torch.Tensor, q: torch.Tensor, axis: str) -> torch.Tensor:
-    ones_tensor = torch.ones_like(p)[..., 0:1]
-    zeros_tensor = torch.zeros_like(p)[..., 0:1]
-
-    if axis == "x":
-        return torch.cat(
-            [
-                p[:, 0:1],
-                p[:, 1:2],
-                p[:, 2:3],
-                ones_tensor,
-                zeros_tensor,
-                zeros_tensor,
-                zeros_tensor,
-                zeros_tensor,
-                zeros_tensor,
-                zeros_tensor,
-                zeros_tensor,
-                zeros_tensor,
-                -p[:, 0:1] * q[:, 0:1],
-                -p[:, 1:2] * q[:, 0:1],
-                -p[:, 2:3] * q[:, 0:1],
-            ],
-            1,
-        )
-
-    if axis == "y":
-        return torch.cat(
-            [
-                zeros_tensor,
-                zeros_tensor,
-                zeros_tensor,
-                zeros_tensor,
-                p[:, 0:1],
-                p[:, 1:2],
-                p[:, 2:3],
-                ones_tensor,
-                zeros_tensor,
-                zeros_tensor,
-                zeros_tensor,
-                zeros_tensor,
-                -p[:, 0:1] * q[:, 1:2],
-                -p[:, 1:2] * q[:, 1:2],
-                -p[:, 2:3] * q[:, 1:2],
-            ],
-            1,
-        )
-
-    if axis == "z":
-        return torch.cat(
-            [
-                zeros_tensor,
-                zeros_tensor,
-                zeros_tensor,
-                zeros_tensor,
-                zeros_tensor,
-                zeros_tensor,
-                zeros_tensor,
-                zeros_tensor,
-                p[:, 0:1],
-                p[:, 1:2],
-                p[:, 2:3],
-                ones_tensor,
-                -p[:, 0:1] * q[:, 2:3],
-                -p[:, 1:2] * q[:, 2:3],
-                -p[:, 2:3] * q[:, 2:3],
-            ],
-            1,
-        )
-
-    raise NotImplementedError(f"perspective params for axis `{axis}` is not implemented.")
 
 
 def warp_perspective3d(
