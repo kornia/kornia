@@ -41,8 +41,8 @@ class GeometricAugmentationBase3D(RigidAffineAugmentationBase3D):
           ordered ``(x, y, z)``, while volume tensor axes are ``(D, H, W)``. The source frame is the original
           input, including for crops with pre-padding. Resampling follows the matrix under either
           ``align_corners`` setting.
-          Matrices use the input dtype, so integer voxel translations are rounded when that dtype cannot represent
-          them exactly.
+          Matrices use the input dtype except for crops of ``float16`` or ``bfloat16`` volumes. These use
+          ``float32`` matrices to preserve voxel coordinates and return the crop in the input dtype.
         - a zero-parameter :class:`RandomAffine3D` or :class:`RandomRotation3D` warp reproduces its input up to
           roundoff in every floating dtype: a ``float16``/``bfloat16`` warp builds its grid and samples in
           ``float32`` on every device (`#5751 <https://github.com/kornia/kornia/issues/5751>`_,
