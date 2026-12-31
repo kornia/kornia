@@ -22,7 +22,7 @@ Which class to use:
 - ``PatchParamItem`` adds the patch indices for a patch-level operation.
 """
 
-from typing import Dict, List, NamedTuple, Optional, Union
+from typing import Dict, List, NamedTuple, Optional, Tuple, Union, cast
 
 import torch
 
@@ -67,3 +67,38 @@ class PatchParamItem(NamedTuple):
 
     indices: List[int]
     param: ParamItem
+
+
+class _PatchDraw(List[PatchParamItem]):
+    """The records of a ``padding="valid"`` draw, with the ``(height, width)`` of the image that it crops.
+
+    The records can be replayed on an image of any size. The size belongs to one application of them: masks, boxes,
+    keypoints and the inverse need it to follow or undo the crop of their image, also when no child was selected and the
+    draw is empty. An image is therefore applied with a draw of its own, and the one the caller saved is not changed.
+
+    ``image_size`` is ``None`` until the image of that application reaches the patch container. It is a ``list`` in
+    every other way, and ``copy.deepcopy`` and ``pickle`` keep the size.
+    """
+
+    def __init__(self, records: List[PatchParamItem], image_size: Optional[Tuple[int, int]] = None) -> None:
+        super().__init__(records)
+        self.image_size = image_size
+
+
+def _params_for_new_image(params: List[ParamItem]) -> List[ParamItem]:
+    """Return ``params`` with a fresh :class:`_PatchDraw` for each patch container, for the image to set its size.
+
+    The random parameters are shared, not copied. Without a patch draw, ``params`` itself is returned.
+    """
+    output = params
+    for i, param in enumerate(params):
+        if not isinstance(param, ParamItem) or not isinstance(param.data, list):
+            continue  # The records of a patch container that does not crop need no size.
+        data = param.data
+        is_draw = isinstance(data, _PatchDraw)
+        new = cast(List[ParamItem], _PatchDraw(data)) if is_draw else _params_for_new_image(data)
+        if new is not data:
+            if output is params:
+                output = list(params)
+            output[i] = ParamItem(param.name, new)
+    return output

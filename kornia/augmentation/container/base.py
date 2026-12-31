@@ -54,7 +54,7 @@ from .ops import (
     _validate_extra_args,
     _with_tps_state,
 )
-from .params import ParamItem
+from .params import ParamItem, _params_for_new_image
 
 __all__ = ["BasicSequentialBase", "ImageSequentialBase", "SequentialBase"]
 
@@ -542,6 +542,7 @@ class ImageSequentialBase(SequentialBase):
             inp = input
             _, out_shape = self.autofill_dim(inp, dim_range=(2, 4))
             params = self.forward_parameters(out_shape)
+        params = _params_for_new_image(params)
 
         input = self.transform_inputs(input, params=params, extra_args=extra_args)
 

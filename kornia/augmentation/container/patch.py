@@ -36,28 +36,11 @@ from kornia.geometry.keypoints import Keypoints
 from .base import SequentialBase
 from .image import ImageSequential
 from .ops import _TPS_IMAGE_OPTIONS, InputSequentialOps, _tps_state_from_extra_args, _TPSFrameState, _TPSImageOptions
-from .params import ParamItem, PatchParamItem
+from .params import ParamItem, PatchParamItem, _PatchDraw
 
 __all__ = ["PatchSequential"]
 
 _Coordinates = TypeVar("_Coordinates", Boxes, Keypoints)
-
-
-class _PatchDraw(List[PatchParamItem]):
-    """The records of one draw, with the ``(height, width)`` of the image that ``padding="valid"`` crops.
-
-    Masks, boxes and keypoints need the size to follow or undo that crop, also when no child was selected and the draw
-    is empty. It is a ``list`` in every other way, and ``copy.deepcopy`` and ``pickle`` keep the size.
-
-    A container predicts the size before it runs, and cannot know what a plain ``nn.Module`` returns. ``image_size`` is
-    therefore a prediction until the draw is first used. An image then sets it, while annotations and an inverse rely on
-    the prediction. ``used`` is set in both cases, and the size stays fixed from there.
-    """
-
-    def __init__(self, records: List[PatchParamItem], image_size: Tuple[int, int]) -> None:
-        super().__init__(records)
-        self.image_size = image_size
-        self.used = False
 
 
 def _patch_indices(indices: Union[List[int], torch.Tensor], device: torch.device) -> torch.Tensor:
@@ -144,8 +127,10 @@ class PatchSequential(ImageSequential):
         - inside :class:`~kornia.augmentation.container.AugmentationSequential`, masks, boxes and keypoints follow the
           crop of ``padding="valid"`` when every child is an intensity augmentation. The inverse moves them back and
           pads the image and the masks with zeros to the original size, as for
-          :class:`~kornia.augmentation.CenterCrop`: the cropped pixels are lost. Parameters that were already used
-          then raise a ``ValueError`` for an image or a mask of a size that is cropped by other amounts.
+          :class:`~kornia.augmentation.CenterCrop`: the cropped pixels are lost.
+        - saved parameters can be replayed on an image of another size. That image is cropped by its own size, and so
+          are the annotations passed with it. The saved parameters keep the size they were recorded with, so they still
+          invert the first image; ``_params`` holds the ones that invert the new image.
 
     .. note::
         Transformation matrix returned only considers the transformation applied in ``kornia.augmentation`` module.
@@ -541,11 +526,10 @@ class PatchSequential(ImageSequential):
         if params is None:
             # Drawn from the image shape: the patch shape no longer tells how much was cropped.
             params = self.forward_parameters(input.shape)
-        # Only the annotations and the inverse of intensity children use the size: geometric ones support neither.
-        draw = params if isinstance(params, _PatchDraw) and self.is_intensity_only() else None
         image_size = (input.shape[-2], input.shape[-1])
-        if draw is not None and draw.used:
-            self._check_size(draw, image_size, "an image")
+        if self.padding == "valid" and not (isinstance(params, _PatchDraw) and params.image_size is None):
+            # A draw that has a size belongs to another application. This image takes its own and leaves that one as is.
+            params = _PatchDraw(params)
         input = self.extract_patches(input, self.grid_size, pad)
         tps_state = _tps_state_from_extra_args(extra_args)
         publish_tps = False
@@ -557,43 +541,28 @@ class PatchSequential(ImageSequential):
         else:
             input = self.forward_by_params(input, params, _tps_state=tps_state)
         input = self.restore_from_patches(input, self.grid_size, pad=pad)
-        if draw is not None and not draw.used:
-            draw.image_size = image_size
-            draw.used = True
+        if self.padding == "valid" and isinstance(params, _PatchDraw):
+            # An enclosing container passes this same draw to the annotations of this image.
+            params.image_size = image_size
         if publish_tps and tps_state is not None:
             tps_state.publish()
         self._params = params
 
         return input
 
-    def _check_size(self, params: _PatchDraw, size: Tuple[int, int], name: str) -> None:
-        """Reject an image or a mask that the recorded crop does not fit.
-
-        Its own shape would give one crop, and the recorded size another one for boxes, keypoints and the inverse.
-        Another size with the same crop fits: all of them use only the cropped border, not the size itself.
-        """
-        recorded = self._compute_padding(torch.Size((1, 1, *params.image_size)), self.padding)
-        if self._compute_padding(torch.Size((1, 1, *size)), self.padding) != recorded:
-            raise ValueError(
-                f'PatchSequential(padding="valid") parameters for an image of size {tuple(params.image_size)} cannot '
-                f"be used on {name} of size {size}: boxes, keypoints and the inverse would follow another crop. "
-                "Draw new parameters for this size."
-            )
-
     def _recorded_padding(self, params: Optional[List[PatchParamItem]]) -> Tuple[int, int, int, int]:
         """Return the ``(left, right, top, bottom)`` padding of the image drawn with ``params``, negative for a crop.
 
         Boxes, keypoints and every inverse need it, and none of them carries the size of the original image.
         """
-        # Every draw from an image shape records the size, so a copy, a new container or a second use of this one gives
-        # the same crop. The size of the last image, kept on the container, would not.
-        if not isinstance(params, _PatchDraw):
+        # The size is read from the draw, so a copy, a new container or a second use of this one gives the same crop.
+        # The size of the last image, kept on the container, would not.
+        if not isinstance(params, _PatchDraw) or params.image_size is None:
             raise ValueError(
                 'PatchSequential(padding="valid") cannot tell how the image was cropped: these parameters do not '
                 "record the image size. Use the parameters of a forward pass, or draw them with "
                 "`forward_parameters(image.shape)`."
             )
-        params.used = True
         return self._compute_padding(torch.Size((1, 1, *params.image_size)), self.padding)
 
     def _undo_crop(self, input: torch.Tensor, params: Optional[List[PatchParamItem]]) -> torch.Tensor:
@@ -652,10 +621,14 @@ class PatchSequential(ImageSequential):
                 return input
             # A mask has the size of the image, so its own shape gives the crop. The entries of a mask list may be 2D.
             size = (input.shape[-2], input.shape[-1])
-            if isinstance(params, _PatchDraw):
-                self._check_size(params, size, "a mask")
-                params.used = True
-            return F.pad(input, list(self._compute_padding(torch.Size((1, 1, *size)), self.padding)))
+            padding = self._compute_padding(torch.Size((1, 1, *size)), self.padding)
+            if isinstance(params, _PatchDraw) and self._recorded_padding(params) != padding:
+                raise ValueError(
+                    f'PatchSequential(padding="valid") parameters recorded for an image of size {params.image_size} '
+                    f"cannot be used on a mask of size {size}: its boxes, keypoints and inverse would follow another "
+                    "crop. Pass the image with the mask, or use the parameters of its own forward pass."
+                )
+            return F.pad(input, list(padding))
 
         raise NotImplementedError("PatchSequential for boxes cannot be used with geometric transformations.")
 
