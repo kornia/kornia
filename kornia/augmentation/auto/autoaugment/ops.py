@@ -68,57 +68,57 @@ def _magnitude_bin(magnitudes: torch.Tensor, magnitude: int, name: str) -> Tuple
 def shear_x(probability: float, magnitude: int) -> OperationBase:
     """Return ShearX op."""
     # A shear fraction, which ShearX's magnitude mapping turns into degrees.
-    magnitudes = torch.linspace(-0.3, 0.3, 11)
+    magnitudes = torch.linspace(0, 0.3, 11)
     return ShearX(
         None,
         probability,
         magnitude_range=_magnitude_bin(magnitudes, magnitude, "shear_x"),
-        symmetric_megnitude=False,
+        symmetric_megnitude=True,
     )
 
 
 def shear_y(probability: float, magnitude: int) -> OperationBase:
     """Return ShearY op."""
     # A shear fraction, which ShearY's magnitude mapping turns into degrees.
-    magnitudes = torch.linspace(-0.3, 0.3, 11)
+    magnitudes = torch.linspace(0, 0.3, 11)
     return ShearY(
         None,
         probability,
         magnitude_range=_magnitude_bin(magnitudes, magnitude, "shear_y"),
-        symmetric_megnitude=False,
+        symmetric_megnitude=True,
     )
 
 
 def translate_x(probability: float, magnitude: int) -> OperationBase:
     """Return TranslateX op."""
-    magnitudes = torch.linspace(-0.5, 0.5, 11)
+    magnitudes = torch.linspace(0, 0.5, 11)
     return TranslateX(
         None,
         probability,
         magnitude_range=_magnitude_bin(magnitudes, magnitude, "translate_x"),
-        symmetric_megnitude=False,
+        symmetric_megnitude=True,
     )
 
 
 def translate_y(probability: float, magnitude: int) -> OperationBase:
     """Return TranslateY op."""
-    magnitudes = torch.linspace(-0.5, 0.5, 11)
+    magnitudes = torch.linspace(0, 0.5, 11)
     return TranslateY(
         None,
         probability,
         magnitude_range=_magnitude_bin(magnitudes, magnitude, "translate_y"),
-        symmetric_megnitude=False,
+        symmetric_megnitude=True,
     )
 
 
 def rotate(probability: float, magnitude: int) -> OperationBase:
     """Return rotate op."""
-    magnitudes = torch.linspace(-30, 30, 11)
+    magnitudes = torch.linspace(0, 30, 11)
     return Rotate(
         None,
         probability,
         magnitude_range=_magnitude_bin(magnitudes, magnitude, "rotate"),
-        symmetric_megnitude=False,
+        symmetric_megnitude=True,
     )
 
 
