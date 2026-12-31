@@ -4420,8 +4420,17 @@ class TestNormalizeHomography(BaseTester):
 
         self.assert_close(torch.jit.script(op)(homography, src, dst), op(homography, src, dst), atol=0.0, rtol=0.0)
 
-    @pytest.mark.parametrize("op_name", ["normalize_homography", "denormalize_homography"])
-    def test_wart_integer_input_raises_or_nans_by_backend_3959(self, device, op_name):
+    @pytest.mark.parametrize(("op_name", "ndim"), [("denormalize_homography", 2), ("normalize_homography3d", 3)])
+    @pytest.mark.parametrize("matrix_dtype", [torch.int64, torch.bool])
+    def test_integer_normalization_inverse_is_rejected(self, device, op_name, ndim, matrix_dtype):
+        # For a 2-pixel axis the normalization scale is 2. Casting its inverse 1/2 to int
+        # silently changed even the identity with equal source and destination sizes.
+        identity = torch.eye(ndim + 1, device=device).to(matrix_dtype)[None]
+        size = (2,) * ndim
+        with pytest.raises(TypeCheckError, match=str(matrix_dtype)):
+            getattr(kornia.geometry.conversions, op_name)(identity, size, size)
+
+    def test_wart_integer_input_raises_or_nans_by_backend_3959(self, device):
         # Wart pin for kornia#3959: an int64 homography is not rejected by a kornia guard. The
         # normalization matrices are cast to int64 with .to(input), truncating their scales to 0,
         # and the call then fails inside torch arithmetic or returns an all-NaN matrix, depending
@@ -4429,21 +4438,20 @@ class TestNormalizeHomography(BaseTester):
         # _raised_by_a_kornia_guard, not by its type or message) or when integers are promoted
         # (the result would be finite).
         identity = torch.eye(3, device=device, dtype=torch.int64)[None]
-        op = getattr(kornia.geometry.conversions, op_name)
 
         # Both a torch error and an all-NaN result are valid backend outcomes. Keep
         # both branches, but check a caught error after the except block for PT017.
         error: Exception | None = None
         try:
-            out = op(identity, (4, 5), (8, 9))
+            out = kornia.geometry.conversions.normalize_homography(identity, (4, 5), (8, 9))
         except Exception as err:
             error = err
         if error is not None:
             assert not _raised_by_a_kornia_guard(error), (
-                f"kornia#3959: {op_name} now rejects integer input in a guard of its own -- update the warning"
+                "kornia#3959: normalize_homography now rejects integer input itself, update the warning"
             )
         else:
-            assert out.isnan().all(), f"kornia#3959: {op_name} now returns a finite result for integer input"
+            assert out.isnan().all(), "kornia#3959: normalize_homography now returns a finite result for integer input"
 
     @pytest.mark.parametrize(("op_name", "wrong_size"), _WRONG_SIZE_CASES, ids=_WRONG_SIZE_IDS)
     def test_convention_the_shape_guard_accepts_rank_2_and_3_only_3960(self, op_name, wrong_size, device):

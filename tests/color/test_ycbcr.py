@@ -37,6 +37,14 @@ class TestRgbToYcbcr(BaseTester):
         output_ycbcr = kornia.color.rgb_to_ycbcr(img)
         assert torch.equal(output_y, output_ycbcr[..., 0:1, :, :])
 
+    def test_rgb_to_y_exception(self, device, dtype):
+        with pytest.raises(TypeError, match=r"not a torch\.Tensor"):
+            kornia.color.rgb_to_y([0.0])
+
+        img = torch.ones(1, 1, 1, device=device, dtype=dtype)
+        with pytest.raises(ValueError, match="Input size"):
+            kornia.color.rgb_to_y(img)
+
     def test_exception(self, device, dtype):
         with pytest.raises(TypeError):
             assert kornia.color.rgb_to_ycbcr([0.0])

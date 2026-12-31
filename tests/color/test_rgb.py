@@ -135,6 +135,20 @@ class TestRgbaToBgr(BaseTester):
             kornia.color.rgba_to_bgr(img)
 
 
+class TestRgbaToRgbBackground(BaseTester):
+    def test_exception(self, device, dtype):
+        img = torch.ones(4, 1, 1, device=device, dtype=dtype)
+
+        with pytest.raises(ValueError, match="must have 3 elements"):
+            kornia.color.rgba_to_rgb(img, background_color=[0.0, 0.0])
+
+        with pytest.raises(ValueError, match="must have 3 elements"):
+            kornia.color.rgba_to_rgb(img, background_color=(0.0, 0.0))
+
+        with pytest.raises(TypeError, match="Unsupported type for background_color"):
+            kornia.color.rgba_to_rgb(img, background_color="white")
+
+
 class TestRgbToRgba(BaseTester):
     @pytest.mark.parametrize("shape", [(1, 3, 4, 4), (2, 3, 2, 4), (3, 3, 4, 1), (3, 2, 1)])
     def test_cardinality(self, device, dtype, shape):

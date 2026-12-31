@@ -115,6 +115,11 @@ class LoFTR(nn.Module):
           top-left-aligned rectangle with padding on the right and bottom. Either mask may be supplied alone;
           the other image is then treated as fully valid. Masks are sampled at the coarse cell centres.
 
+    .. note::
+        For padded inputs, keep the default linear attention (``config["coarse"]["attention"] = "linear"``).
+        Changing coarse attention to ``"full"`` with partial padding masks can produce nonfinite features and
+        no matches. Use linear attention for this workflow.
+
     Args:
         pretrained: Download and set pretrained weights to the model. Options: 'outdoor', 'indoor', 'indoor_new'.
                     'outdoor' is trained on the MegaDepth dataset and 'indoor' and 'indoor_new'

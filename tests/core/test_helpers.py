@@ -243,6 +243,14 @@ class TestExtractDeviceDtype(BaseTester):
 
 
 class TestInverseCast:
+    @pytest.mark.parametrize("matrix_dtype", [torch.bool, torch.uint8, torch.int32, torch.int64])
+    @pytest.mark.parametrize("check_errors", [False, True])
+    def test_integer_inverse_is_rejected(self, device, matrix_dtype, check_errors):
+        matrix = torch.tensor([[2, 0], [0, 1]], device=device, dtype=matrix_dtype)
+        with pytest.raises(TypeCheckError, match=r"floating point.*\.float\(\)") as error:
+            _torch_inverse_cast(matrix, check_errors=check_errors)
+        assert error.value.actual_type == matrix_dtype
+
     @pytest.mark.parametrize("input_shape", [(4, 4), (1, 3, 4, 4), (2, 4, 5, 5)])
     def test_smoke(self, device, dtype, input_shape):
         x = torch.rand(input_shape, device=device, dtype=dtype)
