@@ -17,6 +17,7 @@
 
 import functools
 import math
+import platform
 from typing import Dict
 
 import pytest
@@ -1045,6 +1046,14 @@ class TestConventionTriangulation(BaseTester):
         self.assert_close(out, torch.tensor([[[0.0, 0.0, 2.0]]], device=device, dtype=dtype), atol=1e-5, rtol=0.0)
 
     @pytest.mark.applies_to(dtypes=("float32",), reason="checks mixed-dtype view-swap symmetry across explicit pairs")
+    @pytest.mark.applies_to(
+        when=lambda p: not (
+            p.get("device_name") == "mps"
+            and torch.bfloat16 in (p["dtype1"], p["dtype2"])
+            and int(platform.mac_ver()[0].split(".")[0] or 0) < 14
+        ),
+        reason="MPS bfloat16 requires macOS 14 or newer",
+    )
     @pytest.mark.parametrize("solver", SOLVERS)
     @pytest.mark.parametrize(
         ("dtype1", "dtype2"),
