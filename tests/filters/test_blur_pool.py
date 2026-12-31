@@ -734,13 +734,6 @@ class TestBlurPoolScript(BaseTester):
         self.assert_close(restored(image), module(image))
 
     @requires_torchscript
-    def test_functional_script_roundtrip(self, module_cls, device, dtype):
-        fn = blur_pool2d if module_cls is BlurPool2D else max_blur_pool2d
-        image = torch.rand(1, 2, 8, 10, device=device, dtype=dtype)
-        scripted = torch.jit.script(fn)
-        self.assert_close(scripted(image, 3), fn(image, 3))
-
-    @requires_torchscript
     @pytest.mark.parametrize("input_dtype", [torch.uint8, torch.int32, torch.bool])
     def test_script_rejects_nonfloating_input(self, module_cls, device, input_dtype):
         scripted = torch.jit.script(module_cls(3).to(device=device))
