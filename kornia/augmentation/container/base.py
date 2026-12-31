@@ -511,6 +511,41 @@ class ImageSequentialBase(SequentialBase):
             input = InputSequentialOps.inverse(input, module=module, param=param, extra_args=extra_args)
         return input
 
+    def _transform_sequence(
+        self,
+        input: Any,
+        params: List[ParamItem],
+        op_cls: Any,
+        extra_args: Optional[Dict[str, Any]] = None,
+        matrix_extra_args: Optional[Dict[str, Any]] = None,
+    ) -> Any:
+        """Apply one annotation handler sequentially across child modules."""
+        extra_args = _validate_extra_args(self, extra_args, params)
+        matrix_extra_args = _validate_extra_args(self, matrix_extra_args, params)
+        for param in params:
+            module = self.get_submodule(param.name)
+            input = op_cls.transform(
+                input, module=module, param=param, extra_args=extra_args, matrix_extra_args=matrix_extra_args
+            )
+        return input
+
+    def _inverse_sequence(
+        self,
+        input: Any,
+        params: List[ParamItem],
+        op_cls: Any,
+        extra_args: Optional[Dict[str, Any]] = None,
+        matrix_extra_args: Optional[Dict[str, Any]] = None,
+    ) -> Any:
+        """Invert one annotation handler sequentially across child modules."""
+        extra_args = _validate_extra_args(self, extra_args, params)
+        matrix_extra_args = _validate_extra_args(self, matrix_extra_args, params)
+        for (_, module), param in zip_longest(list(self.get_forward_sequence(params))[::-1], params[::-1]):
+            input = op_cls.inverse(
+                input, module=module, param=param, extra_args=extra_args, matrix_extra_args=matrix_extra_args
+            )
+        return input
+
     def transform_masks(
         self, input: torch.Tensor, params: List[ParamItem], extra_args: Optional[Dict[str, Any]] = None
     ) -> torch.Tensor:
@@ -524,11 +559,7 @@ class ImageSequentialBase(SequentialBase):
         Returns:
             Transformed mask tensor.
         """
-        extra_args = _validate_extra_args(self, extra_args, params)
-        for param in params:
-            module = self.get_submodule(param.name)
-            input = MaskSequentialOps.transform(input, module=module, param=param, extra_args=extra_args)
-        return input
+        return self._transform_sequence(input, params, MaskSequentialOps, extra_args=extra_args)
 
     def inverse_masks(
         self, input: torch.Tensor, params: List[ParamItem], extra_args: Optional[Dict[str, Any]] = None
@@ -543,10 +574,7 @@ class ImageSequentialBase(SequentialBase):
         Returns:
             Inverse-transformed mask tensor.
         """
-        extra_args = _validate_extra_args(self, extra_args, params)
-        for (_, module), param in zip_longest(list(self.get_forward_sequence(params))[::-1], params[::-1]):
-            input = MaskSequentialOps.inverse(input, module=module, param=param, extra_args=extra_args)
-        return input
+        return self._inverse_sequence(input, params, MaskSequentialOps, extra_args=extra_args)
 
     def transform_boxes(
         self, input: Boxes, params: List[ParamItem], extra_args: Optional[Dict[str, Any]] = None
@@ -561,11 +589,7 @@ class ImageSequentialBase(SequentialBase):
         Returns:
             Transformed boxes.
         """
-        extra_args = _validate_extra_args(self, extra_args, params)
-        for param in params:
-            module = self.get_submodule(param.name)
-            input = BoxSequentialOps.transform(input, module=module, param=param, extra_args=extra_args)
-        return input
+        return self._transform_sequence(input, params, BoxSequentialOps, extra_args=extra_args)
 
     def inverse_boxes(
         self, input: Boxes, params: List[ParamItem], extra_args: Optional[Dict[str, Any]] = None
@@ -580,10 +604,7 @@ class ImageSequentialBase(SequentialBase):
         Returns:
             Inverse-transformed boxes.
         """
-        extra_args = _validate_extra_args(self, extra_args, params)
-        for (_, module), param in zip_longest(list(self.get_forward_sequence(params))[::-1], params[::-1]):
-            input = BoxSequentialOps.inverse(input, module=module, param=param, extra_args=extra_args)
-        return input
+        return self._inverse_sequence(input, params, BoxSequentialOps, extra_args=extra_args)
 
     def transform_keypoints(
         self, input: Keypoints, params: List[ParamItem], extra_args: Optional[Dict[str, Any]] = None
@@ -598,11 +619,7 @@ class ImageSequentialBase(SequentialBase):
         Returns:
             Transformed keypoints.
         """
-        extra_args = _validate_extra_args(self, extra_args, params)
-        for param in params:
-            module = self.get_submodule(param.name)
-            input = KeypointSequentialOps.transform(input, module=module, param=param, extra_args=extra_args)
-        return input
+        return self._transform_sequence(input, params, KeypointSequentialOps, extra_args=extra_args)
 
     def inverse_keypoints(
         self, input: Keypoints, params: List[ParamItem], extra_args: Optional[Dict[str, Any]] = None
@@ -619,10 +636,7 @@ class ImageSequentialBase(SequentialBase):
         Returns:
             Inverse-transformed keypoints.
         """
-        extra_args = _validate_extra_args(self, extra_args, params)
-        for (_, module), param in zip_longest(list(self.get_forward_sequence(params))[::-1], params[::-1]):
-            input = KeypointSequentialOps.inverse(input, module=module, param=param, extra_args=extra_args)
-        return input
+        return self._inverse_sequence(input, params, KeypointSequentialOps, extra_args=extra_args)
 
     def inverse(
         self, input: torch.Tensor, params: Optional[List[ParamItem]] = None, extra_args: Optional[Dict[str, Any]] = None
