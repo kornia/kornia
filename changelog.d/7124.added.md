@@ -1,0 +1,1 @@
+`mean_average_precision` is faster, by more than 10 times with 100 detections per image on a CPU: it computes one IoU matrix per image instead of one IoU call per detection. The results are unchanged.
