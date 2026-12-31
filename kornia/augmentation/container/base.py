@@ -54,7 +54,7 @@ from .ops import (
     _validate_extra_args,
     _with_tps_state,
 )
-from .params import ParamItem, _params_for_new_image
+from .params import ParamItem
 
 __all__ = ["BasicSequentialBase", "ImageSequentialBase", "SequentialBase"]
 
@@ -334,6 +334,25 @@ class ImageSequentialBase(SequentialBase):
         """Get module sequence by input params."""
         raise NotImplementedError
 
+    def _params_for_new_image(self, params: List[ParamItem]) -> List[ParamItem]:
+        """Return ``params`` with a separate draw for each cropping patch container, for the image to set its size.
+
+        The random parameters are shared, not copied. Without such a container, ``params`` itself is returned.
+        """
+        output = params
+        for i, param in enumerate(params):
+            if not isinstance(param.data, list):
+                continue
+            module = self.get_submodule(param.name)
+            if not isinstance(module, ImageSequentialBase):
+                continue
+            data = module._params_for_new_image(param.data)
+            if data is not param.data:
+                if output is params:
+                    output = list(params)
+                output[i] = ParamItem(param.name, data)
+        return output
+
     def transform_inputs(
         self, input: torch.Tensor, params: List[ParamItem], extra_args: Optional[Dict[str, Any]] = None
     ) -> torch.Tensor:
@@ -542,7 +561,7 @@ class ImageSequentialBase(SequentialBase):
             inp = input
             _, out_shape = self.autofill_dim(inp, dim_range=(2, 4))
             params = self.forward_parameters(out_shape)
-        params = _params_for_new_image(params)
+        params = self._params_for_new_image(params)
 
         input = self.transform_inputs(input, params=params, extra_args=extra_args)
 

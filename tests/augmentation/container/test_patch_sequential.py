@@ -23,6 +23,7 @@ import torch
 from torch import nn
 
 import kornia.augmentation as K
+from kornia.augmentation.container.params import ParamItem
 from kornia.color import RgbToBgr
 from kornia.core.exceptions import InputRankError
 from kornia.geometry.keypoints import Keypoints
@@ -1111,6 +1112,28 @@ class TestPatchSequentialAnnotations7154(BaseTester):
         self.assert_close(replayed, other)
         assert seq.inverse(replayed).shape == other.shape
         assert seq.inverse(output, params=saved).shape == image.shape
+
+    @pytest.mark.parametrize("container", [None, K.ImageSequential, K.AugmentationSequential])
+    @pytest.mark.parametrize("children", [0, 1])
+    def test_parameters_without_a_size_follow_the_new_image(self, children, container, device, dtype):
+        # Older versions saved a plain list. An image replayed with it still supplies the size for its annotations.
+        patch = K.PatchSequential(
+            *[K.RandomBrightness((1.0, 1.0), p=1.0)] * children,
+            grid_size=(4, 4),
+            padding="valid",
+            patchwise_apply=False,
+        )
+        seq = K.AugmentationSequential(patch if container is None else container(patch), data_keys=self.KEYS)
+        data = self._data(device, dtype)
+        seq(*self._data(device, dtype, 1, 8, 8))
+        (name, params), records = seq._params[0], patch._params
+        params = list(records) if container is None else [ParamItem(params[0].name, list(records))]
+        output = seq(*data, params=[ParamItem(name, params)])
+        self._assert_cropped(output, data[0])
+        restored = seq.inverse(*output)
+        assert restored[0].shape == restored[1].shape == data[0].shape
+        self.assert_close(restored[2], data[2])
+        self.assert_close(restored[3], data[3])
 
     def test_saved_parameters_share_the_random_values(self, device, dtype):
         # Only the size is separate: a replay applies the recorded values, here to an image of another size.

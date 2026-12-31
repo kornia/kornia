@@ -509,6 +509,10 @@ class PatchSequential(ImageSequential):
             tps_state.publish()
         return output
 
+    def _params_for_new_image(self, params: List[PatchParamItem]) -> List[PatchParamItem]:  # type: ignore[override]
+        """Return a draw without a size, also for a plain list, which older versions of kornia saved."""
+        return _PatchDraw(params) if self.padding == "valid" else params
+
     def transform_inputs(
         self, input: torch.Tensor, params: Optional[List[PatchParamItem]], extra_args: Optional[Dict[str, Any]] = None
     ) -> torch.Tensor:

@@ -22,7 +22,7 @@ Which class to use:
 - ``PatchParamItem`` adds the patch indices for a patch-level operation.
 """
 
-from typing import Dict, List, NamedTuple, Optional, Tuple, Union, cast
+from typing import Dict, List, NamedTuple, Optional, Tuple, Union
 
 import torch
 
@@ -83,22 +83,3 @@ class _PatchDraw(List[PatchParamItem]):
     def __init__(self, records: List[PatchParamItem], image_size: Optional[Tuple[int, int]] = None) -> None:
         super().__init__(records)
         self.image_size = image_size
-
-
-def _params_for_new_image(params: List[ParamItem]) -> List[ParamItem]:
-    """Return ``params`` with a fresh :class:`_PatchDraw` for each patch container, for the image to set its size.
-
-    The random parameters are shared, not copied. Without a patch draw, ``params`` itself is returned.
-    """
-    output = params
-    for i, param in enumerate(params):
-        if not isinstance(param, ParamItem) or not isinstance(param.data, list):
-            continue  # The records of a patch container that does not crop need no size.
-        data = param.data
-        is_draw = isinstance(data, _PatchDraw)
-        new = cast(List[ParamItem], _PatchDraw(data)) if is_draw else _params_for_new_image(data)
-        if new is not data:
-            if output is params:
-                output = list(params)
-            output[i] = ParamItem(param.name, new)
-    return output

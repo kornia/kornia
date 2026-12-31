@@ -41,7 +41,7 @@ from kornia.core.utils import is_exporting
 from kornia.geometry.boxes import Boxes, VideoBoxes
 from kornia.geometry.keypoints import Keypoints, VideoKeypoints
 
-from .params import ParamItem, _params_for_new_image
+from .params import ParamItem
 
 __all__ = ["VideoSequential"]
 
@@ -625,7 +625,7 @@ class VideoSequential(ImageSequential):
         if params is None:
             self._params = self.forward_parameters(input.shape)
             params = self._params
-        params = _params_for_new_image(params)
+        params = self._params_for_new_image(params)
 
         output = self.transform_inputs(input, params, extra_args=extra_args)
         if not is_exporting():
