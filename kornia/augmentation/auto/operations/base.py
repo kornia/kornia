@@ -31,15 +31,15 @@ def _identity(x: torch.Tensor) -> torch.Tensor:
 
 
 class _RandomSign:
-    """Multiply the magnitude mapping by a random sign per row; a class rather than a closure, so wrappers pickle."""
+    """Multiply the magnitude mapping by a random sign; a class rather than a closure, so wrappers pickle."""
 
     def __init__(self, fn: Callable[[torch.Tensor], torch.Tensor]) -> None:
         self.fn = fn
 
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+    def __call__(self, x: torch.Tensor, same_on_batch: bool = False) -> torch.Tensor:
         # a sign, not a mask: multiplying by the bool would zero half the
         # magnitudes instead of negating them
-        sign = torch.where(torch.rand((x.shape[0],), device=x.device) > 0.5, 1.0, -1.0)
+        sign = torch.where(torch.rand((1 if same_on_batch else x.shape[0],), device=x.device) > 0.5, 1.0, -1.0)
         return self.fn(x) * sign.to(x.dtype)
 
 
@@ -78,8 +78,9 @@ class OperationBase(nn.Module):
         - ``magnitude_range`` is read-only and reads the wrapped generator on each access. A range that is an
           ``nn.Parameter`` belongs to the generator, so ``state_dict()`` and ``named_parameters()`` have no
           ``magnitude_range`` entry for it; a checkpoint or pickle that still has the former entry loads.
-        - a symmetric magnitude applies the magnitude mapping first and then a random sign per row, so a mapping
-          that quantizes to zero stays zero (``Posterize`` maps ``0.5`` to ``0`` bits with ``magnitude_range=(0, 8)``).
+        - a symmetric magnitude applies the magnitude mapping first and then a random sign per row (one for the
+          batch if the wrapped augmentation has ``same_on_batch=True``), so a mapping that quantizes to zero stays
+          zero (``Posterize`` maps ``0.5`` to ``0`` bits with ``magnitude_range=(0, 8)``).
         - the concrete classes in ``kornia.augmentation.auto.operations.ops`` wrap public 2D augmentations and
           inherit their input, dtype, RNG and replay contracts. A wrapper pickles, with either sign setting, when
           its magnitude mapping is picklable.
@@ -197,7 +198,8 @@ class OperationBase(nn.Module):
             params[self._factor_name] = torch.zeros_like(draw, device=device) + mag
 
         if self._factor_name is not None:
-            params[self._factor_name] = self._magnitude_fn(params[self._factor_name])
+            sign_args = (self.op.same_on_batch,) if self.symmetric_megnitude else ()
+            params[self._factor_name] = self._magnitude_fn(params[self._factor_name], *sign_args)
 
         return params
 

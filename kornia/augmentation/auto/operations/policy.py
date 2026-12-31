@@ -70,6 +70,12 @@ class PolicySequential(TransformMatrixMinIn, ImageSequentialBase):
         super().__init__(*operations)
         self._valid_ops_for_transform_computation: Tuple[Any, ...] = (OperationBase,)
 
+    def update_attribute(self, same_on_batch: Optional[bool] = None, keepdim: Optional[bool] = None) -> None:
+        """Propagate ``same_on_batch`` to the wrapped augmentations; ``keepdim`` has no effect here."""
+        if same_on_batch is not None:
+            for module in self.children():
+                cast(OperationBase, module).op.same_on_batch = same_on_batch
+
     def _update_transform_matrix_for_valid_op(self, module: nn.Module) -> None:
         self._transform_matrices.append(module.transform_matrix)
 
