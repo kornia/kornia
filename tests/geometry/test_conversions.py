@@ -6656,6 +6656,29 @@ class TestAxisAngleToRotationMatrix:
         R = axis_angle_to_rotation_matrix(aa)
         assert R.shape == (3, 3, 3)
 
+    @pytest.mark.parametrize("angle", [0.0, 5e-4, 9.9e-4, 1.1e-3, 0.5, 3.0, 6.0])
+    def test_matches_matrix_exponential(self, device, dtype, angle):
+        # The rotation is exp([v]x), so matrix_exp is a reference that shares no code with Rodrigues' formula. The
+        # angles cover the series branch, the closed form, and both sides of the switch at theta = 1e-3.
+        axis = torch.tensor([[2.0, -1.0, 2.0], [-1.0, 2.0, 2.0], [0.0, 0.0, 3.0]], dtype=torch.float64) / 3.0
+        axis_angle = (axis * angle).to(device, dtype)
+        x, y, z = axis_angle.cpu().double().unbind(-1)
+        zero = torch.zeros_like(x)
+        skew = torch.stack([zero, -z, y, z, zero, -x, -y, x, zero], dim=-1).reshape(-1, 3, 3)
+        expected = torch.linalg.matrix_exp(skew)
+
+        actual = axis_angle_to_rotation_matrix(axis_angle)
+
+        assert actual.dtype == dtype
+        atol = 8 * torch.finfo(dtype).eps
+        torch.testing.assert_close(actual.cpu().double(), expected, atol=atol, rtol=0.0)
+
+    @pytest.mark.parametrize("angle", [0.0, 5e-4, 0.5, 3.0])
+    def test_gradcheck_on_both_branches(self, device, angle):
+        axis = torch.tensor([[2.0, -1.0, 2.0], [-1.0, 2.0, 2.0]], device=device, dtype=torch.float64) / 3.0
+        axis_angle = (axis * angle).requires_grad_()
+        assert torch.autograd.gradcheck(axis_angle_to_rotation_matrix, (axis_angle,), fast_mode=False)
+
 
 # Module-level regression pins for kornia#3956: a kornia DeprecationWarning obeys the caller's
 # warning filters and leaves them unchanged. The emitter itself is pinned in
