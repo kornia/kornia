@@ -169,6 +169,8 @@ def adjust_saturation_raw(image: torch.Tensor, factor: Union[float, torch.Tensor
         factor = _to_device_nonblocking(factor, image.device, image.dtype)
 
     factor = _make_factor_broadcastable(factor, image)
+    if factor.shape[-3] != 1:
+        raise ValueError(f"Factor must hold one value per image, not per channel. Got shape {factor.shape}")
 
     # unpack the hsv values
     h, s, v = torch.chunk(image, chunks=3, dim=-3)
@@ -349,6 +351,8 @@ def adjust_hue_raw(image: torch.Tensor, factor: Union[float, torch.Tensor]) -> t
     factor = _to_device_nonblocking(factor, image.device, image.dtype)
 
     factor = _make_factor_broadcastable(factor, image)
+    if factor.shape[-3] != 1:
+        raise ValueError(f"Factor must hold one value per image, not per channel. Got shape {factor.shape}")
 
     # unpack the hsv values
     h, s, v = torch.chunk(image, chunks=3, dim=-3)
