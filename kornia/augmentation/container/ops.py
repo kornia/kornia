@@ -514,12 +514,24 @@ class SequentialOpsInterface(Generic[T], metaclass=ABCMeta):
 
     @classmethod
     def get_transform_matrix(
-        cls, module: nn.Module, param: ParamItem, input: Any, extra_args: Optional[Dict[str, Any]] = None
+        cls,
+        module: nn.Module,
+        param: ParamItem,
+        input: Any,
+        extra_args: Optional[Dict[str, Any]] = None,
+        matrix_extra_args: Optional[Dict[str, Any]] = None,
     ) -> torch.Tensor:
         """Get the matrix recorded by these params, not by the module's most recent image call."""
         extra_args = _filter_child_options(module, extra_args, param)
         params = cls.get_instance_module_param(param)
         overrides = _effective_parameter_overrides(params, extra_args)
+        flag_args = extra_args if matrix_extra_args is None else _filter_child_options(module, matrix_extra_args, param)
+        if matrix_extra_args is not None:
+            inherited = {
+                key: value for key, value in flag_args.items() if key in params and key != "forward_input_shape"
+            }
+            if inherited:
+                overrides = {**inherited, **overrides}
         effective_params = {**params, **overrides} if overrides else params
         # Repeated occurrences use the same full effective-draw check as the ordinary matrix cache.
         if (
@@ -571,7 +583,7 @@ class SequentialOpsInterface(Generic[T], metaclass=ABCMeta):
         # Compute from a copy of the params, as the image call does (its ``data_keys`` override copies the dict). Under
         # export the caller's tensors can be graph constants, and a child that copies one as-is into its matrix, as
         # ``RandomAffine`` does with ``center``, makes torch 2.9's dynamo ONNX exporter rename that constant and fail.
-        flags = module.flags if extra_args is None else override_parameters(module.flags, extra_args, in_place=False)
+        flags = module.flags if not flag_args else override_parameters(module.flags, flag_args, in_place=False)
         return module.generate_transformation_matrix(matrix_input, deepcopy_dict(effective_params), flags)
 
     @classmethod
@@ -594,8 +606,36 @@ class SequentialOpsInterface(Generic[T], metaclass=ABCMeta):
         return _params
 
     @classmethod
+    def _run_container(
+        cls,
+        module: "K.container.ImageSequentialBase",
+        input: Any,
+        param: ParamItem,
+        public_method: str,
+        private_method: str,
+        extra_args: Optional[Dict[str, Any]] = None,
+        matrix_extra_args: Optional[Dict[str, Any]] = None,
+    ) -> Any:
+        seq_params = cls.get_sequential_module_param(param)
+        if getattr(type(module), public_method) in (
+            getattr(K.container.ImageSequentialBase, public_method),
+            getattr(K.VideoSequential, public_method),
+        ):
+            return getattr(module, private_method)(
+                input, seq_params, cls, extra_args=extra_args, matrix_extra_args=matrix_extra_args
+            )
+        return getattr(module, public_method)(input, params=seq_params, extra_args=extra_args)
+
+    @classmethod
     @abstractmethod
-    def transform(cls, input: T, module: nn.Module, param: ParamItem, extra_args: Optional[Dict[str, Any]] = None) -> T:
+    def transform(
+        cls,
+        input: T,
+        module: nn.Module,
+        param: ParamItem,
+        extra_args: Optional[Dict[str, Any]] = None,
+        matrix_extra_args: Optional[Dict[str, Any]] = None,
+    ) -> T:
         """Apply a transformation with respect to the parameters.
 
         Args:
@@ -604,12 +644,20 @@ class SequentialOpsInterface(Generic[T], metaclass=ABCMeta):
                 to apply transformations.
             param: the corresponding parameters to the module.
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
+            matrix_extra_args: Optional image-input options used when rebuilding geometric matrices.
         """
         raise NotImplementedError
 
     @classmethod
     @abstractmethod
-    def inverse(cls, input: T, module: nn.Module, param: ParamItem, extra_args: Optional[Dict[str, Any]] = None) -> T:
+    def inverse(
+        cls,
+        input: T,
+        module: nn.Module,
+        param: ParamItem,
+        extra_args: Optional[Dict[str, Any]] = None,
+        matrix_extra_args: Optional[Dict[str, Any]] = None,
+    ) -> T:
         """Inverse a transformation with respect to the parameters.
 
         Args:
@@ -618,6 +666,7 @@ class SequentialOpsInterface(Generic[T], metaclass=ABCMeta):
                 to apply transformations.
             param: the corresponding parameters to the module.
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
+            matrix_extra_args: Optional image-input options used when rebuilding geometric matrices.
         """
         raise NotImplementedError
 
@@ -778,9 +827,13 @@ class AugmentationSequentialOps:
                     # INPUT options are available even on a mask-only replay, before any image has been seen.
                     draw = _elastic_mask_draw(module, param, image_args["align_corners"])
             if dcate.name == "MASK" and isinstance(inp, (list, _MaskList)):
-                outputs[index] = MaskSequentialOps.transform_list(inp, module, param=draw, extra_args=extra_arg)
+                outputs[index] = MaskSequentialOps.transform_list(
+                    inp, module, param=draw, extra_args=extra_arg, matrix_extra_args=input_options
+                )
             else:
-                outputs[index] = op.transform(inp, module, param=draw, extra_args=extra_arg)
+                outputs[index] = op.transform(
+                    inp, module, param=draw, extra_args=extra_arg, matrix_extra_args=input_options
+                )
         if _label_saves is None:
             _publish_label_saves(pending_saves)
         if len(outputs) == 1 and isinstance(outputs, (list, tuple)):
@@ -824,9 +877,15 @@ class AugmentationSequentialOps:
                 extra_arg = {**extra_arg, _TPS_IMAGE_OPTIONS: selected}
             if dcate.name == "MASK" and isinstance(inp, (list, _MaskList)):
                 # Mirror ``transform``: a list of masks is inverted element by element.
-                outputs.append(MaskSequentialOps.inverse_list(inp, module, param=param, extra_args=extra_arg))
+                outputs.append(
+                    MaskSequentialOps.inverse_list(
+                        inp, module, param=param, extra_args=extra_arg, matrix_extra_args=input_options
+                    )
+                )
             else:
-                outputs.append(op.inverse(inp, module, param=param, extra_args=extra_arg))
+                outputs.append(
+                    op.inverse(inp, module, param=param, extra_args=extra_arg, matrix_extra_args=input_options)
+                )
         if _label_saves is None:
             _publish_label_saves(pending_saves)
         if len(outputs) == 1 and isinstance(outputs, (list, tuple)):
@@ -866,7 +925,12 @@ class InputSequentialOps(SequentialOpsInterface[torch.Tensor]):
 
     @classmethod
     def transform(
-        cls, input: torch.Tensor, module: nn.Module, param: ParamItem, extra_args: Optional[Dict[str, Any]] = None
+        cls,
+        input: torch.Tensor,
+        module: nn.Module,
+        param: ParamItem,
+        extra_args: Optional[Dict[str, Any]] = None,
+        matrix_extra_args: Optional[Dict[str, Any]] = None,
     ) -> torch.Tensor:
         """Apply one module step to an image tensor.
 
@@ -875,6 +939,7 @@ class InputSequentialOps(SequentialOpsInterface[torch.Tensor]):
             module: Module to execute.
             param: Parameters for ``module``.
             extra_args: Optional runtime overrides.
+            matrix_extra_args: Unused for input image tensors.
 
         Returns:
             Transformed tensor.
@@ -907,6 +972,7 @@ class InputSequentialOps(SequentialOpsInterface[torch.Tensor]):
                 # Strip temporary matrix snapshots but retain this invocation's replay precision.
                 original = cls.get_sequential_module_param(param.original)
                 module._params = module._record_fisheye_replay_dtypes(module, original, [input_dtype])
+                module._record_matrix_params(module._params, extra_args=extra_args)
         elif isinstance(module, (K.auto.operations.OperationBase,)):
             params = cls.get_instance_module_param(param)
             if isinstance(module.op, K.RandomThinPlateSpline):
@@ -927,7 +993,12 @@ class InputSequentialOps(SequentialOpsInterface[torch.Tensor]):
 
     @classmethod
     def inverse(
-        cls, input: torch.Tensor, module: nn.Module, param: ParamItem, extra_args: Optional[Dict[str, Any]] = None
+        cls,
+        input: torch.Tensor,
+        module: nn.Module,
+        param: ParamItem,
+        extra_args: Optional[Dict[str, Any]] = None,
+        matrix_extra_args: Optional[Dict[str, Any]] = None,
     ) -> torch.Tensor:
         """Apply one inverse module step to an image tensor.
 
@@ -936,6 +1007,7 @@ class InputSequentialOps(SequentialOpsInterface[torch.Tensor]):
             module: Module used in the forward path.
             param: Forward parameters for ``module``.
             extra_args: Optional runtime overrides.
+            matrix_extra_args: Unused for input image tensors.
 
         Returns:
             Inverse-transformed tensor.
@@ -964,7 +1036,12 @@ class ClassSequentialOps(SequentialOpsInterface[torch.Tensor]):
 
     @classmethod
     def transform(
-        cls, input: torch.Tensor, module: nn.Module, param: ParamItem, extra_args: Optional[Dict[str, Any]] = None
+        cls,
+        input: torch.Tensor,
+        module: nn.Module,
+        param: ParamItem,
+        extra_args: Optional[Dict[str, Any]] = None,
+        matrix_extra_args: Optional[Dict[str, Any]] = None,
     ) -> torch.Tensor:
         """Apply class-label handling for one module step.
 
@@ -973,6 +1050,7 @@ class ClassSequentialOps(SequentialOpsInterface[torch.Tensor]):
             module: Module to execute.
             param: Parameters for ``module``.
             extra_args: Optional runtime overrides.
+            matrix_extra_args: Unused for class labels.
 
         Returns:
             Class labels after transformation handling.
@@ -988,7 +1066,12 @@ class ClassSequentialOps(SequentialOpsInterface[torch.Tensor]):
 
     @classmethod
     def inverse(
-        cls, input: torch.Tensor, module: nn.Module, param: ParamItem, extra_args: Optional[Dict[str, Any]] = None
+        cls,
+        input: torch.Tensor,
+        module: nn.Module,
+        param: ParamItem,
+        extra_args: Optional[Dict[str, Any]] = None,
+        matrix_extra_args: Optional[Dict[str, Any]] = None,
     ) -> torch.Tensor:
         """Return class labels unchanged during inverse dispatch.
 
@@ -1000,6 +1083,7 @@ class ClassSequentialOps(SequentialOpsInterface[torch.Tensor]):
             module: Module used in forward (unused).
             param: Forward parameters (unused).
             extra_args: Optional runtime overrides (unused).
+            matrix_extra_args: Unused for class labels.
 
         Returns:
             Unmodified class labels.
@@ -1040,7 +1124,12 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
 
     @classmethod
     def transform(
-        cls, input: torch.Tensor, module: nn.Module, param: ParamItem, extra_args: Optional[Dict[str, Any]] = None
+        cls,
+        input: torch.Tensor,
+        module: nn.Module,
+        param: ParamItem,
+        extra_args: Optional[Dict[str, Any]] = None,
+        matrix_extra_args: Optional[Dict[str, Any]] = None,
     ) -> torch.Tensor:
         """Apply a transformation with respect to the parameters.
 
@@ -1050,6 +1139,7 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
                 to apply transformations.
             param: the corresponding parameters to the module.
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
+            matrix_extra_args: Optional image-input options used when rebuilding geometric matrices.
         """
         extra_args = _filter_child_options(module, extra_args, param)
 
@@ -1057,13 +1147,16 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
             module, K.IntensityAugmentationBase2D
         ):
             extra_args = cls._mask_extra_args(module, extra_args)
+            matrix_args = {} if matrix_extra_args is None else matrix_extra_args
             input = _apply_label_draw(
                 module,
                 module.transform_masks,
                 input,
                 cls.get_instance_module_param(param),
                 extra_args,
-                transform=cls.get_transform_matrix(module, param, input, extra_args=extra_args),
+                transform=cls.get_transform_matrix(
+                    module, param, input, extra_args=extra_args, matrix_extra_args=matrix_args
+                ),
             )
 
         elif isinstance(module, (K.GeometricAugmentationBase3D,)):
@@ -1088,10 +1181,20 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
             )
 
         elif isinstance(module, K.container.ImageSequentialBase):
-            input = module.transform_masks(input, params=cls.get_sequential_module_param(param), extra_args=extra_args)
+            input = cls._run_container(
+                module,
+                input,
+                param,
+                "transform_masks",
+                "_transform_sequence",
+                extra_args=extra_args,
+                matrix_extra_args=matrix_extra_args,
+            )
 
         elif isinstance(module, (K.auto.operations.OperationBase,)):
-            input = MaskSequentialOps.transform(input, module=module.op, param=param, extra_args=extra_args)
+            input = MaskSequentialOps.transform(
+                input, module=module.op, param=param, extra_args=extra_args, matrix_extra_args=matrix_extra_args
+            )
 
         return input
 
@@ -1158,6 +1261,7 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
         module: nn.Module,
         param: ParamItem,
         extra_args: Optional[Dict[str, Any]] = None,
+        matrix_extra_args: Optional[Dict[str, Any]] = None,
     ) -> Union[List[torch.Tensor], _MaskList]:
         """Transform one mask per image sample, allowing different channel counts.
 
@@ -1166,6 +1270,7 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
             module: Augmentation or nested image sequence to apply.
             param: The full image batch's saved parameters.
             extra_args: Mask interpolation and other runtime overrides.
+            matrix_extra_args: Optional image-input options used when rebuilding geometric matrices.
 
         Returns:
             One transformed mask per sample, in the same order.
@@ -1183,10 +1288,16 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
             )
         if isinstance(module, K.container.ImageSequentialBase):
             for child_param in cls.get_sequential_module_param(param):
-                input = cls.transform_list(input, module.get_submodule(child_param.name), child_param, extra_args)
+                input = cls.transform_list(
+                    input,
+                    module.get_submodule(child_param.name),
+                    child_param,
+                    extra_args,
+                    matrix_extra_args=matrix_extra_args,
+                )
             return input
         if isinstance(module, K.auto.operations.OperationBase):
-            return cls.transform_list(input, module.op, param, extra_args)
+            return cls.transform_list(input, module.op, param, extra_args, matrix_extra_args=matrix_extra_args)
         if isinstance(module, _AugmentationBase):
             params = cls.get_instance_module_param(param)
             transform = None
@@ -1194,13 +1305,21 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
                 module, K.IntensityAugmentationBase2D
             ):
                 extra_args = cls._mask_extra_args(module, extra_args)
-                transform = cls.get_transform_matrix(module, param, input, extra_args=extra_args)
+                matrix_args = {} if matrix_extra_args is None else matrix_extra_args
+                transform = cls.get_transform_matrix(
+                    module, param, input, extra_args=extra_args, matrix_extra_args=matrix_args
+                )
             return cls._apply_list(input, module, module.transform_masks, params, transform, extra_args)
         return input
 
     @classmethod
     def inverse(
-        cls, input: torch.Tensor, module: nn.Module, param: ParamItem, extra_args: Optional[Dict[str, Any]] = None
+        cls,
+        input: torch.Tensor,
+        module: nn.Module,
+        param: ParamItem,
+        extra_args: Optional[Dict[str, Any]] = None,
+        matrix_extra_args: Optional[Dict[str, Any]] = None,
     ) -> torch.Tensor:
         """Inverse a transformation with respect to the parameters.
 
@@ -1210,13 +1329,15 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
                 to apply transformations.
             param: the corresponding parameters to the module.
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
+            matrix_extra_args: Optional image-input options used when rebuilding geometric matrices.
         """
         extra_args = _filter_child_options(module, extra_args, param)
 
         if isinstance(module, (K.GeometricAugmentationBase2D,)):
             extra_args = cls._mask_extra_args(module, extra_args)
+            matrix_args = {} if matrix_extra_args is None else matrix_extra_args
             transform = module.compute_inverse_transformation(
-                cls.get_transform_matrix(module, param, input, extra_args=extra_args)
+                cls.get_transform_matrix(module, param, input, extra_args=extra_args, matrix_extra_args=matrix_args)
             )
             input = _apply_label_draw(
                 module, module.inverse_masks, input, cls.get_instance_module_param(param), extra_args, transform
@@ -1228,10 +1349,20 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
             )
 
         elif isinstance(module, K.container.ImageSequentialBase):
-            input = module.inverse_masks(input, params=cls.get_sequential_module_param(param), extra_args=extra_args)
+            input = cls._run_container(
+                module,
+                input,
+                param,
+                "inverse_masks",
+                "_inverse_sequence",
+                extra_args=extra_args,
+                matrix_extra_args=matrix_extra_args,
+            )
 
         elif isinstance(module, (K.auto.operations.OperationBase,)):
-            input = MaskSequentialOps.inverse(input, module=module.op, param=param, extra_args=extra_args)
+            input = MaskSequentialOps.inverse(
+                input, module=module.op, param=param, extra_args=extra_args, matrix_extra_args=matrix_extra_args
+            )
 
         return input
 
@@ -1242,6 +1373,7 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
         module: nn.Module,
         param: ParamItem,
         extra_args: Optional[Dict[str, Any]] = None,
+        matrix_extra_args: Optional[Dict[str, Any]] = None,
     ) -> Union[List[torch.Tensor], _MaskList]:
         """Invert each sample's mask with its own forward parameters and matrix.
 
@@ -1250,6 +1382,7 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
             module: Augmentation or nested image sequence to invert.
             param: The full image batch's saved forward parameters.
             extra_args: Mask interpolation and other runtime overrides.
+            matrix_extra_args: Optional image-input options used when rebuilding geometric matrices.
 
         Returns:
             One inverse-transformed mask per sample, in the same order.
@@ -1257,8 +1390,9 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
         extra_args = _filter_child_options(module, extra_args, param)
         if isinstance(module, K.GeometricAugmentationBase2D):
             extra_args = cls._mask_extra_args(module, extra_args)
+            matrix_args = {} if matrix_extra_args is None else matrix_extra_args
             transform = module.compute_inverse_transformation(
-                cls.get_transform_matrix(module, param, input, extra_args=extra_args)
+                cls.get_transform_matrix(module, param, input, extra_args=extra_args, matrix_extra_args=matrix_args)
             )
             params = cls.get_instance_module_param(param)
             return cls._apply_list(input, module, module.inverse_masks, params, transform, extra_args)
@@ -1271,10 +1405,16 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
             return _map_masks(input, lambda i, inp: module.inverse_masks(inp, params=seq_params, extra_args=extra_args))
         if isinstance(module, K.container.ImageSequentialBase):
             for child_param in reversed(cls.get_sequential_module_param(param)):
-                input = cls.inverse_list(input, module.get_submodule(child_param.name), child_param, extra_args)
+                input = cls.inverse_list(
+                    input,
+                    module.get_submodule(child_param.name),
+                    child_param,
+                    extra_args,
+                    matrix_extra_args=matrix_extra_args,
+                )
             return input
         if isinstance(module, K.auto.operations.OperationBase):
-            return cls.inverse_list(input, module.op, param, extra_args)
+            return cls.inverse_list(input, module.op, param, extra_args, matrix_extra_args=matrix_extra_args)
         return input
 
 
@@ -1286,7 +1426,12 @@ class BoxSequentialOps(SequentialOpsInterface[Boxes]):
 
     @classmethod
     def transform(
-        cls, input: Boxes, module: nn.Module, param: ParamItem, extra_args: Optional[Dict[str, Any]] = None
+        cls,
+        input: Boxes,
+        module: nn.Module,
+        param: ParamItem,
+        extra_args: Optional[Dict[str, Any]] = None,
+        matrix_extra_args: Optional[Dict[str, Any]] = None,
     ) -> Boxes:
         """Apply a transformation with respect to the parameters.
 
@@ -1296,6 +1441,7 @@ class BoxSequentialOps(SequentialOpsInterface[Boxes]):
                 to apply transformations.
             param: the corresponding parameters to the module.
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
+            matrix_extra_args: Optional image-input options used when rebuilding geometric matrices.
         """
         tps_frame = _staged_tps_frame(extra_args, param.data) if _is_tps_module(module) else None
         extra_args = _filter_child_options(module, extra_args, param)
@@ -1310,7 +1456,9 @@ class BoxSequentialOps(SequentialOpsInterface[Boxes]):
                 _input,
                 cls.get_instance_module_param(param),
                 extra_args,
-                transform=cls.get_transform_matrix(module, param, _input, extra_args=extra_args),
+                transform=cls.get_transform_matrix(
+                    module, param, _input, extra_args=extra_args, matrix_extra_args=matrix_extra_args
+                ),
             )
 
         elif isinstance(module, (K.GeometricAugmentationBase3D,)):
@@ -1334,8 +1482,14 @@ class BoxSequentialOps(SequentialOpsInterface[Boxes]):
             _input = _apply_label_draw(module, module.transform_boxes, _input, params, extra_args)
 
         elif isinstance(module, K.container.ImageSequentialBase):
-            _input = module.transform_boxes(
-                _input, params=cls.get_sequential_module_param(param), extra_args=extra_args
+            _input = cls._run_container(
+                module,
+                _input,
+                param,
+                "transform_boxes",
+                "_transform_sequence",
+                extra_args=extra_args,
+                matrix_extra_args=matrix_extra_args,
             )
 
         elif isinstance(module, (K.auto.operations.OperationBase,)):
@@ -1346,13 +1500,20 @@ class BoxSequentialOps(SequentialOpsInterface[Boxes]):
                 _input._data = module.op._blend_by_prob(transformed.data, _input.data, gate)
                 _input._valid = module.op._blend_by_prob(transformed._valid, _input._valid, gate)
                 return _input
-            return BoxSequentialOps.transform(input, module=module.op, param=param, extra_args=extra_args)
+            return BoxSequentialOps.transform(
+                input, module=module.op, param=param, extra_args=extra_args, matrix_extra_args=matrix_extra_args
+            )
 
         return _input
 
     @classmethod
     def inverse(
-        cls, input: Boxes, module: nn.Module, param: ParamItem, extra_args: Optional[Dict[str, Any]] = None
+        cls,
+        input: Boxes,
+        module: nn.Module,
+        param: ParamItem,
+        extra_args: Optional[Dict[str, Any]] = None,
+        matrix_extra_args: Optional[Dict[str, Any]] = None,
     ) -> Boxes:
         """Inverse a transformation with respect to the parameters.
 
@@ -1362,13 +1523,16 @@ class BoxSequentialOps(SequentialOpsInterface[Boxes]):
                 to apply transformations.
             param: the corresponding parameters to the module.
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
+            matrix_extra_args: Optional image-input options used when rebuilding geometric matrices.
         """
         extra_args = _filter_child_options(module, extra_args, param)
         _input = input.clone()
 
         if isinstance(module, (K.GeometricAugmentationBase2D,)):
             transform = module.compute_inverse_transformation(
-                cls.get_transform_matrix(module, param, _input, extra_args=extra_args)
+                cls.get_transform_matrix(
+                    module, param, _input, extra_args=extra_args, matrix_extra_args=matrix_extra_args
+                )
             )
             _input = _apply_label_draw(
                 module, module.inverse_boxes, _input, cls.get_instance_module_param(param), extra_args, transform
@@ -1380,10 +1544,20 @@ class BoxSequentialOps(SequentialOpsInterface[Boxes]):
             )
 
         elif isinstance(module, K.container.ImageSequentialBase):
-            _input = module.inverse_boxes(_input, params=cls.get_sequential_module_param(param), extra_args=extra_args)
+            _input = cls._run_container(
+                module,
+                _input,
+                param,
+                "inverse_boxes",
+                "_inverse_sequence",
+                extra_args=extra_args,
+                matrix_extra_args=matrix_extra_args,
+            )
 
         elif isinstance(module, (K.auto.operations.OperationBase,)):
-            return BoxSequentialOps.inverse(input, module=module.op, param=param, extra_args=extra_args)
+            return BoxSequentialOps.inverse(
+                input, module=module.op, param=param, extra_args=extra_args, matrix_extra_args=matrix_extra_args
+            )
         return _input
 
 
@@ -1395,7 +1569,12 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
 
     @classmethod
     def transform(
-        cls, input: Keypoints, module: nn.Module, param: ParamItem, extra_args: Optional[Dict[str, Any]] = None
+        cls,
+        input: Keypoints,
+        module: nn.Module,
+        param: ParamItem,
+        extra_args: Optional[Dict[str, Any]] = None,
+        matrix_extra_args: Optional[Dict[str, Any]] = None,
     ) -> Keypoints:
         """Apply a transformation with respect to the parameters.
 
@@ -1405,6 +1584,7 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
                 to apply transformations.
             param: the corresponding parameters to the module.
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
+            matrix_extra_args: Optional image-input options used when rebuilding geometric matrices.
         """
         tps_frame = _staged_tps_frame(extra_args, param.data) if _is_tps_module(module) else None
         extra_args = _filter_child_options(module, extra_args, param)
@@ -1419,7 +1599,9 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
                 _input,
                 cls.get_instance_module_param(param),
                 extra_args,
-                transform=cls.get_transform_matrix(module, param, _input, extra_args=extra_args),
+                transform=cls.get_transform_matrix(
+                    module, param, _input, extra_args=extra_args, matrix_extra_args=matrix_extra_args
+                ),
             )
 
         elif isinstance(module, (K.GeometricAugmentationBase3D,)):
@@ -1446,8 +1628,14 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
             _input = _apply_label_draw(module, module.transform_keypoints, _input, params, extra_args)
 
         elif isinstance(module, K.container.ImageSequentialBase):
-            _input = module.transform_keypoints(
-                _input, params=cls.get_sequential_module_param(param), extra_args=extra_args
+            _input = cls._run_container(
+                module,
+                _input,
+                param,
+                "transform_keypoints",
+                "_transform_sequence",
+                extra_args=extra_args,
+                matrix_extra_args=matrix_extra_args,
             )
 
         elif isinstance(module, (K.auto.operations.OperationBase,)):
@@ -1456,13 +1644,20 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
                 transformed = module.op.transform_keypoints(_input, params, flags)
                 _input._data = module.op._blend_by_prob(transformed.data, _input.data, gate)
                 return _input
-            return KeypointSequentialOps.transform(input, module=module.op, param=param, extra_args=extra_args)
+            return KeypointSequentialOps.transform(
+                input, module=module.op, param=param, extra_args=extra_args, matrix_extra_args=matrix_extra_args
+            )
 
         return _input
 
     @classmethod
     def inverse(
-        cls, input: Keypoints, module: nn.Module, param: ParamItem, extra_args: Optional[Dict[str, Any]] = None
+        cls,
+        input: Keypoints,
+        module: nn.Module,
+        param: ParamItem,
+        extra_args: Optional[Dict[str, Any]] = None,
+        matrix_extra_args: Optional[Dict[str, Any]] = None,
     ) -> Keypoints:
         """Inverse a transformation with respect to the parameters.
 
@@ -1473,6 +1668,7 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
                 to apply transformations.
             param: the corresponding parameters to the module.
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
+            matrix_extra_args: Optional image-input options used when rebuilding geometric matrices.
 
         Returns:
             Keypoints after inverse transformation.
@@ -1481,7 +1677,9 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
         _input = input.clone()
 
         if isinstance(module, (K.GeometricAugmentationBase2D,)):
-            matrix = cls.get_transform_matrix(module, param, _input, extra_args=extra_args)
+            matrix = cls.get_transform_matrix(
+                module, param, _input, extra_args=extra_args, matrix_extra_args=matrix_extra_args
+            )
             if _input._edge_frame:
                 # The inverse helper returns the matrix dtype. Keep the inverse in working precision too.
                 matrix = matrix.to(torch.promote_types(matrix.dtype, _input.dtype))
@@ -1497,11 +1695,19 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
             )
 
         elif isinstance(module, K.container.ImageSequentialBase):
-            _input = module.inverse_keypoints(
-                _input, params=cls.get_sequential_module_param(param), extra_args=extra_args
+            _input = cls._run_container(
+                module,
+                _input,
+                param,
+                "inverse_keypoints",
+                "_inverse_sequence",
+                extra_args=extra_args,
+                matrix_extra_args=matrix_extra_args,
             )
 
         elif isinstance(module, (K.auto.operations.OperationBase,)):
-            return KeypointSequentialOps.inverse(input, module=module.op, param=param, extra_args=extra_args)
+            return KeypointSequentialOps.inverse(
+                input, module=module.op, param=param, extra_args=extra_args, matrix_extra_args=matrix_extra_args
+            )
 
         return _input

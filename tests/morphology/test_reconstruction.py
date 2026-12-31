@@ -115,6 +115,56 @@ class TestReconstruction(BaseTester):
             torch.tensor(EROSION_SQUARE, device=device, dtype=dtype)[None, None],
         )
 
+    @pytest.mark.parametrize("engine", ["auto", "unfold", "shift"])
+    @pytest.mark.parametrize("method", ["dilation", "erosion"])
+    @pytest.mark.parametrize("num_iters", [None, 2])
+    def test_convention_batched_channel_bottlenecks_are_independent(self, device, dtype, engine, method, num_iters):
+        # Each row is a separate (batch, channel) plane, connected only to its horizontal neighbours.
+        # Dilation carries a seed along a path at the minimum of the seed and every mask value on that path;
+        # take the maximum over paths. For num_iters=2 only paths of at most two edges contribute.
+        # Thus the first row's 1 reaches the far end as 0.25, while the last row's zero separates its seeds.
+        # Scalar reference for output i, with Python seed/mask lists s and m:
+        # max(min([s[j], *m[min(i, j):max(i, j) + 1]]) for j in range(5)
+        #     if num_iters is None or abs(i - j) <= num_iters)
+        mask = torch.tensor(
+            [[1, 1, 0.25, 1, 1], [0.75, 0.75, 0.5, 0.75, 0.75], [1, 0.75, 0.75, 0.75, 1], [0.5, 0.5, 0, 0.5, 0.5]],
+            device=device,
+            dtype=dtype,
+        ).view(2, 2, 1, 5)
+        seed = torch.tensor(
+            [[1, 0, 0, 0, 0], [0, 0, 0, 0, 0.75], [0, 0, 0.5, 0, 0], [0.5, 0, 0, 0, 0.25]],
+            device=device,
+            dtype=dtype,
+        ).view_as(mask)
+        expected = torch.tensor(
+            [
+                [1, 1, 0.25, 0.25, 0.25] if num_iters is None else [1, 1, 0.25, 0, 0],
+                [0.5, 0.5, 0.5, 0.75, 0.75] if num_iters is None else [0, 0, 0.5, 0.75, 0.75],
+                [0.5, 0.5, 0.5, 0.5, 0.5],
+                [0.5, 0.5, 0, 0.25, 0.25],
+            ],
+            device=device,
+            dtype=dtype,
+        ).view_as(mask)
+        changed_mask = mask.clone()
+        changed_mask[0, 0, 0, 2] = 0.5
+        changed_first = torch.tensor(
+            [1, 1, 0.5, 0.5, 0.5] if num_iters is None else [1, 1, 0.5, 0, 0], device=device, dtype=dtype
+        )
+        if method == "erosion":
+            # Complementing the seed, mask and expected result gives the erosion path rule (min over path maxima).
+            seed, mask, changed_mask = 1 - seed, 1 - mask, 1 - changed_mask
+            expected, changed_first = 1 - expected, 1 - changed_first
+        kernel = torch.ones(1, 3, device=device, dtype=dtype)
+
+        actual = reconstruction(seed, mask, kernel, method=method, num_iters=num_iters, engine=engine)
+        self.assert_close(actual, expected, rtol=0, atol=0)
+
+        # Suggested in #7203: changing one bottleneck must affect that plane, not either axis of its neighbours.
+        changed = reconstruction(seed, changed_mask, kernel, method=method, num_iters=num_iters, engine=engine)
+        self.assert_close(changed[0, 0, 0], changed_first, rtol=0, atol=0)
+        self.assert_close(changed.reshape(4, 5)[1:], actual.reshape(4, 5)[1:], rtol=0, atol=0)
+
     @pytest.mark.parametrize("engine", ["unfold", "shift"])
     def test_converges_past_image_size(self, device, dtype, engine):
         # A 31 x 31 serpentine needs hundreds of steps, far more than max(H, W).

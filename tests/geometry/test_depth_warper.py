@@ -27,6 +27,19 @@ from testing.base import BaseTester
 class TestDepthWarper(BaseTester):
     eps = 1e-6
 
+    def test_integer_calibration_warp(self, device):
+        k = torch.tensor([[[4, 0, 1, 0], [0, 4, 1, 0], [0, 0, 1, 0], [0, 0, 0, 1]]], device=device)
+        e = torch.eye(4, device=device).long()[None]
+        size = torch.tensor([3], device=device)
+        src = kornia.geometry.camera.PinholeCamera(k, e, size, size)
+        dst = src.clone()
+        dst.tx = 0.5
+        warper = kornia.geometry.depth.DepthWarper(dst, 3, 3).compute_projection_matrix(src)
+        # fx * tx / z = 1 pixel to the right, one normalized unit on the 3-pixel axis.
+        grid = warper.warp_grid(torch.full((1, 1, 3, 3), 2.0, device=device))
+        self.assert_close(grid[0, 1], torch.tensor([[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]], device=device))
+        self.assert_close(warper.compute_subpixel_step(), torch.tensor(0.25, device=device))
+
     def _create_pinhole_pair(self, batch_size, device, dtype):
         # prepare data
         fx, fy = 1.0, 1.0

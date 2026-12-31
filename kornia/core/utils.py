@@ -461,10 +461,10 @@ def _times_power_of_two(x: torch.Tensor, exponent: torch.Tensor) -> torch.Tensor
 
 
 def _torch_inverse_cast(input: torch.Tensor, check_errors: bool = True) -> torch.Tensor:
-    """Make torch.inverse work with other than fp32/64.
+    """Invert a matrix in float32 (float64 for float64 input) and restore the input dtype.
 
-    The function torch.inverse is only implemented for fp32/64 which makes impossible to be used by fp16 or others. What
-    this function does, is cast input data type to fp32, apply torch.inverse, and cast back to the input dtype.
+    Integer and boolean matrices raise ``TypeCheckError``. Casting an inverse back to such a dtype
+    can silently discard its fractional entries, even for an invertible diagonal matrix.
 
     Under graph capture (``torch.jit.trace``, legacy ``torch.onnx.export`` and the dynamo
     ``torch.onnx.export(..., dynamo=True)`` / ``torch.export`` path) on 2x2, 3x3 and 4x4
@@ -485,6 +485,11 @@ def _torch_inverse_cast(input: torch.Tensor, check_errors: bool = True) -> torch
     pixel normalization kornia builds itself; a singular matrix then returns non-finite values instead of raising.
     """
     KORNIA_CHECK_IS_TENSOR(input, "Input must be torch.Tensor")
+    if not (input.is_floating_point() or input.is_complex()):
+        raise TypeCheckError(
+            f"Cannot invert a matrix of dtype {input.dtype}. Convert it to floating point first, e.g. with .float().",
+            actual_type=input.dtype,
+        )
     dtype = _normalize_to_float32_or_float64(input.dtype)
     if _is_tracing_or_exporting() and _has_closed_form_inverse(input):
         return _closed_form_inverse(input.to(dtype)).to(input.dtype)
