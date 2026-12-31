@@ -198,9 +198,9 @@ def _gaussian_blur2d(
     host_sigma: tuple[float, float] | torch.Tensor
     if isinstance(sigma, tuple) and all(isinstance(s, (int, float)) for s in sigma):
         host_sigma = sigma
-        # Filled on the device: ``torch.tensor(..., device=cuda)`` copies from the host and waits for every queued
-        # kernel. The values round from the same Python numbers either way.
-        sigma = _device_literal([sigma], device=input.device, dtype=input.dtype)
+        # Eager kernels of Python numbers are built on the host and moved: on CUDA, a few weights cost about twenty
+        # launches per axis there against one copy that does not wait. Under compile they stay on the input's device.
+        sigma = _device_literal([sigma], device=input.device if is_compiling() else "cpu", dtype=input.dtype)
     elif isinstance(sigma, tuple):
         # Built on the host, whatever the default device, so that it is checked there like the Python numbers.
         host_sigma = torch.tensor([sigma], dtype=input.dtype, device="cpu")
@@ -230,8 +230,8 @@ def _gaussian_blur2d(
     if separable:
         ky, kx = _unpack_2d_ks(kernel_size)
         bs = sigma.shape[0]
-        kernel_x = get_gaussian_kernel1d(kx, sigma[:, 1].view(bs, 1))
-        kernel_y = get_gaussian_kernel1d(ky, sigma[:, 0].view(bs, 1))
+        kernel_x = _to_device_nonblocking(get_gaussian_kernel1d(kx, sigma[:, 1].view(bs, 1)), input.device)
+        kernel_y = _to_device_nonblocking(get_gaussian_kernel1d(ky, sigma[:, 0].view(bs, 1)), input.device)
         border = str(border_type).lower()
         if (
             _gaussian_blur2d_cpu_eligible(input)
@@ -243,7 +243,7 @@ def _gaussian_blur2d(
         else:
             out = filter2d_separable(input, kernel_x, kernel_y, border_type)
     else:
-        kernel = get_gaussian_kernel2d(kernel_size, sigma)
+        kernel = _to_device_nonblocking(get_gaussian_kernel2d(kernel_size, sigma), input.device)
         out = filter2d(input, kernel, border_type)
 
     return out
