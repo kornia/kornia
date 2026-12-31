@@ -226,8 +226,10 @@ html_theme = "pydata_sphinx_theme"
 # further.  For a list of options available for each theme, see the
 # documentation.
 #
-# TODO(jian): make to work with https://docs.kornia.org
-html_baseurl = "https://kornia.readthedocs.io/en/latest/"
+# Point canonical URLs at the ReadTheDocs-assigned canonical base when available, defaulting to /en/stable/.
+html_baseurl = os.environ.get("READTHEDOCS_CANONICAL_URL") or "https://kornia.readthedocs.io/en/stable/"
+if not html_baseurl.endswith("/"):
+    html_baseurl += "/"
 
 docs_version = rtd_version or version
 if rtd_version and os.environ.get("READTHEDOCS_VERSION_TYPE") == "external":
@@ -519,6 +521,9 @@ def _inject_social_metatags(app, pagename, templatename, context, doctree):
     if pagename == master_doc:
         url = html_baseurl
         context["pageurl"] = url
+    elif pagename == "404":
+        # Avoid emitting <link rel="canonical" href=".../404.html"> on 404 error pages.
+        context["pageurl"] = None
     refresh_url = None
     if redirect_target:
         # Keep obsolete docs URLs out of results while sending users and canonical signals to their replacement.

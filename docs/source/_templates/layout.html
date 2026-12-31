@@ -1,0 +1,41 @@
+{% extends "!layout.html" %}
+
+{% block extrahead %}
+{% if pagename == '404' %}
+<script>
+  // Suppress GA4 page_view noise on 404 hits (bots/scanners/broken links) before gtag initializes,
+  // and recover common missing-version (/en/<page>.html) and retired docs URLs automatically.
+  window["ga-disable-G-YSCFZB2WDV"] = true;
+  (function () {
+    var path = window.location.pathname || "";
+    var suffix = window.location.search + window.location.hash;
+    // Recover /en/<page> URLs missing the /stable/ or /latest/ version segment.
+    var missingVer = path.match(/^\/en\/(?!stable\/|latest\/|v?\d+\.\d+(?:\/|$))(.+)$/);
+    if (missingVer && missingVer[1] !== "404.html") {
+      window.location.replace("/en/stable/" + missingVer[1] + suffix);
+      return;
+    }
+    // Recover well-known moved or retired docs pages within /en/<version>/.
+    var verMatch = path.match(/^(\/en\/[^/]+\/)(.+)$/);
+    if (verMatch) {
+      var prefix = verMatch[1];
+      var rel = verMatch[2];
+      var moved = {
+        "installation.html": prefix + "get-started/installation.html",
+        "introduction.html": prefix + "get-started/introduction.html",
+        "faqs.html": prefix + "community/faqs.html",
+        "community/governance.html": prefix + "get-started/governance.html",
+        "geometry.plane.html": prefix + "geometry.line.html",
+        "geometry.warp.html": prefix + "geometry.transform.html",
+        "utils.html": prefix + "image.html",
+        "tutorials.html": "https://www.kornia.org/tutorials/"
+      };
+      if (Object.prototype.hasOwnProperty.call(moved, rel)) {
+        window.location.replace(moved[rel] + suffix);
+      }
+    }
+  })();
+</script>
+{% endif %}
+{{ super() }}
+{% endblock %}
