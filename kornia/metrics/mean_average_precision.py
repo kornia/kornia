@@ -84,6 +84,15 @@ def mean_average_precision(
         >>> gt_boxes, gt_labels = torch.tensor([[100, 50, 150, 100.]]), torch.tensor([1])
         >>> mean_average_precision([boxes], [labels], [scores], [gt_boxes], [gt_labels], 2)
         (tensor(1.), {1: 1.0})
+        >>> # Clipping to the image can leave a box empty, which raises: drop it with its label and score first
+        >>> h, w = 100, 200
+        >>> boxes = torch.tensor([[210., 20., 240., 60.], [100., 50., 150., 100.]])
+        >>> labels, scores = torch.tensor([1, 1]), torch.tensor([.9, .7])
+        >>> boxes = torch.minimum(boxes.clamp(min=0), boxes.new_tensor([w, h, w, h]))
+        >>> keep = (boxes[:, 2:] > boxes[:, :2]).all(dim=1)
+        >>> boxes, labels, scores = boxes[keep], labels[keep], scores[keep]
+        >>> mean_average_precision([boxes], [labels], [scores], [gt_boxes], [gt_labels], 2)
+        (tensor(1.), {1: 1.0})
 
     Reference:
         Adapted from https://github.com/sgrvinod/a-PyTorch-Tutorial-to-Object-Detection/blob/master/utils.py#L271.
