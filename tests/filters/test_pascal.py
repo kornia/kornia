@@ -17,6 +17,7 @@
 
 import math
 
+import numpy as np
 import pytest
 import torch
 
@@ -46,10 +47,35 @@ class TestPascalKernel2d(BaseTester):
         expected = torch.tensor([[1, 3, 3, 1], [2, 6, 6, 2], [1, 3, 3, 1]], device=device, dtype=dtype)
         self.assert_close(actual, expected, atol=0, rtol=0)
 
-    @pytest.mark.parametrize("kernel_size", [0, -3, (0, 3), (3, -1), False, True, (True, 3), 3.0, (2.9, 2.9), None])
+    @pytest.mark.parametrize(
+        "kernel_size",
+        [
+            0,
+            -3,
+            (0, 3),
+            (3, -1),
+            False,
+            True,
+            (True, 3),
+            torch.tensor(True),
+            (torch.tensor(True), 3),
+            torch.tensor([True, True]),
+            np.bool_(True),
+            (np.bool_(True), 3),
+            3.0,
+            (2.9, 2.9),
+            None,
+        ],
+    )
     def test_non_positive_kernel_size(self, kernel_size):
         with pytest.raises(BaseError, match="Kernel size must be"):
             get_pascal_kernel_2d(kernel_size)
+
+    @pytest.mark.parametrize("pair", [torch.tensor([3, 3]), np.array([3, 3])], ids=["tensor", "numpy"])
+    def test_two_element_array_kernel_size(self, pair, device, dtype):
+        actual = get_pascal_kernel_2d(pair, norm=False, device=device, dtype=dtype)
+        expected = torch.tensor([[1, 2, 1], [2, 4, 2], [1, 2, 1]], device=device, dtype=dtype)
+        self.assert_close(actual, expected, atol=0, rtol=0)
 
 
 class TestPascalKernel1d(BaseTester):
@@ -61,7 +87,7 @@ class TestPascalKernel1d(BaseTester):
         raw = row[:, None] * row
         self.assert_close(get_pascal_kernel_2d(5, device=device, dtype=dtype), raw / raw.sum())
 
-    @pytest.mark.parametrize("kernel_size", [0, -1, -3, False, True, 3.0, None])
+    @pytest.mark.parametrize("kernel_size", [0, -1, -3, False, True, torch.tensor(True), np.bool_(True), 3.0, None])
     def test_non_positive_or_bool_kernel_size(self, kernel_size):
         with pytest.raises(BaseError, match="Kernel size must be"):
             get_pascal_kernel_1d(kernel_size)

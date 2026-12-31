@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import math
 import operator
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 import torch
 
@@ -1320,9 +1320,18 @@ def get_laplacian_kernel2d(
     return kernel
 
 
-def _normalize_pascal_kernel_size(kernel_size: object) -> int:
+def _is_bool_scalar(value: Any) -> bool:
+    if isinstance(value, bool):
+        return True
+    if isinstance(value, torch.Tensor):
+        return value.dtype == torch.bool
+    # Catch numpy.bool_ without adding a hard numpy import.
+    return type(value).__module__ == "numpy" and type(value).__name__ == "bool_"
+
+
+def _normalize_pascal_kernel_size(kernel_size: Any) -> int:
     KORNIA_CHECK(
-        not isinstance(kernel_size, bool),
+        not _is_bool_scalar(kernel_size),
         lambda: f"Kernel size must be a positive integer. Got {kernel_size!r}",
     )
     try:
@@ -1334,10 +1343,19 @@ def _normalize_pascal_kernel_size(kernel_size: object) -> int:
     return size
 
 
-def _unpack_pascal_kernel_size_2d(kernel_size: tuple[int, int] | int) -> tuple[int, int]:
-    if isinstance(kernel_size, (tuple, list)):
-        KORNIA_CHECK(len(kernel_size) == 2, "2D Kernel size should have a length of 2.")
-        return (_normalize_pascal_kernel_size(kernel_size[0]), _normalize_pascal_kernel_size(kernel_size[1]))
+def _unpack_pascal_kernel_size_2d(kernel_size: Any) -> tuple[int, int]:
+    # Match _unpack_2d_ks: accept any two-element iterable (tuples, lists, 1D tensors, numpy arrays),
+    # while treating ints, 0-d tensors, strings, and other non-sized scalars as single values.
+    is_pair_candidate = (
+        not isinstance(kernel_size, (int, bool, str, bytes))
+        and not (isinstance(kernel_size, torch.Tensor) and kernel_size.ndim == 0)
+        and hasattr(kernel_size, "__len__")
+        and hasattr(kernel_size, "__iter__")
+    )
+    if is_pair_candidate:
+        items = list(kernel_size)
+        KORNIA_CHECK(len(items) == 2, "2D Kernel size should have a length of 2.")
+        return (_normalize_pascal_kernel_size(items[0]), _normalize_pascal_kernel_size(items[1]))
     size = _normalize_pascal_kernel_size(kernel_size)
     return (size, size)
 
