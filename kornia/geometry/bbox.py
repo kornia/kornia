@@ -1013,7 +1013,7 @@ def nms(boxes: torch.Tensor, scores: torch.Tensor, iou_threshold: float) -> torc
         return boxes.new_empty((0,), dtype=torch.long)
 
     _, order = scores.sort(descending=True)
-    x1, y1, x2, y2 = boxes.detach()[order].unbind(-1)
+    x1, y1, x2, y2 = boxes.detach().index_select(0, order).unbind(-1)
     boxes = torch.stack([x1, y1, x2, y2, (x2 - x1) * (y2 - y1)])
 
     # Which boxes are kept depends on the boxes kept before them, so testing one kept box at a time makes the host wait
