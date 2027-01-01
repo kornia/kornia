@@ -374,6 +374,59 @@ class TestAdjustHue(BaseTester):
         assert out.dtype == dtype
         assert torch.equal(out, kornia.enhance.adjust_hue(img.float(), factor).to(dtype))
 
+    def test_hue_matches_hsv_reference_per_batch_factor(self, device, dtype):
+        image = torch.tensor(
+            [
+                [[[0.2, 0.8]], [[0.8, 0.8]], [[0.5, 0.2]]],
+                [[[0.9, 0.3]], [[0.2, 0.7]], [[0.6, 0.7]]],
+                [[[0.8, 0.0]], [[0.2, 0.5]], [[0.8, 0.5]]],
+                [[[0.1, 0.9]], [[0.4, 0.1]], [[0.7, 0.3]]],
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        factor = torch.tensor([-0.7, 0.0, 2.1, 7.2], device=device, dtype=dtype)
+        expected = kornia.color.hsv_to_rgb(kornia.enhance.adjust_hue_raw(kornia.color.rgb_to_hsv(image), factor))
+        self.assert_close(kornia.enhance.adjust_hue(image, factor), expected, low_tolerance=True)
+
+    def test_zero_delta_gradient_is_finite(self, device, dtype):
+        image = torch.tensor([0.0, 0.5], device=device, dtype=dtype).view(2, 1, 1, 1).expand(2, 3, 2, 2).clone()
+        image.requires_grad_()
+        result = kornia.enhance.adjust_hue(image, 1.5)
+        (gradient,) = torch.autograd.grad(result.sum(), image)
+        assert torch.isfinite(result).all()
+        assert torch.isfinite(gradient).all()
+
+    def test_per_channel_factor_raises(self, device, dtype):
+        image = torch.rand(2, 3, 4, 4, device=device, dtype=dtype)
+        with pytest.raises(ValueError):
+            kornia.enhance.adjust_hue(image, torch.ones(2, 3, device=device, dtype=dtype))
+
+    def test_input_unmodified_with_inplace_path(self, device, dtype):
+        image = torch.rand(2, 3, 8, 8, device=device, dtype=dtype)
+        image_copy = image.clone()
+        out_no_grad = kornia.enhance.adjust_hue(image, 0.75)
+        assert torch.equal(image, image_copy)
+        out_grad = kornia.enhance.adjust_hue(image.clone().requires_grad_(), 0.75)
+        assert torch.equal(out_no_grad, out_grad.detach())
+
+    @pytest.mark.parametrize("batch", [0, 3])
+    def test_vmap_keeps_the_batching_rule(self, device, dtype, batch):
+        image = torch.rand(batch, 3, 8, 8, device=device, dtype=dtype)
+        functorch = torch._C._functorch
+        fallback_enabled = functorch._is_vmap_fallback_enabled()
+        functorch._set_vmap_fallback_enabled(False)
+        try:
+            out = torch.vmap(lambda frame: kornia.enhance.adjust_hue(frame, 0.75))(image)
+        finally:
+            functorch._set_vmap_fallback_enabled(fallback_enabled)
+        self.assert_close(out, kornia.enhance.adjust_hue(image, 0.75))
+
+    def test_dynamo(self, device, dtype, torch_optimizer):
+        img = torch.rand(2, 3, 8, 8, device=device, dtype=dtype)
+        op = torch_optimizer(kornia.enhance.adjust_hue)
+        self.assert_close(op(img, 0.75), kornia.enhance.adjust_hue(img, 0.75))
+
 
 class TestAdjustGamma(BaseTester):
     @pytest.mark.parametrize("shape", [(3, 4, 4), (2, 3, 3, 3), (4, 3, 3, 1, 1)])
