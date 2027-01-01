@@ -25,6 +25,8 @@ import kornia
 from kornia.core._compat import torch_version_lt
 from kornia.core.exceptions import BaseError, ShapeError
 from kornia.core.utils import _torch_inverse_cast
+from kornia.geometry.grid import create_meshgrid
+from kornia.geometry.linalg import transform_points
 
 from testing.base import (
     DYNAMIC_EXPORT_UNAVAILABLE_REASON,
@@ -1211,6 +1213,24 @@ class TestWarpPerspective(BaseTester):
         # warp and assert
         patch_warped = kornia.geometry.warp_perspective(patch, dst_trans_src, (dst_h, dst_w))
         self.assert_close(patch_warped, expected)
+
+    @pytest.mark.parametrize("matrix_dtype", [torch.float16, torch.bfloat16])
+    def test_half_matrix_is_normalized_in_float32(self, matrix_dtype, device):
+        # With a float32 image: the scales 2 / (size - 1) and the matrix products must not round in half precision.
+        M = torch.tensor([[[1.0, 0.25, 2.0], [0.125, 1.0, 1.0], [0.0, 0.0, 1.0]]], device=device, dtype=matrix_dtype)
+        xs = torch.arange(10, device=device, dtype=torch.float32).expand(6, 10)
+        img = (xs + 10 * torch.arange(6, device=device, dtype=torch.float32)[:, None])[None, None]
+        inverse = _torch_inverse_cast(kornia.geometry.conversions.normalize_homography(M, (6, 10), (7, 8)))
+        grid = create_meshgrid(7, 8, device=device, dtype=torch.float32)
+        grid = transform_points(inverse[:, None, None].float(), grid)
+        expected = torch.nn.functional.grid_sample(img, grid, align_corners=True)
+        self.assert_close(kornia.geometry.warp_perspective(img, M, (7, 8)), expected, rtol=0, atol=1e-4)
+
+    @pytest.mark.parametrize("matrix_dtype", [torch.bool, torch.uint8, torch.int64])
+    def test_exception_integral_matrix(self, matrix_dtype, device):
+        img = torch.rand(1, 1, 6, 10, device=device)
+        with pytest.raises(RuntimeError, match="floating point transform"):
+            kornia.geometry.warp_perspective(img, torch.eye(3, device=device, dtype=matrix_dtype)[None], (7, 8))
 
     @pytest.mark.parametrize("align_corners", [True, False])
     def test_projective_batch_on_a_wide_output(self, align_corners, device, dtype):
