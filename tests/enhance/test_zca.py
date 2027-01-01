@@ -473,3 +473,15 @@ class TestLinearTransform(BaseTester):
             dtype=dtype,
         )
         self.assert_close(kornia.enhance.linear_transform(data, shift, mean, dim), expected)
+
+    def test_nonleading_sample_axis_has_its_own_literal_expectation(self, device, dtype):
+        data = torch.arange(1.0, 13.0, device=device, dtype=dtype).reshape(2, 2, 3)
+        mean = torch.zeros(1, 6, device=device, dtype=dtype)
+        shift = torch.roll(torch.eye(6, device=device, dtype=dtype), 1, dims=1)
+        expected = torch.tensor(
+            [[[9.0, 1.0, 2.0], [12.0, 4.0, 5.0]], [[3.0, 7.0, 8.0], [6.0, 10.0, 11.0]]],
+            device=device,
+            dtype=dtype,
+        )
+
+        self.assert_close(kornia.enhance.linear_transform(data, shift, mean, dim=1), expected)
