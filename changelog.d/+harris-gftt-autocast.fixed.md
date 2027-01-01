@@ -1,0 +1,1 @@
+`harris_response` and `gftt_response` now compute their windowed structure tensor, response, and `sigmas ** 4` scaling in at least float32 under `torch.autocast` (and when widening to `sigmas.dtype`), preventing `float16` forward/backward overflow in direct calls and `ScaleSpaceDetector`.
