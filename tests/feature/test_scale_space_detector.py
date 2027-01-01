@@ -707,6 +707,36 @@ class TestScaleSpaceDetector(BaseTester):
         assert gradient.isfinite().all()
         assert bool((gradient != 0).any())
 
+    @pytest.mark.parametrize("make_resp", [lambda: CornerHarris(0.04), CornerGFTT], ids=["harris", "gftt"])
+    @pytest.mark.parametrize(
+        "make_subpix",
+        [
+            ConvQuadInterp3d,
+            IterativeQuadInterp3d,
+            lambda: AdaptiveQuadInterp3d(allow_scale_steps=True),
+        ],
+        ids=["conv", "iterative", "adaptive"],
+    )
+    @pytest.mark.parametrize("autocast_dtype", [torch.float16])
+    @pytest.mark.parametrize("image_dtype", [torch.float32, torch.bfloat16])
+    def test_autocast_float16_corner_responses_image_gradient(
+        self, device, make_resp, make_subpix, image_dtype, autocast_dtype
+    ):
+        _skip_without_half_padding(device, autocast_dtype)
+        if image_dtype == torch.bfloat16 and device.type == "cuda" and not torch.cuda.is_bf16_supported():
+            pytest.skip("bfloat16 is not supported on this CUDA device")
+        image = torch.rand(1, 1, 64, 80, generator=torch.Generator().manual_seed(0)).to(device, image_dtype)
+        x = image.clone().requires_grad_()
+        with torch.autocast(device.type, dtype=autocast_dtype):
+            lafs, scores = ScaleSpaceDetector(10, resp_module=make_resp(), subpix_module=make_subpix()).to(device)(x)
+        assert lafs.dtype == torch.float32
+        assert scores.dtype == torch.float32
+        assert lafs.isfinite().all()
+        assert scores.isfinite().all()
+        gradient = torch.autograd.grad(lafs.sum() + scores.sum(), x)[0]
+        assert gradient.isfinite().all()
+        assert bool((gradient != 0).any())
+
     @pytest.mark.applies_to(
         when=lambda p: not (p["response_dtype"] == torch.float64 and p["device_name"] == "mps"),
         reason="MPS has no float64",

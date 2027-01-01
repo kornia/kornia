@@ -55,8 +55,10 @@ from .ops import (
     AugmentationSequentialOps,
     DataType,
     InputSequentialOps,
+    _copy_mosaic_params,
     _filter_child_options,
     _MaskList,
+    _MosaicParams,
     _publish_label_saves,
     _remember_repeated_draws,
     _tps_state_from_extra_args,
@@ -1088,6 +1090,9 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     child._params = updated
                     if getattr(child, "_matrix_params", None) is data:
                         child._record_matrix_params(updated)
+            elif isinstance(data, _MosaicParams):
+                # The wrapper writes to the draw of the running call, so a stored copy must not keep it.
+                updated = dict(data)
             else:
                 continue
             if updated is not data:
@@ -1271,7 +1276,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         # Strip trailing ``None`` positional args. The legacy torch.onnx.export tracer
         # rebinds keyword-only defaults (``params``/``data_keys``) as positional, so
         # ``forward(x)`` arrives as ``forward(x, None, None)``. Real data inputs are
-        # always tensors / Boxes / Keypoints / dicts â€” never ``None``, so this is safe.
+        # always tensors / Boxes / Keypoints / dicts — never ``None``, so this is safe.
         while args and args[-1] is None:
             args = args[:-1]
 
@@ -1307,6 +1312,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     # A 4D tensor is ambiguous next to 3D augmentations: (C, D, H, W) or a 2D batch.
                     _raise_input_rank_error(inp.shape, _VOLUME_BATCH_SHAPES)
 
+            params_generated = params is None
             if params is None:
                 # image data must exist if params is not provided.
                 if DataKey.INPUT in original_data_keys:
@@ -1321,6 +1327,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     params = self.forward_parameters(out_shape)
                 else:
                     raise ValueError("`params` must be provided whilst INPUT is not in data_keys.")
+            # The annotations of this call follow its image, whatever size the parameters were recorded with.
+            params = self._params_for_new_image(params) if DataKey.INPUT in original_data_keys else params
 
             # Validate only the options of data keys in this call; INPUT options also reach the matrix collection.
             present = {*original_data_keys, DataKey.INPUT}
@@ -1332,7 +1340,9 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             tps_state = self._tps_frame_state(original_data_keys)
             outputs: Union[torch.Tensor, List[DataType]] = in_args
             label_saves: list[tuple[Dict[str, Any], Dict[str, Any]]] = []
-            for param in params:
+            has_image = DataKey.INPUT in original_data_keys and not is_exporting()
+            call_params = _copy_mosaic_params(self, params, params_generated) if has_image else params
+            for param in call_params:
                 module = self.get_submodule(param.name)
                 if (
                     type(module) in (ImageSequential, AugmentationSequential)

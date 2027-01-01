@@ -22,8 +22,25 @@ import torch
 from torch import nn
 
 from kornia.core.check import KORNIA_CHECK_SHAPE
-from kornia.core.utils import is_autocast_enabled
+from kornia.core.utils import _convolution_outside_autocast, is_autocast_enabled
 from kornia.filters import gaussian_blur2d, spatial_gradient
+
+
+def _windowed_structure_tensor(
+    gradients: torch.Tensor, calc_dtype: torch.dtype, disable_autocast: bool
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    dx: torch.Tensor = gradients[:, :, 0].to(calc_dtype)
+    dy: torch.Tensor = gradients[:, :, 1].to(calc_dtype)
+    if disable_autocast:
+        with _convolution_outside_autocast(gradients.device.type):
+            dx2: torch.Tensor = gaussian_blur2d(dx**2, (7, 7), (1.0, 1.0))
+            dy2: torch.Tensor = gaussian_blur2d(dy**2, (7, 7), (1.0, 1.0))
+            dxy: torch.Tensor = gaussian_blur2d(dx * dy, (7, 7), (1.0, 1.0))
+    else:
+        dx2 = gaussian_blur2d(dx**2, (7, 7), (1.0, 1.0))
+        dy2 = gaussian_blur2d(dy**2, (7, 7), (1.0, 1.0))
+        dxy = gaussian_blur2d(dx * dy, (7, 7), (1.0, 1.0))
+    return dx2, dy2, dxy
 
 
 def _get_kernel_size(sigma: float) -> int:
@@ -134,14 +151,20 @@ def harris_response(
             raise ValueError(f"Invalid sigmas shape, we expect B == input.size(0). Got: {sigmas.shape}")
 
     gradients: torch.Tensor = spatial_gradient(input, grads_mode)
-    dx: torch.Tensor = gradients[:, :, 0]
-    dy: torch.Tensor = gradients[:, :, 1]
+    # Under autocast (or when widening to sigmas.dtype), compute the windowed structure tensor,
+    # response, and sigmas**4 scaling in at least float32 so large scale-space gradients do not
+    # overflow float16 in forward or backward, while keeping pure half-precision runs native.
+    out_dtype: torch.dtype = (
+        torch.promote_types(gradients.dtype, k.dtype) if isinstance(k, torch.Tensor) and k.ndim > 0 else gradients.dtype
+    )
+    if sigmas is not None:
+        out_dtype = torch.promote_types(out_dtype, sigmas.dtype)
+
+    promote_calc: bool = is_autocast_enabled() or (sigmas is not None and out_dtype != gradients.dtype)
+    calc_dtype: torch.dtype = torch.promote_types(out_dtype, torch.float32) if promote_calc else gradients.dtype
 
     # compute the structure torch.Tensor M elements
-
-    dx2: torch.Tensor = gaussian_blur2d(dx**2, (7, 7), (1.0, 1.0))
-    dy2: torch.Tensor = gaussian_blur2d(dy**2, (7, 7), (1.0, 1.0))
-    dxy: torch.Tensor = gaussian_blur2d(dx * dy, (7, 7), (1.0, 1.0))
+    dx2, dy2, dxy = _windowed_structure_tensor(gradients, calc_dtype, promote_calc)
 
     det_m: torch.Tensor = dx2 * dy2 - dxy * dxy
     trace_m: torch.Tensor = dx2 + dy2
@@ -150,9 +173,9 @@ def harris_response(
     scores: torch.Tensor = det_m - k * (trace_m**2)
 
     if sigmas is not None:
-        scores = scores * sigmas.pow(4).view(-1, 1, 1, 1)
+        scores = scores * sigmas.to(calc_dtype).pow(4).view(-1, 1, 1, 1)
 
-    return scores
+    return scores.to(out_dtype)
 
 
 def gftt_response(
@@ -234,12 +257,17 @@ def gftt_response(
             raise ValueError(f"Invalid sigmas shape, we expect B == input.size(0). Got: {sigmas.shape}")
 
     gradients: torch.Tensor = spatial_gradient(input, grads_mode)
-    dx: torch.Tensor = gradients[:, :, 0]
-    dy: torch.Tensor = gradients[:, :, 1]
+    # Under autocast (or when widening to sigmas.dtype), compute the windowed structure tensor,
+    # eigenvalue response, and sigmas**4 scaling in at least float32 so large scale-space
+    # gradients do not overflow float16 in forward or backward, while keeping pure half-precision runs native.
+    out_dtype: torch.dtype = gradients.dtype
+    if sigmas is not None:
+        out_dtype = torch.promote_types(gradients.dtype, sigmas.dtype)
 
-    dx2: torch.Tensor = gaussian_blur2d(dx**2, (7, 7), (1.0, 1.0))
-    dy2: torch.Tensor = gaussian_blur2d(dy**2, (7, 7), (1.0, 1.0))
-    dxy: torch.Tensor = gaussian_blur2d(dx * dy, (7, 7), (1.0, 1.0))
+    promote_calc: bool = is_autocast_enabled() or (sigmas is not None and out_dtype != gradients.dtype)
+    calc_dtype: torch.dtype = torch.promote_types(out_dtype, torch.float32) if promote_calc else gradients.dtype
+
+    dx2, dy2, dxy = _windowed_structure_tensor(gradients, calc_dtype, promote_calc)
 
     trace_m: torch.Tensor = dx2 + dy2
 
@@ -252,9 +280,9 @@ def gftt_response(
     scores: torch.Tensor = 0.5 * (trace_m - root)  # the smaller eigenvalue
 
     if sigmas is not None:
-        scores = scores * sigmas.pow(4).view(-1, 1, 1, 1)
+        scores = scores * sigmas.to(calc_dtype).pow(4).view(-1, 1, 1, 1)
 
-    return scores
+    return scores.to(out_dtype)
 
 
 def hessian_response(

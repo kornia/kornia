@@ -255,14 +255,14 @@ def _triangulate_points(
     # Unify N1 and N2: one may be 1 when points1/points2 are broadcast-compatible.
     row0, row1, row2, row3 = torch.broadcast_tensors(row0, row1, row2, row3)
 
-    out_dtype = dtype1 if solver == "cofactor" else torch.promote_types(dtype1, dtype2)
+    out_dtype = torch.promote_types(dtype1, dtype2)
     if is_mps_tensor_safe(row0):
         compute_dtype = torch.float32
-    elif solver == "eigh" or dtype1 == torch.float32:
+    elif solver == "eigh" or out_dtype == torch.float32:
         # Even float32 rows from half inputs can lose the solution in X^T X.
         compute_dtype = torch.float64
     else:
-        compute_dtype = _normalize_to_float32_or_float64(dtype1)
+        compute_dtype = _normalize_to_float32_or_float64(out_dtype)
 
     full_rank: torch.Tensor | None = None
     if solver == "svd":
@@ -299,7 +299,7 @@ def _triangulate_points(
         # svd solution without a LAPACK call, still defined at rank 3, where A^-1 is not.
         # The minors use only arithmetic ops, so promote fp16/bf16 -> fp32 and stay there until the null vector
         # is normalised: the unnormalised minors of pixel-scale rows overflow float16.
-        compute_dtype = _normalize_to_float32_or_float64(dtype1)
+        compute_dtype = _normalize_to_float32_or_float64(out_dtype)
         tiny = torch.finfo(compute_dtype).tiny
         A = torch.stack([row0, row1, row2, row3], dim=-2).to(compute_dtype)  # (*, N, 4, 4)
         # A common scale of the rows leaves the solution unchanged and keeps the cubic minors in range.

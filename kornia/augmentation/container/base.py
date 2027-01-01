@@ -52,6 +52,7 @@ from .ops import (
     InputSequentialOps,
     KeypointSequentialOps,
     MaskSequentialOps,
+    _copy_mosaic_params,
     _tps_state_from_extra_args,
     _TPSFrameState,
     _validate_extra_args,
@@ -454,6 +455,31 @@ class ImageSequentialBase(SequentialBase):
         """Get module sequence by input params."""
         raise NotImplementedError
 
+    def _params_for_new_image(self, params: List[ParamItem]) -> List[ParamItem]:
+        """Return ``params`` with a separate draw for each cropping patch container, for the image to set its size.
+
+        The random parameters are shared, not copied. Without such a container, ``params`` itself is returned.
+        """
+        separate = self._separate_draw(params)
+        return params if separate is None else separate
+
+    def _separate_draw(self, params: List[ParamItem]) -> Optional[List[ParamItem]]:
+        """Return the parameters of :meth:`_params_for_new_image`, or ``None`` when ``params`` can be used as it is."""
+        # ``None``, not ``params`` and an identity check: Dynamo on torch 2.5.1 compares two lists by their items.
+        output: Optional[List[ParamItem]] = None
+        for i, param in enumerate(params):
+            if not isinstance(param.data, list):
+                continue
+            module = self.get_submodule(param.name)
+            if not isinstance(module, ImageSequentialBase):
+                continue
+            data = module._separate_draw(param.data)
+            if data is not None:
+                if output is None:
+                    output = list(params)
+                output[i] = ParamItem(param.name, data)
+        return output
+
     def transform_inputs(
         self, input: torch.Tensor, params: List[ParamItem], extra_args: Optional[Dict[str, Any]] = None
     ) -> torch.Tensor:
@@ -679,12 +705,15 @@ class ImageSequentialBase(SequentialBase):
         """
         self.clear_state()
 
+        fresh = params is None
         if params is None:
             inp = input
             _, out_shape = self.autofill_dim(inp, dim_range=(2, 4))
             params = self.forward_parameters(out_shape)
+        params = self._params_for_new_image(params)
 
-        input = self.transform_inputs(input, params=params, extra_args=extra_args)
+        call_params = _copy_mosaic_params(self, params, True) if fresh and not is_exporting() else params
+        input = self.transform_inputs(input, params=call_params, extra_args=extra_args)
 
         if not is_exporting():
             self._params = params

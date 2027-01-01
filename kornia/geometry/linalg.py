@@ -41,7 +41,7 @@ import torch
 
 from kornia.core.check import KORNIA_CHECK_IS_TENSOR, KORNIA_CHECK_SHAPE
 from kornia.core.utils import _autocast_disabled
-from kornia.geometry.conversions import convert_points_to_homogeneous
+from kornia.geometry.conversions import convert_points_to_homogeneous  # noqa: F401
 
 __all__ = [
     "batched_dot_product",
@@ -403,25 +403,25 @@ def transform_points(trans_01: torch.Tensor, points_1: torch.Tensor) -> torch.Te
     # in at least float32 whenever half precision is involved, so wider points are not narrowed to the matrix dtype
     # and half-precision intermediates do not overflow or round before the divide (#6615).
     work_dtype = torch.promote_types(torch.promote_types(trans_01.dtype, out_dtype), torch.float32)
-    points_1_h = convert_points_to_homogeneous(points_1.to(work_dtype))  # BxNxD+1
+    points_1_w = points_1.to(work_dtype)
     trans_01 = trans_01.to(work_dtype).permute(0, 2, 1)
-    # transform coordinates, outside a caller's autocast region: it would run this product in half precision and the
+    # Avoid allocating a padded homogeneous copy of points_1: [x, 1] @ T^T = x @ T_linear^T + T_bias^T.
+    # Transform coordinates outside a caller's autocast region: it would run this product in half precision and the
     # result would still come back in ``out_dtype``, up to 1.36 px off in bfloat16 at 256 px (#6601). The ``to`` above
     # already gives both operands one dtype, so the guard needs no reconciliation. TorchScript has no context managers;
     # a scripted call keeps the caller's precision.
     if torch.jit.is_scripting():
-        points_0_h = torch.bmm(points_1_h, trans_01)
+        points_0_h = torch.baddbmm(trans_01[:, -1:, :], points_1_w, trans_01[:, :-1, :])
     else:
         with _autocast_disabled(trans_01.device.type):
-            points_0_h = torch.bmm(points_1_h, trans_01)
+            points_0_h = torch.baddbmm(trans_01[:, -1:, :], points_1_w, trans_01[:, :-1, :])
     # Divide every finite projective point, even when the matrix's arbitrary scale makes w smaller than the
     # converter's default absolute eps (#6813). Divide directly instead of forming 1 / w: a subnormal w can have a
-    # finite numerator / w even though its reciprocal overflows. The safe divisor keeps the exact-zero branch's
-    # gradient finite and leaves points at infinity undivided.
+    # finite numerator / w even though its reciprocal overflows. Substituting 1 for exact zeros keeps the zero-w
+    # gradient finite and leaves points at infinity undivided without a second masked copy.
     w = points_0_h[..., -1:]
-    nonzero = w != 0
-    safe_w = torch.where(nonzero, w, torch.ones_like(w))
-    points_0 = torch.where(nonzero, points_0_h[..., :-1] / safe_w, points_0_h[..., :-1])
+    safe_w = torch.where(w != 0, w, 1.0)
+    points_0 = points_0_h[..., :-1] / safe_w
     # reshape to the input shape
     shape_inp[-2] = points_0.shape[-2]
     shape_inp[-1] = points_0.shape[-1]

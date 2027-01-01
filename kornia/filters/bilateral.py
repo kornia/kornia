@@ -22,7 +22,15 @@ from typing import Optional
 import torch
 from torch import nn
 
-from kornia.core.check import KORNIA_CHECK, KORNIA_CHECK_IS_TENSOR, KORNIA_CHECK_SAME_SIZE, KORNIA_CHECK_SHAPE
+from kornia.core.check import (
+    KORNIA_CHECK,
+    KORNIA_CHECK_IS_TENSOR,
+    KORNIA_CHECK_SAME_SIZE,
+    KORNIA_CHECK_SHAPE,
+    _check_async,
+    are_checks_enabled,
+)
+from kornia.core.exceptions import AsyncCheckError
 from kornia.core.utils import is_compiling, is_exporting
 
 from .filter import _pad, _to_floating
@@ -246,9 +254,18 @@ def _bilateral_blur(
     if isinstance(sigma_space, torch.Tensor):
         KORNIA_CHECK_SHAPE(sigma_space, ["B", "2"])
         _check_sigma_batch("sigma_space", sigma_space, input)
+        # Skip under compile as gaussian_blur2d does so Dynamo keeps a single dynamic graph without host checks.
+        if not is_compiling() and are_checks_enabled():
+            # Checked where it lives (#6335): reading a device tensor on the host waits for queued kernels.
+            try:
+                _check_async((sigma_space >= 0).all(), "sigma_space must be non-negative")
+            except AsyncCheckError:
+                raise AsyncCheckError(f"sigma_space must be non-negative, got {sigma_space}") from None
         # the spatial kernel takes the dtype of a tensor sigma, so match a floating input as for sigma_color
         if input.is_floating_point():
             sigma_space = sigma_space.to(device=input.device, dtype=input.dtype)
+    elif isinstance(sigma_space, (tuple, list)) and not all(not isinstance(s, bool) and s >= 0 for s in sigma_space):
+        KORNIA_CHECK(False, lambda: f"sigma_space must be non-negative. Got {sigma_space}")
 
     ky, kx = _unpack_2d_ks(kernel_size)
     _check_kernel_size((ky, kx))
@@ -365,9 +382,9 @@ def bilateral_blur(
         kernel_size: window ``(kH, kW)`` in pixels, or one integer for both; each a positive odd integer.
         sigma_color: standard deviation of the colour weight, positive; smaller values keep more
           edges. A float or a ``(1,)`` tensor, shared by the batch, or a ``(B,)`` tensor, one value per sample.
-        sigma_space: standard deviation ``(sigma_y, sigma_x)`` of the spatial weight in pixels, as ``sigma`` of
-          :func:`gaussian_blur2d`. A tuple of floats, or a tensor with shape ``(1, 2)``, shared by the batch, or
-          ``(B, 2)``, one row per sample.
+        sigma_space: non-negative standard deviation ``(sigma_y, sigma_x)`` of the spatial weight in pixels, as
+          ``sigma`` of :func:`gaussian_blur2d` (``0.0`` gives a unit impulse along that axis). A tuple of floats, or a
+          tensor with shape ``(1, 2)``, shared by the batch, or ``(B, 2)``, one row per sample.
         border_type: padding mode, ``'constant'``, ``'reflect'``, ``'replicate'`` or ``'circular'``.
         color_distance_type: ``'l1'`` or ``'l2'`` colour distance.
 
@@ -376,7 +393,10 @@ def bilateral_blur(
 
     Raises:
         BaseError: if an entry of ``kernel_size`` is even or not positive.
-        BaseError: if ``sigma_color`` is not positive.
+        BaseError: if ``sigma_color`` is not positive, or a tuple ``sigma_space`` contains a negative value, ``NaN``,
+          or Python ``bool``.
+        AsyncCheckError: if a tensor ``sigma_space`` contains a negative or ``NaN`` value (on CPU; ``RuntimeError``
+          asynchronously on CUDA and MPS from torch 2.13).
         BaseError: if the batch of a tensor ``sigma_color`` or ``sigma_space`` is neither 1 nor the input batch.
 
     See Also:
@@ -428,9 +448,9 @@ def joint_bilateral_blur(
         kernel_size: window ``(kH, kW)`` in pixels, or one integer for both; each a positive odd integer.
         sigma_color: standard deviation of the colour weight, positive; smaller values keep more
           edges. A float or a ``(1,)`` tensor, shared by the batch, or a ``(B,)`` tensor, one value per sample.
-        sigma_space: standard deviation ``(sigma_y, sigma_x)`` of the spatial weight in pixels, as ``sigma`` of
-          :func:`gaussian_blur2d`. A tuple of floats, or a tensor with shape ``(1, 2)``, shared by the batch, or
-          ``(B, 2)``, one row per sample.
+        sigma_space: non-negative standard deviation ``(sigma_y, sigma_x)`` of the spatial weight in pixels, as
+          ``sigma`` of :func:`gaussian_blur2d` (``0.0`` gives a unit impulse along that axis). A tuple of floats, or a
+          tensor with shape ``(1, 2)``, shared by the batch, or ``(B, 2)``, one row per sample.
         border_type: padding mode, ``'constant'``, ``'reflect'``, ``'replicate'`` or ``'circular'``.
         color_distance_type: ``'l1'`` or ``'l2'`` colour distance.
 
@@ -439,7 +459,10 @@ def joint_bilateral_blur(
 
     Raises:
         BaseError: if an entry of ``kernel_size`` is even or not positive.
-        BaseError: if ``sigma_color`` is not positive.
+        BaseError: if ``sigma_color`` is not positive, or a tuple ``sigma_space`` contains a negative value, ``NaN``,
+          or Python ``bool``.
+        AsyncCheckError: if a tensor ``sigma_space`` contains a negative or ``NaN`` value (on CPU; ``RuntimeError``
+          asynchronously on CUDA and MPS from torch 2.13).
         BaseError: if the batch of a tensor ``sigma_color`` or ``sigma_space`` is neither 1 nor the input batch.
 
     See Also:
