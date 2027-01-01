@@ -1670,10 +1670,12 @@ class TestFundamentalMixedDtype(BaseTester):
         reason="MPS does not support float64",
     )
     @pytest.mark.applies_to(
-        when=lambda p: not (
-            p.get("device_name") == "mps"
-            and torch.bfloat16 in (p["dtype1"], p["dtype2"])
-            and int(platform.mac_ver()[0].split(".")[0] or 0) < 14
+        when=lambda p: (
+            not (
+                p.get("device_name") == "mps"
+                and torch.bfloat16 in (p["dtype1"], p["dtype2"])
+                and int(platform.mac_ver()[0].split(".")[0] or 0) < 14
+            )
         ),
         reason="MPS bfloat16 requires macOS 14 or newer",
     )
