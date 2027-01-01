@@ -154,7 +154,9 @@ def harris_response(
     # Under autocast (or when widening to sigmas.dtype), compute the windowed structure tensor,
     # response, and sigmas**4 scaling in at least float32 so large scale-space gradients do not
     # overflow float16 in forward or backward, while keeping pure half-precision runs native.
-    out_dtype: torch.dtype = torch.result_type(gradients, k) if isinstance(k, torch.Tensor) else gradients.dtype
+    out_dtype: torch.dtype = (
+        torch.promote_types(gradients.dtype, k.dtype) if isinstance(k, torch.Tensor) and k.ndim > 0 else gradients.dtype
+    )
     if sigmas is not None:
         out_dtype = torch.promote_types(out_dtype, sigmas.dtype)
 

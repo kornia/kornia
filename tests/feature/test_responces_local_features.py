@@ -23,7 +23,14 @@ import torch
 
 import kornia
 
-from testing.base import BaseTester, supports_conv2d, supports_reflect_padding, supports_replicate_padding
+from testing.base import (
+    DYNAMO_UNAVAILABLE_REASON,
+    BaseTester,
+    dynamo_is_available,
+    supports_conv2d,
+    supports_reflect_padding,
+    supports_replicate_padding,
+)
 
 
 def _skip_without_half_padding(device: torch.device, dtype: torch.dtype) -> None:
@@ -273,6 +280,28 @@ class TestCornerHarris(BaseTester):
         grad = torch.autograd.grad(loss, x)[0]
         assert grad.isfinite().all()
         self.assert_close((x * grad).sum().cpu().float(), (4.0 * loss).detach().cpu().float(), rtol=1e-3, atol=0.0)
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+    def test_eager_backend_traces_tensor_k_fullgraph(self, device, dtype):
+        # Tensor-valued k (including CornerHarris's 0-D buffer and non-scalar k tensors) must preserve
+        # scalar-vs-nonscalar dtype promotion without graph-breaking in fullgraph torch.compile.
+        _skip_without_half_padding(device, dtype)
+        img = torch.rand(1, 1, 16, 16, generator=torch.Generator().manual_seed(0)).to(device, dtype)
+        sigmas = torch.tensor([2.0], device=device, dtype=torch.float32)
+
+        harris = kornia.feature.CornerHarris(0.04).to(device)
+        expected_mod = harris(img)
+        assert expected_mod.dtype == dtype
+        torch._dynamo.reset()
+        compiled_mod = torch.compile(harris, backend="eager", fullgraph=True)
+        self.assert_close(compiled_mod(img), expected_mod)
+
+        k_4d = torch.full((1, 1, 1, 1), 0.04, device=device, dtype=torch.float32)
+        expected_fn = kornia.feature.harris_response(img, k_4d, sigmas=sigmas)
+        assert expected_fn.dtype == torch.promote_types(dtype, torch.float32)
+        torch._dynamo.reset()
+        compiled_fn = torch.compile(kornia.feature.harris_response, backend="eager", fullgraph=True)
+        self.assert_close(compiled_fn(img, k_4d, sigmas=sigmas), expected_fn)
 
 
 class TestCornerGFTT(BaseTester):
