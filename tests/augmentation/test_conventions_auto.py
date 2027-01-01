@@ -73,22 +73,48 @@ class TestAutoAugmentConventions(BaseTester):
     def test_convention_autoaugment_magnitude_bins_select_adjacent_intervals(self):
         degrees = AutoAugment(policy=[[("rotate", 1.0, 9)]]).forward_parameters(torch.Size([64, 1, 8, 6]))
         degrees = degrees[0].data[0].data["degrees"]
-        assert (degrees >= 24.0).all()
-        assert (degrees <= 30.0).all()
+        # bin 9 of linspace(0, 30, 11) is [27, 30], drawn with either sign
+        assert (degrees.abs() >= 27.0).all()
+        assert (degrees.abs() <= 30.0).all()
         # bounds alone pass for a collapsed interval
-        assert degrees.min() < 25.0
-        assert degrees.max() > 29.0
+        assert degrees.abs().min() < 27.5
+        assert degrees.abs().max() > 29.5
         torch.manual_seed(17)
-        degrees = AutoAugment(policy=[[("rotate", 1.0, 5)]]).forward_parameters(torch.Size([64, 1, 8, 6]))
-        degrees = degrees[0].data[0].data["degrees"]
-        # bin 5 of linspace(-30, 30, 11) is [0, 6]
-        assert (degrees >= 0.0).all()
-        assert (degrees <= 6.0).all()
-        assert degrees.min() < 1.0
-        assert degrees.max() > 5.0
+        params = AutoAugment(policy=[[("solarize", 1.0, 5)]]).forward_parameters(torch.Size([64, 1, 8, 6]))
+        thresholds = params[0].data[0].data["thresholds"]
+        # an operation without a sign keeps its scale: bin 5 of linspace(0, 1, 11) is [0.5, 0.6]
+        assert (thresholds >= 0.5).all()
+        assert (thresholds <= 0.6).all()
+        assert thresholds.min() < 0.52
+        assert thresholds.max() > 0.58
         for magnitude in (-1, 10):
             with pytest.raises(ValueError, match=r"in \[0, 9\]"):
                 AutoAugment(policy=[[("rotate", 1.0, magnitude)]])
+
+    @pytest.mark.device_agnostic
+    @pytest.mark.parametrize(
+        ("name", "factor", "size", "bounds"),
+        [
+            # |magnitude| at the edges of bins 1, 4 and 8: a tenth of the maximum per bin.
+            ("rotate", "degrees", 1.0, {1: (3.0, 6.0), 4: (12.0, 15.0), 8: (24.0, 27.0)}),
+            ("shear_x", "shear_x", 1.0, {1: (1.7184, 3.4336), 4: (6.8428, 8.5308), 8: (13.4957, 15.1096)}),
+            ("shear_y", "shear_y", 1.0, {1: (1.7184, 3.4336), 4: (6.8428, 8.5308), 8: (13.4957, 15.1096)}),
+            ("translate_x", "translate_x", 40.0, {1: (2.0, 4.0), 4: (8.0, 10.0), 8: (16.0, 18.0)}),
+            ("translate_y", "translate_y", 20.0, {1: (1.0, 2.0), 4: (4.0, 5.0), 8: (8.0, 9.0)}),
+        ],
+    )
+    def test_autoaugment_signed_magnitude_grows_with_the_bin(self, name, factor, size, bounds):
+        # The searched policies index a magnitude scale from zero and pick the sign at random (``_rotate_impl`` and the
+        # shear and translate siblings in the reference code), so bin 4 is not a near-identity turn to one side.
+        for magnitude_bin, (low, high) in bounds.items():
+            torch.manual_seed(17)
+            params = AutoAugment(policy=[[(name, 1.0, magnitude_bin)]]).forward_parameters(torch.Size([256, 1, 20, 40]))
+            drawn = params[0].data[0].data[factor]
+            tolerance = 1e-3 * size
+            assert bool((drawn.abs() >= low - tolerance).all()), magnitude_bin
+            assert bool((drawn.abs() <= high + tolerance).all()), magnitude_bin
+            # both directions, each for roughly half of the rows
+            assert 0.35 < float((drawn > 0).float().mean()) < 0.65, magnitude_bin
 
     @pytest.mark.device_agnostic
     def test_convention_randaugment_selects_distinct_candidates(self):
@@ -478,8 +504,8 @@ class TestAutoAugmentConventions(BaseTester):
         assert (trivial < 0).any()
         assert (trivial > 0).any()
         # AutoAugment's shear bins are factors too, so the mapping is applied once: bin b of either shear op spans
-        # rad2deg(atan) of the adjacent points b and b + 1 of linspace(-0.3, 0.3, 11), and 256 rows reach both ends.
-        edges = [-0.3 + 0.06 * point for point in range(11)]
+        # rad2deg(atan) of the adjacent points b and b + 1 of linspace(0, 0.3, 11), and 256 rows reach both ends.
+        edges = [0.03 * point for point in range(11)]
         for name in ("shear_x", "shear_y"):
             for magnitude_bin in range(10):
                 low = math.degrees(math.atan(edges[magnitude_bin]))
@@ -489,11 +515,12 @@ class TestAutoAugmentConventions(BaseTester):
                     .forward_parameters(torch.Size([256, 1, 8, 6]))[0]
                     .data[0]
                     .data[name]
+                    .abs()
                 )
                 assert bool((auto >= low - 1e-3).all()), (name, magnitude_bin)
                 assert bool((auto <= high + 1e-3).all()), (name, magnitude_bin)
-                assert auto.min() < low + 1.0, (name, magnitude_bin)
-                assert auto.max() > high - 1.0, (name, magnitude_bin)
+                assert auto.min() < low + 0.5, (name, magnitude_bin)
+                assert auto.max() > high - 0.5, (name, magnitude_bin)
         # The same policy entry through RandAugment.
         mapped = (
             RandAugment(n=1, m=29, policy=[[("shear_x", -0.3, 0.3)]])
