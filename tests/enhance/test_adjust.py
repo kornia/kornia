@@ -1252,6 +1252,81 @@ class TestAdjustSigmoid(BaseTester):
 
 
 class TestAdjustLog(BaseTester):
+    @pytest.mark.parametrize("module", [False, True])
+    @pytest.mark.parametrize("clip_output", [False, True])
+    def test_inverse_dark_pixels_7175(self, device, dtype, module, clip_output):
+        # Generated independently with [math.expm1(x * math.log(2)) for x in pixels].
+        pixels = [0.0, 2**-16, 2**-12, 2**-8, 0.125, 0.25, 0.5, 1.0]
+        expected = [
+            0.0,
+            1.0576642549720235e-05,
+            0.00016923970530223107,
+            0.0027112750502024854,
+            0.09050773266525766,
+            0.18920711500272105,
+            0.41421356237309503,
+            1.0,
+        ]
+        image = torch.tensor(pixels, device=device, dtype=dtype).reshape(2, 4).transpose(0, 1)
+        op = enhance.AdjustLog(inv=True, clip_output=clip_output)
+        result = op(image) if module else enhance.adjust_log(image, inv=True, clip_output=clip_output)
+        reference = image.new_tensor(expected).reshape(2, 4).transpose(0, 1)
+        assert result.dtype == dtype
+        assert result.device == image.device
+        self.assert_close(result, reference, atol=0, rtol=4 * torch.finfo(dtype).eps)
+
+    @pytest.mark.parametrize(
+        "dtype,level,expected",
+        [(torch.bfloat16, 1 / 255, 0.0027313232421875), (torch.float16, 1 / 4095, 0.00016927719116210938)],
+    )
+    @pytest.mark.parametrize("module", [False, True])
+    def test_inverse_first_quantization_level_7175(self, device, dtype, level, expected, module):
+        # math.expm1(stored_level * math.log(2)), rounded to the input dtype on CPU.
+        image = torch.tensor([[level]], device=device, dtype=dtype)
+        result = enhance.AdjustLog(inv=True)(image) if module else enhance.adjust_log(image, inv=True)
+        self.assert_close(result, image.new_tensor([[expected]]), atol=0, rtol=0)
+
+    @pytest.mark.applies_to(dtypes=("float16",), reason="the reported forward/inverse round-trip failure")
+    def test_log_roundtrip_keeps_first_12bit_level_7175(self, device, dtype):
+        image = torch.tensor([[1 / 4095]], device=device, dtype=dtype)
+        result = enhance.adjust_log(enhance.adjust_log(image), inv=True)
+        self.assert_close(result, image, atol=0, rtol=4 * torch.finfo(dtype).eps)
+
+    def test_inverse_gradcheck_7175(self, device):
+        image = torch.tensor([[2**-12, 0.1], [0.5, 0.9]], device=device, dtype=torch.float64)
+        self.gradcheck(lambda x: enhance.adjust_log(x, inv=True, clip_output=False), (image,))
+        self.gradcheck(torch.func.grad(lambda x: enhance.adjust_log(x, inv=True, clip_output=False).sum()), (image,))
+
+    @pytest.mark.device_agnostic
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+    @pytest.mark.parametrize(
+        "dynamo,scripted",
+        [
+            (False, False),
+            pytest.param(False, True, marks=requires_torchscript),
+            pytest.param(
+                True, False, marks=pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+            ),
+        ],
+    )
+    def test_inverse_onnx_runtime_dark_pixels_7175(self, tmp_path, dtype, dynamo, scripted):
+        ort = pytest.importorskip("onnxruntime")
+        image = torch.tensor([[[[0.0, 2**-12, 2**-8, 0.5, 1.0]]]], dtype=dtype)
+        op = enhance.AdjustLog(gain=1.0, inv=True, clip_output=False).eval()
+        model = torch.jit.script(op) if scripted else op
+        path = tmp_path / "inverse-log.onnx"
+        torch.onnx.export(model, (image,), path, dynamo=dynamo, opset_version=18, input_names=["image"])
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 2
+        options.inter_op_num_threads = 1
+        session = ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
+        actual = torch.from_numpy(session.run(None, {"image": image.numpy()})[0])
+        # math.expm1(x * math.log(2)) at the exactly represented pixels above.
+        expected = image.new_tensor(
+            [[[[0.0, 0.00016923970530223107, 0.0027112750502024854, 0.41421356237309503, 1.0]]]]
+        )
+        self.assert_close(actual, expected, atol=0, rtol=4 * torch.finfo(image.dtype).eps)
+
     @pytest.mark.applies_to(dtypes=("float32", "float64"), reason="expected values of the float32/float64 inputs")
     def test_first_quantization_levels(self, device, dtype):
         # Non-dyadic quantization levels exercise rounding in 1 + image even at full precision.
@@ -1313,19 +1388,22 @@ class TestAdjustLog(BaseTester):
     )
     @pytest.mark.parametrize("gain_dtype", [torch.float32, torch.float64])
     @pytest.mark.parametrize("broadcast", [False, True])
-    def test_tensor_gain_promotion(self, device, dtype, gain_dtype, broadcast):
+    @pytest.mark.parametrize("inv", [False, True])
+    def test_tensor_gain_promotion(self, device, dtype, gain_dtype, broadcast, inv):
         image = torch.tensor([[2**-12, 2**-8]], device=device, dtype=dtype, requires_grad=True)
         gain = torch.tensor([[0.5, 2.0]] if broadcast else 0.5, device=device, dtype=gain_dtype, requires_grad=True)
-        result = enhance.adjust_log(image, gain=gain, clip_output=False)
+        result = enhance.adjust_log(image, gain=gain, inv=inv, clip_output=False)
         expected_dtype = torch.promote_types(dtype, gain_dtype) if broadcast else dtype
         assert result.dtype == expected_dtype
         assert result.device == image.device
-        values = [0.00035217748030102726, 0.005624549193878107]
+        values = (
+            [0.00016923970530223107, 0.0027112750502024854] if inv else [0.00035217748030102726, 0.005624549193878107]
+        )
         factors = [0.5, 2.0] if broadcast else [0.5, 0.5]
         expected = torch.tensor([[x * scale for x, scale in zip(values, factors)]], device=device, dtype=expected_dtype)
         self.assert_close(result, expected, atol=0, rtol=4 * torch.finfo(dtype).eps)
         image_grad, gain_grad = torch.autograd.grad(result.sum(), (image, gain))
-        slopes = [1 / ((1 + x) * log(2.0)) for x in (2**-12, 2**-8)]
+        slopes = [log(2.0) * 2**x if inv else 1 / ((1 + x) * log(2.0)) for x in (2**-12, 2**-8)]
         expected_image_grad = image.new_tensor([[slope * scale for slope, scale in zip(slopes, factors)]])
         expected_gain_grad = gain.new_tensor([values] if broadcast else sum(values))
         self.assert_close(image_grad, expected_image_grad, atol=0, rtol=4 * torch.finfo(dtype).eps)
@@ -1343,9 +1421,10 @@ class TestAdjustLog(BaseTester):
         )
 
     @pytest.mark.slow
-    def test_dynamo_dark_pixels(self, device, dtype, torch_optimizer):
+    @pytest.mark.parametrize("inv", [False, True])
+    def test_dynamo_dark_pixels(self, device, dtype, torch_optimizer, inv):
         image = torch.tensor([[0.0, 2**-12], [2**-8, 1.0]], device=device, dtype=dtype)
-        op = enhance.AdjustLog()
+        op = enhance.AdjustLog(inv=inv)
         self.assert_close(
             torch_optimizer(op, fullgraph=True)(image), op(image), atol=0, rtol=4 * torch.finfo(dtype).eps
         )
@@ -1767,6 +1846,45 @@ class TestSharpness(BaseTester):
         self.assert_close(TestSharpness.f(inputs, 1.0), inputs, low_tolerance=True)
         self.assert_close(TestSharpness.f(inputs, 0.8), expected, low_tolerance=True)
 
+    def test_filters_the_interior_and_keeps_the_border(self, device, dtype):
+        # Every image and channel has its own values, v / 101 with whole numbers v. The filter weights a pixel by 5/13
+        # and each of its eight neighbours by 1/13, so with factor 0.25 an interior pixel becomes
+        # 0.75 * s / 1313 + 0.25 * v / 101 = (3 * s + 13 * v) / 5252, where s = 4 * v + (sum of the 3x3 window).
+        # The literals are 3 * s + 13 * v, computed with Python integers.
+        img = ((torch.arange(120, device=device) * 37 % 101) / 101).view(2, 3, 4, 5).to(dtype)
+        before = img.clone()
+        interior = torch.tensor(
+            [
+                [
+                    [[1646, 2661, 3676], [1368, 2383, 3398]],
+                    [[2756, 3468, 1958], [2478, 3190, 1680]],
+                    [[3260, 1750, 2765], [2982, 1472, 2487]],
+                ],
+                [
+                    [[1845, 2557, 3572], [1264, 2279, 3294]],
+                    [[2652, 3364, 1854], [2374, 3086, 1576]],
+                    [[3156, 1646, 2661], [2878, 1368, 2383]],
+                ],
+            ],
+            device=device,
+        )
+
+        actual = TestSharpness.f(img, 0.25)
+        self.assert_close(actual[..., 1:-1, 1:-1], (interior / 5252).to(dtype))
+        # A border pixel is blended with itself, which leaves it as it was.
+        border = torch.ones(4, 5, dtype=torch.bool, device=device)
+        border[1:-1, 1:-1] = False
+        self.assert_close(actual[..., border], img[..., border], rtol=0, atol=0)
+        self.assert_close(img, before, rtol=0, atol=0)
+
+    def test_nan_reaches_a_filtered_neighbour(self, device, dtype):
+        img = torch.full((1, 1, 5, 5), 0.5, device=device, dtype=dtype)
+        img[..., 0, 0] = float("nan")
+        actual = TestSharpness.f(img, 0.25)
+        # (1, 1) is filtered, so its window sees the NaN. (0, 1) is on the border and keeps its value.
+        assert actual[0, 0, 1, 1].isnan()
+        assert actual[0, 0, 0, 1] == 0.5
+
     def test_value_batch(self, device, dtype):
         torch.manual_seed(0)
 
@@ -2042,6 +2160,29 @@ class TestPosterize(BaseTester):
         self.assert_close(TestPosterize.f(inputs, 1), expected)
         self.assert_close(TestPosterize.f(inputs, 0), torch.zeros_like(inputs))
         self.assert_close(TestPosterize.f(inputs, 8), inputs)
+
+    @pytest.mark.parametrize("as_float_tensor", [False, True])
+    @pytest.mark.parametrize("bits", range(9))
+    def test_every_level(self, bits, as_float_tensor, device, dtype):
+        # Zero the lowest 8 - bits bits of each of the 256 levels.
+        level = torch.arange(256, device=device).view(1, 1, 16, 16)
+        img = (level.to(torch.float32) / 255.0).to(dtype)
+        step = 2 ** (8 - bits)
+        value = torch.tensor([float(bits)], device=device, dtype=torch.float32) if as_float_tensor else bits
+        # Compare whole levels: two neighbours are closer than the default tolerance of bfloat16.
+        out = TestPosterize.f(img, value)
+        assert out.dtype == dtype
+        assert torch.equal((out.float() * 255).round().long(), level // step * step)
+
+    @pytest.mark.parametrize("bits_dtype", [torch.int8, torch.uint8, torch.int32, torch.int64, torch.float32])
+    def test_bits_per_image_and_channel(self, bits_dtype, device, dtype):
+        img = torch.full((2, 3, 2, 2), 215 / 255, device=device, dtype=dtype)  # 215 is 0b11010111
+        bits = torch.tensor([[0, 1, 3], [4, 7, 8]], device=device, dtype=bits_dtype)
+        expected = torch.tensor([[0, 128, 192], [208, 214, 215]], device=device)
+        level = (TestPosterize.f(img, bits).float() * 255).round().long()
+        assert torch.equal(level, expected[..., None, None].expand_as(img))
+        level = (TestPosterize.f(img, bits[:, 1]).float() * 255).round().long()
+        assert torch.equal(level, expected[:, 1].view(2, 1, 1, 1).expand_as(img))
 
     def test_dynamo(self, device, dtype, torch_optimizer):
         img = torch.rand(2, 3, 4, 4, device=device, dtype=dtype)
@@ -2720,3 +2861,11 @@ class TestUnitRangeClampGradient(BaseTester):
         (grad,) = torch.autograd.grad(out.sum(), image)
         self.assert_close(out, image)
         self.assert_close(grad, torch.ones_like(image))
+
+    @pytest.mark.parametrize("factor_shape", [(2, 3), (2, 3, 1, 1)])
+    @pytest.mark.parametrize("fn", [kornia.enhance.adjust_saturation_raw, kornia.enhance.adjust_hue_raw])
+    def test_factor_per_channel_raises(self, fn, factor_shape, device, dtype):
+        img = torch.rand(2, 3, 4, 4, device=device, dtype=dtype)
+        factor = torch.ones(factor_shape, device=device, dtype=dtype)
+        with pytest.raises(ValueError, match="one value per image"):
+            fn(img, factor)

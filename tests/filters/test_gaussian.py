@@ -299,6 +299,21 @@ class TestGaussianDiscreteStability(BaseTester):
         taps = actual[0, [window_size // 2 + offset for offset in offsets]]
         self.assert_close(taps, torch.tensor(expected, device=device, dtype=dtype))
 
+    def test_tiny_sigma_long_window(self, device, dtype):
+        # This sigma is exact in every dtype and used to overflow the Miller recurrence (#6742).
+        # One independent sigma per tap makes the diagonal sum yield all 121 derivatives in one backward pass.
+        sigma = torch.full((121, 1), 2.0**-13, device=device, dtype=dtype, requires_grad=True)
+        kernel = get_gaussian_discrete_kernel1d(121, sigma)
+        self._assert_finite_normalized(kernel[:1], 121, device, dtype)
+        # I_n(x) ~ (x/2)**n / n! with x = sigma**2 = 2**-26. Use relative error only,
+        # since even the first neighbour is smaller than the default absolute tolerance.
+        expected = kernel.new_tensor([1.0, 2.0**-27, 2.0**-55])
+        self.assert_close(kernel[0, 60:63], expected, rtol=1e-5, atol=0.0)
+        # The first neighbour is sigma**2 / 2 to leading order, so its derivative is sigma.
+        kernel.diagonal().sum().backward()
+        assert torch.isfinite(sigma.grad).all()
+        self.assert_close(sigma.grad[61] / sigma[61].detach(), torch.ones_like(sigma[61]))
+
     def test_reference_every_tap(self, device, dtype):
         # sigma**2 = 9 < 16**2 / 4, so the backward recurrence collects orders 2 to 15 and rescales them.
         # Reference (scipy 1.17.1), centre to edge:

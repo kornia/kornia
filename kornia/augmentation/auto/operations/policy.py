@@ -23,7 +23,14 @@ from torch import Size, nn
 import kornia.augmentation as K
 from kornia.augmentation.auto.operations import OperationBase
 from kornia.augmentation.container.base import ImageSequentialBase, TransformMatrixMinIn
-from kornia.augmentation.container.ops import InputSequentialOps, _filter_child_options, _validate_extra_args
+from kornia.augmentation.container.ops import (
+    InputSequentialOps,
+    _filter_child_options,
+    _tps_state_from_extra_args,
+    _TPSFrameState,
+    _validate_extra_args,
+    _with_tps_state,
+)
 from kornia.augmentation.container.params import ParamItem
 from kornia.augmentation.utils import _transform_input, override_parameters
 from kornia.core.ops import eye_like
@@ -62,6 +69,12 @@ class PolicySequential(TransformMatrixMinIn, ImageSequentialBase):
         self.validate_operations(*operations)
         super().__init__(*operations)
         self._valid_ops_for_transform_computation: Tuple[Any, ...] = (OperationBase,)
+
+    def update_attribute(self, same_on_batch: Optional[bool] = None, keepdim: Optional[bool] = None) -> None:
+        """Propagate ``same_on_batch`` to the wrapped augmentations; ``keepdim`` has no effect here."""
+        if same_on_batch is not None:
+            for module in self.children():
+                cast(OperationBase, module).op.same_on_batch = same_on_batch
 
     def _update_transform_matrix_for_valid_op(self, module: nn.Module) -> None:
         self._transform_matrices.append(module.transform_matrix)
@@ -199,6 +212,12 @@ class PolicySequential(TransformMatrixMinIn, ImageSequentialBase):
             Transformed tensor.
         """
         extra_args = _validate_extra_args(self, extra_args, params)
+        tps_state = _tps_state_from_extra_args(extra_args)
+        publish_tps = False
+        if tps_state is None and any(isinstance(child, K.RandomThinPlateSpline) for child in self.modules()):
+            tps_state = _TPSFrameState()
+            extra_args = _with_tps_state(extra_args, tps_state)
+            publish_tps = True
         self._reset_transform_matrix_state()
         for param in params:
             module = self.get_submodule(param.name)
@@ -206,4 +225,6 @@ class PolicySequential(TransformMatrixMinIn, ImageSequentialBase):
             self._update_transform_matrix_by_module(module)
         if not is_exporting():
             self._params = params
+        if publish_tps and tps_state is not None:
+            tps_state.publish()
         return input

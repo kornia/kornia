@@ -1,0 +1,1 @@
+`rotate`, `rotate3d`, `scale`, and `Affine` now promote same-dtype `float16` and `bfloat16` inputs to `float32` before building their internal affine matrix and cast the warped image back to the caller's dtype, eliminating half-precision matrix rounding errors without changing output dtypes or mixed-dtype validation.

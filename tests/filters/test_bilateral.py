@@ -20,7 +20,8 @@ import math
 import pytest
 import torch
 
-from kornia.core.exceptions import BaseError
+from kornia.core._compat import torch_version_ge
+from kornia.core.exceptions import AsyncCheckError, BaseError
 from kornia.filters import (
     BilateralBlur,
     JointBilateralBlur,
@@ -30,7 +31,7 @@ from kornia.filters import (
 )
 from kornia.filters.kernels import get_gaussian_kernel2d
 
-from testing.base import BaseTester, supports_reflect_padding, supports_replicate_padding
+from testing.base import BaseTester, raises_value_check, supports_reflect_padding, supports_replicate_padding
 
 
 class TestBilateralBlur(BaseTester):
@@ -104,6 +105,47 @@ class TestBilateralBlur(BaseTester):
         for call in calls:
             with pytest.raises(BaseError, match="sigma_color must be positive"):
                 call()
+
+    @pytest.mark.parametrize(
+        "sigma_space",
+        [(-1.0, 1.0), (1.0, -0.5), (float("nan"), 1.0), (False, 1.0), (1.0, True)],
+        ids=["neg_y", "neg_x", "nan", "bool_false", "bool_true"],
+    )
+    def test_invalid_tuple_sigma_space_raises(self, sigma_space):
+        image = torch.rand(1, 2, 5, 5)
+        for call in (
+            lambda: bilateral_blur(image, 3, 0.5, sigma_space),
+            lambda: joint_bilateral_blur(image, image, 3, 0.5, sigma_space),
+        ):
+            with pytest.raises(BaseError, match="sigma_space must be non-negative"):
+                call()
+
+    @pytest.mark.cuda_device_assert
+    @pytest.mark.parametrize("filter_name", ["bilateral", "joint_bilateral"])
+    @pytest.mark.parametrize(
+        "sigma_value",
+        [[[-1.0, 1.0]], [[1.0, -0.5], [1.0, 1.0]], [[float("nan"), 1.0]]],
+        ids=["neg_y", "mixed_neg_x", "nan"],
+    )
+    def test_invalid_tensor_sigma_space_raises(self, filter_name, sigma_value, device, dtype, capfd):
+        image = torch.rand(len(sigma_value), 2, 5, 5, device=device, dtype=dtype)
+        sigma_space = torch.tensor(sigma_value, device=device, dtype=dtype)
+        mps_async = device.type == "mps" and torch_version_ge(2, 13)
+        expected = RuntimeError if mps_async else AsyncCheckError
+        with raises_value_check(device, "sigma_space must be non-negative", capfd, expected_exception=expected):
+            if filter_name == "bilateral":
+                bilateral_blur(image, 3, 0.5, sigma_space)
+            else:
+                joint_bilateral_blur(image, image, 3, 0.5, sigma_space)
+            if mps_async:
+                torch.mps.synchronize()
+
+    @pytest.mark.parametrize("as_tensor", [False, True], ids=["tuple", "tensor"])
+    def test_zero_sigma_space_unit_impulse(self, as_tensor, device, dtype):
+        image = torch.rand(1, 2, 5, 5, device=device, dtype=dtype)
+        sigma_space = torch.zeros(1, 2, device=device, dtype=dtype) if as_tensor else (0.0, 0.0)
+        self.assert_close(bilateral_blur(image, 3, 0.5, sigma_space), image)
+        self.assert_close(joint_bilateral_blur(image, image, 3, 0.5, sigma_space), image)
 
     @pytest.mark.parametrize("name", ["sigma_color", "sigma_space"])
     @pytest.mark.parametrize(

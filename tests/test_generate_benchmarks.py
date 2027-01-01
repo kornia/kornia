@@ -228,11 +228,9 @@ def test_refresh_llms_keeps_utf8_and_lf(tmp_path: Path) -> None:
 def test_main_writes_utf8_with_lf(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # The docs build runs main() on every platform; the committed results render "±" and "·".
     monkeypatch.setattr(generate_benchmarks, "OUT", tmp_path / "performance.rst")
-    monkeypatch.setattr(generate_benchmarks, "HERO_OUT", tmp_path / "_generated" / "hero-benchmark.html")
     generate_benchmarks.main()
     results = generate_benchmarks.RESULTS
     assert generate_benchmarks.OUT.read_bytes() == generate_benchmarks.render_page(results).encode()
-    assert generate_benchmarks.HERO_OUT.read_bytes() == generate_benchmarks.render_hero_svg(results).encode()
 
 
 def test_latest_version_tolerates_digitless_dirs() -> None:

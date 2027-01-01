@@ -380,16 +380,20 @@ def _modified_bessel_i_orders(max_order: int, x: torch.Tensor) -> torch.Tensor:
     ans = torch.zeros_like(x)
 
     m = int(2 * (max_order + int(math.sqrt(40.0 * max_order))))
+    # Just above the zero cutoff a step grows by up to 2e8 * j, outrunning a 1e10 rescale (#6742).
+    # A power of two above that growth even for a million steps keeps the ratios intact. Rescaling
+    # only above the same threshold keeps bi >= 1 so representable tail taps do not underflow early.
+    scale_limit = 2.0**48
+    rescale = 1.0 / scale_limit
     for j in range(m, 0, -1):
         bim = torch.addcmul(bip, tox, bi, value=j)
         bip, bi = bi, bim
 
-        # Rescale only the lanes that grow past 1e10; the other lanes pass through unchanged.
-        scale_mask = bi.abs() > 1.0e10
+        scale_mask = bi.abs() > scale_limit
         if j < max_order - 1:
-            ans = torch.where(scale_mask, ans * 1e-10, ans)
-        bi = torch.where(scale_mask, bi * 1e-10, bi)
-        bip = torch.where(scale_mask, bip * 1e-10, bip)
+            ans = torch.where(scale_mask, ans * rescale, ans)
+        bi = torch.where(scale_mask, bi * rescale, bi)
+        bip = torch.where(scale_mask, bip * rescale, bip)
 
         if j == max_order - 1:
             ans = bip

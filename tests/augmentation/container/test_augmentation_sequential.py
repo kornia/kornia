@@ -3131,10 +3131,7 @@ class TestConventionAugmentationSequential(BaseTester):
         matrix = outer.transform_matrix
         flip_matrix = torch.tensor([[-1.0, 0.0, 39.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], device=device, dtype=dtype)
         self.assert_close(matrix, flip_matrix.expand_as(matrix))
-        if layout not in ("direct", "nested_pair", "nested_twice"):
-            # Inside an image sequence the flip is rebuilt from the saved parameters, so for their batch. A direct
-            # child is read as its last image call left it, which this change does not touch.
-            assert matrix.shape[0] == 2
+        assert matrix.shape[0] == 2
 
     @pytest.mark.parametrize("mode", ["silent", "rigid"])
     @pytest.mark.parametrize("layout", ["pair", "sequence", "sequence_subclass", "repeated"])
@@ -3714,6 +3711,22 @@ class TestConventionAugmentationSequential(BaseTester):
         with pytest.raises(NotImplementedError, match=r"RandomThinPlateSpline.*mask.*4420"):
             K.AugmentationSequential(K.RandomThinPlateSpline(p=p), data_keys=["input", "mask"])(image, mask)
 
+    def test_tps_mask_precheck_follows_selected_draw(self, device, dtype):
+        image = torch.zeros(1, 1, 6, 8, device=device, dtype=dtype)
+        mask = torch.zeros(1, 1, 6, 8, device=device, dtype=dtype)
+        mask[..., 0] = 1
+        tps = K.RandomThinPlateSpline(p=1)
+        flip = K.RandomHorizontalFlip(p=1)
+        nested = K.ImageSequential(tps, flip, random_apply=1, random_apply_weights=[1.0, 0.0])
+        seq = K.AugmentationSequential(nested, data_keys=["input", "mask"])
+        with pytest.raises(NotImplementedError, match=r"RandomThinPlateSpline.*mask.*4420"):
+            seq(image, mask)
+        # A supplied draw that selects only the flip must not be rejected by the configured TPS child.
+        flip_params = ParamItem("RandomHorizontalFlip_1", flip.forward_parameters(image.shape))
+        params = [ParamItem("ImageSequential_0", [flip_params])]
+        _, output_mask = seq(image, mask, params=params)
+        self.assert_close(output_mask, mask.flip(-1), atol=0, rtol=0)
+
     @pytest.mark.parametrize("method", ["apply_transform_mask", "apply_non_transform_mask"])
     def test_unsupported_non_rigid_mask_hooks_report_augmentation_4420(self, method, device, dtype):
         # The container calls the transform hook first even at p=0, so exercise the skipped-input hook directly.
@@ -3889,8 +3902,8 @@ class TestConventionAugmentationSequential(BaseTester):
 
     @staticmethod
     def _non_rigid_warp(augmentation, p, device, dtype):
-        if augmentation == "RandomThinPlateSpline":
-            return K.RandomThinPlateSpline(p=p)
+        if augmentation == "RandomGridDistortion":
+            return K.RandomGridDistortion(p=p)
         return K.RandomFisheye(
             torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
             torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
@@ -3898,7 +3911,7 @@ class TestConventionAugmentationSequential(BaseTester):
             p=p,
         )
 
-    @pytest.mark.parametrize("augmentation", ["RandomThinPlateSpline", "RandomFisheye"])
+    @pytest.mark.parametrize("augmentation", ["RandomFisheye", "RandomGridDistortion"])
     @pytest.mark.parametrize("data_key", ["keypoints", "bbox", "bbox_xyxy", "bbox_xywh"])
     @pytest.mark.parametrize("p", [0.0, 1.0])
     def test_non_rigid_augmentation_refuses_keypoints_and_boxes_4420(self, augmentation, data_key, p, device, dtype):
@@ -3941,11 +3954,16 @@ class TestConventionAugmentationSequential(BaseTester):
             aug(image, keypoints)
 
     def test_non_rigid_refusal_lists_every_unhandled_augmentation_4420(self):
-        # The container moves keypoints and boxes through rigid, intensity, mix and point-warp children only; a shipped
-        # 2D augmentation outside them would return the coordinates unchanged, so it must be refused.
+        # The container moves keypoints and boxes through these children only; a shipped 2D augmentation outside them
+        # would return the coordinates unchanged, so it must be refused.
         from kornia.augmentation.container.ops import _POINT_WARPS
 
-        handled = (K.RigidAffineAugmentationBase2D, K.IntensityAugmentationBase2D, K.MixAugmentationBaseV2)
+        handled = (
+            K.RigidAffineAugmentationBase2D,
+            K.IntensityAugmentationBase2D,
+            K.MixAugmentationBaseV2,
+            K.RandomThinPlateSpline,
+        )
         unhandled = {
             cls
             for cls in vars(K).values()
@@ -4216,6 +4234,17 @@ class TestConventionAugmentationSequential(BaseTester):
         assert moved_points[:, 0, 0].round().tolist() == [6.0, 8.0, 6.0, 8.0]
         assert moved_boxes[:, 0, 0].round().tolist() == [4.0, 6.0, 4.0, 6.0]
         assert moved_boxes[:, 0, 2].round().tolist() == [8.0, 10.0, 8.0, 10.0]
+
+    def test_elastic_annotation_replay_does_not_save_the_image_overrides_4420(self, device, dtype):
+        # Only an image call may write its overrides into the draw, as for the thin plate spline.
+        gate = torch.zeros(1, device=device, dtype=dtype)
+        extra_args = {DataKey.INPUT: {"batch_prob": gate, "save_kwargs": True}}
+        aug, _, points, boxes, params = self._elastic_marker_scene(0.5, extra_args, device, dtype)
+        params[0].data["batch_prob"] = torch.ones(1, device=device, dtype=dtype)
+        moved_points, moved_boxes = aug(points, boxes, params=params, data_keys=["keypoints", "bbox_xyxy_index"])
+        self.assert_close(moved_points, points)
+        self.assert_close(moved_boxes, boxes)
+        assert params[0].data["batch_prob"].tolist() == [1.0]
 
     def test_elastic_at_p1_ignores_a_gate_override_for_every_key_4420(self, device, dtype):
         # With p=1 the image warp does not read ``batch_prob`` (#5585), so its annotations must move too.
@@ -4607,6 +4636,402 @@ class TestAugmentationSequentialReplay:
             aug(other, keypoints[:1].expand(3, -1, -1), params=oversized_params(other.shape))
             replayed = aug(keypoints, params=params, data_keys=["keypoints"])
             assert_close(replayed, expected)
+
+    @pytest.mark.parametrize(
+        "layout",
+        [
+            "direct",
+            "mixed",
+            "custom_child",
+            "color_and_affine",
+            "nested_aug",
+            "nested_subclass_with_sibling",
+            "image_nested_aug",
+        ],
+    )
+    def test_annotation_replay_matrix_after_other_image_call(self, layout, device, dtype):
+        class CustomFlip(K.RandomHorizontalFlip):
+            pass
+
+        class Nested(K.AugmentationSequential):
+            pass
+
+        children = {
+            "direct": lambda: (K.RandomAffine(30.0, p=1.0),),
+            "mixed": lambda: (K.ImageSequential(K.RandomAffine(30.0, p=1.0)), K.RandomHorizontalFlip(p=1.0)),
+            "custom_child": lambda: (CustomFlip(p=1.0),),
+            "color_and_affine": lambda: (K.ColorJiggle(0.1, 0.1, 0.1, 0.1, p=1.0), K.RandomAffine(20.0, p=1.0)),
+            "nested_aug": lambda: (K.AugmentationSequential(K.RandomAffine(30.0, p=1.0), data_keys=["input"]),),
+            "nested_subclass_with_sibling": lambda: (
+                Nested(K.RandomHorizontalFlip(p=1.0), data_keys=["input"]),
+                K.RandomVerticalFlip(p=1.0),
+            ),
+            "image_nested_aug": lambda: (
+                K.ImageSequential(K.AugmentationSequential(K.RandomAffine(30.0, p=1.0), data_keys=["input"])),
+            ),
+        }[layout]()
+        aug = K.AugmentationSequential(*children, data_keys=["input", "keypoints"])
+        with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+            torch.manual_seed(0)
+            image_b2 = torch.rand(2, 3, 16, 16, device=device, dtype=dtype)
+            kp_b2 = torch.rand(2, 4, 2, device=device, dtype=dtype) * 10.0
+            _, expected_kp = aug(image_b2, kp_b2)
+            saved_params = aug._params
+            expected_matrix = aug.transform_matrix.clone()
+
+            aug(torch.rand(3, 3, 16, 16, device=device, dtype=dtype), torch.rand(3, 4, 2, device=device, dtype=dtype))
+            replayed_kp = aug(kp_b2, params=saved_params, data_keys=["keypoints"])
+            assert_close(replayed_kp, expected_kp)
+            assert aug.transform_matrix.shape == (2, 3, 3)
+            assert_close(aug.transform_matrix, expected_matrix)
+
+    def test_annotation_replay_preserves_subclass_override(self, device, dtype):
+        class CustomSequential(K.AugmentationSequential):
+            def transform_inputs(self, input, params, extra_args=None):
+                output = super().transform_inputs(input, params, extra_args)
+                vertical = input.new_tensor([[[1.0, 0.0, 0.0], [0.0, -1.0, 15.0], [0.0, 0.0, 1.0]]])
+                self._transform_matrix = vertical @ self.transform_matrix
+                return output.flip(-2)
+
+        aug = K.AugmentationSequential(
+            CustomSequential(K.RandomHorizontalFlip(p=1.0), data_keys=["input"]),
+            data_keys=["input", "keypoints"],
+        )
+        image = torch.rand(2, 3, 16, 16, device=device, dtype=dtype)
+        kp = torch.rand(2, 4, 2, device=device, dtype=dtype) * 10.0
+        aug(image, kp)
+        expected = aug.transform_matrix.clone()
+        aug(kp, params=aug._params, data_keys=["keypoints"])
+        assert_close(aug.transform_matrix, expected)
+
+    def test_annotation_replay_3d_matrix_after_other_image_call(self, device, dtype):
+        from testing.base import supports_bilinear_3d_grid_sample
+
+        if not supports_bilinear_3d_grid_sample(device, dtype):
+            pytest.skip("3D grid sampling is unsupported for this device/dtype.")
+        aug = K.AugmentationSequential(K.RandomAffine3D(10.0, p=1.0), data_keys=["input", "class"])
+        with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+            torch.manual_seed(0)
+            aug(torch.rand(2, 1, 4, 8, 8, device=device, dtype=dtype), torch.tensor([0, 1], device=device))
+            saved_params = aug._params
+            expected_matrix = aug.transform_matrix.clone()
+
+            aug(torch.rand(3, 1, 4, 8, 8, device=device, dtype=dtype), torch.tensor([0, 1, 2], device=device))
+            aug(torch.tensor([0, 1], device=device), params=saved_params, data_keys=["class"])
+            assert aug.transform_matrix.shape == (2, 4, 4)
+            assert aug.transform_matrix.dtype == torch.float32
+            # Class-only replay supplies integer tensors with no floating reference, so it rebuilds in float32.
+            compare_dtype = dtype if dtype in (torch.float16, torch.bfloat16) else torch.float32
+            assert_close(aug.transform_matrix.to(compare_dtype), expected_matrix.to(compare_dtype))
+
+    @pytest.mark.parametrize("pattern", ["shared_direct", "shared_nested", "repeated_container"])
+    def test_annotation_replay_repeated_child_matrix(self, pattern, device, dtype):
+        shared = K.RandomAffine(45.0, p=1.0)
+        if pattern == "shared_direct":
+            aug = K.AugmentationSequential(shared, shared, data_keys=["input", "keypoints"])
+        elif pattern == "shared_nested":
+            aug = K.AugmentationSequential(
+                K.AugmentationSequential(shared, shared, data_keys=["input"]), data_keys=["input", "keypoints"]
+            )
+        else:
+            inner = K.AugmentationSequential(shared, data_keys=["input"])
+            aug = K.AugmentationSequential(inner, inner, data_keys=["input", "keypoints"])
+
+        with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+            torch.manual_seed(0)
+            image = torch.rand(2, 3, 16, 16, device=device, dtype=dtype)
+            kp = torch.rand(2, 4, 2, device=device, dtype=dtype) * 10.0
+            _, expected_kp = aug(image, kp)
+            saved_params = aug._params
+            expected_matrix = aug.transform_matrix.clone()
+
+            replayed_kp = aug(kp, params=saved_params, data_keys=["keypoints"])
+            assert_close(replayed_kp, expected_kp)
+            assert_close(aug.transform_matrix, expected_matrix)
+
+    def test_annotation_replay_repeated_fisheye_container_matrix(self, device, dtype):
+        if not supports_bilinear_2d_grid_sample(device, dtype):
+            pytest.skip("2D bilinear grid sampling is unsupported for this device/dtype.")
+        # Repeated child where only the first draw invokes RandomFisheye must not overwrite _matrix_params
+        # belonging to the later draw.
+        bound = torch.tensor([-0.3, 0.3], device=device, dtype=dtype)
+        dist = torch.tensor([0.9, 1.0], device=device, dtype=dtype)
+        fisheye = K.RandomFisheye(bound, bound, dist, p=1.0)
+        flip = K.RandomHorizontalFlip(p=0.5)
+        inner = K.AugmentationSequential(fisheye, flip, data_keys=["input"], random_apply=True)
+        outer = K.AugmentationSequential(inner, inner, data_keys=["input", "mask"])
+        image = torch.rand(1, 3, 16, 16, device=device, dtype=dtype)
+        mask = torch.ones(1, 1, 16, 16, device=device, dtype=dtype)
+        shape = torch.tensor(image.shape, device=device)
+        d0 = [
+            ParamItem("RandomFisheye_0", fisheye.forward_parameters(image.shape)),
+            ParamItem(
+                "RandomHorizontalFlip_1",
+                {"batch_prob": torch.tensor([True], device=device), "forward_input_shape": shape},
+            ),
+        ]
+        d1 = [
+            ParamItem(
+                "RandomHorizontalFlip_1",
+                {"batch_prob": torch.tensor([False], device=device), "forward_input_shape": shape},
+            ),
+        ]
+        outer(
+            image,
+            mask,
+            params=[ParamItem("AugmentationSequential_0", d0), ParamItem("AugmentationSequential_1", d1)],
+        )
+        expected_matrix = outer.transform_matrix.clone()
+        outer(mask, params=outer._params, data_keys=["mask"])
+        assert_close(outer.transform_matrix, expected_matrix)
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_annotation_replay_edited_params_matrix(self, nested, device, dtype):
+        affine = K.RandomAffine(30.0, p=1.0)
+        aug = K.AugmentationSequential(
+            K.AugmentationSequential(affine, data_keys=["input"]) if nested else affine,
+            data_keys=["input", "keypoints"],
+        )
+        image = torch.rand(2, 3, 16, 16, device=device, dtype=dtype)
+        kp = torch.rand(2, 4, 2, device=device, dtype=dtype) * 10.0
+        aug(image, kp)
+        params = aug._params
+        target = params[0].data[0].data if nested else params[0].data
+        target["angle"].fill_(90.0)
+
+        replayed_kp = aug(kp, params=params, data_keys=["keypoints"])
+        replay_matrix = aug.transform_matrix.clone()
+        _, expected_kp = aug(image, kp, params=params)
+        assert_close(replayed_kp, expected_kp)
+        assert_close(replay_matrix, aug.transform_matrix)
+
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="MPS does not support float64")
+    def test_annotation_replay_matrix_float64_reference(self, device, dtype):
+        image = torch.rand(2, 3, 16, 16, device=device, dtype=torch.float64)
+        kp = torch.rand(2, 4, 2, device=device, dtype=torch.float64) * 10.0
+        labels = torch.tensor([0, 1], device=device)
+
+        # Label before keypoints keeps float64 precision on the replay matrix.
+        mixed_keys = K.AugmentationSequential(K.RandomAffine(20.0, p=1.0), data_keys=["input", "class", "keypoints"])
+        mixed_keys(image, labels, kp)
+        saved = mixed_keys._params
+        expected = mixed_keys.transform_matrix.clone()
+        mixed_keys(
+            torch.rand(3, 3, 16, 16, device=device, dtype=torch.float64),
+            torch.tensor([0, 1, 2], device=device),
+            torch.rand(3, 4, 2, device=device, dtype=torch.float64),
+        )
+        mixed_keys(labels, kp, params=saved, data_keys=["class", "keypoints"])
+        assert mixed_keys.transform_matrix.dtype == torch.float64
+        assert_close(mixed_keys.transform_matrix, expected)
+
+    def test_annotation_replay_matrix_reference_and_extra_args(self, device, dtype):
+        image = torch.rand(2, 3, 16, 16, device=device, dtype=dtype)
+        kp = torch.rand(2, 4, 2, device=device, dtype=dtype) * 10.0
+
+        mask_seq = K.AugmentationSequential(K.RandomAffine(20.0, p=1.0), data_keys=["input", "mask"])
+        mask_seq(torch.rand(0, 3, 16, 16, device=device, dtype=dtype), [])
+        empty_params = mask_seq._params
+        mask_seq(image, [torch.ones(1, 16, 16, device=device, dtype=dtype) for _ in range(2)])
+        assert mask_seq([], params=empty_params, data_keys=["mask"]) == []
+        assert mask_seq.transform_matrix.shape == (0, 3, 3)
+
+        resize_seq = K.AugmentationSequential(
+            K.Resize((8, 12)),
+            K.AugmentationSequential(K.RandomHorizontalFlip(p=1.0), data_keys=["input"]),
+            data_keys=["input", "keypoints"],
+            extra_args={DataKey.INPUT: {"align_corners": False}},
+        )
+        _, expected_kp = resize_seq(image, kp)
+        resize_params = resize_seq._params
+        resize_matrix = resize_seq.transform_matrix.clone()
+        resize_seq(
+            torch.rand(3, 3, 16, 16, device=device, dtype=dtype), torch.rand(3, 4, 2, device=device, dtype=dtype)
+        )
+        replayed_kp = resize_seq(kp, params=resize_params, data_keys=["keypoints"])
+        assert_close(replayed_kp, expected_kp)
+        assert_close(resize_seq.transform_matrix, resize_matrix)
+        inv_tol = {"atol": 5e-2, "rtol": 5e-2} if dtype in (torch.float16, torch.bfloat16) else {}
+        assert_close(resize_seq.inverse(replayed_kp, params=resize_params, data_keys=["keypoints"]), kp, **inv_tol)
+
+        # Direct, ImageSequential, and nested AugmentationSequential Resize keep INPUT align_corners=False on replay
+        # and annotation-only inverse even after another image call.
+        im_6x8 = torch.zeros(1, 1, 6, 8, device=device, dtype=dtype)
+        pts_edge = torch.tensor([[[0.0, 0.0], [7.0, 5.0]]], device=device, dtype=dtype)
+        box_edge = torch.tensor([[[0.0, 0.0, 8.0, 6.0]]], device=device, dtype=dtype)
+        for child in (
+            K.Resize((12, 16)),
+            K.ImageSequential(K.Resize((12, 16))),
+            K.AugmentationSequential(K.Resize((12, 16)), data_keys=["input"]),
+        ):
+            box_seq = K.AugmentationSequential(
+                child,
+                data_keys=["input", "keypoints_edge", "bbox_xyxy_edge"],
+                extra_args={DataKey.INPUT: {"align_corners": False}},
+            )
+            _, joint_pts, joint_box = box_seq(im_6x8, pts_edge, box_edge)
+            saved_resize = box_seq._params
+            expected_box_mat = box_seq.transform_matrix.clone()
+            box_seq(im_6x8, pts_edge, box_edge)
+            rep_pts, rep_box = box_seq(
+                pts_edge, box_edge, params=saved_resize, data_keys=["keypoints_edge", "bbox_xyxy_edge"]
+            )
+            assert_close(rep_pts, joint_pts)
+            assert_close(rep_box, joint_box)
+            # Edge-frame keypoints promote internally to at least float32, so the rebuilt matrix is at least float32.
+            assert_close(box_seq.transform_matrix.to(dtype), expected_box_mat)
+            inv_pts, inv_box = box_seq.inverse(
+                rep_pts, rep_box, params=saved_resize, data_keys=["keypoints_edge", "bbox_xyxy_edge"]
+            )
+            assert_close(inv_pts, pts_edge)
+            assert_close(inv_box, box_edge)
+
+        # INPUT align_corners=False and default MASK NEAREST keep mask replay aligned with the image matrix.
+        half_mask = torch.arange(48, device=device, dtype=dtype).reshape(1, 1, 6, 8)
+        mask_resize_seq = K.AugmentationSequential(
+            K.Resize((12, 16)),
+            data_keys=["input", "mask"],
+            extra_args={DataKey.INPUT: {"align_corners": False}, DataKey.MASK: {"resample": "NEAREST"}},
+        )
+        _, joint_mask = mask_resize_seq(im_6x8, half_mask)
+        saved_mask_resize = mask_resize_seq._params
+        expected_mask_mat = mask_resize_seq.transform_matrix.clone()
+        mask_resize_seq(
+            torch.zeros(2, 1, 6, 8, device=device, dtype=dtype), torch.ones(2, 1, 6, 8, device=device, dtype=dtype)
+        )
+        assert_close(mask_resize_seq(half_mask, params=saved_mask_resize, data_keys=["mask"]), joint_mask)
+        assert_close(mask_resize_seq.transform_matrix, expected_mask_mat)
+
+        # INPUT parameter overrides (plus combined nested mask & TPS replay and inference-mode override edits).
+        angle = torch.tensor([90.0], device=device, dtype=dtype)
+        for affine_child in (
+            K.RandomAffine(0.0, p=1.0),
+            K.AugmentationSequential(K.RandomAffine(0.0, p=1.0), data_keys=["input"]),
+        ):
+            affine_seq = K.AugmentationSequential(
+                affine_child,
+                data_keys=["input", "keypoints"],
+                extra_args={DataKey.INPUT: {"angle": angle}},
+            )
+            _, affine_kp = affine_seq(image[:1], kp[:1])
+            saved_affine = affine_seq._params
+            expected_affine_mat = affine_seq.transform_matrix.clone()
+            affine_seq(
+                torch.rand(1, 3, 24, 24, device=device, dtype=dtype), torch.rand(1, 4, 2, device=device, dtype=dtype)
+            )
+            assert_close(affine_seq(kp[:1], params=saved_affine, data_keys=["keypoints"]), affine_kp)
+            assert_close(affine_seq.transform_matrix, expected_affine_mat)
+            assert_close(affine_seq.inverse(affine_kp, params=saved_affine, data_keys=["keypoints"]), kp[:1], **inv_tol)
+
+        with torch.inference_mode():
+            inf_angle = torch.tensor([90.0], device=device, dtype=dtype)
+            inf_seq = K.AugmentationSequential(
+                K.AugmentationSequential(K.RandomAffine(0.0, p=1.0), data_keys=["input"]),
+                data_keys=["input", "keypoints"],
+                extra_args={DataKey.INPUT: {"angle": inf_angle}},
+            )
+            inf_seq(image[:1], kp[:1])
+            saved_inf = inf_seq._params
+            inf_angle.fill_(0.0)
+            inf_kp = inf_seq(kp[:1], params=saved_inf, data_keys=["keypoints"])
+            assert_close(inf_kp, kp[:1])
+            assert_close(inf_seq.transform_matrix, torch.eye(3, device=device, dtype=dtype).unsqueeze(0))
+
+        # Combined TPS + nested mask & box replay with edited params.
+        tps_seq = K.AugmentationSequential(
+            K.RandomAffine(15.0, p=1.0),
+            K.RandomThinPlateSpline(scale=0.1, p=1.0),
+            data_keys=["input", "keypoints_edge", "bbox_xyxy_edge"],
+        )
+        tps_img = torch.rand(2, 3, 12, 16, device=device, dtype=dtype)
+        tps_pts = torch.tensor([[[2.0, 2.0], [10.0, 8.0]], [[3.0, 3.0], [12.0, 9.0]]], device=device, dtype=dtype)
+        tps_box = torch.tensor([[[2.0, 2.0, 10.0, 8.0]], [[3.0, 3.0, 12.0, 9.0]]], device=device, dtype=dtype)
+        _, expected_tps_pts, expected_tps_box = tps_seq(tps_img, tps_pts, tps_box)
+        saved_tps = tps_seq._params
+        tps_seq(
+            torch.rand(1, 3, 12, 16, device=device, dtype=dtype),
+            tps_pts[:1],
+            tps_box[:1],
+        )
+        rep_tps_pts, rep_tps_box = tps_seq(
+            tps_pts, tps_box, params=saved_tps, data_keys=["keypoints_edge", "bbox_xyxy_edge"]
+        )
+        assert_close(rep_tps_pts, expected_tps_pts)
+        assert_close(rep_tps_box, expected_tps_box)
+
+    def test_annotation_replay_matrix_modes_and_export(self, device, dtype):
+        from copy import deepcopy
+
+        image = torch.rand(2, 3, 16, 16, device=device, dtype=dtype)
+        kp = torch.rand(2, 4, 2, device=device, dtype=dtype) * 10.0
+        labels = torch.tensor([0, 1], device=device)
+
+        for inner_op, key, arg in [
+            (K.RandomElasticTransform(p=1.0), "mask", torch.ones(2, 1, 16, 16, device=device, dtype=dtype)),
+            (K.RandomThinPlateSpline(p=1.0), "class", labels),
+            (K.ImageSequential(K.RandomHorizontalFlip(p=1.0)), "keypoints", kp),
+        ]:
+            inner = K.AugmentationSequential(inner_op, transformation_matrix_mode="rigid", data_keys=["input"])
+            outer = K.AugmentationSequential(inner, data_keys=["input", key])
+            p_rigid = outer.forward_parameters(image.shape)
+            with pytest.raises(RuntimeError, match="rigid"):
+                outer(arg, params=p_rigid, data_keys=[key])
+
+        skip_seq = K.AugmentationSequential(
+            K.RandomAffine(20.0, p=1.0), data_keys=["input", "keypoints"], transformation_matrix_mode="skip"
+        )
+        skip_seq(image, kp)
+        skip_seq(kp, params=skip_seq._params, data_keys=["keypoints"])
+        assert skip_seq.transform_matrix is None
+
+        degrees = torch.nn.Parameter(torch.tensor([-15.0, 15.0], device=device, dtype=dtype))
+        learnable_seq = K.AugmentationSequential(
+            K.AugmentationSequential(K.RandomAffine(degrees, p=1.0), data_keys=["input"]),
+            data_keys=["input", "keypoints"],
+        )
+        _, expected_kp = learnable_seq(image, kp)
+        expected_mat = learnable_seq.transform_matrix.detach().clone()
+        copied = deepcopy(learnable_seq)
+        assert_close(copied(kp, params=copied._params, data_keys=["keypoints"]), expected_kp)
+        assert_close(copied.transform_matrix, expected_mat)
+
+        export_seq = K.AugmentationSequential(K.RandomAffine(20.0, p=1.0), data_keys=["input", "keypoints"])
+        with patch("kornia.augmentation.container.augment.is_exporting", return_value=True):
+            export_seq(image, kp)
+        assert export_seq._matrix_params is None
+        assert export_seq._matrix_params_snapshot is None
+
+    def test_annotation_replay_matrix_autocast(self, device, dtype):
+        aug = K.AugmentationSequential(
+            K.RandomAffine(30.0, p=1.0), K.RandomHorizontalFlip(p=1.0), data_keys=["input", "keypoints"]
+        )
+        x2 = torch.rand(2, 3, 16, 16, device=device, dtype=dtype)
+        kp2 = torch.rand(2, 4, 2, device=device, dtype=dtype) * 10.0
+        with autocast_for(device, dtype):
+            aug(x2, kp2)
+            saved = aug._params
+            expected = aug.transform_matrix.clone()
+            aug(torch.rand(3, 3, 16, 16, device=device, dtype=dtype), torch.rand(3, 4, 2, device=device, dtype=dtype))
+            aug(kp2, params=saved, data_keys=["keypoints"])
+            assert aug.transform_matrix.dtype == expected.dtype
+            assert_close(aug.transform_matrix, expected)
+
+    def test_annotation_replay_matrix_compile(self, device, dtype, torch_optimizer):
+        aug = K.AugmentationSequential(
+            K.RandomAffine(30.0, p=1.0),
+            K.AugmentationSequential(K.RandomAffine(15.0, p=1.0), data_keys=["input"]),
+            data_keys=["input", "keypoints"],
+        )
+        x2 = torch.rand(2, 3, 16, 16, device=device, dtype=dtype)
+        kp2 = torch.rand(2, 4, 2, device=device, dtype=dtype) * 10.0
+        _, expected_kp = aug(x2, kp2)
+        saved = aug._params
+        expected_matrix = aug.transform_matrix.clone()
+        aug(torch.rand(3, 3, 16, 16, device=device, dtype=dtype), torch.rand(3, 4, 2, device=device, dtype=dtype))
+        compiled = torch_optimizer(aug, fullgraph=True)
+        out_kp = compiled(kp2, params=saved, data_keys=["keypoints"])
+        assert_close(out_kp, expected_kp)
+        assert_close(aug.transform_matrix, expected_matrix)
 
 
 class TestCrop3DShapePropagation(BaseTester):

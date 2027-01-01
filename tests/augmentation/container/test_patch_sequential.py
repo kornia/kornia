@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import pickle
 from copy import deepcopy
 
 import pytest
@@ -22,8 +23,10 @@ import torch
 from torch import nn
 
 import kornia.augmentation as K
+from kornia.augmentation.container.params import ParamItem
 from kornia.color import RgbToBgr
 from kornia.core.exceptions import InputRankError
+from kornia.geometry.keypoints import Keypoints
 
 from testing.augmentation.utils import reproducibility_test
 from testing.base import BaseTester, autocast_for
@@ -858,3 +861,505 @@ class TestEmptyPatchSequential(BaseTester):
         assert actual.shape == (0, 3, *output_size)
         assert actual.dtype == dtype
         assert actual.device == device
+
+
+class TestPatchSequentialAnnotations7154(BaseTester):
+    """`padding="valid"` crops the image, so masks, boxes and keypoints must follow that crop (#7154).
+
+    A 10 x 11 image on a (4, 4) grid becomes 8 x 8: one row is cropped at the top and one at the bottom, one column at
+    the left and two at the right. The different sides expose a swapped axis or a crop taken from the wrong side.
+    """
+
+    KEYS = ("input", "mask", "keypoints", "bbox_xyxy")
+
+    @staticmethod
+    def _patch(padding="valid", grid_size=(4, 4), **kwargs):
+        # A brightness factor of 1 leaves the pixels unchanged, so only the crop is visible.
+        return K.PatchSequential(
+            K.RandomBrightness((1.0, 1.0), p=1.0),
+            grid_size=grid_size,
+            padding=padding,
+            patchwise_apply=False,
+            **kwargs,
+        )
+
+    @staticmethod
+    def _data(device, dtype, batch=1, height=10, width=11):
+        count = batch * height * width
+        image = (torch.arange(count, device=device) % 101).to(dtype).reshape(batch, 1, height, width) / 128
+        keypoints = torch.tensor([[[5.0, 6.0], [0.0, 0.0]]], device=device, dtype=dtype).repeat(batch, 1, 1)
+        boxes = torch.tensor([[[2.0, 3.0, 6.0, 7.0]]], device=device, dtype=dtype).repeat(batch, 1, 1)
+        return image, image.clone(), keypoints, boxes
+
+    @staticmethod
+    def _window(image):
+        """Return the part of ``image`` that a (4, 4) grid keeps."""
+        height, width = image.shape[-2:]
+        top, left = height % 4 // 2, width % 4 // 2
+        return image[..., top : top + height // 4 * 4, left : left + width // 4 * 4]
+
+    def _assert_cropped(self, output, image):
+        out_image, out_mask, out_keypoints, out_boxes = output
+        expected = image[..., 1:9, 1:9]
+        self.assert_close(out_image, expected)
+        self.assert_close(out_mask, expected)
+        # Coordinates outside the crop are kept, as CenterCrop keeps them.
+        keypoints = torch.tensor([[[4.0, 5.0], [-1.0, -1.0]]], device=image.device, dtype=image.dtype)
+        boxes = torch.tensor([[[1.0, 2.0, 5.0, 6.0]]], device=image.device, dtype=image.dtype)
+        self.assert_close(out_keypoints, keypoints.expand_as(out_keypoints))
+        self.assert_close(out_boxes, boxes.expand_as(out_boxes))
+
+    @pytest.mark.parametrize("batch", [1, 3])
+    def test_annotations_follow_the_crop(self, batch, device, dtype):
+        data = self._data(device, dtype, batch)
+        self._assert_cropped(K.AugmentationSequential(self._patch(), data_keys=self.KEYS)(*data), data[0])
+
+    @pytest.mark.parametrize("container", [K.ImageSequential, K.AugmentationSequential])
+    def test_nested_container(self, container, device, dtype):
+        data = self._data(device, dtype, 2)
+        seq = K.AugmentationSequential(container(self._patch()), data_keys=self.KEYS)
+        self._assert_cropped(seq(*data), data[0])
+
+    def test_video(self, device, dtype):
+        image, mask, keypoints, _ = self._data(device, dtype, 6)
+        seq = K.AugmentationSequential(
+            K.VideoSequential(self._patch(), same_on_frame=False), data_keys=["input", "mask", "keypoints"]
+        )
+        out_image, out_mask, out_keypoints = seq(*(x.unflatten(0, (2, 3)) for x in (image, mask, keypoints)))
+        self.assert_close(out_image.flatten(0, 1), image[..., 1:9, 1:9])
+        self.assert_close(out_mask.flatten(0, 1), image[..., 1:9, 1:9])
+        expected = torch.tensor([[4.0, 5.0], [-1.0, -1.0]], device=device, dtype=dtype)
+        self.assert_close(out_keypoints, expected.expand_as(out_keypoints))
+
+    def test_mask_list(self, device, dtype):
+        image = self._data(device, dtype, 2)[0]
+        masks = [image[0], image[1].repeat(3, 1, 1)]
+        _, out = K.AugmentationSequential(self._patch(), data_keys=["input", "mask"])(image, masks)
+        self.assert_close(out[0].reshape(1, 8, 8), image[0, :, 1:9, 1:9])
+        self.assert_close(out[1].reshape(3, 8, 8), image[1, :, 1:9, 1:9].repeat(3, 1, 1))
+
+    def test_next_operation_uses_the_cropped_frame(self, device, dtype):
+        data = self._data(device, dtype)
+        seq = K.AugmentationSequential(self._patch(), K.RandomHorizontalFlip(p=1.0), data_keys=self.KEYS)
+        image, mask, keypoints, _ = seq(*data)
+        self.assert_close(mask, image)
+        # x = 5 becomes 4 in the 8 px wide crop and 7 - 4 = 3 after the flip.
+        self.assert_close(keypoints[0, 0], torch.tensor([3.0, 5.0], device=device, dtype=dtype))
+
+    @pytest.mark.parametrize(
+        "padding,height,width,crop",
+        [
+            ("valid", 8, 12, (0, 8, 0, 12)),  # already divisible: nothing is cropped
+            ("valid", 11, 8, (1, 9, 0, 8)),  # only the height is cropped
+            ("valid", 8, 9, (0, 8, 0, 8)),  # one extra column, taken from the right: coordinates stay
+            ("same", 10, 11, (0, 10, 0, 11)),  # "same" keeps the image size
+        ],
+    )
+    def test_crop_sides_and_inverse(self, padding, height, width, crop, device, dtype):
+        data = self._data(device, dtype, 2, height, width)
+        seq = K.AugmentationSequential(self._patch(padding), data_keys=self.KEYS)
+        output = seq(*data)
+        top, bottom, left, right = crop
+        window = data[0][..., top:bottom, left:right]
+        offset = torch.tensor([left, top], device=device, dtype=dtype)
+        self.assert_close(output[0], window)
+        self.assert_close(output[1], window)
+        self.assert_close(output[2], data[2] - offset)
+        self.assert_close(output[3], data[3] - offset.repeat(2))
+
+        image, mask, keypoints, boxes = seq.inverse(*output)
+        expected = torch.zeros_like(data[0])
+        expected[..., top:bottom, left:right] = window
+        self.assert_close(image, expected)
+        self.assert_close(mask, expected)
+        self.assert_close(keypoints, data[2])
+        self.assert_close(boxes, data[3])
+
+    @pytest.mark.parametrize("patchwise_apply,random_apply", [(True, True), (False, True), (False, 1)])
+    def test_random_apply(self, patchwise_apply, random_apply, device, dtype):
+        patch = K.PatchSequential(
+            K.RandomBrightness((1.0, 1.0), p=1.0),
+            K.RandomContrast((1.0, 1.0), p=1.0),
+            grid_size=(4, 4),
+            padding="valid",
+            patchwise_apply=patchwise_apply,
+            random_apply=random_apply,
+        )
+        data = self._data(device, dtype, 2)
+        self._assert_cropped(K.AugmentationSequential(patch, data_keys=self.KEYS)(*data), data[0])
+
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("children", [0, 1])
+    def test_nothing_selected(self, children, nested, device, dtype):
+        # The image is cropped even when no child runs, so an empty draw must record the size too.
+        modules = [K.RandomBrightness((1.0, 1.0), p=1.0)] * children
+        random_apply = (0, 1) if children else False
+        patch = K.PatchSequential(
+            *modules, grid_size=(4, 4), padding="valid", patchwise_apply=False, random_apply=random_apply
+        )
+        seq = K.AugmentationSequential(K.ImageSequential(patch) if nested else patch, data_keys=self.KEYS)
+        data = self._data(device, dtype)
+        empty = 0
+        for seed in range(8):
+            torch.manual_seed(seed)
+            output = seq(*data)
+            empty += len(patch._params) == 0
+            self._assert_cropped(output, data[0])
+            saved = deepcopy(seq._params)
+            seq(*self._data(device, dtype, 1, 11, 15))  # the next image is cropped by other amounts
+            restored = seq.inverse(*output, params=saved)
+            assert restored[0].shape == data[0].shape
+            self.assert_close(restored[2], data[2])
+            self.assert_close(restored[3], data[3])
+        assert empty > 0, "every draw selected a child, so the empty draw was not exercised"
+
+    @pytest.mark.parametrize("copy", [deepcopy, lambda params: pickle.loads(pickle.dumps(params))])  # noqa: S301
+    def test_saved_parameters_replay_without_the_image(self, copy, device, dtype):
+        data = self._data(device, dtype)
+        seq = K.AugmentationSequential(self._patch(), data_keys=self.KEYS)
+        output = seq(*data)
+        params = copy(seq._params)
+        # A new container, and one that has since seen an image cropped by other amounts.
+        used = K.AugmentationSequential(self._patch(), data_keys=self.KEYS)
+        used(*self._data(device, dtype, 1, 11, 15))
+        for other in (K.AugmentationSequential(self._patch(), data_keys=self.KEYS), used):
+            keys = ["mask", "keypoints", "bbox_xyxy"]
+            replayed = other(*data[1:], params=params, data_keys=keys)
+            for actual, expected in zip(replayed, output[1:]):
+                self.assert_close(actual, expected)
+            self.assert_close(other.inverse(output[2], params=params, data_keys=["keypoints"]), data[2])
+
+    # The first size is recorded and the second replayed: other crops both ways, the same crop, and no crop at all.
+    REPLAYS = (
+        ((10, 11), (8, 8)),
+        ((10, 11), (12, 12)),
+        ((8, 8), (10, 11)),
+        ((10, 11), (11, 15)),
+        ((10, 11), (14, 19)),
+        ((8, 8), (12, 12)),
+    )
+
+    @pytest.mark.parametrize("copy", [lambda params: params, deepcopy])
+    @pytest.mark.parametrize("children", [0, 1])
+    @pytest.mark.parametrize("first,second", REPLAYS)
+    def test_image_replay_uses_its_own_size(self, first, second, children, copy, device, dtype):
+        patch = K.PatchSequential(
+            *[K.RandomBrightness((1.0, 1.0), p=1.0)] * children,
+            grid_size=(4, 4),
+            padding="valid",
+            patchwise_apply=False,
+        )
+        image = self._data(device, dtype, 1, *first)[0]
+        output = patch(image)
+        saved = copy(patch._params)
+        other = self._data(device, dtype, 1, *second)[0]
+        replayed = patch(other, params=saved)
+        self.assert_close(replayed, self._window(other))
+
+        # The new image returns to its own size, and the saved parameters still return the first image to its size.
+        for source, result, params in ((other, replayed, None), (image, output, saved)):
+            restored = patch.inverse(result, params=params)
+            assert restored.shape == source.shape
+            self.assert_close(self._window(restored), result)
+        self.assert_close(patch(image, params=saved), output)
+
+    @pytest.mark.parametrize("container", [None, K.ImageSequential, K.AugmentationSequential])
+    @pytest.mark.parametrize("children", [0, 1])
+    @pytest.mark.parametrize("first,second", REPLAYS)
+    def test_paired_replay_follows_the_new_image(self, first, second, children, container, device, dtype):
+        patch = K.PatchSequential(
+            *[K.RandomBrightness((1.0, 1.0), p=1.0)] * children,
+            grid_size=(4, 4),
+            padding="valid",
+            patchwise_apply=False,
+        )
+        seq = K.AugmentationSequential(patch if container is None else container(patch), data_keys=self.KEYS)
+        data = self._data(device, dtype, 1, *first)
+        output = seq(*data)
+        saved = seq._params
+        other = self._data(device, dtype, 1, *second)
+        top, left = second[0] % 4 // 2, second[1] % 4 // 2
+        offset = torch.tensor([left, top], device=device, dtype=dtype)
+        for params in (saved, deepcopy(saved), pickle.loads(pickle.dumps(saved))):  # noqa: S301
+            replayed = seq(*other, params=params)
+            current = seq._params
+            self.assert_close(replayed[0], self._window(other[0]))
+            self.assert_close(replayed[1], replayed[0])
+            self.assert_close(replayed[2], other[2] - offset)
+            self.assert_close(replayed[3], other[3] - offset.repeat(2))
+            # Annotations alone follow the parameters of the call they belong to.
+            for source, result, used in ((other, replayed, current), (data, output, params)):
+                for actual, expected in zip(seq(*source[1:], params=used, data_keys=self.KEYS[1:]), result[1:]):
+                    self.assert_close(actual, expected)
+                restored = seq.inverse(*result, params=used)
+                assert restored[0].shape == restored[1].shape == source[0].shape
+                self.assert_close(self._window(restored[0]), result[0])
+                self.assert_close(restored[1], restored[0])
+                self.assert_close(restored[2], source[2])
+                self.assert_close(restored[3], source[3])
+
+    @pytest.mark.parametrize("container", [K.ImageSequential, K.VideoSequential])
+    def test_replay_in_an_image_container(self, container, device, dtype):
+        image, other = self._data(device, dtype, 2)[0], self._data(device, dtype, 2, 8, 8)[0]
+        if container is K.VideoSequential:
+            seq = container(self._patch(), same_on_frame=False)
+            image, other = image[None], other[None]
+        else:
+            seq = container(self._patch())
+        output = seq(image)
+        saved = seq._params
+        replayed = seq(other, params=saved)
+        self.assert_close(replayed, other)
+        assert seq.inverse(replayed).shape == other.shape
+        assert seq.inverse(output, params=saved).shape == image.shape
+
+    @pytest.mark.parametrize("container", [None, K.ImageSequential, K.AugmentationSequential])
+    @pytest.mark.parametrize("children", [0, 1])
+    def test_parameters_without_a_size_follow_the_new_image(self, children, container, device, dtype):
+        # Older versions saved a plain list. An image replayed with it still supplies the size for its annotations.
+        patch = K.PatchSequential(
+            *[K.RandomBrightness((1.0, 1.0), p=1.0)] * children,
+            grid_size=(4, 4),
+            padding="valid",
+            patchwise_apply=False,
+        )
+        seq = K.AugmentationSequential(patch if container is None else container(patch), data_keys=self.KEYS)
+        data = self._data(device, dtype)
+        seq(*self._data(device, dtype, 1, 8, 8))
+        (name, params), records = seq._params[0], patch._params
+        params = list(records) if container is None else [ParamItem(params[0].name, list(records))]
+        output = seq(*data, params=[ParamItem(name, params)])
+        self._assert_cropped(output, data[0])
+        restored = seq.inverse(*output)
+        assert restored[0].shape == restored[1].shape == data[0].shape
+        self.assert_close(restored[2], data[2])
+        self.assert_close(restored[3], data[3])
+
+    def test_saved_parameters_share_the_random_values(self, device, dtype):
+        # Only the size is separate: a replay applies the recorded values, here to an image of another size.
+        patch = K.PatchSequential(
+            K.RandomBrightness((0.5, 1.5), p=1.0), grid_size=(4, 4), padding="valid", patchwise_apply=False
+        )
+        patch(torch.full((1, 1, 10, 11), 0.5, device=device, dtype=dtype))
+        saved = patch._params
+        image = torch.full((1, 1, 12, 12), 0.5, device=device, dtype=dtype)
+        output = patch(image, params=saved)
+        factor = saved[0].param.data["brightness_factor"].to(image)
+        expected = (0.5 + factor - 1).clamp(0, 1).reshape(1, 1, 4, 4)
+        tol = max(1e-3, torch.finfo(dtype).eps)
+        self.assert_close(output, expected.repeat_interleave(3, -1).repeat_interleave(3, -2), atol=tol, rtol=tol)
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_two_images_of_one_call(self, nested, device, dtype):
+        patch = self._patch()
+        seq = K.AugmentationSequential(K.ImageSequential(patch) if nested else patch, data_keys=["input", "input"])
+        image, same = self._data(device, dtype)[0], self._data(device, dtype)[0]
+        assert [x.shape for x in seq.inverse(*seq(image, same))] == [image.shape, same.shape]
+
+        # The images are cropped by their own size. One draw cannot undo both crops, so the inverse says so.
+        other = self._data(device, dtype, 1, 8, 8)[0]
+        output = seq(image, other)
+        assert output[0].shape[-2:] == output[1].shape[-2:] == (8, 8)
+        with pytest.raises(ValueError, match=r"cropped differently.*\(10, 11\) and \(8, 8\)"):
+            seq.inverse(*output)
+        # Only that call is affected, also when the next one replays its parameters.
+        output = seq(image, same, params=seq._params)
+        assert [x.shape for x in seq.inverse(*output)] == [image.shape, same.shape]
+
+    @pytest.mark.parametrize("pickled", [False, True])
+    def test_copy_after_a_learnable_range_keeps_the_size(self, pickled, device, dtype):
+        brightness = torch.nn.Parameter(torch.tensor([0.8, 1.2], device=device, dtype=dtype))
+        patch = K.PatchSequential(
+            K.RandomBrightness(brightness, p=1.0), grid_size=(4, 4), padding="valid", patchwise_apply=False
+        )
+        seq = K.AugmentationSequential(patch, data_keys=["input", "keypoints"])
+        image, _, keypoints, _ = self._data(device, dtype)
+        output = seq(image, keypoints)
+        other = pickle.loads(pickle.dumps(seq)) if pickled else deepcopy(seq)  # noqa: S301
+        self.assert_close(other(keypoints, params=other._params, data_keys=["keypoints"]), output[1])
+        assert other.inverse(*output)[0].shape == image.shape
+
+    def test_failed_call_leaves_the_parameters_unchanged(self, device, dtype):
+        # The 8 x 8 image passes the first grid and fails on the second. The parameters still fit the intended image.
+        seq = K.AugmentationSequential(self._patch(), self._patch(grid_size=(9, 9)), data_keys=["input", "keypoints"])
+        image, _, keypoints, _ = self._data(device, dtype, 1, 14, 15)
+        params = seq.forward_parameters(image.shape)
+        with pytest.raises(ValueError, match="non-empty patches"):
+            seq(self._data(device, dtype, 1, 8, 8)[0], keypoints, params=params)
+        expected = seq(image, keypoints, params=params)
+        self.assert_close(seq(keypoints, params=params, data_keys=["keypoints"]), expected[1])
+
+    def test_mask_without_its_image_must_fit_the_crop(self, device, dtype):
+        # Nothing else in this call tells which image the mask belongs to, so its crop must be the recorded one.
+        seq = K.AugmentationSequential(self._patch(), data_keys=self.KEYS)
+        data = self._data(device, dtype)
+        seq(*data)
+        saved = seq._params
+        mask = self._data(device, dtype, 1, 8, 8)[1]
+        with pytest.raises(ValueError, match=r"image of size \(10, 11\).* mask of size \(8, 8\)"):
+            seq(mask, params=saved, data_keys=["mask"])
+
+    def test_image_sets_the_size_that_was_predicted(self, device, dtype):
+        # The container cannot know the output size of a plain module, so it draws for 20 x 22 and not for 10 x 11.
+        image = self._data(device, dtype, 1, 20, 22)[0]
+        patch = self._patch()
+        seq = K.AugmentationSequential(torch.nn.MaxPool2d(2), patch, data_keys=["input"])
+        output = seq(image)
+        self.assert_close(output, torch.nn.functional.max_pool2d(image, 2)[..., 1:9, 1:9])
+        self.assert_close(seq(image, params=seq._params), output)
+        assert patch.inverse(output).shape == (1, 1, 10, 11)
+        assert seq.inverse(output).shape == (1, 1, 10, 11)
+
+        # The same for parameters drawn from another shape: the image and its annotations share one crop.
+        seq = K.AugmentationSequential(self._patch(), data_keys=self.KEYS)
+        data = self._data(device, dtype)
+        self._assert_cropped(seq(*data, params=seq.forward_parameters(torch.Size((1, 1, 8, 8)))), data[0])
+
+    @pytest.mark.parametrize("key", ["mask", "keypoints", "bbox_xyxy"])
+    def test_annotations_before_the_image(self, key, device, dtype):
+        # Annotations can use parameters before any image does. An image of another size must not change their crop.
+        seq = K.AugmentationSequential(self._patch(), data_keys=self.KEYS)
+        data = self._data(device, dtype)
+        params = seq.forward_parameters(data[0].shape)
+        annotation = data[self.KEYS.index(key)]
+        expected = seq(annotation, params=params, data_keys=[key])
+        other = self._data(device, dtype, 1, 8, 8)
+        for actual, source in zip(seq(*other, params=params), other):
+            self.assert_close(actual, source)
+        self.assert_close(seq(annotation, params=params, data_keys=[key]), expected)
+        self._assert_cropped(seq(*data, params=params), data[0])
+
+    def test_geometric_replay_on_another_image_size(self, device, dtype):
+        # No annotation can follow geometric children, so their replay does not depend on the recorded size.
+        patch = K.PatchSequential(
+            K.RandomHorizontalFlip(p=1.0), grid_size=(4, 4), padding="valid", patchwise_apply=False
+        )
+        patch(self._data(device, dtype)[0])
+        assert patch(self._data(device, dtype, 1, 8, 8)[0], params=patch._params).shape == (1, 1, 8, 8)
+
+    @pytest.mark.parametrize("padding", ["same", "valid"])
+    @pytest.mark.parametrize("patchwise_apply,random_apply", [(True, False), (True, True), (False, False)])
+    def test_records_keep_two_fields(self, padding, patchwise_apply, random_apply):
+        # Without random_apply, patchwise_apply takes one module per patch.
+        count = 16 if patchwise_apply and not random_apply else 1
+        patch = K.PatchSequential(
+            *[K.RandomBrightness((1.0, 1.0), p=1.0)] * count,
+            grid_size=(4, 4),
+            padding=padding,
+            patchwise_apply=patchwise_apply,
+            random_apply=random_apply,
+        )
+        params = patch.forward_parameters(torch.Size((1, 1, 8, 8)))
+        assert isinstance(params, list)
+        assert params
+        for draw in (params, deepcopy(params), pickle.loads(pickle.dumps(params))):  # noqa: S301
+            for indices, param in draw:
+                assert set(indices) <= set(range(16))
+                assert param.name.startswith("RandomBrightness_")
+
+    def test_unknown_image_size_raises(self, device, dtype):
+        patch = self._patch()
+        keypoints = Keypoints(self._data(device, dtype)[2])
+        params = patch.forward_parameters(torch.Size((1, 16, 1, 2, 2)))  # patch shapes hide the crop
+        with pytest.raises(ValueError, match="do not record the image size"):
+            patch.transform_keypoints(keypoints, params)
+        with pytest.raises(ValueError, match="do not record the image size"):
+            self._patch().inverse(torch.zeros(1, 1, 8, 8, device=device, dtype=dtype))
+
+    @pytest.mark.parametrize("random_apply", [False, (0, 1)])
+    def test_one_container_used_twice(self, random_apply, device, dtype):
+        # The first use crops 11 x 11 to 8 x 8 and the second 6 x 7 to 4 x 4: each needs its own crop.
+        patch = self._patch(random_apply=random_apply)
+        seq = K.AugmentationSequential(patch, K.CenterCrop((6, 7)), patch, data_keys=["input", "keypoints"])
+        image = self._data(device, dtype, 1, 11, 11)[0]
+        keypoints = torch.tensor([[[5.0, 5.0]]], device=device, dtype=dtype)
+        for seed in range(4 if random_apply else 1):
+            torch.manual_seed(seed)
+            out_image, out_keypoints = seq(image, keypoints)
+            assert out_image.shape == (1, 1, 4, 4)
+            x, y = (round(v) for v in out_keypoints[0, 0].tolist())
+            self.assert_close(out_image[0, 0, y, x], image[0, 0, 5, 5], atol=1e-3, rtol=1e-3)
+            self.assert_close(seq.inverse(out_keypoints, data_keys=["keypoints"]), keypoints, atol=1e-2, rtol=1e-3)
+
+    @pytest.mark.parametrize("mask_dtype", [torch.bool, torch.uint8, torch.int64])
+    def test_direct_integer_masks(self, mask_dtype, device, dtype):
+        patch = self._patch()
+        image = self._data(device, dtype)[0]
+        patch(image)
+        mask = (torch.arange(110, device=device).reshape(1, 1, 10, 11) % 2).to(mask_dtype)
+        cropped = patch.transform_masks(mask, patch._params)
+        assert cropped.dtype == mask_dtype
+        assert torch.equal(cropped, mask[..., 1:9, 1:9])
+        restored = patch.inverse_masks(cropped, patch._params)
+        assert restored.shape == mask.shape
+        assert torch.equal(restored[..., 1:9, 1:9], cropped)
+        assert int(restored.sum()) == int(cropped.sum())
+
+    def test_mask_list_inverse(self, device, dtype):
+        image = self._data(device, dtype, 2)[0]
+        seq = K.AugmentationSequential(self._patch(), data_keys=["input", "mask"])
+        image_back, masks_back = seq.inverse(*seq(image, [image[0], image[1]]))
+        assert image_back.shape == image.shape
+        for mask, expected in zip(masks_back, image_back):
+            self.assert_close(mask.reshape(expected.shape), expected)
+
+    def test_box_list_keeps_padding_rows_empty(self, device, dtype):
+        # Samples with different box counts are padded with zero rows, which must not turn into boxes at (-1, -1).
+        image = self._data(device, dtype, 2)[0]
+        boxes = [
+            torch.tensor([[2.0, 3.0, 6.0, 7.0], [1.0, 1.0, 4.0, 5.0]], device=device, dtype=dtype),
+            torch.tensor([[3.0, 3.0, 5.0, 6.0]], device=device, dtype=dtype),
+        ]
+        _, out = K.AugmentationSequential(self._patch(), data_keys=["input", "bbox_xyxy"])(image, boxes)
+        assert [len(b) for b in out] == [2, 1]
+        for actual, expected in zip(out, boxes):
+            self.assert_close(actual, expected - 1)
+
+    @pytest.mark.parametrize("key", ["bbox_xyxy", "bbox_xyxy_edge", "bbox_xyxy_index", "bbox_xywh"])
+    def test_box_formats(self, key, device, dtype):
+        image, _, _, boxes = self._data(device, dtype)
+        out = K.AugmentationSequential(self._patch(), data_keys=["input", key])(image, boxes)[1]
+        # A translation moves the corner; a width and a height stay as they are.
+        offset = [1.0, 1.0, 0.0, 0.0] if key == "bbox_xywh" else [1.0] * 4
+        self.assert_close(out, boxes - torch.tensor(offset, device=device, dtype=dtype))
+
+    def test_empty_annotations_and_batches(self, device, dtype):
+        seq = K.AugmentationSequential(self._patch(), data_keys=self.KEYS)
+        image, mask, keypoints, boxes = self._data(device, dtype)
+        output = seq(image, mask, keypoints[:, :0], boxes[:, :0])
+        assert [tuple(x.shape) for x in output] == [(1, 1, 8, 8), (1, 1, 8, 8), (1, 0, 2), (1, 0, 4)]
+        output = seq(image[:0], mask[:0], keypoints[:0], boxes[:0])
+        assert [tuple(x.shape) for x in output] == [(0, 1, 8, 8), (0, 1, 8, 8), (0, 2, 2), (0, 1, 4)]
+
+    def test_inputs_are_not_modified_and_gradients_flow(self, device, dtype):
+        data = self._data(device, dtype)
+        copies = [x.clone() for x in data]
+        leaves = [x.clone().requires_grad_() for x in data]
+        seq = K.AugmentationSequential(self._patch(), data_keys=self.KEYS)
+        sum(x.sum() for x in seq(*leaves)).backward()
+        for leaf, copy in zip(leaves, copies):
+            assert torch.equal(leaf.detach(), copy)
+            assert torch.isfinite(leaf.grad).all()
+        self.assert_close(leaves[2].grad, torch.ones_like(leaves[2]))
+        assert int(leaves[1].grad.sum()) == 64
+
+        # A direct call must not write into the caller's keypoints either.
+        patch = seq[0]
+        keypoints = Keypoints(copies[2].clone())
+        patch.transform_keypoints(keypoints, patch._params)
+        assert torch.equal(keypoints.data, copies[2])
+
+    def test_geometric_children_still_raise(self, device, dtype):
+        patch = K.PatchSequential(
+            K.RandomHorizontalFlip(p=1.0), grid_size=(4, 4), padding="valid", patchwise_apply=False
+        )
+        image, mask, _, _ = self._data(device, dtype)
+        with pytest.warns(UserWarning, match="Geometric transformation detected"):
+            seq = K.AugmentationSequential(patch, data_keys=["input", "mask"])
+        with pytest.raises(NotImplementedError, match="geometric transformations"):
+            seq(image, mask)
+
+    def test_dynamo(self, device, dtype, torch_optimizer):
+        data = self._data(device, dtype, 2)
+        seq = K.AugmentationSequential(self._patch(), data_keys=self.KEYS)
+        self._assert_cropped(torch_optimizer(seq)(*data), data[0])

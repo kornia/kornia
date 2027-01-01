@@ -169,6 +169,8 @@ def adjust_saturation_raw(image: torch.Tensor, factor: Union[float, torch.Tensor
         factor = _to_device_nonblocking(factor, image.device, image.dtype)
 
     factor = _make_factor_broadcastable(factor, image)
+    if factor.shape[-3] != 1:
+        raise ValueError(f"Factor must hold one value per image, not per channel. Got shape {factor.shape}")
 
     # unpack the hsv values
     h, s, v = torch.chunk(image, chunks=3, dim=-3)
@@ -349,6 +351,8 @@ def adjust_hue_raw(image: torch.Tensor, factor: Union[float, torch.Tensor]) -> t
     factor = _to_device_nonblocking(factor, image.device, image.dtype)
 
     factor = _make_factor_broadcastable(factor, image)
+    if factor.shape[-3] != 1:
+        raise ValueError(f"Factor must hold one value per image, not per channel. Got shape {factor.shape}")
 
     # unpack the hsv values
     h, s, v = torch.chunk(image, chunks=3, dim=-3)
@@ -869,6 +873,9 @@ def adjust_log(image: torch.Tensor, gain: float = 1, inv: bool = False, clip_out
     The logarithmic curve is evaluated as ``log1p(image) / log(2)``, in float32 for float16 and bfloat16 images,
     so dark pixels are not rounded away and, at unit gain, white stays exactly 1. Exported ONNX graphs compute
     ``log(1 + image)``, as ONNX has no ``log1p`` operator: a float32 export maps values up to ``2**-24`` to zero.
+    The inverse curve avoids subtracting nearly equal numbers, retaining representable shadow pixels in native
+    execution and ONNX export. Its float16 and bfloat16 inputs are also evaluated in float32 before rounding
+    back to the input dtype and applying the gain.
 
     Reference:
         [1]: http://www.ece.ucsb.edu/Faculty/Manjunath/courses/ece178W03/EnhancePart1.pdf
@@ -898,7 +905,14 @@ def adjust_log(image: torch.Tensor, gain: float = 1, inv: bool = False, clip_out
     KORNIA_CHECK_IS_TENSOR(image, "Expected shape (*, H, W)")
 
     if inv:
-        img_adjust = (2**image - 1) * gain
+        image_dtype = image.dtype
+        if image.dtype == torch.float16 or image.dtype == torch.bfloat16:  # noqa: PLR1714
+            image = image.float()
+        # exp(x) - 1 = tanh(x / 2) * (exp(x) + 1): unlike subtracting 1, this retains dark pixels.
+        # These operators also export through TorchScript, where expm1 is unsupported by the legacy ONNX exporter.
+        # Use the same formulation on every backend. The extra tanh/arithmetic and half upcast cost about 1.5-2.5x
+        # the old eager forward at 1 x 3 x 1024 x 1024 on Apple Silicon CPU/MPS, trading throughput for stable shadows.
+        img_adjust = (torch.tanh(image * (log(2.0) / 2.0)) * (2**image + 1)).to(image_dtype) * gain
     else:
         image_dtype = image.dtype
         # Explicit comparisons keep the scripted dtype guard exportable to ONNX.
@@ -1131,22 +1145,26 @@ def posterize(input: torch.Tensor, bits: Union[int, torch.Tensor]) -> torch.Tens
     # Ref: https://github.com/tensorflow/tpu/blob/master/models/official/efficientnet/autoaugment.py#L222
     # Potential approach: implementing kornia.LUT with floating points
     # https://github.com/albumentations-team/albumentations/blob/master/albumentations/augmentations/functional.py#L472
-    # Both shifts read an 8-bit level by truncation; ``_level_scale`` keeps ``k / 255`` rounded a unit low at ``k``.
-    scale = _level_scale(input.dtype)
-
-    def _left_shift(input: torch.Tensor, shift: torch.Tensor) -> torch.Tensor:
-        return ((input * scale).to(torch.uint8) * (2**shift)).to(input.dtype) / 255.0
-
-    def _right_shift(input: torch.Tensor, shift: torch.Tensor) -> torch.Tensor:
-        return (input * scale).to(torch.uint8) / (2**shift).to(input.dtype) / 255.0
-
     def _posterize_one(input: torch.Tensor, bits: torch.Tensor) -> torch.Tensor:
-        # Branchless for torch.compile: the bits==0 / bits==8 special cases guard a uint8
-        # overflow in the shift math, so compute the shift unconditionally and select with
-        # torch.where (verified numerically identical to the branched version for bits 0..8).
+        # The 8-bit level is read by truncation, see ``_level_scale``.
+        level = (input * _level_scale(input.dtype)).to(torch.uint8)
+        # Dropping the low ``8 - bits`` bits rounds the level down to a multiple of ``step``. Unlike a bit mask, this
+        # exports to ONNX below opset 18.
         shift = 8 - bits
-        shifted = _left_shift(_right_shift(input, shift), shift)
-        out = torch.where(bits == 0, torch.zeros_like(input), shifted)
+        if shift.is_floating_point():
+            step = 2**shift
+        else:
+            # ``2**8`` overflows uint8 and ``2**7`` overflows int8.
+            step = (2 ** shift.to(torch.promote_types(shift.dtype, torch.int32))).to(input.dtype)
+        # A GPU may be a few units off in ``2**shift`` or in the division, and ``k * step`` must still give ``k``. The
+        # margin allows for up to four float32 units, as the one in ``_level_scale``.
+        out = level / (step.to(input.dtype) * (1.0 - 2.0**-21))
+        # With uint8, floating ``bits`` multiply in their own dtype: their gradient can overflow in float16.
+        out = out.to(torch.uint8) if shift.is_floating_point() else out.floor()
+        # One operation per line: a single expression would keep one more image-sized result alive.
+        out = out * step
+        out = out.to(input.dtype) / 255.0
+        # Branchless for torch.compile. ``bits=8`` returns the input itself, not its 8-bit level.
         return torch.where(bits == 8, input, out)
 
     if len(bits.shape) == 0 or (len(bits.shape) == 1 and len(bits) == 1):
@@ -1242,11 +1260,10 @@ def sharpness(input: torch.Tensor, factor: Union[float, torch.Tensor]) -> torch.
     degenerate = torch.nn.functional.conv2d(input, kernel, bias=None, stride=1, groups=input.size(1))
     degenerate = _clamp_unit_range(degenerate)
 
-    # For the borders of the resulting image, fill in the values of the original image.
-    mask = torch.ones_like(degenerate)
-    padded_mask = F.pad(mask, [1, 1, 1, 1])
-    padded_degenerate = F.pad(degenerate, [1, 1, 1, 1])
-    result = torch.where(padded_mask == 1, padded_degenerate, input)
+    # For the borders of the resulting image, fill in the values of the original image. The filtered values were
+    # clamped to [0, 1], so padding with -1 marks the border. A filtered NaN is not negative and stays.
+    degenerate = F.pad(degenerate, [1, 1, 1, 1], value=-1.0)
+    result = torch.where(degenerate < 0, input, degenerate)
 
     # Blend the sharpened result with the input. factor may be 0-dim (whole batch) or
     # 1-d (per-sample); reshape to broadcast, then blend branchlessly so the op stays

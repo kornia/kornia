@@ -23,7 +23,14 @@ import torch
 
 import kornia
 
-from testing.base import BaseTester, supports_reflect_padding, supports_replicate_padding
+from testing.base import (
+    DYNAMO_UNAVAILABLE_REASON,
+    BaseTester,
+    dynamo_is_available,
+    supports_conv2d,
+    supports_reflect_padding,
+    supports_replicate_padding,
+)
 
 
 def _skip_without_half_padding(device: torch.device, dtype: torch.dtype) -> None:
@@ -233,6 +240,69 @@ class TestCornerHarris(BaseTester):
         kornia.feature.harris_response(img, k).sum().backward()
         self.assert_close(harris.k.grad.double(), k.grad)
 
+    @pytest.mark.parametrize("autocast_dtype", [torch.float16])
+    def test_autocast_float16_sigmas_backward_finite(self, device, autocast_dtype):
+        if not supports_conv2d(device, autocast_dtype):
+            pytest.skip(f"no conv2d kernel for {autocast_dtype} on {device.type}")
+        base = torch.rand(1, 1, 16, 16, generator=torch.Generator().manual_seed(0), dtype=torch.float32)
+        ref_x = base.double().requires_grad_()
+        ref_sigmas = torch.tensor([5.0], dtype=torch.float64)
+        ref_grad = torch.autograd.grad(
+            kornia.feature.harris_response(ref_x, 0.04, "diff", ref_sigmas)[0, 0, 8, 8] * 120.0, ref_x
+        )[0]
+
+        x = base.to(device).clone().requires_grad_()
+        sigmas = torch.tensor([5.0], device=device, dtype=torch.float32)
+        with torch.autocast(device.type, dtype=autocast_dtype):
+            out = kornia.feature.harris_response(x, 0.04, "diff", sigmas)
+        assert out.dtype == torch.float32
+        grad = torch.autograd.grad(out[0, 0, 8, 8] * 120.0, x)[0]
+        assert grad.isfinite().all()
+        self.assert_close((grad / 120.0).cpu().float(), (ref_grad / 120.0).float(), rtol=5e-2, atol=5e-2)
+
+    @pytest.mark.parametrize("autocast_dtype", [torch.float16])
+    def test_autocast_float16_ramp_backward_finite(self, device, autocast_dtype):
+        # On the ramp I(x, y) = 0.125 * x (exact in float16), away from the border dx = 0.125, dy = 0, so
+        # R = -0.04 * 5**4 * 0.125**4 = -25 / 4096. For loss = 1e5 * R[8, 8], d(loss)/d(dx2[8, 8]) = -78,125
+        # (> float16 max 65,504), so the Gaussian window must also stay outside float16 autocast while d(loss)/dx
+        # stays well within float16 and satisfies Euler's degree-4 identity sum(x * grad) = 4 * loss.
+        if not supports_conv2d(device, autocast_dtype):
+            pytest.skip(f"no conv2d kernel for {autocast_dtype} on {device.type}")
+        xx = torch.arange(17, device=device, dtype=torch.float32).view(1, 1, 1, 17).expand(1, 1, 17, 17)
+        x = (0.125 * xx).clone().requires_grad_()
+        sigmas = torch.tensor([5.0], device=device, dtype=torch.float32)
+        with torch.autocast(device.type, dtype=autocast_dtype):
+            y = kornia.feature.harris_response(x, 0.04, "diff", sigmas)
+        assert y.dtype == torch.float32
+        expected_y = torch.tensor(-25.0 / 4096.0)
+        self.assert_close(y[0, 0, 8, 8].cpu().float(), expected_y, rtol=1e-4, atol=0.0)
+        loss = 1.0e5 * y[0, 0, 8, 8]
+        grad = torch.autograd.grad(loss, x)[0]
+        assert grad.isfinite().all()
+        self.assert_close((x * grad).sum().cpu().float(), (4.0 * loss).detach().cpu().float(), rtol=1e-3, atol=0.0)
+
+    @pytest.mark.skipif(not dynamo_is_available(), reason=DYNAMO_UNAVAILABLE_REASON)
+    def test_eager_backend_traces_tensor_k_fullgraph(self, device, dtype):
+        # Tensor-valued k (including CornerHarris's 0-D buffer and non-scalar k tensors) must preserve
+        # scalar-vs-nonscalar dtype promotion without graph-breaking in fullgraph torch.compile.
+        _skip_without_half_padding(device, dtype)
+        img = torch.rand(1, 1, 16, 16, generator=torch.Generator().manual_seed(0)).to(device, dtype)
+        sigmas = torch.tensor([2.0], device=device, dtype=torch.float32)
+
+        harris = kornia.feature.CornerHarris(0.04).to(device)
+        expected_mod = harris(img)
+        assert expected_mod.dtype == dtype
+        torch._dynamo.reset()
+        compiled_mod = torch.compile(harris, backend="eager", fullgraph=True)
+        self.assert_close(compiled_mod(img), expected_mod)
+
+        k_4d = torch.full((1, 1, 1, 1), 0.04, device=device, dtype=torch.float32)
+        expected_fn = kornia.feature.harris_response(img, k_4d, sigmas=sigmas)
+        assert expected_fn.dtype == torch.promote_types(dtype, torch.float32)
+        torch._dynamo.reset()
+        compiled_fn = torch.compile(kornia.feature.harris_response, backend="eager", fullgraph=True)
+        self.assert_close(compiled_fn(img, k_4d, sigmas=sigmas), expected_fn)
+
 
 class TestCornerGFTT(BaseTester):
     def test_sigmas_wrong_length_is_rejected_5724(self, device):
@@ -383,6 +453,29 @@ class TestCornerGFTT(BaseTester):
         expected = torch.linalg.eigvalsh(structure.cpu().double())[..., 0].to(device, dtype)
         self.assert_close(kornia.feature.gftt_response(img), expected)
 
+    @pytest.mark.parametrize("autocast_dtype", [torch.float16])
+    def test_autocast_float16_sigmas_backward_finite(self, device, autocast_dtype):
+        if not supports_conv2d(device, autocast_dtype):
+            pytest.skip(f"no conv2d kernel for {autocast_dtype} on {device.type}")
+        base = torch.rand(1, 1, 16, 16, generator=torch.Generator().manual_seed(0), dtype=torch.float32)
+        ref_x = base.double().requires_grad_()
+        ref_sigmas = torch.tensor([5.0], dtype=torch.float64)
+        ref_grad = torch.autograd.grad(
+            kornia.feature.gftt_response(ref_x, "diff", ref_sigmas)[0, 0, 8, 8] * 500.0, ref_x
+        )[0]
+
+        x = base.to(device).clone().requires_grad_()
+        sigmas = torch.tensor([5.0], device=device, dtype=torch.float32)
+        with torch.autocast(device.type, dtype=autocast_dtype):
+            out = kornia.feature.gftt_response(x, "diff", sigmas)
+        assert out.dtype == torch.float32
+        loss = out[0, 0, 8, 8] * 500.0
+        grad = torch.autograd.grad(loss, x)[0]
+        assert grad.isfinite().all()
+        self.assert_close((grad / 500.0).cpu().float(), (ref_grad / 500.0).float(), rtol=5e-2, atol=5e-2)
+        # GFTT is homogeneous of degree 2 in the image, so sum(x * grad) == 2 * loss.
+        self.assert_close((x * grad).sum().cpu().float(), (2.0 * loss).detach().cpu().float(), rtol=5e-2, atol=0.0)
+
 
 class TestBlobHessian(BaseTester):
     def test_blobs_batch(self, device, dtype):
@@ -442,6 +535,44 @@ class TestBlobHessian(BaseTester):
         batch_size, channels, height, width = 1, 2, 5, 4
         img = torch.rand(batch_size, channels, height, width, device=device, dtype=torch.float64)
         self.gradcheck(kornia.feature.hessian_response, (img), nondet_tol=1e-4)
+
+    @pytest.mark.parametrize("autocast_dtype", [torch.float16])
+    def test_autocast_float16_sigmas_backward_finite_6601(self, device, autocast_dtype):
+        if not supports_conv2d(device, autocast_dtype):
+            pytest.skip(f"no conv2d kernel for {autocast_dtype} on {device.type}")
+        base = torch.rand(1, 1, 16, 16, generator=torch.Generator().manual_seed(0), dtype=torch.float32)
+        ref_x = base.double().requires_grad_()
+        ref_sigmas = torch.tensor([5.0], dtype=torch.float64)
+        ref_grad = torch.autograd.grad(
+            kornia.feature.hessian_response(ref_x, "diff", ref_sigmas)[0, 0, 8, 8] * 120.0, ref_x
+        )[0]
+
+        x = base.to(device).clone().requires_grad_()
+        sigmas = torch.tensor([5.0], device=device, dtype=torch.float32)
+        with torch.autocast(device.type, dtype=autocast_dtype):
+            out = kornia.feature.hessian_response(x, "diff", sigmas)
+        assert out.dtype == torch.float32
+        grad = torch.autograd.grad(out[0, 0, 8, 8] * 120.0, x)[0]
+        assert grad.isfinite().all()
+        self.assert_close((grad / 120.0).cpu().float(), (ref_grad / 120.0).float(), rtol=5e-2, atol=5e-2)
+
+    @pytest.mark.parametrize("autocast_dtype", [torch.float16])
+    def test_autocast_float16_impulse_backward_finite_6601(self, device, autocast_dtype):
+        # At the center of a height-a impulse, second differences are -2a and the mixed difference is 0,
+        # so loss = 120 * 5**4 * 4 * a**2 has center gradient 37,500 (< float16 max 65,504), while the
+        # intermediate 120 * 5**4 = 75,000 overflows float16 unless hessian_response promotes to float32.
+        if not supports_conv2d(device, autocast_dtype):
+            pytest.skip(f"no conv2d kernel for {autocast_dtype} on {device.type}")
+        x = torch.zeros(1, 1, 9, 9, device=device, dtype=torch.float32)
+        x[0, 0, 4, 4] = 1.0 / 16.0
+        x.requires_grad_()
+        sigmas = torch.tensor([5.0], device=device, dtype=torch.float32)
+        with torch.autocast(device.type, dtype=autocast_dtype):
+            y = kornia.feature.hessian_response(x, "diff", sigmas)
+        assert y.dtype == torch.float32
+        grad = torch.autograd.grad(120.0 * y[0, 0, 4, 4], x)[0]
+        assert grad.isfinite().all()
+        self.assert_close(grad[0, 0, 4, 4].cpu().float(), torch.tensor(37500.0), rtol=1e-3, atol=64.0)
 
 
 class TestBlobDoGSingle(BaseTester):

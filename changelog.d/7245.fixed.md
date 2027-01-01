@@ -1,0 +1,1 @@
+`PinholeCamera` now stores `int32` and `int64` calibration matrices as floating point before projection, inversion, scaling and depth warping. Integer inverses previously lost fractional entries and could map every pixel to the optical axis.

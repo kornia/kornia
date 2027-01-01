@@ -50,13 +50,14 @@ Kornia augmentations generally follow a `sample-apply` routine.
   These features depend on the concrete operation and its data-key handlers. `AugmentationSequential` passes the
   matrix of the call's parameters to the mask, box and keypoint handlers of geometric children and of custom
   `RigidAffineAugmentationBase2D` subclasses, recomputing it from replayed ``params`` that the child did not last
-  apply to an image or that were edited since. An in-place edit made inside ``torch.inference_mode`` is not seen,
-  because inference tensors have no version counter; replace the value instead.
-  `RandomThinPlateSpline`, `RandomFisheye` and `RandomGridDistortion` have no matrix, so a forward call through a
-  pipeline that contains one refuses keypoint and box data keys. `RandomElasticTransform` has no matrix either and
-  moves them through its displacement field. The container does not call the box and keypoint handlers of a custom
-  child that subclasses `AugmentationBase2D` directly, so those keys come back unchanged; subclass
-  `GeometricAugmentationBase2D` to move them (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
+  apply to an image or that were edited since. Inference tensors have no version counter. An in-place edit of an ordinary saved inference parameter is not seen;
+  replace that tensor instead. Explicit inference parameter overrides are copied and compared on eager replay.
+  `RandomElasticTransform` and `RandomThinPlateSpline` have dedicated keypoint and box handlers without a matrix. A
+  forward call through a pipeline containing `RandomFisheye` or `RandomGridDistortion` refuses keypoint and box data
+  keys. The container does not call the box and
+  keypoint handlers of a custom child that subclasses `AugmentationBase2D` directly, so those keys come back
+  unchanged; subclass `GeometricAugmentationBase2D` to move them
+  (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
 
 .. _augmentation-empty-batches:
 
@@ -284,6 +285,61 @@ Serialization
 - :class:`AugmentationBase2D` covers the range buffers in ``state_dict()``, and
   :class:`RigidAffineAugmentationBase2D` what a lazily built matrix keeps.
 
+Explicit random streams
+-----------------------
+
+Built-in 2D/3D augmentations and image, video, patch and augmentation containers support a persistent
+stream via ``set_generator`` and a temporary stream via ``generator=`` on forward or parameter sampling.
+A container passes its stream to its built-in augmentation children, including random order selection.
+The call-local stream restores the previous child streams even if the call raises.
+
+.. code-block:: python
+
+   import torch
+   import kornia.augmentation as K
+
+   image = torch.linspace(0, 1, 128).reshape(2, 1, 8, 8)
+   generator = torch.Generator(device="cpu").manual_seed(123)
+   aug = K.RandomAffine(45.0).set_generator(generator)
+   augmented = aug(image)
+   # A different stream for this call only; the persistent stream is not consumed.
+   augmented = aug(image, generator=torch.Generator().manual_seed(456))
+   # Compile a deterministic application separately from eager parameter sampling.
+   params = aug.forward_parameters(image.shape, generator=generator)
+
+Generators must match the sampling device, normally CPU regardless of the image's device.
+``.to()`` does not move a generator. Its state is not included in ``state_dict``: persist it with
+``generator.get_state()`` and restore it with ``generator.set_state()``. PyTorch does not guarantee
+identical draws across devices or releases.
+
+With a stream bound, every built-in sampler draws on that stream's device. A few samplers build their
+bounds from host-side constants, so the ``None`` path keeps drawing them on CPU even under
+``set_rng_device_and_dtype("cuda")``. Generator-free calls retain their sampling devices, draw order
+and seeded results. An explicit CUDA stream also controls the draws that normally use the CPU stream,
+so it need not reproduce a globally seeded run that mixes CPU and CUDA draws.
+
+A DataLoader worker must receive its own appropriately seeded generator. The workers inherit a copy of the
+persistent stream, so without a fix each worker replays the same draws; copy the state to every worker and
+they all stay duplicated. Seed a fresh generator per worker from the worker's own seed:
+
+.. code-block:: python
+
+   def worker_init_fn(worker_id):
+       info = torch.utils.data.get_worker_info()
+       info.dataset.aug.set_generator(torch.Generator().manual_seed(info.seed))
+
+   loader = torch.utils.data.DataLoader(dataset, num_workers=2, worker_init_fn=worker_init_fn)
+
+``info.seed`` differs per worker, so each worker samples its own stream while the global RNG is left alone.
+
+This first implementation covers built-in parameter/noise samplers and the standard containers.
+Auto-augmentation policies, model presets and ``RandomDissolving`` reject explicit streams before sampling; their learned
+probability/model sampling requires separate work. Custom augmentations and arbitrary ``nn.Module`` children
+must explicitly use the supplied stream themselves; ``set_generator`` does not intercept arbitrary torch
+calls. Use eager parameter sampling with an explicit generator and replay recorded parameters when compiling
+or exporting a transform. As with their recorded call state, simultaneous calls to the same augmentation
+instance are not supported; independent instances with independent generators can run concurrently.
+
 Keyword overrides
 ^^^^^^^^^^^^^^^^^
 
@@ -295,6 +351,14 @@ children that support them. The default mask options ``resample``, ``align_corne
 also accepted for pipelines without interpolation. Unknown container options emit the same warning.
 :class:`~kornia.augmentation.AugmentationSequential` checks the options of a data key only in calls that pass that
 data key. A forward call always keeps the ``INPUT`` options, since its matrix collection reads them.
+Rigid annotation handlers inherit the effective image parameter draw unless that label key explicitly
+overrides a parameter. These inherited values are call-local: a label's ``save_kwargs=True``
+saves only that label's explicit parameter overrides, not the image's temporary overrides.
+In a multi-key container, label saves are published after successful dispatch (including all deferred
+mask-list samples), in data-key dispatch order. If several label keys explicitly save the same parameter,
+the last such write wins; the other labels still use their own effective draw during that call.
+TPS coordinate annotations instead share the authoritative image controls, which only the image
+dispatch may save.
 
 Validation does not expand which overrides a method consumes: matrix recomputation continues to consume
 flag overrides only, and policy image operations retain their existing override behavior. Shared options

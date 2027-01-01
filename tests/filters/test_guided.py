@@ -27,11 +27,12 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from kornia.core.exceptions import BaseError, TypeCheckError
+from kornia.core._compat import torch_version_ge
+from kornia.core.exceptions import AsyncCheckError, BaseError, TypeCheckError
 from kornia.filters import GuidedBlur, box_blur, guided_blur
 from kornia.filters.guided import _preprocess_fast_guided_blur, _subsample_indices, _window_statistics
 
-from testing.base import BaseTester, supports_reflect_padding, supports_replicate_padding
+from testing.base import BaseTester, raises_value_check, supports_reflect_padding, supports_replicate_padding
 
 # The fast-filter grid checks retain their broad half-precision tolerances.
 # Small-regularization regressions below separately check covariance accuracy.
@@ -274,7 +275,7 @@ class TestGuidedBlur(BaseTester):
         inp = torch.randn(batch_size, input_dim, H, W, device=device, dtype=dtype)
 
         # tensor eps -> with batch dim
-        eps = torch.rand(batch_size, device=device, dtype=dtype)
+        eps = 0.1 + torch.rand(batch_size, device=device, dtype=dtype)
         actual_A = guided_blur(guide, inp, kernel_size, eps)
         assert isinstance(actual_A, torch.Tensor)
         assert actual_A.shape == (batch_size, input_dim, H, W)
@@ -461,6 +462,38 @@ class TestGuidedBlur(BaseTester):
             guided_blur(torch.rand(1, 1, 5, 5), torch.rand(2, 1, 5, 5), 3, 0.1)
         assert "same batch size and spatial dimensions" in str(errinfo.value)
 
+    @pytest.mark.parametrize("eps", [-1.0, float("nan"), False, True])
+    def test_invalid_scalar_eps_raises(self, eps):
+        from kornia.core.exceptions import BaseError
+
+        inp = torch.full((1, 1, 5, 5), 0.5)
+        with pytest.raises(BaseError, match="eps must be non-negative"):
+            guided_blur(inp, inp, 3, eps)
+
+    @pytest.mark.cuda_device_assert
+    @pytest.mark.parametrize(
+        "eps_value",
+        [-0.5, [0.1, -0.5], float("nan")],
+        ids=["negative", "mixed", "nan"],
+    )
+    def test_invalid_tensor_eps_raises(self, eps_value, device, dtype, capfd):
+        inp = torch.full((2, 1, 5, 5), 0.5, device=device, dtype=dtype)
+        eps = torch.tensor(eps_value, device=device, dtype=dtype)
+        mps_async = device.type == "mps" and torch_version_ge(2, 13)
+        expected = RuntimeError if mps_async else AsyncCheckError
+        with raises_value_check(device, "eps must be non-negative", capfd, expected_exception=expected):
+            guided_blur(inp, inp, 3, eps)
+            if mps_async:
+                torch.mps.synchronize()
+
+    @pytest.mark.parametrize("tensor_eps", [False, True], ids=["scalar", "tensor"])
+    def test_zero_eps_positive_variance_7128(self, tensor_eps, device, dtype):
+        # Self-guided grayscale linear fit is well defined at eps=0 when every window has positive variance.
+        ramp = torch.linspace(0, 1, 64, device=device, dtype=dtype).reshape(1, 1, 8, 8)
+        eps = torch.tensor([0.0], device=device, dtype=dtype) if tensor_eps else 0.0
+        actual = guided_blur(ramp, ramp, 3, eps)
+        self.assert_close(actual, ramp)
+
     def test_noncontiguous(self, device, dtype):
         batch_size = 3
         guide = torch.rand(3, 5, 5, device=device, dtype=dtype).expand(batch_size, -1, -1, -1)
@@ -476,7 +509,7 @@ class TestGuidedBlur(BaseTester):
         operation = partial(guided_blur, separable=separable)
         self.gradcheck(operation, (guide, img, 3, 0.1), nondet_tol=1e-4)
 
-        eps = torch.rand(1, device=device, dtype=torch.float64)
+        eps = 0.1 + torch.rand(1, device=device, dtype=torch.float64)
         self.gradcheck(operation, (guide, img, 3, eps), nondet_tol=1e-4)
 
     @pytest.mark.parametrize("shape", [(1, 1, 8, 16), (2, 3, 12, 8)])

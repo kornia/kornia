@@ -220,8 +220,8 @@ def _geometric_cases() -> list[AugCase]:
         _aug(K.RandomAffine, 15.0, translate=(0.1, 0.1), scale=(0.9, 1.1), shear=10.0, p=1.0, cases=GEOMETRIC_2D),
         _aug(K.RandomCrop, (16, 16), p=1.0, cases=GEOMETRIC_2D),
         _aug(K.RandomElasticTransform, p=1.0, cases=ALL_2D),
-        # A sequential call passes keypoints and boxes, which Fisheye, GridDistortion and TPS refuse (#4420), so they
-        # run the forward cases only.
+        # A sequential call passes keypoints, boxes and a mask. Fisheye and GridDistortion refuse the first two and TPS
+        # the last (#4420), so they run the forward cases only.
         _aug(K.RandomFisheye, **fisheye, p=1.0, cases=FORWARD_P),
         _aug(K.RandomGridDistortion, p=1.0, cases=FORWARD_P),
         _aug(K.RandomHorizontalFlip, p=1.0, cases=GEOMETRIC_2D),

@@ -22,7 +22,7 @@ Which class to use:
 - ``PatchParamItem`` adds the patch indices for a patch-level operation.
 """
 
-from typing import Dict, List, NamedTuple, Optional, Union
+from typing import Dict, List, NamedTuple, Optional, Tuple, Union
 
 import torch
 
@@ -67,3 +67,21 @@ class PatchParamItem(NamedTuple):
 
     indices: List[int]
     param: ParamItem
+
+
+class _PatchDraw(List[PatchParamItem]):
+    """The records of a ``padding="valid"`` draw, with the ``(height, width)`` of the image that it crops.
+
+    The records can be replayed on an image of any size. The size belongs to one application of them: masks, boxes,
+    keypoints and the inverse need it to follow or undo the crop of their image, also when no child was selected and the
+    draw is empty. An image is therefore applied with a draw of its own, and the one the caller saved is not changed.
+
+    ``image_size`` is ``None`` until the image of that application reaches the patch container. ``other_image_size`` is
+    the size of a later image of the same call that was cropped differently, if there was one. It is a ``list`` in every
+    other way, and ``copy.deepcopy`` and ``pickle`` keep the sizes.
+    """
+
+    def __init__(self, records: List[PatchParamItem], image_size: Optional[Tuple[int, int]] = None) -> None:
+        super().__init__(records)
+        self.image_size = image_size
+        self.other_image_size: Optional[Tuple[int, int]] = None

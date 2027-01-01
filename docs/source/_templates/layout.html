@@ -1,18 +1,43 @@
 {% extends "!layout.html" %}
 
-{# Default to the dark Blueprint theme like the kornia.org homepage (light stays one click away).
-   Runs in <head> before the body paints, so there is no flash; the theme toggle still wins because
-   it writes localStorage, which this only seeds when the visitor has made no choice yet. #}
 {% block extrahead %}
-{{ super() }}
+{% if pagename == '404' %}
 <script>
+  // Recover missing-version (/en/<page>.html) and retired docs URLs automatically on 404 pages,
+  // preserving the active version segment (stable, latest, numeric PR previews, and release tags).
   (function () {
-    try {
-      if (!localStorage.getItem("mode")) {
-        document.documentElement.dataset.mode = "dark";
-        document.documentElement.dataset.theme = "dark";
-      }
-    } catch (e) { /* private mode: fall back to the theme default */ }
+    var path = window.location.pathname || "";
+    var suffix = window.location.search + window.location.hash;
+    var moved = {
+      "installation.html": "get-started/installation.html",
+      "introduction.html": "get-started/introduction.html",
+      "faqs.html": "community/faqs.html",
+      "community/governance.html": "get-started/governance.html",
+      "geometry.plane.html": "geometry.line.html",
+      "geometry.warp.html": "geometry.transform.html",
+      "utils.html": "image.html",
+      "tutorials.html": "https://www.kornia.org/tutorials/"
+    };
+    function resolveMoved(prefix, rel) {
+      if (!Object.prototype.hasOwnProperty.call(moved, rel)) return null;
+      var target = moved[rel];
+      return target.indexOf("://") !== -1 ? target : prefix + target;
+    }
+    var versionToken = "(?:stable|latest|\\d+|v?\\d+\\.\\d+(?:\\.\\d+)?(?:[.-][0-9A-Za-z.-]+)?)";
+    var verMatch = path.match(new RegExp("^(\\/en\\/" + versionToken + "\\/)(.+)$"));
+    if (verMatch) {
+      var dest = resolveMoved(verMatch[1], verMatch[2]);
+      if (dest) window.location.replace(dest + suffix);
+      return;
+    }
+    var missingVer = path.match(/^\/en\/(.+)$/);
+    if (missingVer && missingVer[1] !== "404.html" && !new RegExp("^" + versionToken + "$").test(missingVer[1])) {
+      var rel = missingVer[1];
+      var target = resolveMoved("/en/stable/", rel) || ("/en/stable/" + rel);
+      window.location.replace(target + suffix);
+    }
   })();
 </script>
+{% endif %}
+{{ super() }}
 {% endblock %}
