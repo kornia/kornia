@@ -1382,6 +1382,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 else:
                     raise ValueError("`params` must be provided whilst INPUT is not in data_keys.")
             self._recheck_masks_after_params(original_data_keys, params, params_generated)
+            # The annotations of this call follow its image, whatever size the parameters were recorded with.
+            params = self._params_for_new_image(params) if DataKey.INPUT in original_data_keys else params
 
             # Validate only the options of data keys in this call; INPUT options also reach the matrix collection.
             present = {*original_data_keys, DataKey.INPUT}

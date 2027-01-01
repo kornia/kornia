@@ -661,6 +661,7 @@ class VideoSequential(ImageSequential):
         if params is None:
             self._params = self.forward_parameters(input.shape)
             params = self._params
+        params = self._params_for_new_image(params)
 
         call_params = _copy_mosaic_params(self, params, True) if fresh and not is_exporting() else params
         output = self.transform_inputs(input, call_params, extra_args=extra_args)

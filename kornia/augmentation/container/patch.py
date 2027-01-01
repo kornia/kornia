@@ -17,7 +17,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, TypeVar, Union
 
 import torch
 import torch.nn.functional as F
@@ -37,9 +37,11 @@ from kornia.geometry.keypoints import Keypoints
 from .base import SequentialBase
 from .image import ImageSequential
 from .ops import _TPS_IMAGE_OPTIONS, InputSequentialOps, _tps_state_from_extra_args, _TPSFrameState, _TPSImageOptions
-from .params import ParamItem, PatchParamItem
+from .params import ParamItem, PatchParamItem, _PatchDraw
 
 __all__ = ["PatchSequential"]
+
+_Coordinates = TypeVar("_Coordinates", Boxes, Keypoints)
 
 
 def _patch_indices(indices: Union[List[int], torch.Tensor], device: torch.device) -> torch.Tensor:
@@ -123,6 +125,13 @@ class PatchSequential(ImageSequential):
         - ``padding="valid"`` requires at least one pixel per patch in each spatial dimension. For example,
           an ``8 x 8`` image on a ``(3, 3)`` grid remains ``8 x 8`` with ``"same"`` and becomes ``6 x 6``
           with ``"valid"``. The batch size, channel count, device and dtype are preserved.
+        - inside :class:`~kornia.augmentation.container.AugmentationSequential`, masks, boxes and keypoints follow the
+          crop of ``padding="valid"`` when every child is an intensity augmentation. The inverse moves them back and
+          pads the image and the masks with zeros to the original size, as for
+          :class:`~kornia.augmentation.CenterCrop`: the cropped pixels are lost.
+        - saved parameters can be replayed on an image of another size. That image is cropped by its own size, and so
+          are the annotations passed with it. The saved parameters keep the size they were recorded with, so they still
+          invert the first image; ``_params`` holds the ones that invert the new image.
 
     .. note::
         Transformation matrix returned only considers the transformation applied in ``kornia.augmentation`` module.
@@ -409,9 +418,12 @@ class PatchSequential(ImageSequential):
             >>> torch.equal(output, seq(image, params=params))
             True
         """
+        image_size: Optional[Tuple[int, int]] = None
         if len(batch_shape) == 4:
             left, right, top, bottom = self._compute_padding(batch_shape, self.padding)
             batch, channels, height, width = batch_shape
+            if self.padding == "valid":
+                image_size = (height, width)
             batch_shape = torch.Size(
                 (
                     batch,
@@ -440,7 +452,7 @@ class PatchSequential(ImageSequential):
             params = self.generate_parameters(torch.Size([batch_shape[1], batch_shape[0], *batch_shape[2:]]))
             indices = torch.arange(0, batch_shape[0] * batch_shape[1], step=batch_shape[1])
             out_param = [PatchParamItem((indices + i).tolist(), p) for p, i in params]
-        return out_param
+        return out_param if image_size is None else _PatchDraw(out_param, image_size)
 
     def generate_parameters(self, batch_shape: torch.Size) -> Iterator[Tuple[ParamItem, int]]:
         """Get multiple forward sequence but maximumly one mix augmentation in between.
@@ -502,6 +514,10 @@ class PatchSequential(ImageSequential):
             tps_state.publish()
         return output
 
+    def _separate_draw(self, params: List[PatchParamItem]) -> Optional[List[PatchParamItem]]:
+        """Return a draw without a size, also for a plain list, which older versions of kornia saved."""
+        return _PatchDraw(params) if self.padding == "valid" else None
+
     def transform_inputs(
         self, input: torch.Tensor, params: Optional[List[PatchParamItem]], extra_args: Optional[Dict[str, Any]] = None
     ) -> torch.Tensor:
@@ -516,9 +532,17 @@ class PatchSequential(ImageSequential):
             Augmented image tensor after extract-transform-restore.
         """
         pad = self.compute_padding(input, self.padding)
-        input = self.extract_patches(input, self.grid_size, pad)
         if params is None:
+            # Drawn from the image shape: the patch shape no longer tells how much was cropped.
             params = self.forward_parameters(input.shape)
+        image_size = (input.shape[-2], input.shape[-1])
+        if self.padding == "valid" and not (isinstance(params, _PatchDraw) and params.image_size is None):
+            # A draw that has a size belongs to an earlier image of this call, which the annotations follow. This image
+            # takes its own. The inverse only gets the first draw, so it must know that the crop does not fit them all.
+            if isinstance(params, _PatchDraw) and self._recorded_padding(params) != pad:
+                params.other_image_size = image_size
+            params = _PatchDraw(params)
+        input = self.extract_patches(input, self.grid_size, pad)
         tps_state = _tps_state_from_extra_args(extra_args)
         publish_tps = False
         if tps_state is None and any(isinstance(child, K.RandomThinPlateSpline) for child in self.modules()):
@@ -529,11 +553,43 @@ class PatchSequential(ImageSequential):
         else:
             input = self.forward_by_params(input, params, _tps_state=tps_state)
         input = self.restore_from_patches(input, self.grid_size, pad=pad)
+        if self.padding == "valid" and isinstance(params, _PatchDraw):
+            # An enclosing container passes this same draw to the annotations of this image.
+            params.image_size = image_size
         if publish_tps and tps_state is not None:
             tps_state.publish()
         self._params = params
 
         return input
+
+    def _recorded_padding(self, params: Optional[List[PatchParamItem]]) -> Tuple[int, int, int, int]:
+        """Return the ``(left, right, top, bottom)`` padding of the image drawn with ``params``, negative for a crop.
+
+        Boxes, keypoints and every inverse need it, and none of them carries the size of the original image.
+        """
+        # The size is read from the draw, so a copy, a new container or a second use of this one gives the same crop.
+        # The size of the last image, kept on the container, would not.
+        if not isinstance(params, _PatchDraw) or params.image_size is None:
+            raise ValueError(
+                'PatchSequential(padding="valid") cannot tell how the image was cropped: these parameters do not '
+                "record the image size. Use the parameters of a forward pass, or draw them with "
+                "`forward_parameters(image.shape)`."
+            )
+        return self._compute_padding(torch.Size((1, 1, *params.image_size)), self.padding)
+
+    def _undo_crop(self, input: torch.Tensor, params: Optional[List[PatchParamItem]]) -> torch.Tensor:
+        """Pad an image or a mask with zeros back to the size it had before ``padding="valid"`` cropped it."""
+        if self.padding == "same":
+            return input
+        return F.pad(input, [-side for side in self._recorded_padding(params)])
+
+    def _move_with_crop(self, input: _Coordinates, params: List[PatchParamItem], inverse: bool = False) -> _Coordinates:
+        """Move boxes or keypoints into the frame of the cropped image, or back with ``inverse``."""
+        if self.padding == "same":
+            return input
+        padding = _device_literal([self._recorded_padding(params)], device=input.device, dtype=torch.long)
+        output = input.clone()  # ``pad`` and ``unpad`` write in place
+        return output.unpad(padding) if inverse else output.pad(padding)
 
     def inverse_inputs(
         self, input: torch.Tensor, params: List[PatchParamItem], extra_args: Optional[Dict[str, Any]] = None
@@ -546,13 +602,19 @@ class PatchSequential(ImageSequential):
             extra_args: Optional runtime overrides.
 
         Returns:
-            Original tensor for intensity-only pipelines.
+            Tensor of the original size for intensity-only pipelines, zero where ``padding="valid"`` cropped it.
 
         Raises:
             NotImplementedError: Geometric patch pipelines cannot be inverted.
         """
         if self.is_intensity_only():
-            return input
+            if isinstance(params, _PatchDraw) and params.other_image_size is not None:
+                raise ValueError(
+                    'PatchSequential(padding="valid") cannot invert images of one call that were cropped differently: '
+                    f"it had images of size {params.image_size} and {params.other_image_size}. Pass them in separate "
+                    "calls."
+                )
+            return self._undo_crop(input, params)
 
         raise NotImplementedError("PatchSequential inverse cannot be used with geometric transformations.")
 
@@ -567,13 +629,24 @@ class PatchSequential(ImageSequential):
             extra_args: Optional runtime overrides.
 
         Returns:
-            Unchanged mask tensor when the pipeline is intensity-only.
+            Mask tensor for intensity-only pipelines, cropped as the image is with ``padding="valid"``.
 
         Raises:
             NotImplementedError: Geometric patch pipelines are unsupported for masks.
         """
         if self.is_intensity_only():
-            return input
+            if self.padding == "same":
+                return input
+            # A mask has the size of the image, so its own shape gives the crop. The entries of a mask list may be 2D.
+            size = (input.shape[-2], input.shape[-1])
+            padding = self._compute_padding(torch.Size((1, 1, *size)), self.padding)
+            if isinstance(params, _PatchDraw) and self._recorded_padding(params) != padding:
+                raise ValueError(
+                    f'PatchSequential(padding="valid") parameters recorded for an image of size {params.image_size} '
+                    f"cannot be used on a mask of size {size}: its boxes, keypoints and inverse would follow another "
+                    "crop. Pass the image with the mask, or use the parameters of its own forward pass."
+                )
+            return F.pad(input, list(padding))
 
         raise NotImplementedError("PatchSequential for boxes cannot be used with geometric transformations.")
 
@@ -588,13 +661,13 @@ class PatchSequential(ImageSequential):
             extra_args: Optional runtime overrides.
 
         Returns:
-            Original mask tensor for intensity-only pipelines.
+            Mask tensor of the original size for intensity-only pipelines, zero where ``padding="valid"`` cropped it.
 
         Raises:
             NotImplementedError: Geometric patch pipelines cannot be inverted.
         """
         if self.is_intensity_only():
-            return input
+            return self._undo_crop(input, params)
 
         raise NotImplementedError("PatchSequential inverse cannot be used with geometric transformations.")
 
@@ -609,13 +682,13 @@ class PatchSequential(ImageSequential):
             extra_args: Optional runtime overrides.
 
         Returns:
-            Unchanged boxes when the pipeline is intensity-only.
+            Boxes for intensity-only pipelines, moved with the crop of ``padding="valid"``.
 
         Raises:
             NotImplementedError: Geometric patch pipelines are unsupported for boxes.
         """
         if self.is_intensity_only():
-            return input
+            return self._move_with_crop(input, params)
 
         raise NotImplementedError("PatchSequential for boxes cannot be used with geometric transformations.")
 
@@ -636,7 +709,7 @@ class PatchSequential(ImageSequential):
             NotImplementedError: Geometric patch pipelines cannot be inverted.
         """
         if self.is_intensity_only():
-            return input
+            return self._move_with_crop(input, params, inverse=True)
 
         raise NotImplementedError("PatchSequential inverse cannot be used with geometric transformations.")
 
@@ -651,13 +724,13 @@ class PatchSequential(ImageSequential):
             extra_args: Optional runtime overrides.
 
         Returns:
-            Unchanged keypoints when the pipeline is intensity-only.
+            Keypoints for intensity-only pipelines, moved with the crop of ``padding="valid"``.
 
         Raises:
             NotImplementedError: Geometric patch pipelines are unsupported for keypoints.
         """
         if self.is_intensity_only():
-            return input
+            return self._move_with_crop(input, params)
 
         raise NotImplementedError("PatchSequential for keypoints cannot be used with geometric transformations.")
 
@@ -679,7 +752,7 @@ class PatchSequential(ImageSequential):
             NotImplementedError: Geometric patch pipelines cannot be inverted.
         """
         if self.is_intensity_only():
-            return input
+            return self._move_with_crop(input, params, inverse=True)
 
         raise NotImplementedError("PatchSequential inverse cannot be used with geometric transformations.")
 
@@ -695,7 +768,7 @@ class PatchSequential(ImageSequential):
         provided parameters.
         """
         if self.is_intensity_only():
-            return input
+            return self._undo_crop(input, self._params if params is None else params)
 
         raise NotImplementedError("PatchSequential inverse cannot be used with geometric transformations.")
 
