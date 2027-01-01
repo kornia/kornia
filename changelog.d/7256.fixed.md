@@ -1,0 +1,1 @@
+`bilateral_blur`, `joint_bilateral_blur`, `BilateralBlur`, and `JointBilateralBlur` now reject negative values, `NaN`, and Python `bool` entries in `sigma_space` while keeping `sigma_space=0.0` working as a unit impulse along that axis.
