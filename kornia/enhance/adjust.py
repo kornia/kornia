@@ -873,6 +873,9 @@ def adjust_log(image: torch.Tensor, gain: float = 1, inv: bool = False, clip_out
     The logarithmic curve is evaluated as ``log1p(image) / log(2)``, in float32 for float16 and bfloat16 images,
     so dark pixels are not rounded away and, at unit gain, white stays exactly 1. Exported ONNX graphs compute
     ``log(1 + image)``, as ONNX has no ``log1p`` operator: a float32 export maps values up to ``2**-24`` to zero.
+    The inverse curve avoids subtracting nearly equal numbers, retaining representable shadow pixels in native
+    execution and ONNX export. Its float16 and bfloat16 inputs are also evaluated in float32 before rounding
+    back to the input dtype and applying the gain.
 
     Reference:
         [1]: http://www.ece.ucsb.edu/Faculty/Manjunath/courses/ece178W03/EnhancePart1.pdf
@@ -902,7 +905,14 @@ def adjust_log(image: torch.Tensor, gain: float = 1, inv: bool = False, clip_out
     KORNIA_CHECK_IS_TENSOR(image, "Expected shape (*, H, W)")
 
     if inv:
-        img_adjust = (2**image - 1) * gain
+        image_dtype = image.dtype
+        if image.dtype == torch.float16 or image.dtype == torch.bfloat16:  # noqa: PLR1714
+            image = image.float()
+        # exp(x) - 1 = tanh(x / 2) * (exp(x) + 1): unlike subtracting 1, this retains dark pixels.
+        # These operators also export through TorchScript, where expm1 is unsupported by the legacy ONNX exporter.
+        # Use the same formulation on every backend. The extra tanh/arithmetic and half upcast cost about 1.5-2.5x
+        # the old eager forward at 1 x 3 x 1024 x 1024 on Apple Silicon CPU/MPS, trading throughput for stable shadows.
+        img_adjust = (torch.tanh(image * (log(2.0) / 2.0)) * (2**image + 1)).to(image_dtype) * gain
     else:
         image_dtype = image.dtype
         # Explicit comparisons keep the scripted dtype guard exportable to ONNX.
