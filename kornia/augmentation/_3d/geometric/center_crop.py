@@ -23,7 +23,6 @@ from kornia.augmentation import random_generator as rg
 from kornia.augmentation._3d.geometric.base import GeometricAugmentationBase3D
 from kornia.augmentation._3d.geometric.crop import _crop_translation3d
 from kornia.constants import Resample
-from kornia.core.utils import _to_device_nonblocking
 from kornia.geometry import crop_by_transform_mat3d
 
 
@@ -127,9 +126,7 @@ class CenterCrop3D(GeometricAugmentationBase3D):
     def compute_transformation(
         self, input: torch.Tensor, params: Dict[str, torch.Tensor], flags: Dict[str, Any]
     ) -> torch.Tensor:
-        src = _to_device_nonblocking(params["src"], input.device, input.dtype)
-        dst = _to_device_nonblocking(params["dst"], input.device, input.dtype)
-        transform = _crop_translation3d(src, dst)
+        transform = _crop_translation3d(input, params)
         return transform.expand(input.shape[0], -1, -1)
 
     def apply_transform(
@@ -141,5 +138,9 @@ class CenterCrop3D(GeometricAugmentationBase3D):
     ) -> torch.Tensor:
         transform = cast(torch.Tensor, transform)
         return crop_by_transform_mat3d(
-            input, transform, self.size, mode=flags["resample"].name.lower(), align_corners=flags["align_corners"]
-        )
+            input.to(transform.dtype),
+            transform,
+            self.size,
+            mode=flags["resample"].name.lower(),
+            align_corners=flags["align_corners"],
+        ).to(input.dtype)

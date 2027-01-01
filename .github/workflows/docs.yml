@@ -76,7 +76,7 @@ jobs:
         run: echo "name=py$(echo '${{ matrix.python-version }}' | tr -d '.')" >> "$GITHUB_OUTPUT"
 
       - name: Setup pixi
-        uses: prefix-dev/setup-pixi@v0.11.3
+        uses: prefix-dev/setup-pixi@v0.11.4
         with:
           pixi-version: v0.40.0
           cache: true
@@ -105,3 +105,10 @@ jobs:
 
       - name: Build Documentation
         run: pixi run -e ${{ steps.pixi-env.outputs.name }} build-docs
+
+      - name: Verify rendered 404 and SEO behavior
+        env:
+          KORNIA_DOCS_HTML_DIR: docs/build/html
+        run: >-
+          pixi run -e ${{ steps.pixi-env.outputs.name }}
+          uv run pytest tests/scripts/test_docs_404.py

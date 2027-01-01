@@ -506,6 +506,20 @@ def test_inverse_without_a_forward_pass_still_reports_missing_params(device, dty
         RandAugment(n=1, m=5).inverse(x)
 
 
+@pytest.mark.parametrize("policy", [AutoAugment, lambda: RandAugment(n=2, m=15), TrivialAugment])
+def test_same_on_batch_from_the_container(policy, device, dtype):
+    torch.manual_seed(0)
+    inp = torch.rand(1, 3, 16, 16, device=device, dtype=dtype).expand(8, -1, -1, -1)
+    aug = AugmentationSequential(policy(), same_on_batch=True)
+    for _ in range(20):
+        out = aug(inp)
+        assert_close(out, out[:1].expand_as(out))
+
+    # every image draws its own parameters again
+    aug.same_on_batch = False
+    assert any((out != out[:1]).any() for out in (aug(inp) for _ in range(20)))
+
+
 def test_operation_base_deepcopy_after_use() -> None:
     operation = ops.Brightness()
     state_dict = operation.state_dict()

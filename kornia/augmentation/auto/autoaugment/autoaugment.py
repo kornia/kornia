@@ -131,9 +131,12 @@ class AutoAugment(PolicyAugmentBase):
           through ``9`` are valid for operations with a magnitude; operations that ignore magnitude accept any
           value. The wrapped operation samples a value inside its selected interval for every batch row;
           ``posterize`` then rounds to the nearest integer number of bits (so bin ``1``, spanning ``4.4`` to
-          ``4.8``, produces ``4`` or ``5``), ``translate_x`` / ``translate_y`` multiply it by the image size in
-          pixels, and ``shear_x`` / ``shear_y``, whose scale is a shear factor from ``-0.3`` to ``0.3``, map
-          it to degrees with ``rad2deg(atan(x))``, as torchvision does.
+          ``4.8``, produces ``4`` or ``5``).
+        - the scale of ``rotate``, ``shear_x`` / ``shear_y`` and ``translate_x`` / ``translate_y`` starts at zero, so
+          a larger bin is a stronger transform, and each batch row draws a random sign, as in the reference
+          implementation: ``("rotate", 0.8, 8)`` turns by ``24`` to ``27`` degrees in either direction. The scales
+          end at ``30`` degrees, at a shear factor of ``0.3``, mapped to degrees with ``rad2deg(atan(x))`` as
+          torchvision does, and at half the image size, applied in pixels.
 
     Args:
         policy: a customized policy config or presets of "imagenet", "cifar10", and "svhn".

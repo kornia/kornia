@@ -25,6 +25,10 @@ from kornia.augmentation.base import _AugmentationBase
 from kornia.augmentation.container.base import SequentialBase
 from kornia.augmentation.container.image import ImageSequential, _get_new_batch_shape
 from kornia.augmentation.container.ops import (
+    BoxSequentialOps,
+    KeypointSequentialOps,
+    MaskSequentialOps,
+    _copy_mosaic_params,
     _tps_state_from_extra_args,
     _TPSFrameState,
     _validate_extra_args,
@@ -37,6 +41,7 @@ from kornia.augmentation.utils.helpers import (
     _video_boxes,
     _video_keypoints,
 )
+from kornia.augmentation.utils.random import _with_generator
 from kornia.core.utils import is_exporting
 from kornia.geometry.boxes import Boxes, VideoBoxes
 from kornia.geometry.keypoints import Keypoints, VideoKeypoints
@@ -316,11 +321,15 @@ class VideoSequential(ImageSequential):
 
         return input
 
-    def forward_parameters(self, batch_shape: torch.Size) -> List[ParamItem]:
+    @_with_generator
+    def forward_parameters(
+        self, batch_shape: torch.Size, *, generator: torch.Generator | None = None
+    ) -> List[ParamItem]:
         """Generate per-module parameters for video inputs.
 
         Args:
             batch_shape: Video batch shape, typically 5D.
+            generator: Optional call-local stream; otherwise use the configured or global stream.
 
         Returns:
             Parameter list aligned with execution order, with values broadcast
@@ -450,6 +459,87 @@ class VideoSequential(ImageSequential):
 
         return self._input_shape_convert_back(input, frame_num)
 
+    def _run_video_sequence(
+        self,
+        runner: Any,
+        input: Any,
+        params: List[ParamItem],
+        op_cls: Any,
+        extra_args: Optional[Dict[str, Any]] = None,
+        matrix_extra_args: Optional[Dict[str, Any]] = None,
+    ) -> Any:
+        if op_cls is MaskSequentialOps:
+            frame_num: int = input.size(self._temporal_channel)
+            out = runner(
+                self._input_shape_convert_in(input, frame_num),
+                params,
+                op_cls,
+                extra_args=extra_args,
+                matrix_extra_args=matrix_extra_args,
+            )
+            return self._input_shape_convert_back(out, frame_num)
+        if op_cls is BoxSequentialOps:
+            if isinstance(input, torch.Tensor):
+                batchsize, frame_num = input.size(0), input.size(1)
+                # The tensor is read and returned as the legacy inclusive storage, as before #6710.
+                boxes = Boxes._from_tensor(
+                    input.reshape(batchsize * frame_num, input.size(2), input.size(3), input.size(4)),
+                    mode="vertices_plus",
+                    inclusive=True,
+                )
+                out = runner(boxes, params, op_cls, extra_args=extra_args, matrix_extra_args=matrix_extra_args)
+                return out.data.reshape(batchsize, frame_num, out.data.size(1), 4, 2)
+            if isinstance(input, VideoBoxes):
+                frames = runner(
+                    _frame_boxes(input), params, op_cls, extra_args=extra_args, matrix_extra_args=matrix_extra_args
+                )
+                return _video_boxes(frames, input.temporal_channel_size)
+            return runner(input, params, op_cls, extra_args=extra_args, matrix_extra_args=matrix_extra_args)
+        if op_cls is KeypointSequentialOps:
+            if isinstance(input, torch.Tensor):
+                batchsize, frame_num = input.size(0), input.size(1)
+                kpts = Keypoints(input.reshape(batchsize * frame_num, input.size(2), input.size(3)))
+                out = runner(kpts, params, op_cls, extra_args=extra_args, matrix_extra_args=matrix_extra_args)
+                return out.data.reshape(batchsize, frame_num, out.data.size(1), 2)
+            if isinstance(input, VideoKeypoints):
+                frames = runner(
+                    _frame_keypoints(input), params, op_cls, extra_args=extra_args, matrix_extra_args=matrix_extra_args
+                )
+                return _video_keypoints(frames, input.temporal_channel_size)
+            return runner(input, params, op_cls, extra_args=extra_args, matrix_extra_args=matrix_extra_args)
+        return runner(input, params, op_cls, extra_args=extra_args, matrix_extra_args=matrix_extra_args)
+
+    def _transform_sequence(
+        self,
+        input: Any,
+        params: List[ParamItem],
+        op_cls: Any,
+        extra_args: Optional[Dict[str, Any]] = None,
+        matrix_extra_args: Optional[Dict[str, Any]] = None,
+    ) -> Any:
+        """Apply a video annotation step with ``matrix_extra_args`` across temporal frames."""
+        return self._run_video_sequence(
+            super()._transform_sequence,
+            input,
+            params,
+            op_cls,
+            extra_args=extra_args,
+            matrix_extra_args=matrix_extra_args,
+        )
+
+    def _inverse_sequence(
+        self,
+        input: Any,
+        params: List[ParamItem],
+        op_cls: Any,
+        extra_args: Optional[Dict[str, Any]] = None,
+        matrix_extra_args: Optional[Dict[str, Any]] = None,
+    ) -> Any:
+        """Invert a video annotation step with ``matrix_extra_args`` across temporal frames."""
+        return self._run_video_sequence(
+            super()._inverse_sequence, input, params, op_cls, extra_args=extra_args, matrix_extra_args=matrix_extra_args
+        )
+
     def transform_masks(
         self, input: torch.Tensor, params: List[ParamItem], extra_args: Optional[Dict[str, Any]] = None
     ) -> torch.Tensor:
@@ -463,12 +553,7 @@ class VideoSequential(ImageSequential):
         Returns:
             Transformed mask tensor in the original video layout.
         """
-        frame_num: int = input.size(self._temporal_channel)
-        input = self._input_shape_convert_in(input, frame_num)
-
-        input = super().transform_masks(input, params, extra_args=extra_args)
-
-        return self._input_shape_convert_back(input, frame_num)
+        return self._transform_sequence(input, params, MaskSequentialOps, extra_args=extra_args)
 
     def inverse_masks(
         self, input: torch.Tensor, params: List[ParamItem], extra_args: Optional[Dict[str, Any]] = None
@@ -483,12 +568,7 @@ class VideoSequential(ImageSequential):
         Returns:
             Inverse-transformed mask tensor in the original layout.
         """
-        frame_num: int = input.size(self._temporal_channel)
-        input = self._input_shape_convert_in(input, frame_num)
-
-        input = super().inverse_masks(input, params, extra_args=extra_args)
-
-        return self._input_shape_convert_back(input, frame_num)
+        return self._inverse_sequence(input, params, MaskSequentialOps, extra_args=extra_args)
 
     def transform_boxes(
         self, input: Union[torch.Tensor, Boxes], params: List[ParamItem], extra_args: Optional[Dict[str, Any]] = None
@@ -501,22 +581,7 @@ class VideoSequential(ImageSequential):
             params: params for the sequence.
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
         """
-        if isinstance(input, torch.Tensor):
-            batchsize, frame_num = input.size(0), input.size(1)
-            # The tensor is read and returned as the legacy inclusive storage, as before #6710.
-            input = Boxes._from_tensor(
-                input.reshape(batchsize * frame_num, input.size(2), input.size(3), input.size(4)),
-                mode="vertices_plus",
-                inclusive=True,
-            )
-            input = super().transform_boxes(input, params, extra_args=extra_args)
-            input = input.data.reshape(batchsize, frame_num, input.data.size(1), 4, 2)
-        elif isinstance(input, VideoBoxes):
-            frames = super().transform_boxes(_frame_boxes(input), params, extra_args=extra_args)
-            input = _video_boxes(frames, input.temporal_channel_size)
-        else:
-            input = super().transform_boxes(input, params, extra_args=extra_args)
-        return input
+        return self._transform_sequence(input, params, BoxSequentialOps, extra_args=extra_args)
 
     def inverse_boxes(
         self, input: Union[torch.Tensor, Boxes], params: List[ParamItem], extra_args: Optional[Dict[str, Any]] = None
@@ -529,22 +594,7 @@ class VideoSequential(ImageSequential):
             params: params for the sequence.
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
         """
-        if isinstance(input, torch.Tensor):
-            batchsize, frame_num = input.size(0), input.size(1)
-            # The tensor is read and returned as the legacy inclusive storage, as before #6710.
-            input = Boxes._from_tensor(
-                input.reshape(batchsize * frame_num, input.size(2), input.size(3), input.size(4)),
-                mode="vertices_plus",
-                inclusive=True,
-            )
-            input = super().inverse_boxes(input, params, extra_args=extra_args)
-            input = input.data.reshape(batchsize, frame_num, input.data.size(1), 4, 2)
-        elif isinstance(input, VideoBoxes):
-            frames = super().inverse_boxes(_frame_boxes(input), params, extra_args=extra_args)
-            input = _video_boxes(frames, input.temporal_channel_size)
-        else:
-            input = super().inverse_boxes(input, params, extra_args=extra_args)
-        return input
+        return self._inverse_sequence(input, params, BoxSequentialOps, extra_args=extra_args)
 
     def transform_keypoints(
         self,
@@ -560,18 +610,7 @@ class VideoSequential(ImageSequential):
             params: params for the sequence.
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
         """
-        if isinstance(input, torch.Tensor):
-            batchsize, frame_num = input.size(0), input.size(1)
-            input = Keypoints(input.reshape(batchsize * frame_num, input.size(2), input.size(3)))
-            input = super().transform_keypoints(input, params, extra_args=extra_args)
-            input = input.data.reshape(batchsize, frame_num, input.data.size(1), 2)
-        elif isinstance(input, VideoKeypoints):
-            # The children index frames; VideoKeypoints indexes videos (#6375).
-            frames = super().transform_keypoints(_frame_keypoints(input), params, extra_args=extra_args)
-            input = _video_keypoints(frames, input.temporal_channel_size)
-        else:
-            input = super().transform_keypoints(input, params, extra_args=extra_args)
-        return input
+        return self._transform_sequence(input, params, KeypointSequentialOps, extra_args=extra_args)
 
     def inverse_keypoints(
         self,
@@ -587,17 +626,7 @@ class VideoSequential(ImageSequential):
             params: params for the sequence.
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
         """
-        if isinstance(input, torch.Tensor):
-            batchsize, frame_num = input.size(0), input.size(1)
-            input = Keypoints(input.reshape(batchsize * frame_num, input.size(2), input.size(3)))
-            input = super().inverse_keypoints(input, params, extra_args=extra_args)
-            input = input.data.reshape(batchsize, frame_num, input.data.size(1), 2)
-        elif isinstance(input, VideoKeypoints):
-            frames = super().inverse_keypoints(_frame_keypoints(input), params, extra_args=extra_args)
-            input = _video_keypoints(frames, input.temporal_channel_size)
-        else:
-            input = super().inverse_keypoints(input, params, extra_args=extra_args)
-        return input
+        return self._inverse_sequence(input, params, KeypointSequentialOps, extra_args=extra_args)
 
     def inverse(
         self, input: torch.Tensor, params: Optional[List[ParamItem]] = None, extra_args: Optional[Dict[str, Any]] = None
@@ -615,19 +644,27 @@ class VideoSequential(ImageSequential):
 
         return self.inverse_inputs(input, params, extra_args=extra_args)
 
+    @_with_generator
     def forward(
-        self, input: torch.Tensor, params: Optional[List[ParamItem]] = None, extra_args: Optional[Dict[str, Any]] = None
+        self,
+        input: torch.Tensor,
+        params: Optional[List[ParamItem]] = None,
+        extra_args: Optional[Dict[str, Any]] = None,
+        *,
+        generator: torch.Generator | None = None,
     ) -> torch.Tensor:
         """Define the video computation performed."""
         if len(input.shape) != 5:
             _raise_input_rank_error(input.shape, "(" + ", ".join(self.data_format) + ")")
 
+        fresh = params is None
         if params is None:
             self._params = self.forward_parameters(input.shape)
             params = self._params
         params = self._params_for_new_image(params)
 
-        output = self.transform_inputs(input, params, extra_args=extra_args)
+        call_params = _copy_mosaic_params(self, params, True) if fresh and not is_exporting() else params
+        output = self.transform_inputs(input, call_params, extra_args=extra_args)
         if not is_exporting():
             self._params = params
         return output

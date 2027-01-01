@@ -226,8 +226,10 @@ html_theme = "pydata_sphinx_theme"
 # further.  For a list of options available for each theme, see the
 # documentation.
 #
-# TODO(jian): make to work with https://docs.kornia.org
-html_baseurl = "https://kornia.readthedocs.io/en/latest/"
+# Point canonical URLs at the ReadTheDocs-assigned canonical base when available, defaulting to /en/stable/.
+html_baseurl = os.environ.get("READTHEDOCS_CANONICAL_URL") or "https://kornia.readthedocs.io/en/stable/"
+if not html_baseurl.endswith("/"):
+    html_baseurl += "/"
 
 docs_version = rtd_version or version
 if rtd_version and os.environ.get("READTHEDOCS_VERSION_TYPE") == "external":
@@ -483,6 +485,11 @@ _PAGE_REDIRECTS = {"get-started/highlights": "get-started/introduction"}
 _NOINDEX_PAGES = {"404", "genindex", "py-modindex", "search"}
 _META_TAG_RE = re.compile(r"<meta\b[^>]*>", re.IGNORECASE)
 _META_ATTR_RE = re.compile(r'(\w+)="([^"]*)"')
+_GTAG_SCRIPTS_RE = re.compile(
+    r"\s*<script[^>]*googletagmanager\.com/gtag/js[^>]*></script>\s*"
+    r"(?:<script[^>]*>.*?gtag\s*\(.*?</script>)?",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 def _inject_social_metatags(app, pagename, templatename, context, doctree):
@@ -519,6 +526,11 @@ def _inject_social_metatags(app, pagename, templatename, context, doctree):
     if pagename == master_doc:
         url = html_baseurl
         context["pageurl"] = url
+    elif pagename == "404":
+        # Avoid emitting <link rel="canonical" href=".../404.html"> or GA4 tags on 404 error pages
+        # so 404 bot/error hits never fire a page_view before JS can intervene.
+        context["pageurl"] = None
+        metatags = _GTAG_SCRIPTS_RE.sub("", metatags)
     refresh_url = None
     if redirect_target:
         # Keep obsolete docs URLs out of results while sending users and canonical signals to their replacement.

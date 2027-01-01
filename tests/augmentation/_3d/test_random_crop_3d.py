@@ -20,10 +20,36 @@ import torch
 
 from kornia.augmentation import AugmentationSequential, RandomCrop3D
 
-from testing.base import BaseTester
+from testing.base import BaseTester, supports_bilinear_3d_grid_sample, supports_nearest_3d_grid_sample
 
 
 class TestRandomCrop3D(BaseTester):
+    @pytest.mark.parametrize("padding", [None, (0, 0, 0, 0, 1, 1)])
+    @pytest.mark.parametrize("resample", ["nearest", "bilinear"])
+    def test_far_crop(self, device, dtype, padding, resample):
+        work_dtype = torch.promote_types(dtype, torch.float32)
+        supports = supports_nearest_3d_grid_sample if resample == "nearest" else supports_bilinear_3d_grid_sample
+        if not supports(device, work_dtype):
+            pytest.skip(f"{resample} 3D grid_sample is unavailable for this device and dtype")
+        start = 2049 if dtype == torch.float16 else 257
+        depth = start + 4
+        volume = (torch.arange(depth, device=device) % 5).to(dtype).view(1, 1, depth, 1, 1)
+        volume = volume.expand(1, 1, depth, 2, 3).contiguous()
+        aug = RandomCrop3D((2, 2, 3), padding=padding, resample=resample)
+        params = aug.forward_parameters(volume.shape)
+        # Set the sampled box to the desired location in the padded input.
+        z = start + (1 if padding else 0)
+        params["src"][..., 2] = params["dst"][..., 2] + z
+        out = aug(volume, params=params)
+        expected = volume[:, :, start : start + 2]
+        if resample == "nearest":
+            self.assert_close(out, expected, rtol=0, atol=0)
+        else:
+            self.assert_close(out, expected)
+        assert aug.transform_matrix.dtype == work_dtype
+        assert aug.transform_matrix[0, 2, 3].item() == -start
+        self.assert_close(aug(volume, params=aug._params), out, rtol=0, atol=0)
+
     @pytest.mark.parametrize("batch_size", [1, 2])
     @pytest.mark.parametrize(
         "padding,pad_if_needed,size",
@@ -44,7 +70,10 @@ class TestRandomCrop3D(BaseTester):
         output = aug(input_tensor)
 
         self.assert_close(output, input_tensor, rtol=0, atol=0)
-        self.assert_close(aug.transform_matrix, torch.eye(4, device=device, dtype=dtype).expand(batch_size, 4, 4))
+        self.assert_close(
+            aug.transform_matrix,
+            torch.eye(4, device=device, dtype=torch.promote_types(dtype, torch.float32)).expand(batch_size, 4, 4),
+        )
         self.assert_close(aug(input_tensor, params=aug._params), input_tensor, rtol=0, atol=0)
         output.sum().backward()
         self.assert_close(input_tensor.grad, torch.ones_like(input_tensor), rtol=0, atol=0)
@@ -68,7 +97,10 @@ class TestRandomCrop3D(BaseTester):
         params = {**params, "batch_prob": torch.zeros_like(params["batch_prob"])}
 
         self.assert_close(aug(input_tensor, params=params), input_tensor, rtol=0, atol=0)
-        self.assert_close(aug.transform_matrix, torch.eye(4, device=device, dtype=dtype).unsqueeze(0))
+        self.assert_close(
+            aug.transform_matrix,
+            torch.eye(4, device=device, dtype=torch.promote_types(dtype, torch.float32)).unsqueeze(0),
+        )
 
     @pytest.mark.parametrize("padding_mode", ["constant", "replicate", "reflect"])
     @pytest.mark.parametrize("padding", [None, 1, (1, 2, 1), (1, 2, 1, 2, 1, 2)])
@@ -339,15 +371,18 @@ class TestRandomCrop3DPaddingMatrix(BaseTester):
         )
         output = aug(volume)
         matrix = aug.transform_matrix.clone()
-        mapped = (matrix @ volume.new_tensor([3, 3, 2, 1]))[:, :3]
+        mapped = (matrix @ matrix.new_tensor([3, 3, 2, 1]))[:, :3]
         for row in range(2):
             indices = (output[row, 0] == 1).nonzero()
             assert indices.shape == (1, 3)
-            self.assert_close(mapped[row], indices[0].flip(0).to(volume), rtol=0, atol=0)
+            self.assert_close(mapped[row], indices[0].flip(0).to(matrix), rtol=0, atol=0)
         if same_on_batch:
             self.assert_close(matrix[0], matrix[1], rtol=0, atol=0)
         self.assert_close(aug(volume, params=aug._params), output, rtol=0, atol=0)
         self.assert_close(aug.transform_matrix, matrix, rtol=0, atol=0)
         skipped = RandomCrop3D(size, padding=padding, pad_if_needed=automatic, p=0.0)
         self.assert_close(skipped(volume), volume, rtol=0, atol=0)
-        self.assert_close(skipped.transform_matrix, torch.eye(4, device=device, dtype=dtype).expand(2, -1, -1))
+        self.assert_close(
+            skipped.transform_matrix,
+            torch.eye(4, device=device, dtype=torch.promote_types(dtype, torch.float32)).expand(2, -1, -1),
+        )

@@ -47,10 +47,11 @@ def mean_average_precision(
           the default format of :func:`~kornia.metrics.mean_iou_bbox`, which computes the overlaps.
         - Class 0 is background: its objects and detections are never scored, and ``n_classes`` counts it, so the
           classes ``1`` to ``n_classes - 1`` are scored.
-        - The detections of a class are ranked by score over all images at once, so the AP is not a mean of
-          per-image APs. In that order, a detection takes the object of its image and class that it overlaps most;
-          it is a true positive when that IoU is strictly greater than ``threshold`` and the object is not taken
-          yet, and a false positive otherwise. A class with objects and no detection has AP 0.
+        - The detections of a class are pooled across images and ranked by descending score. Equal scores retain
+          the input image order, then the detection order within each image. In that order, a detection takes the
+          object of its image and class that it overlaps most. It is a true positive when that IoU is strictly
+          greater than ``threshold`` and the object is still available, and a false positive otherwise. A class
+          with objects and no detection has AP 0.
         - A class without objects in any image has no AP: its entry is ``-1.0`` and it stays out of the mean, so
           neither a larger ``n_classes`` nor detections of such a class change the mAP. Without any foreground
           object the mAP is ``-1.0`` too.
@@ -81,6 +82,15 @@ def mean_average_precision(
     Examples:
         >>> boxes, labels, scores = torch.tensor([[100, 50, 150, 100.]]), torch.tensor([1]), torch.tensor([.7])
         >>> gt_boxes, gt_labels = torch.tensor([[100, 50, 150, 100.]]), torch.tensor([1])
+        >>> mean_average_precision([boxes], [labels], [scores], [gt_boxes], [gt_labels], 2)
+        (tensor(1.), {1: 1.0})
+        >>> # Clipping to the image can leave a box empty, which raises: drop it with its label and score first
+        >>> h, w = 100, 200
+        >>> boxes = torch.tensor([[210., 20., 240., 60.], [100., 50., 150., 100.]])
+        >>> labels, scores = torch.tensor([1, 1]), torch.tensor([.9, .7])
+        >>> boxes = torch.minimum(boxes.clamp(min=0), boxes.new_tensor([w, h, w, h]))
+        >>> keep = (boxes[:, 2:] > boxes[:, :2]).all(dim=1)
+        >>> boxes, labels, scores = boxes[keep], labels[keep], scores[keep]
         >>> mean_average_precision([boxes], [labels], [scores], [gt_boxes], [gt_labels], 2)
         (tensor(1.), {1: 1.0})
 
@@ -174,8 +184,8 @@ def mean_average_precision(
         if n_class_detections == 0:
             continue
 
-        # Sort detections in decreasing order of confidence/scores
-        pred_class_scores, sort_ind = torch.sort(pred_class_scores, dim=0, descending=True)  # (n_class_detections)
+        # Equal scores retain their input order so the backend cannot change which detection matches first.
+        sort_ind = torch.argsort(pred_class_scores, dim=0, descending=True, stable=True)
         pred_class_images = pred_class_images[sort_ind]  # (n_class_detections)
         pred_class_boxes = pred_class_boxes[sort_ind]  # (n_class_detections, 4)
 
@@ -213,7 +223,7 @@ def mean_average_precision(
             original_ind = ind + start
 
             # If the maximum overlap is greater than the threshold of 0.5, it's a match
-            if max_overlap.item() > threshold:
+            if max_overlap > threshold:
                 # If this object has already not been detected, it's a true positive
                 if gt_class_boxes_detected[original_ind] == 0:
                     gt_positives[d] = 1

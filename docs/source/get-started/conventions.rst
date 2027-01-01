@@ -635,7 +635,7 @@ Augmentations
   - Standalone ``RandomMosaic`` keeps the historical edge frame for bare keys.
     Use ``"bbox_xyxy_edge"`` or ``"bbox_edge"`` to keep that frame when moving the
     operation into a container. Both entry points agree on the four frame-named
-    box keys. Selected tensor boxes with zero width or height after clipping
+    box keys. Clipped tensor boxes with zero width or height
     export as zeros, even if they already had zero extent inside the window.
   - :class:`~kornia.augmentation.BoxFrameWarning` warns once per bare key and
     separately about mixed frames. Keep mixed keys when the inputs really do
@@ -712,12 +712,14 @@ Augmentations
 Randomness in augmentations
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-- Parameters are drawn from torch's global generator, on the CPU by default
-  whatever the image device, so ``torch.manual_seed`` reproduces a run for the
-  same configuration, inputs, device and dtype. There is no per-instance
-  ``generator=``: standard augmentation forwards warn and ignore unknown
-  keywords, ``generator=`` included, while mix forwards reject them
-  (`#4427 <https://github.com/kornia/kornia/issues/4427>`_). Under a
+- Parameters use torch's global generator unless ``set_generator(g)`` binds an explicit stream or a forward/
+  parameter-sampling call supplies ``generator=g``. The explicit stream is passed to random draws without
+  swapping or reseeding global state. The default ``None`` path retains its seeded draw order. Sampling is
+  normally on CPU whatever the image device; the generator must match the sampling device. Constructors
+  retain their existing signatures. For standard augmentations, unknown keyword overrides emit ``FutureWarning``
+  and are ignored; mix augmentations such as ``RandomMixUpV2`` forward their arguments directly and raise
+  ``TypeError`` for unknown names (`#4427 <https://github.com/kornia/kornia/issues/4427>`_). See
+  :doc:`/augmentation.base` for the supported surfaces and explicit-stream limitations. Under a
   :class:`torch.utils.data.DataLoader`, a ``worker_init_fn`` that reseeds
   every worker to the same value duplicates the augmentations across workers
   (see `Randomness in multi-process data loading

@@ -1,0 +1,1 @@
+`triangulate_points` now promotes both views' dtypes (`torch.promote_types(dtype1, dtype2)`) consistently across `svd`, `eigh`, and `cofactor`, restoring view-swap dtype symmetry on mixed-precision inputs (for example `float32`/`float64` and `float16`/`float32`).

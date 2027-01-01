@@ -105,8 +105,22 @@ document.addEventListener("DOMContentLoaded", function () {
 // narrow viewports, in the primary sidebar -- so both copies are decorated; the sidebar copy shows
 // the menus inline, since there is nothing to hover on a phone.
 document.addEventListener("DOMContentLoaded", function () {
-  // Sphinx stamps the path back to the doc root on every page.
-  const root = document.documentElement.getAttribute("data-content_root") || "";
+  // Sphinx stamps the path back to the doc root on every page, EXCEPT on 404.html served at
+  // arbitrary paths where data-content_root="./" would turn navbar links into relative 404 traps.
+  function docRoot() {
+    var root = document.documentElement.getAttribute("data-content_root") || "";
+    var is404 = typeof DOCUMENTATION_OPTIONS !== "undefined" && DOCUMENTATION_OPTIONS.pagename === "404";
+    if (is404 && (root === "./" || root === "")) {
+      var idx = document.querySelector('link[rel="index"]');
+      var idxHref = idx && idx.getAttribute("href");
+      if (idxHref && idxHref.charAt(0) === "/") {
+        return idxHref.replace(/[^/]*$/, "");
+      }
+      return "/en/stable/";
+    }
+    return root;
+  }
+  const root = docRoot();
   const href = (h) => (h.indexOf("://") !== -1 ? h : root + h + ".html");
 
   function externalIcon() {

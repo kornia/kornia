@@ -23,6 +23,7 @@ from typing import Iterable, List, Union
 import torch
 
 from kornia.core.check import KORNIA_CHECK_SAME_DEVICE
+from kornia.core.exceptions import TypeCheckError
 from kornia.core.utils import (
     _at_least_float32,
     _autocast_disabled,
@@ -59,6 +60,9 @@ class PinholeCamera:
           transform ``[R | t]`` (OpenCV / COLMAP semantics): :meth:`project` computes ``K (R X + t)`` of
           **world** points, and :meth:`unproject` returns **world** points. The functional API takes a ``3x3``
           ``K`` and no extrinsics, so it works in the **camera** frame.
+        - if either matrix is ``int32`` or ``int64``, both are stored as floating point. The other matrix's
+          floating dtype or, for two integer matrices, the default floating dtype sets the precision, with
+          a minimum of ``float32``. Image sizes keep their supplied dtype.
         - a caller's autocast region does not change :meth:`project` and :meth:`unproject`; in it, intrinsics and
           extrinsics that mix float32 and half dtypes run in float32. Under ``torch.compile`` on MPS it still does
           (torch ignores the nested guard there).
@@ -98,6 +102,10 @@ class PinholeCamera:
           containing the full 4x4 rotation-translation matrix, checked by the same predicate.
         height: torch.Tensor with shape ``(B)`` containing the image height.
         width: torch.Tensor with shape ``(B)`` containing the image width.
+
+    Raises:
+        TypeCheckError: if either matrix is boolean or an integer other than ``int32`` or ``int64``,
+          or an integer matrix is paired with a complex one.
 
     .. note::
         We assume that the class attributes are in batch form in order to take
@@ -139,11 +147,37 @@ class PinholeCamera:
         self._check_valid_shape(height, "height")
         self._check_valid_shape(width, "width")
         self._check_consistent_device([intrinsics, extrinsics, height, width])
-        # set class attributes
         self.height: torch.Tensor = height.clone()
         self.width: torch.Tensor = width.clone()
-        self._intrinsics: torch.Tensor = intrinsics.clone()
-        self._extrinsics: torch.Tensor = extrinsics.clone()
+
+        # Convert calibration from integer literals before scaling or composing K and E, including in
+        # DepthWarper. Half storage would round pixel coordinates before the first projection.
+        if (intrinsics.is_floating_point() or intrinsics.is_complex()) and (
+            extrinsics.is_floating_point() or extrinsics.is_complex()
+        ):
+            self._intrinsics = intrinsics.clone()
+            self._extrinsics = extrinsics.clone()
+        else:
+            for name, matrix in (("intrinsics", intrinsics), ("extrinsics", extrinsics)):
+                if not (
+                    matrix.is_floating_point() or matrix.is_complex() or matrix.dtype in (torch.int32, torch.int64)
+                ):
+                    raise TypeCheckError(
+                        f"Unsupported {name} dtype {matrix.dtype}. Expected floating point, complex, int32 or int64.",
+                        actual_type=matrix.dtype,
+                    )
+            if intrinsics.is_complex() or extrinsics.is_complex():
+                raise TypeCheckError(
+                    "Cannot pair integer and complex camera matrices. "
+                    f"Got intrinsics {intrinsics.dtype} and extrinsics {extrinsics.dtype}.",
+                    actual_type=intrinsics.dtype if intrinsics.is_complex() else extrinsics.dtype,
+                )
+            dtype = torch.promote_types(intrinsics.dtype, extrinsics.dtype)
+            if not dtype.is_floating_point:
+                dtype = torch.get_default_dtype()
+            dtype = torch.promote_types(dtype, torch.float32)
+            self._intrinsics = intrinsics.to(dtype=dtype, copy=True)
+            self._extrinsics = extrinsics.to(dtype=dtype, copy=True)
 
     @staticmethod
     def _check_valid(data_iter: Iterable[torch.Tensor]) -> bool:

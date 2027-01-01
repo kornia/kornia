@@ -40,6 +40,11 @@ class SmallSRNet(nn.Module):
     - Shi et al for increasing the resolution of an image by an upscale factor.
     Taken from https://pytorch.org/tutorials/advanced/super_resolution_with_onnxruntime.html.
 
+    With ``pretrained=False``, convolution weights are initialized orthogonally with ReLU gain for the
+    first three layers and unit gain for the output layer. On PyTorch builds without MPS QR support
+    (including 2.5.1 and 2.9.1), construct the untrained model on CPU and then move it to MPS with
+    ``SmallSRNet(3, pretrained=False).to("mps")``.
+
     The pretrained weights are that tutorial's, trained for ``upscale_factor=3``; with ``pretrained=True`` any other
     factor raises a size-mismatch :class:`RuntimeError`. Through :class:`~kornia.contrib.SmallSRBuilder` every input
     is first resized to 224 x 224, so the output there is ``224 * upscale_factor`` square.
@@ -60,7 +65,15 @@ class SmallSRNet(nn.Module):
             self.eval()
         else:
             with torch.no_grad():
-                weight_init(self)
+                for layer in (self.conv1, self.conv2, self.conv3, self.conv4):
+                    # Only the first three convolutions feed a ReLU, even when conv4 has 64 outputs (8x).
+                    gain = 1.0 if layer is self.conv4 else nn.init.calculate_gain("relu")
+                    # The QR decomposition in orthogonal_ requires at least float32.
+                    weight = layer.weight
+                    if weight.dtype in (torch.float16, torch.bfloat16):
+                        weight.copy_(nn.init.orthogonal_(weight.float(), gain))
+                    else:
+                        nn.init.orthogonal_(weight, gain)
 
     def load_from_file(self, path_file: str) -> None:
         """Load pretrained super-resolution weights and switch the module to evaluation mode.
@@ -107,17 +120,6 @@ class SmallSRNet(nn.Module):
         x = self.relu(self.conv2(x))
         x = self.relu(self.conv3(x))
         return self.pixel_shuffle(self.conv4(x))
-
-
-def weight_init(module: nn.Module) -> None:
-    """Initialize model weights for Conv2d layers."""
-    if isinstance(module, nn.Conv2d):
-        # Use orthogonal initialization with gain for all conv layers
-        # conv4 (the last layer before pixel shuffle) uses default gain
-        if module.out_channels in {64, 32}:  # conv1, conv2, conv3
-            torch.nn.init.orthogonal_(module.weight, torch.nn.init.calculate_gain("relu"))
-        else:  # conv4 (upscale_factor**2 channels)
-            torch.nn.init.orthogonal_(module.weight)
 
 
 class SmallSRNetWrapper(nn.Module):
