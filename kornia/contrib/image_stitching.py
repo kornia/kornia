@@ -39,7 +39,8 @@ class ImageStitcher(nn.Module):
         - ``matcher`` is a :class:`~kornia.feature.LoFTR` or a :class:`~kornia.feature.LocalFeatureMatcher`, which gets
           grayscale copies of the images; any other matcher raises ``NotImplementedError``.
         - The panorama has the first image's height: content that maps left of its first column, or above or below
-          its rows, is lost. Every sample needs 4 matches, or a ``RuntimeError`` names the sample.
+          its rows, is lost. Each sample needs at least 4 matches. The default RANSAC estimator needs more than
+          4 inliers. A ``RuntimeError`` names the sample if it has too few matches or RANSAC finds no consensus.
         - ``"naive"`` blending keeps the warped image wherever it covers a pixel completely, so in an overlap the right
           image replaces the left one; a pixel it covers only in part keeps the panorama's value.
         - ``W_pano`` is at most the sum of the widths: the result drops the empty trailing columns, those after the
@@ -93,8 +94,8 @@ class ImageStitcher(nn.Module):
         if estimator == "ransac":
             self.ransac = RANSAC("homography")
 
-    def _estimate_homography(self, keypoints1: torch.Tensor, keypoints2: torch.Tensor) -> torch.Tensor:
-        """Estimate homography by the matched keypoints.
+    def _estimate_homography(self, keypoints1: torch.Tensor, keypoints2: torch.Tensor) -> Optional[torch.Tensor]:
+        """Estimate the homography from matched keypoints, or return None if RANSAC finds no consensus.
 
         Args:
             keypoints1: matched keypoint set from an image, shaped as ``(N, 2)``.
@@ -106,7 +107,10 @@ class ImageStitcher(nn.Module):
                 keypoints2[None], keypoints1[None], torch.ones_like(keypoints1[None, :, 0])
             )
         elif self.estimator == "ransac":
-            homo, _ = self.ransac(keypoints2, keypoints1)
+            homo, inliers = self.ransac(keypoints2, keypoints1)
+            # RANSAC returns a zero matrix and an all-false mask when it cannot fit a supported model.
+            if not inliers.any():
+                return None
             homo = homo[None]
         else:
             raise NotImplementedError(f"Unsupported estimator {self.estimator}. Use `ransac` or `vanilla` instead.")
@@ -123,8 +127,9 @@ class ImageStitcher(nn.Module):
             **kwargs: the matcher output, with ``keypoints0``, ``keypoints1`` and ``batch_indexes``.
 
         Raises:
-            RuntimeError: if a sample has fewer than 4 matches (the error names the sample), if a batch index is outside
-                the batch (the error names the index), or if there are no matches and ``batch_size`` is not given.
+            RuntimeError: if a sample has fewer than 4 matches or RANSAC finds no consensus (the error names the
+                sample), if a batch index is outside the batch (the error names the index), or if there are no
+                matches and ``batch_size`` is not given.
         """
         kp1, kp2, idx = kwargs["keypoints0"], kwargs["keypoints1"], kwargs["batch_indexes"]
         if batch_size is None:
@@ -145,7 +150,12 @@ class ImageStitcher(nn.Module):
             n_i = int(sel.sum().item())
             if n_i < 4:
                 raise RuntimeError(f"Compute homography failed for sample {i}: {n_i} matches, a homography needs 4.")
-        homos = [self._estimate_homography(kp1[sel], kp2[sel]) for sel in selections]
+        homos = []
+        for i, sel in enumerate(selections):
+            homo = self._estimate_homography(kp1[sel], kp2[sel])
+            if homo is None:
+                raise RuntimeError(f"Compute homography failed for sample {i}: RANSAC found no consensus.")
+            homos.append(homo)
         return torch.cat(homos)
 
     def blend_image(self, src_img: torch.Tensor, dst_img: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
