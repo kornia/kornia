@@ -226,23 +226,24 @@ class AdaptiveDiscriminatorAugmentation(AugmentationSequential):
         else:
             self.p = min(self.p + self.adjustment_speed, self.max_p)
 
-    def get_extra_state(self) -> Dict[str, Any]:
+    def get_extra_state(self) -> torch.Tensor:
         """Return the adapted state, so ``state_dict()`` keeps it when training is checkpointed and resumed.
 
         ``p``, ``real_acc_ema`` and the update counter are plain Python numbers, which ``state_dict()`` would otherwise
-        drop: a resumed run would restart from ``initial_p``.
+        drop: a resumed run would restart from ``initial_p``. They are returned as one float32 tensor, because
+        consumers of a state dict, such as the TorchScript-based ONNX exporter, expect every entry to be a tensor.
         """
-        return {"p": self.p, "real_acc_ema": self.real_acc_ema, "num_calls": self._num_calls}
+        return torch.tensor([self.p, self.real_acc_ema, self._num_calls], dtype=torch.float32)
 
-    def set_extra_state(self, state: Dict[str, Any]) -> None:
+    def set_extra_state(self, state: torch.Tensor) -> None:
         """Restore the adapted state saved by :meth:`get_extra_state`.
 
         The restored ``p`` is clamped to this instance's ``max_p``, which stays authoritative, as it does for
         ``initial_p`` in the constructor.
         """
-        self.p = min(state["p"], self.max_p)
-        self.real_acc_ema = state["real_acc_ema"]
-        self._num_calls = state["num_calls"]
+        p, self.real_acc_ema, num_calls = state.tolist()
+        self.p = min(p, self.max_p)
+        self._num_calls = int(num_calls)
 
     def _load_from_state_dict(self, state_dict: Dict[str, Any], prefix: str, *args: Any, **kwargs: Any) -> None:
         # Checkpoints saved before the adapted state was stored have no ``_extra_state`` entry. Keep the current values

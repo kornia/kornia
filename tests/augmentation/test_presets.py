@@ -182,13 +182,18 @@ class TestAdaptiveDiscriminatorAugmentation(PresetTests):
         assert ada.p != 0.1
         resumed = AdaptiveDiscriminatorAugmentation(initial_p=0.1, update_every=2, ema_lambda=0)
         resumed.load_state_dict(ada.state_dict())
-        assert resumed.p == ada.p
-        assert resumed.real_acc_ema == ada.real_acc_ema
+        self.assert_close(resumed.p, ada.p)
+        self.assert_close(resumed.real_acc_ema, ada.real_acc_ema)
         assert resumed._num_calls == ada._num_calls
         # the restored update counter carries on: one more call reaches ``update_every`` exactly as in ``ada``
         ada.update(real_acc=ada.target_real_acc + 0.1)
         resumed.update(real_acc=resumed.target_real_acc + 0.1)
-        assert resumed.p == ada.p
+        self.assert_close(resumed.p, ada.p)
+
+    def test_state_dict_holds_tensors_only(self):
+        # The TorchScript-based ONNX exporter detaches every entry, and safetensors refuses anything but tensors.
+        state_dict = torch.nn.Sequential(AdaptiveDiscriminatorAugmentation()).state_dict()
+        assert all(isinstance(value, torch.Tensor) for value in state_dict.values())
 
     def test_state_dict_restored_p_is_clamped_to_max_p(self):
         # The destination's ``max_p`` stays authoritative: a checkpoint saved under a higher limit must not push the
@@ -205,7 +210,7 @@ class TestAdaptiveDiscriminatorAugmentation(PresetTests):
         state_dict.pop("_extra_state", None)
         ada = AdaptiveDiscriminatorAugmentation(initial_p=0.3)
         ada.load_state_dict(state_dict)
-        assert ada.p == 0.3
+        self.assert_close(ada.p, 0.3)
 
     def test_nested_state_dict_without_adapted_state_still_loads(self):
         # The same for ADA inside a larger model: its entry is prefixed, and strict loading must still accept it.
@@ -213,7 +218,7 @@ class TestAdaptiveDiscriminatorAugmentation(PresetTests):
         assert state_dict.pop("0._extra_state", None) is not None
         model = torch.nn.Sequential(AdaptiveDiscriminatorAugmentation(initial_p=0.3))
         model.load_state_dict(state_dict, strict=True)
-        assert model[0].p == 0.3
+        self.assert_close(model[0].p, 0.3)
 
     @pytest.mark.parametrize("route", ["call", "forward_data_keys", "init_data_keys"])
     def test_dict_input(self, device, dtype, route):
