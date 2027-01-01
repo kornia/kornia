@@ -901,13 +901,14 @@ def adjust_log(image: torch.Tensor, gain: float = 1, inv: bool = False, clip_out
     _check_floating_image(image, "adjust_log")
     KORNIA_CHECK_IS_TENSOR(image, "Expected shape (*, H, W)")
 
+    image_dtype = image.dtype
+    # Explicit comparisons keep the scripted dtype guard exportable to ONNX.
+    if image.dtype == torch.float16 or image.dtype == torch.bfloat16:  # noqa: PLR1714
+        image = image.float()
     if inv:
-        img_adjust = (2**image - 1) * gain
+        # Avoid subtracting one from a value rounded to one in the shadows.
+        img_adjust = torch.expm1(image * log(2.0)).to(image_dtype) * gain
     else:
-        image_dtype = image.dtype
-        # Explicit comparisons keep the scripted dtype guard exportable to ONNX.
-        if image.dtype == torch.float16 or image.dtype == torch.bfloat16:  # noqa: PLR1714
-            image = image.float()
         img_adjust = (torch.log1p(image) / log(2.0)).to(image_dtype) * gain
 
     # truncate between pixel values
