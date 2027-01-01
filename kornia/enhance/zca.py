@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import math
 from typing import List, Optional, Tuple
 
 import torch
@@ -23,6 +24,13 @@ from torch import nn
 from kornia.core.utils import _autocast_disabled, _torch_svd_cast
 
 __all__ = ["ZCAWhitening", "linear_transform", "zca_mean", "zca_whiten"]
+
+
+def _check_eps(eps: float) -> None:
+    if not isinstance(eps, float):
+        raise TypeError(f"eps type is not a float. Got {type(eps)}")
+    if not math.isfinite(eps) or eps < 0.0:
+        raise ValueError(f"eps must be finite and non-negative. Got {eps}")
 
 
 class ZCAWhitening(nn.Module):
@@ -52,10 +60,14 @@ class ZCAWhitening(nn.Module):
 
     Args:
         dim: sample axis.
-        eps: value added to the eigenvalues before the inverse square root.
+        eps: non-negative finite value added to the eigenvalues before the inverse square root.
         unbiased: divide the covariance by :math:`N - 1` if ``True``, by :math:`N` otherwise.
         detach_transforms: detach the fitted tensors from the graph, so gradients do not flow through the fit.
         compute_inv: also compute the inverse transform that ``inverse_transform`` needs.
+
+    Raises:
+        TypeError: If ``eps`` is not a ``float``.
+        ValueError: If ``eps`` is negative or non-finite.
 
     Shape:
         - x: tensor ``(D_0, ..., D_dim, ..., D_N)`` whose axis ``dim`` indexes the samples.
@@ -99,6 +111,7 @@ class ZCAWhitening(nn.Module):
         compute_inv: bool = False,
     ) -> None:
         super().__init__()
+        _check_eps(eps)
 
         self.dim = dim
         self.eps = eps
@@ -246,15 +259,16 @@ def zca_mean(
         inp: data tensor with shape ``(D_0, ..., D_dim, ..., D_N)``.
         dim: sample axis.
         unbiased: divide the covariance by :math:`N - 1` if ``True``, by :math:`N` otherwise.
-        eps: value added to the eigenvalues before the inverse square root.
+        eps: non-negative finite value added to the eigenvalues before the inverse square root.
         return_inverse: also return the inverse transform.
 
     Returns:
         Tuple ``(T, mean, T_inv)``.
 
     Raises:
-        ValueError: If the sample dimension has fewer than two entries with ``unbiased=True``, or none with
-            ``unbiased=False``.
+        TypeError: If ``eps`` is not a ``float``.
+        ValueError: If ``eps`` is negative or non-finite, or if the sample dimension has fewer than two entries with
+            ``unbiased=True`` or none with ``unbiased=False``.
 
     See Also:
         - :class:`ZCAWhitening`: stores the fit and applies it.
@@ -272,8 +286,7 @@ def zca_mean(
     if not isinstance(inp, torch.Tensor):
         raise TypeError(f"Input type is not a torch.Tensor. Got {type(inp)}")
 
-    if not isinstance(eps, float):
-        raise TypeError(f"eps type is not a float. Got{type(eps)}")
+    _check_eps(eps)
 
     if not isinstance(unbiased, bool):
         raise TypeError(f"unbiased type is not bool. Got{type(unbiased)}")
@@ -376,14 +389,15 @@ def zca_whiten(inp: torch.Tensor, dim: int = 0, unbiased: bool = True, eps: floa
         inp: data tensor with shape ``(D_0, ..., D_dim, ..., D_N)``.
         dim: sample axis.
         unbiased: divide the covariance by :math:`N - 1` if ``True``, by :math:`N` otherwise.
-        eps: value added to the eigenvalues before the inverse square root.
+        eps: non-negative finite value added to the eigenvalues before the inverse square root.
 
     Returns:
         Whitened tensor with the shape of ``inp``.
 
     Raises:
-        ValueError: If the sample dimension has fewer than two entries with ``unbiased=True``, or none with
-            ``unbiased=False``.
+        TypeError: If ``eps`` is not a ``float``.
+        ValueError: If ``eps`` is negative or non-finite, or if the sample dimension has fewer than two entries with
+            ``unbiased=True`` or none with ``unbiased=False``.
 
     See Also:
         - :class:`ZCAWhitening`: fits once and whitens other data, and inverts the transform.
@@ -400,8 +414,7 @@ def zca_whiten(inp: torch.Tensor, dim: int = 0, unbiased: bool = True, eps: floa
     if not isinstance(inp, torch.Tensor):
         raise TypeError(f"Input type is not a torch.Tensor. Got {type(inp)}")
 
-    if not isinstance(eps, float):
-        raise TypeError(f"eps type is not a float. Got{type(eps)}")
+    _check_eps(eps)
 
     if not isinstance(unbiased, bool):
         raise TypeError(f"unbiased type is not bool. Got{type(unbiased)}")
