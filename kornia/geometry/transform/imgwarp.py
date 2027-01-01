@@ -342,10 +342,18 @@ def _warp_perspective_grid(
     # even when every entry, the sampling positions and their gradients are finite.
     if M.is_floating_point():
         M = M / _unit_projective_scale(M)
+    elif not M.is_complex():
+        raise RuntimeError(f"Expected a floating point transform, got {M.dtype}.")
 
-    dst_norm_trans_src_norm: torch.Tensor = normalize_homography(
-        M, (H, W), (h_out, w_out), align_corners=align_corners
-    )  # Bx3x3
+    # The value of normalize_homography(M, (H, W), dsize), with its two matrix products as elementwise products and a
+    # sum. torch.compile fuses these with the code below. Each ``@`` is a separate BLAS call, and its backward
+    # multiplies by a transposed matrix, which cuBLAS runs several times slower than a plain product on a batch of 3x3
+    # matrices. A half matrix is normalized in float32 and rounded once, as there.
+    h = M.float() if M.dtype in (torch.float16, torch.bfloat16) else M
+    src_norm = normal_transform_pixel(H, W, device=h.device, dtype=h.dtype, align_corners=align_corners)
+    dst_norm = normal_transform_pixel(h_out, w_out, device=h.device, dtype=h.dtype, align_corners=align_corners)
+    h = (h[:, :, :, None] * _inverse_3x3_closed_form(src_norm)[:, None]).sum(2)
+    dst_norm_trans_src_norm = (dst_norm[:, :, :, None] * h[:, None]).sum(2).to(M.dtype)  # Bx3x3
 
     # Closed-form 3x3 inverse (pure arithmetic) instead of ``torch.linalg.inv``: numerically
     # equivalent for these well-conditioned transforms, and it runs where the LAPACK/cusolver
