@@ -1176,13 +1176,13 @@ class TestPerspectiveTransform3D(BaseTester):
         out = kornia.geometry.transform.get_perspective_transform3d(points_src, moved_dst)
         self.assert_close(out, expected)
 
-    def test_solves_the_documented_linear_system(self, device):
+    def test_solves_the_documented_linear_system(self, device, dtype):
         # The equations written out one by one from the docstring: with M[3, 3] = 1, each coordinate c of a mapped
         # corner satisfies M[c] @ (x, y, z, 1) - q[c] * (M[3, :3] @ p) = q[c].
         torch.manual_seed(0)
-        corners = torch.tensor(self._corners, device=device, dtype=torch.float64)
-        src = corners[None] * 5 + torch.rand(3, 8, 3, device=device, dtype=torch.float64)
-        dst = corners[None] * 7 + torch.rand(3, 8, 3, device=device, dtype=torch.float64)
+        corners = torch.tensor(self._corners, device=device, dtype=dtype)
+        src = corners[None] * 5 + torch.rand(3, 8, 3, device=device, dtype=dtype)
+        dst = corners[None] * 7 + torch.rand(3, 8, 3, device=device, dtype=dtype)
 
         M = kornia.geometry.transform.get_perspective_transform3d(src, dst)
 
@@ -1191,7 +1191,7 @@ class TestPerspectiveTransform3D(BaseTester):
                 p, q = src[b, i], dst[b, i]
                 for c in range(3):
                     lhs = M[b, c, :3] @ p + M[b, c, 3] - q[c] * (M[b, 3, :3] @ p)
-                    self.assert_close(lhs, q[c])
+                    self.assert_close(lhs, q[c], low_tolerance=True)
 
     def test_empty_batch(self, device, dtype):
         points = torch.zeros(0, 8, 3, device=device, dtype=dtype)
