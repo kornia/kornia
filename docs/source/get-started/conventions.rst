@@ -561,9 +561,9 @@ Augmentations
   intensity and non-rigid children are skipped, so their effect
   stays. Tensor box outputs are axis-aligned enclosures, so a rotation round
   trip does not restore a box.
-- :class:`kornia.augmentation.RandomThinPlateSpline` moves keypoints and boxes with the image.
-  A pipeline that contains :class:`kornia.augmentation.RandomElasticTransform`,
-  :class:`kornia.augmentation.RandomGridDistortion` or
+- :class:`kornia.augmentation.RandomElasticTransform` and
+  :class:`kornia.augmentation.RandomThinPlateSpline` move keypoints and boxes with the image.
+  A pipeline that contains :class:`kornia.augmentation.RandomGridDistortion` or
   :class:`kornia.augmentation.RandomFisheye` raises ``NotImplementedError`` on
   a keypoint or box data key, even at ``p=0``. Elastic, grid distortion and
   fisheye warps support masks. Fisheye uses nearest sampling with zero padding
@@ -1531,7 +1531,7 @@ Quick self-review for generated code, most common first:
 15. Assuming one rotation direction across the augmentations — a positive
     ``degrees`` on ``RandomAffine`` turns the image clockwise, on
     ``RandomRotation`` counter-clockwise.
-16. Expecting ``RandomElasticTransform`` or ``RandomFisheye`` to move boxes
+16. Expecting ``RandomFisheye`` or ``RandomGridDistortion`` to move boxes
     and keypoints with the image — they raise on those keys.
 17. Feeding mean/std-normalized or otherwise out-of-``[0, 1]`` tensors
     through a range-dependent intensity augmentation — input clamping discards

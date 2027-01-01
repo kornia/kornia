@@ -52,9 +52,9 @@ Kornia augmentations generally follow a `sample-apply` routine.
   `RigidAffineAugmentationBase2D` subclasses, recomputing it from replayed ``params`` that the child did not last
   apply to an image or that were edited since. Inference tensors have no version counter. An in-place edit of an ordinary saved inference parameter is not seen;
   replace that tensor instead. Explicit inference parameter overrides are copied and compared on eager replay.
-  `RandomThinPlateSpline` has dedicated keypoint and box handlers without a matrix. A forward call through
-  a pipeline containing `RandomElasticTransform` or `RandomFisheye` refuses keypoint and box data keys.
-  The container does not call the box and
+  `RandomElasticTransform` and `RandomThinPlateSpline` have dedicated keypoint and box handlers without a matrix. A
+  forward call through a pipeline containing `RandomFisheye` or `RandomGridDistortion` refuses keypoint and box data
+  keys. The container does not call the box and
   keypoint handlers of a custom child that subclasses `AugmentationBase2D` directly, so those keys come back
   unchanged; subclass `GeometricAugmentationBase2D` to move them
   (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).

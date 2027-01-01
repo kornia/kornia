@@ -3902,10 +3902,8 @@ class TestConventionAugmentationSequential(BaseTester):
 
     @staticmethod
     def _non_rigid_warp(augmentation, p, device, dtype):
-        if augmentation == "RandomElasticTransform":
-            return K.RandomElasticTransform(p=p)
-        if augmentation == "RandomThinPlateSpline":
-            return K.RandomThinPlateSpline(p=p)
+        if augmentation == "RandomGridDistortion":
+            return K.RandomGridDistortion(p=p)
         return K.RandomFisheye(
             torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
             torch.tensor([-0.3, 0.3], device=device, dtype=dtype),
@@ -3913,7 +3911,7 @@ class TestConventionAugmentationSequential(BaseTester):
             p=p,
         )
 
-    @pytest.mark.parametrize("augmentation", ["RandomElasticTransform", "RandomFisheye"])
+    @pytest.mark.parametrize("augmentation", ["RandomFisheye", "RandomGridDistortion"])
     @pytest.mark.parametrize("data_key", ["keypoints", "bbox", "bbox_xyxy", "bbox_xywh"])
     @pytest.mark.parametrize("p", [0.0, 1.0])
     def test_non_rigid_augmentation_refuses_keypoints_and_boxes_4420(self, augmentation, data_key, p, device, dtype):
@@ -3939,7 +3937,7 @@ class TestConventionAugmentationSequential(BaseTester):
         # the warp, yet the call raises, so a pipeline cannot pass on some batches and fail on others. A warp one
         # container down, or applied frame by frame, is refused too.
         flip = K.RandomHorizontalFlip(p=1.0)
-        warp = K.RandomElasticTransform(p=1.0)
+        warp = self._non_rigid_warp("RandomFisheye", 1.0, device, dtype)
         image = torch.rand(2, 3, 6, 8, device=device, dtype=dtype)
         keypoints = torch.tensor([[[1.0, 2.0]], [[3.0, 4.0]]], device=device, dtype=dtype)
         if arrangement == "random_apply":
@@ -3952,12 +3950,14 @@ class TestConventionAugmentationSequential(BaseTester):
             aug = K.AugmentationSequential(K.VideoSequential(flip, warp), data_keys=["input", "keypoints"])
             image = torch.rand(2, 3, 3, 6, 8, device=device, dtype=dtype)
             keypoints = keypoints.unsqueeze(1).expand(2, 3, 1, 2).clone()
-        with pytest.raises(NotImplementedError, match=r"RandomElasticTransform does not support keypoints.*4420"):
+        with pytest.raises(NotImplementedError, match=r"RandomFisheye does not support keypoints.*4420"):
             aug(image, keypoints)
 
     def test_non_rigid_refusal_lists_every_unhandled_augmentation_4420(self):
         # The container moves keypoints and boxes through these children only; a shipped 2D augmentation outside them
         # would return the coordinates unchanged, so it must be refused.
+        from kornia.augmentation.container.ops import _POINT_WARPS
+
         handled = (
             K.RigidAffineAugmentationBase2D,
             K.IntensityAugmentationBase2D,
@@ -3972,14 +3972,365 @@ class TestConventionAugmentationSequential(BaseTester):
             and cls is not K.AugmentationBase2D
             and not issubclass(cls, handled)
         }
-        assert unhandled == set(_NON_RIGID_WARPS)
+        assert unhandled == set(_NON_RIGID_WARPS) | set(_POINT_WARPS)
+        assert not set(_NON_RIGID_WARPS) & set(_POINT_WARPS)
 
-    def test_elastic_box_hook_refuses_boxes_4420(self, device, dtype):
-        # A direct call reaches the hook that used to return the boxes unchanged.
-        aug = K.RandomElasticTransform(p=1.0)
-        boxes = Boxes.from_tensor(torch.tensor([[[0.0, 0.0, 3.0, 2.0]]], device=device, dtype=dtype))
-        with pytest.raises(NotImplementedError, match=r"RandomElasticTransform does not support box inputs.*4420"):
-            aug.apply_transform_box(boxes, {}, aug.flags)
+    @staticmethod
+    def _elastic_reference_box(corners, noise, flags, pixel_centre):
+        # 32 points per edge through the point solver, then the clipped axis-aligned box around them.
+        from kornia.geometry.transform.elastic_transform import _elastic_transform_points2d
+
+        steps = torch.arange(32, device=corners.device, dtype=corners.dtype) / 32
+        edges = corners.roll(-1, dims=-2) - corners
+        samples = (corners[..., None, :] + steps[:, None] * edges[..., None, :]).reshape(corners.shape[0], -1, 2)
+        offset = 0.0 if pixel_centre else 0.5
+        moved = _elastic_transform_points2d(
+            samples - offset, noise, flags["kernel_size"], flags["sigma"], flags["alpha"], flags["align_corners"]
+        )
+        moved = moved + offset
+        height, width = noise.shape[-2:]
+        start = offset - 0.5
+        low, high = moved.amin(dim=-2), moved.amax(dim=-2)
+        return torch.stack(
+            [
+                low[:, 0].clamp(start, width + start),
+                low[:, 1].clamp(start, height + start),
+                high[:, 0].clamp(start, width + start),
+                high[:, 1].clamp(start, height + start),
+            ],
+            dim=-1,
+        )
+
+    @pytest.mark.parametrize("data_key", ["keypoints", "bbox", "bbox_xyxy", "bbox_xywh", "boxes_object"])
+    def test_elastic_moves_every_coordinate_key_4420(self, data_key, device, dtype):
+        if dtype in (torch.float16, torch.bfloat16):
+            pytest.skip("the reference solve runs in the dtype of the points")
+        from kornia.geometry.transform.elastic_transform import _elastic_transform_points2d
+
+        torch.manual_seed(2)
+        elastic = K.RandomElasticTransform(kernel_size=(15, 15), sigma=(3.0, 3.0), alpha=(3.0, 3.0), p=1.0)
+        key = "bbox_xyxy" if data_key == "boxes_object" else data_key
+        aug = K.AugmentationSequential(elastic, data_keys=["input", key])
+        image = torch.rand(2, 3, 32, 40, device=device, dtype=dtype)
+        xyxy = torch.tensor([[[4.0, 5.0, 20.0, 18.0]], [[10.0, 8.0, 36.0, 28.0]]], device=device, dtype=dtype)
+        if data_key == "keypoints":
+            data = torch.tensor([[[5.5, 6.5], [20.0, 9.0]], [[14.0, 9.0], [30.5, 21.0]]], device=device, dtype=dtype)
+        elif data_key == "bbox":
+            x0, y0, x1, y1 = xyxy[:, 0].unbind(-1)
+            data = torch.stack([x0, y0, x1, y0, x1, y1, x0, y1], dim=-1).reshape(2, 1, 4, 2)
+        elif data_key == "bbox_xyxy":
+            data = xyxy
+        elif data_key == "bbox_xywh":
+            data = torch.cat([xyxy[..., :2], xyxy[..., 2:] - xyxy[..., :2]], dim=-1)
+        else:
+            data = Boxes.from_tensor(xyxy)
+        before = data.clone()
+        output = aug(image, data)[1]
+        noise = aug._params[0].data["noise"]
+        flags = elastic.flags
+        if data_key == "keypoints":
+            expected = _elastic_transform_points2d(
+                data, noise, flags["kernel_size"], flags["sigma"], flags["alpha"], flags["align_corners"]
+            )
+            self.assert_close(output, expected)
+            assert (output - data).abs().max() > 0.1
+        else:
+            pixel_centre = data_key in ("bbox", "bbox_xyxy")
+            rows = []
+            for row in range(2):
+                x0, y0, x1, y1 = xyxy[row, 0].tolist()
+                corners = torch.tensor([[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]], device=device, dtype=dtype)
+                rows.append(self._elastic_reference_box(corners, noise[row : row + 1], flags, pixel_centre))
+            expected = torch.cat(rows)
+            if data_key == "bbox":
+                actual = torch.cat([output[:, 0, 0], output[:, 0, 2]], dim=-1)
+            elif data_key == "bbox_xywh":
+                actual = torch.cat([output[:, 0, :2], output[:, 0, :2] + output[:, 0, 2:]], dim=-1)
+            elif data_key == "boxes_object":
+                actual = output.to_tensor("xyxy")[:, 0]
+            else:
+                actual = output[:, 0]
+            self.assert_close(actual, expected, rtol=0, atol=1e-3)
+            assert (actual - xyxy[:, 0]).abs().max() > 0.1
+        # The call never writes into the caller's coordinates.
+        untouched = data.data if isinstance(data, Boxes) else data
+        self.assert_close(untouched, before.data if isinstance(before, Boxes) else before, rtol=0, atol=0)
+
+    @pytest.mark.parametrize(
+        "key, right, outside",
+        [
+            ("bbox_xyxy", 15.5, [15.5, 2.0, 15.5, 6.0]),
+            ("bbox_xyxy_index", 15.5, [0.0, 0.0, 0.0, 0.0]),
+            ("bbox_xyxy_edge", 16.0, [0.0, 0.0, 0.0, 0.0]),
+        ],
+    )
+    def test_elastic_clips_boxes_to_the_image_in_their_frame_4420(self, key, right, outside, device, dtype):
+        if dtype in (torch.float16, torch.bfloat16):
+            pytest.skip("pins a value tighter than the resolution of a half dtype")
+        elastic = K.RandomElasticTransform(kernel_size=(1, 1), sigma=(1.0, 1.0), alpha=(1.0, 1.0), p=1.0)
+        aug = K.AugmentationSequential(elastic, data_keys=["input", key])
+        image = torch.rand(1, 3, 16, 16, device=device, dtype=dtype)
+        noise = torch.zeros(1, 2, 16, 16, device=device, dtype=dtype)
+        noise[:, 0] = -3 / 8  # content moves 3 px to the right
+        params = aug.forward_parameters(image.shape)
+        params[0].data["noise"] = noise
+        box = torch.tensor([[[10.0, 2.0, 15.0, 6.0], [13.5, 2.0, 15.0, 6.0]]], device=device, dtype=dtype)
+        # Only a bare key keeps a box moved wholly outside, on the border with zero width.
+        _, output = aug(image, box, params=params)
+        expected = torch.tensor([[[13.0, 2.0, right, 6.0], outside]], device=device, dtype=dtype)
+        self.assert_close(output, expected, rtol=0, atol=1e-4)
+
+    def test_elastic_clips_a_pickled_inclusive_box_to_the_pixel_centres_4420(self, device, dtype):
+        # A Boxes object pickled before #6710 holds inclusive corners, which end on the last pixel centre.
+        elastic = K.RandomElasticTransform(kernel_size=(1, 1), sigma=(1.0, 1.0), alpha=(1.0, 1.0), p=1.0)
+        noise = torch.zeros(1, 2, 16, 16, device=device, dtype=dtype)
+        noise[:, 0] = -3 / 8  # content moves 3 px to the right
+        params = {"noise": noise, "batch_prob": torch.ones(1, device=device, dtype=dtype)}
+        corners = torch.tensor([[[[10.0, 2.0], [15.0, 2.0], [15.0, 6.0], [10.0, 6.0]]]], device=device, dtype=dtype)
+        moved = elastic.transform_boxes(Boxes._wrap(corners, "xyxy_plus", inclusive=True), params, elastic.flags)
+        expected = torch.tensor([[[13.0, 2.0, 15.0, 6.0]]], device=device, dtype=dtype)
+        self.assert_close(moved.to_tensor("xyxy_plus"), expected, rtol=0, atol=1e-4)
+
+    @pytest.mark.parametrize("align_corners", [False, True])
+    def test_elastic_frames_agree_on_one_draw_6710(self, align_corners, device, dtype):
+        # The same annotations written in the edge and in the pixel-centre frame move alike through one draw, half a
+        # pixel apart, also where the image clips a box, as they do through an affine matrix.
+        if dtype in (torch.float16, torch.bfloat16):
+            pytest.skip("compares positions tighter than the resolution of a half dtype")
+        torch.manual_seed(0)
+        elastic = K.RandomElasticTransform(
+            kernel_size=(15, 15), sigma=(3.0, 3.0), alpha=(3.0, 3.0), align_corners=align_corners, p=1.0
+        )
+        image = torch.rand(2, 1, 48, 64, device=device, dtype=dtype)
+        params = K.AugmentationSequential(elastic, data_keys=["input"]).forward_parameters(image.shape)
+
+        def move(key, data):
+            return K.AugmentationSequential(elastic, data_keys=["input", key])(image, data, params=params)[1]
+
+        points = torch.tensor([[[5.0, 6.0], [31.0, 20.0], [62.5, 46.0]]], device=device, dtype=dtype).expand(2, 3, 2)
+        moved = move("keypoints", points)
+        self.assert_close(move("keypoints_edge", points + 0.5) - 0.5, moved, rtol=0, atol=1e-3)
+        assert (moved - points).abs().max() > 0.5
+
+        # The second box crosses the right and bottom borders.
+        xyxy = torch.tensor([[[10.0, 12.0, 30.0, 40.0], [50.0, 35.0, 63.5, 47.5]]], device=device, dtype=dtype)
+        xyxy = xyxy.expand(2, 2, 4)
+        corners = xyxy[..., [0, 1, 2, 1, 2, 3, 0, 3]].reshape(2, 2, 4, 2)
+        edge = move("bbox_xyxy_edge", xyxy + 0.5)
+        assert (edge[:, 1, 2:] == torch.tensor([64.0, 48.0], device=device, dtype=dtype)).any()
+        for key in ("bbox_xyxy_index", "bbox_xyxy"):
+            self.assert_close(move(key, xyxy) + 0.5, edge, rtol=0, atol=1e-3)
+        for key, shift in (("bbox_edge", 0.5), ("bbox_index", 0.0), ("bbox", 0.0)):
+            actual = move(key, corners + shift)[..., [0, 2], :].flatten(-2) + 0.5 - shift
+            self.assert_close(actual, edge, rtol=0, atol=1e-3)
+
+    @pytest.mark.parametrize("key", ["bbox_edge", "bbox_index"])
+    def test_elastic_boxes_take_any_vertex_order_6710(self, key, device, dtype):
+        # Read in the given order, a crossed quadrilateral has its diagonals in place of two edges.
+        torch.manual_seed(0)
+        elastic = K.RandomElasticTransform(kernel_size=(15, 15), sigma=(3.0, 3.0), alpha=(3.0, 3.0), p=1.0)
+        aug = K.AugmentationSequential(elastic, data_keys=["input", key])
+        image = torch.rand(1, 1, 48, 64, device=device, dtype=dtype)
+        box = torch.tensor([[[[10.0, 12.0], [40.0, 12.0], [40.0, 40.0], [10.0, 40.0]]]], device=device, dtype=dtype)
+        expected = aug(image, box)[1]
+        for order in ([0, 2, 1, 3], [3, 1, 0, 2], [2, 3, 0, 1]):
+            self.assert_close(aug(image, box[:, :, order], params=aug._params)[1], expected, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("arrangement", ["nested", "video"])
+    def test_elastic_keypoints_in_nested_and_video_containers_4420(self, arrangement, device, dtype):
+        flip = K.RandomHorizontalFlip(p=0.0)
+        elastic = K.RandomElasticTransform(kernel_size=(9, 9), sigma=(2.0, 2.0), alpha=(3.0, 3.0), p=1.0)
+        image = torch.rand(2, 3, 16, 20, device=device, dtype=dtype)
+        keypoints = torch.tensor([[[3.0, 4.0], [9.5, 8.0]], [[12.0, 6.0], [5.0, 11.5]]], device=device, dtype=dtype)
+        if arrangement == "nested":
+            aug = K.AugmentationSequential(flip, K.ImageSequential(elastic), data_keys=["input", "keypoints"])
+        else:
+            aug = K.AugmentationSequential(K.VideoSequential(flip, elastic), data_keys=["input", "keypoints"])
+            image = torch.rand(2, 3, 3, 16, 20, device=device, dtype=dtype)
+            keypoints = keypoints.unsqueeze(1).expand(2, 3, 2, 2).clone()
+        _, output = aug(image, keypoints)
+        assert output.shape == keypoints.shape
+        assert (output - keypoints).abs().max() > 0.1
+
+    @staticmethod
+    def _elastic_marker_scene(p, extra_args, device, dtype, batch=1):
+        # One bright pixel at (8, 8) and a field that moves it 2 px to the left: 0.25 * 16 / 2 pixels.
+        elastic = K.RandomElasticTransform(kernel_size=(1, 1), sigma=(1.0, 1.0), p=p)
+        aug = K.AugmentationSequential(
+            elastic, data_keys=["input", "keypoints", "bbox_xyxy_index"], extra_args=extra_args
+        )
+        image = torch.zeros(batch, 1, 16, 16, device=device, dtype=dtype)
+        image[..., 8, 8] = 1
+        points = torch.tensor([[[8.0, 8.0]]], device=device, dtype=dtype).repeat(batch, 1, 1)
+        boxes = torch.tensor([[[6.0, 6.0, 10.0, 10.0]]], device=device, dtype=dtype).repeat(batch, 1, 1)
+        params = aug.forward_parameters(image.shape)
+        params[0].data["batch_prob"] = torch.ones(batch, device=device, dtype=dtype)
+        params[0].data["noise"] = torch.zeros(batch, 2, 16, 16, device=device, dtype=dtype)
+        params[0].data["noise"][:, 0] = 0.25
+        return aug, image, points, boxes, params
+
+    @staticmethod
+    def _elastic_overrides(name, device, dtype):
+        # Each entry: sampled gate, INPUT override, x and y shift in pixels of the content.
+        if name == "none":
+            return 1.0, {}, (-2.0, 0.0)
+        if name == "gate_off":
+            return 1.0, {"batch_prob": torch.zeros(1, device=device, dtype=dtype)}, (0.0, 0.0)
+        if name == "gate_on":
+            return 0.0, {"batch_prob": torch.ones(1, device=device, dtype=dtype)}, (-2.0, 0.0)
+        if name == "zero_alpha":
+            return 1.0, {"alpha": (0.0, 0.0)}, (0.0, 0.0)
+        if name == "double_alpha":
+            return 1.0, {"alpha": (2.0, 1.0)}, (-4.0, 0.0)
+        if name == "align_corners":
+            return 1.0, {"align_corners": True}, (-1.875, 0.0)
+        noise = torch.zeros(1, 2, 16, 16, device=device, dtype=dtype)
+        if name == "noise":
+            noise[:, 1] = 0.25
+            return 1.0, {"noise": noise}, (0.0, -2.0)
+        # A flat 1 x 3 kernel averages one column in three at 0.75 to 0.25 everywhere.
+        noise[:, 1, :, ::3] = 0.75
+        return 1.0, {"noise": noise, "kernel_size": (1, 3), "sigma": (1000.0, 1000.0)}, (0.0, -2.0)
+
+    @pytest.mark.parametrize("replay", ["paired", "annotations"])
+    @pytest.mark.parametrize(
+        "override", ["none", "gate_off", "gate_on", "zero_alpha", "double_alpha", "align_corners", "noise", "kernel"]
+    )
+    def test_elastic_annotations_follow_the_image_overrides_4420(self, override, replay, device, dtype):
+        gate, options, shift = self._elastic_overrides(override, device, dtype)
+        extra_args = {DataKey.INPUT: options}
+        aug, image, points, boxes, params = self._elastic_marker_scene(0.5, extra_args, device, dtype)
+        params[0].data["batch_prob"].fill_(gate)
+        noise = params[0].data["noise"].clone()
+        moved_image, moved_points, moved_boxes = aug(image, points, boxes, params=params)
+        if replay == "annotations":
+            # A second pipeline never saw the image, so nothing recorded by the image call can help it.
+            fresh = self._elastic_marker_scene(0.5, extra_args, device, dtype)[0]
+            keys = ["keypoints", "bbox_xyxy_index"]
+            moved_points, moved_boxes = fresh(points, boxes, params=params, data_keys=keys)
+        dx, dy = shift
+        offset = torch.tensor([dx, dy], device=device, dtype=dtype)
+        self.assert_close(moved_points, points + offset, rtol=0, atol=1e-2)
+        self.assert_close(moved_boxes, boxes + offset.repeat(2), rtol=0, atol=1e-2)
+        # The bright pixel is the independent witness of where the image went.
+        assert moved_image[0, 0].argmax().item() == 16 * round(8 + dy) + round(8 + dx)
+        if shift == (0.0, 0.0):
+            self.assert_close(moved_image, image)
+        # An override belongs to the call. It is not written into the draw.
+        assert params[0].data["batch_prob"].tolist() == [gate]
+        self.assert_close(params[0].data["noise"], noise, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("replay", ["paired", "annotations"])
+    def test_elastic_annotations_follow_per_sample_gate_overrides_4420(self, replay, device, dtype):
+        gates = torch.tensor([1.0, 0.0, 1.0, 0.0], device=device, dtype=dtype)
+        extra_args = {DataKey.INPUT: {"batch_prob": gates}}
+        aug, image, points, boxes, params = self._elastic_marker_scene(0.5, extra_args, device, dtype, batch=4)
+        params[0].data["batch_prob"] = torch.tensor([1.0, 1.0, 0.0, 0.0], device=device, dtype=dtype)
+        if replay == "paired":
+            moved_image, moved_points, moved_boxes = aug(image, points, boxes, params=params)
+            assert moved_image.flatten(1).argmax(dim=1).tolist() == [134, 136, 134, 136]
+        else:
+            moved_points, moved_boxes = aug(points, boxes, params=params, data_keys=["keypoints", "bbox_xyxy_index"])
+        assert moved_points[:, 0, 0].round().tolist() == [6.0, 8.0, 6.0, 8.0]
+        assert moved_boxes[:, 0, 0].round().tolist() == [4.0, 6.0, 4.0, 6.0]
+        assert moved_boxes[:, 0, 2].round().tolist() == [8.0, 10.0, 8.0, 10.0]
+
+    def test_elastic_annotation_replay_does_not_save_the_image_overrides_4420(self, device, dtype):
+        # Only an image call may write its overrides into the draw, as for the thin plate spline.
+        gate = torch.zeros(1, device=device, dtype=dtype)
+        extra_args = {DataKey.INPUT: {"batch_prob": gate, "save_kwargs": True}}
+        aug, _, points, boxes, params = self._elastic_marker_scene(0.5, extra_args, device, dtype)
+        params[0].data["batch_prob"] = torch.ones(1, device=device, dtype=dtype)
+        moved_points, moved_boxes = aug(points, boxes, params=params, data_keys=["keypoints", "bbox_xyxy_index"])
+        self.assert_close(moved_points, points)
+        self.assert_close(moved_boxes, boxes)
+        assert params[0].data["batch_prob"].tolist() == [1.0]
+
+    def test_elastic_at_p1_ignores_a_gate_override_for_every_key_4420(self, device, dtype):
+        # With p=1 the image warp does not read ``batch_prob`` (#5585), so its annotations must move too.
+        extra_args = {DataKey.INPUT: {"batch_prob": torch.zeros(1, device=device, dtype=dtype)}}
+        aug, image, points, boxes, params = self._elastic_marker_scene(1.0, extra_args, device, dtype)
+        moved_image, moved_points, moved_boxes = aug(image, points, boxes, params=params)
+        assert moved_image[0, 0].argmax().item() == 134
+        self.assert_close(moved_points, points + torch.tensor([-2.0, 0.0], device=device, dtype=dtype))
+        self.assert_close(moved_boxes, boxes + torch.tensor([-2.0, 0.0] * 2, device=device, dtype=dtype))
+
+    @pytest.mark.parametrize("option", ["batch_prob", "alpha", "align_corners"])
+    def test_elastic_ignores_overrides_under_a_coordinate_key_4420(self, option, device, dtype):
+        # Such an entry would move the annotations through another field than the image.
+        value = {"batch_prob": torch.zeros(1, device=device, dtype=dtype), "alpha": (0.0, 0.0), "align_corners": True}
+        extra_args = {key: {option: value[option]} for key in (DataKey.KEYPOINTS, DataKey.BBOX_XYXY_INDEX)}
+        aug, image, points, boxes, params = self._elastic_marker_scene(0.5, extra_args, device, dtype)
+        moved_image, moved_points, moved_boxes = aug(image, points, boxes, params=params)
+        assert moved_image[0, 0].argmax().item() == 134
+        self.assert_close(moved_points, points + torch.tensor([-2.0, 0.0], device=device, dtype=dtype))
+        self.assert_close(moved_boxes, boxes + torch.tensor([-2.0, 0.0] * 2, device=device, dtype=dtype))
+
+    @pytest.mark.parametrize("key", [DataKey.INPUT, DataKey.KEYPOINTS])
+    def test_elastic_policy_operation_moves_keypoints_without_overrides_4420(self, key, device, dtype):
+        # A policy operation gives its image no overrides, so its keypoints must not get them either.
+        from kornia.augmentation.auto import PolicySequential
+        from kornia.augmentation.auto.operations.base import OperationBase
+
+        elastic = K.RandomElasticTransform(kernel_size=(1, 1), sigma=(1.0, 1.0), p=1.0)
+        policy = PolicySequential(OperationBase(elastic))
+        aug = K.AugmentationSequential(
+            policy, data_keys=["input", "keypoints"], extra_args={key: {"alpha": (0.0, 0.0)}}
+        )
+        image = torch.zeros(1, 1, 16, 16, device=device, dtype=dtype)
+        image[..., 8, 8] = 1
+        points = torch.tensor([[[8.0, 8.0]]], device=device, dtype=dtype)
+        params = aug.forward_parameters(image.shape)
+        params[0].data[0].data["noise"] = torch.full((1, 2, 16, 16), 0.25, device=device, dtype=dtype)
+        moved_image, moved_points = aug(image, points, params=params)
+        assert moved_image[0, 0].argmax().item() == 16 * 6 + 6
+        self.assert_close(moved_points, points - 2.0)
+
+    @pytest.mark.parametrize("arrangement", ["image", "augmentation", "repeated", "video"])
+    @pytest.mark.parametrize("option", ["batch_prob", "alpha"])
+    def test_elastic_annotations_follow_the_image_overrides_in_nested_containers_4420(
+        self, arrangement, option, device, dtype
+    ):
+        # The flip has a sampled gate of one and no ``alpha``: only a gate override may stop it.
+        flip = K.RandomHorizontalFlip(p=0.5)
+        elastic = K.RandomElasticTransform(kernel_size=(1, 1), sigma=(1.0, 1.0), p=0.5)
+        frames = 2 if arrangement == "video" else 1
+        gate = torch.zeros(frames, device=device, dtype=dtype)
+        extra_args = {DataKey.INPUT: {"batch_prob": gate} if option == "batch_prob" else {"alpha": (0.0, 0.0)}}
+        if arrangement == "video":
+            child = K.VideoSequential(flip, elastic)
+        elif arrangement == "augmentation":
+            child = K.AugmentationSequential(flip, K.ImageSequential(elastic))
+        else:
+            child = K.ImageSequential(flip, elastic)
+        aug = K.AugmentationSequential(child, data_keys=["input", "keypoints"], extra_args=extra_args)
+        image = torch.zeros(1, 1, 16, 16, device=device, dtype=dtype)
+        image[..., 8, 4] = 1
+        points = torch.tensor([[[4.0, 8.0]]], device=device, dtype=dtype)
+        if arrangement == "video":
+            image, points = image[:, None].repeat(1, 2, 1, 1, 1), points[:, None].repeat(1, 2, 1, 1)
+        params = aug.forward_parameters(image.shape)
+
+        def fill(items):
+            for item in items:
+                if isinstance(item.data, list):
+                    fill(item.data)
+                    continue
+                item.data["batch_prob"] = torch.ones(frames, device=device, dtype=dtype)
+                if "noise" in item.data:
+                    item.data["noise"] = torch.full((frames, 2, 16, 16), 0.25, device=device, dtype=dtype)
+
+        fill(params)
+        if arrangement == "repeated":
+            params = [ParamItem(params[0].name, [*params[0].data, *params[0].data])]
+        moved_image, moved_points = aug(image, points, params=params)
+        # One flip maps x = 4 to 11. Two flips, or a closed gate, leave it at 4.
+        x = 11 if option == "alpha" and arrangement != "repeated" else 4
+        expected = torch.tensor([float(x), 8.0], device=device, dtype=dtype).expand_as(points)
+        assert moved_image.reshape(frames, -1).argmax(dim=1).tolist() == [16 * 8 + x] * frames
+        self.assert_close(moved_points, expected, rtol=0, atol=1e-2)
+        replayed = aug(points, params=params, data_keys=["keypoints"])
+        self.assert_close(replayed, moved_points, rtol=0, atol=0)
 
     @pytest.mark.parametrize(
         "align_corners,image_override,mask_override,image_col,mask_col",

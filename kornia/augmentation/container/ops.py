@@ -23,6 +23,7 @@ import torch
 from torch import nn
 
 import kornia.augmentation as K
+from kornia.augmentation._2d.geometric.elastic_transform import RandomElasticTransform
 from kornia.augmentation.base import _AugmentationBase, _BasicAugmentationBase
 from kornia.augmentation.utils.box_frames import _BOX_KEYS, _KEYPOINT_KEYS
 from kornia.augmentation.utils.helpers import deepcopy_dict, override_parameters
@@ -143,6 +144,11 @@ class _TPSImageOptions(NamedTuple):
     label_saves: Optional[list[tuple[Dict[str, Any], Dict[str, Any]]]] = None
 
 
+# Matrix-free warps whose keypoints and boxes take the image's overrides from a _PointWarpDraw (#4420).
+# RandomThinPlateSpline takes them from _TPSImageOptions instead.
+_POINT_WARPS = (RandomElasticTransform,)
+
+
 class _ImageDraw(ParamItem):
     """Call-local copy for a matrix that a later image operation will overwrite."""
 
@@ -226,6 +232,33 @@ def _elastic_mask_draw(module: nn.Module, param: ParamItem, align_corners: Optio
             else child
             for child in param.data
         ]
+        if any(new is not old for new, old in zip(children, param.data)):
+            return ParamItem(param.name, children)
+    return param
+
+
+class _PointWarpDraw(ParamItem):
+    """Call-local copy of a point warp's draw with the image's overrides for that warp."""
+
+    image_args: Dict[str, Any]
+
+
+def _with_image_args(module: nn.Module, param: ParamItem, image_args: Optional[Dict[str, Any]]) -> ParamItem:
+    # A matrix hands the image's overrides to the annotations of a rigid child. A point warp has no matrix, so its
+    # draw carries them, down through nested containers whose other children must not see them.
+    if isinstance(module, _POINT_WARPS):
+        draw = _PointWarpDraw(param.name, param.data)
+        draw.image_args = _filter_child_options(module, image_args, param)
+        return draw
+    if isinstance(module, K.auto.operations.OperationBase):
+        # A policy operation runs a point warp's image without overrides. Only a wrapped TPS gets them.
+        return _with_image_args(module.op, param, None)
+    if (
+        isinstance(module, K.container.ImageSequentialBase)
+        and not isinstance(module, K.PatchSequential)
+        and isinstance(param.data, list)
+    ):
+        children = [_with_image_args(module.get_submodule(child.name), child, image_args) for child in param.data]
         if any(new is not old for new, old in zip(children, param.data)):
             return ParamItem(param.name, children)
     return param
@@ -826,6 +859,8 @@ class AugmentationSequentialOps:
                 if "align_corners" in image_args:
                     # INPUT options are available even on a mask-only replay, before any image has been seen.
                     draw = _elastic_mask_draw(module, param, image_args["align_corners"])
+            elif dcate in _BOX_KEYS or dcate in _KEYPOINT_KEYS:
+                draw = _with_image_args(module, param, extra_args.get(DataKey.INPUT))
             if dcate.name == "MASK" and isinstance(inp, (list, _MaskList)):
                 outputs[index] = MaskSequentialOps.transform_list(
                     inp, module, param=draw, extra_args=extra_arg, matrix_extra_args=input_options
@@ -1444,7 +1479,9 @@ class BoxSequentialOps(SequentialOpsInterface[Boxes]):
             matrix_extra_args: Optional image-input options used when rebuilding geometric matrices.
         """
         tps_frame = _staged_tps_frame(extra_args, param.data) if _is_tps_module(module) else None
-        extra_args = _filter_child_options(module, extra_args, param)
+        extra_args = (
+            param.image_args if isinstance(param, _PointWarpDraw) else _filter_child_options(module, extra_args, param)
+        )
         _input = input.clone()
 
         if isinstance(module, K.RigidAffineAugmentationBase2D) and not isinstance(
@@ -1472,12 +1509,13 @@ class BoxSequentialOps(SequentialOpsInterface[Boxes]):
             # apply_transform_boxes, matching a direct call.
             _input = module.transform_boxes(_input, cls.get_instance_module_param(param), module.flags)
 
-        elif isinstance(module, (K.IntensityAugmentationBase2D, K.RandomThinPlateSpline)):
+        elif isinstance(module, (*_POINT_WARPS, K.IntensityAugmentationBase2D, K.RandomThinPlateSpline)):
             params = cls.get_instance_module_param(param)
             if isinstance(module, K.RandomThinPlateSpline):
                 params = _tps_params_with_frame(params, tps_frame)
-                # Only image dispatch may publish TPS parameter overrides. Annotation-only replay
-                # must not let a label's save_kwargs persist the image controls.
+            if not isinstance(module, K.IntensityAugmentationBase2D):
+                # Only image dispatch may publish a warp's parameter overrides. Annotation-only replay
+                # must not let save_kwargs persist the image controls.
                 extra_args = {**extra_args, "save_kwargs": False}
             _input = _apply_label_draw(module, module.transform_boxes, _input, params, extra_args)
 
@@ -1587,7 +1625,9 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
             matrix_extra_args: Optional image-input options used when rebuilding geometric matrices.
         """
         tps_frame = _staged_tps_frame(extra_args, param.data) if _is_tps_module(module) else None
-        extra_args = _filter_child_options(module, extra_args, param)
+        extra_args = (
+            param.image_args if isinstance(param, _PointWarpDraw) else _filter_child_options(module, extra_args, param)
+        )
         _input = input.clone()
 
         if isinstance(module, K.RigidAffineAugmentationBase2D) and not isinstance(
@@ -1620,10 +1660,13 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
             _input = Keypoints(out, raise_if_not_floating_point=False)
             _input._edge_frame = input._edge_frame
 
-        elif isinstance(module, (K.IntensityAugmentationBase2D, K.RandomThinPlateSpline)):
+        elif isinstance(module, (*_POINT_WARPS, K.IntensityAugmentationBase2D, K.RandomThinPlateSpline)):
             params = cls.get_instance_module_param(param)
             if isinstance(module, K.RandomThinPlateSpline):
                 params = _tps_params_with_frame(params, tps_frame)
+            if not isinstance(module, K.IntensityAugmentationBase2D):
+                # Only image dispatch may publish a warp's parameter overrides. Annotation-only replay
+                # must not let save_kwargs persist the image controls.
                 extra_args = {**extra_args, "save_kwargs": False}
             _input = _apply_label_draw(module, module.transform_keypoints, _input, params, extra_args)
 

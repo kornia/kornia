@@ -86,6 +86,8 @@ from kornia.constants import Resample, pi
 from kornia.core.exceptions import BaseError, ShapeError
 from kornia.core.utils import _torch_inverse_cast
 from kornia.geometry import create_meshgrid, transform_points
+from kornia.geometry.boxes import Boxes
+from kornia.geometry.keypoints import Keypoints
 
 from testing.augmentation.datasets import DummyMPDataset
 from testing.augmentation.utils import float32_literal_tolerance, oversized_random_crop_params
@@ -5281,6 +5283,200 @@ class TestRandomElasticTransform(BaseTester):
             if to_apply.any():
                 assert features_transformed[to_apply].ne(features[to_apply]).any()
                 assert labels_transformed[to_apply].ne(labels[to_apply]).any()
+
+    @staticmethod
+    def _bump_images(points, size, device, dtype):
+        # One Gaussian bump (sigma 1 px) per image, centred on the pixel-centre coordinates of its point.
+        rows = torch.arange(size, device=device, dtype=torch.float32)[:, None]
+        cols = torch.arange(size, device=device, dtype=torch.float32)[None, :]
+        images = [torch.exp(-((cols - x) ** 2 + (rows - y) ** 2) / 2)[None, None] for x, y in points.float().tolist()]
+        return torch.cat(images).to(dtype)
+
+    def test_keypoint_lands_on_its_bright_pixel_4420(self, device, dtype):
+        # The round trip: a bump drawn on the keypoint is warped with the image, and the moved keypoint lands on it.
+        size = 48
+        torch.manual_seed(9)  # a draw that moves every point at least 1.5 px, so the identity cannot pass
+        aug = RandomElasticTransform(
+            kernel_size=(31, 31), sigma=(6.0, 6.0), alpha=(2.0, 2.0), same_on_batch=True, p=1.0
+        )
+        points = torch.tensor([[20.3, 17.6], [30.7, 28.2], [12.4, 33.1]], device=device, dtype=dtype)
+        images = self._bump_images(points, size, device, dtype)
+        params = aug.forward_parameters(images.shape)
+        warped = aug(images, params=params).float()
+        moved = aug.transform_keypoints(Keypoints(points[:, None]), params, aug.flags).data[:, 0].float()
+        assert (moved - points.float()).norm(dim=-1).min() > 1.5
+        for image, target in zip(warped[:, 0], moved):
+            peak = image.argmax()
+            peak_xy = torch.stack([peak % size, peak // size]).to(target)
+            assert (peak_xy - target).abs().max() <= 1.0
+            x0, y0 = int(peak_xy[0]) - 2, int(peak_xy[1]) - 2
+            window = image[y0 : y0 + 5, x0 : x0 + 5]
+            ys, xs = torch.meshgrid(
+                torch.arange(y0, y0 + 5, device=device), torch.arange(x0, x0 + 5, device=device), indexing="ij"
+            )
+            centroid = torch.stack([(window * xs).sum(), (window * ys).sum()]) / window.sum()
+            assert (centroid - target).abs().max() <= 0.5
+
+    def test_box_contains_the_warped_content_4420(self, device, dtype):
+        torch.manual_seed(9)
+        aug = RandomElasticTransform(
+            kernel_size=(31, 31), sigma=(6.0, 6.0), alpha=(2.0, 2.0), same_on_batch=True, p=1.0
+        )
+        image = torch.zeros(1, 1, 48, 48, device=device, dtype=dtype)
+        image[..., 12:26, 10:30] = 1.0
+        params = aug.forward_parameters(image.shape)
+        warped = aug(image, params=params)[0, 0].float()
+        box = Boxes.from_tensor(torch.tensor([[[10.0, 12.0, 30.0, 26.0]]], device=device, dtype=dtype))
+        moved = aug.transform_boxes(box, params, aug.flags).to_tensor("xyxy")[0, 0].float()
+        content = (warped > 0.5).nonzero()
+        content_box = torch.stack(
+            [content[:, 1].min(), content[:, 0].min(), content[:, 1].max() + 1, content[:, 0].max() + 1]
+        ).to(moved)
+        assert (moved[:2] - content_box[:2] <= 0.5).all()
+        assert (content_box[2:] - moved[2:] <= 0.5).all()
+        assert ((content_box[:2] - moved[:2]).abs() <= 1.5).all()
+        assert ((moved[2:] - content_box[2:]).abs() <= 1.5).all()
+
+    def test_bent_edge_pushes_the_box_past_its_corners_4420(self, device, dtype):
+        if dtype in (torch.float16, torch.bfloat16):
+            pytest.skip("pins a value tighter than the resolution of a half dtype")
+        aug = RandomElasticTransform(kernel_size=(1, 1), sigma=(1.0, 1.0), alpha=(1.0, 1.0), p=1.0)
+        noise = torch.zeros(1, 2, 16, 16, device=device, dtype=dtype)
+        noise[:, 1, :, 6:9] = 0.25  # D_y = 2 px on columns 6 to 8, ramping to 0 on both sides
+        params = {"noise": noise, "batch_prob": torch.ones(1, device=device, dtype=dtype)}
+        box = Boxes.from_tensor(torch.tensor([[[2.0, 4.0, 12.0, 10.0]]], device=device, dtype=dtype))
+        moved = aug.transform_boxes(box, params, aug.flags).to_tensor("xyxy")
+        self.assert_close(
+            moved, torch.tensor([[[2.0, 2.0, 12.0, 10.0]]], device=device, dtype=dtype), atol=1e-4, rtol=0
+        )
+        from kornia.geometry.transform.elastic_transform import _elastic_transform_points2d
+
+        # The four corners sit at x = 1.5 and 11.5, where the field is zero, so they alone would keep ymin at 4.
+        corners = box.data.reshape(1, 4, 2) - 0.5
+        corners_moved = _elastic_transform_points2d(
+            corners, noise, aug.flags["kernel_size"], aug.flags["sigma"], aug.flags["alpha"], False
+        )
+        self.assert_close(
+            corners_moved[..., 1].amin() + 0.5, torch.tensor(4.0, device=device, dtype=dtype), atol=1e-4, rtol=0
+        )
+
+    def test_boxes_are_clipped_to_the_image_4420(self, device, dtype):
+        if dtype in (torch.float16, torch.bfloat16):
+            pytest.skip("pins a value tighter than the resolution of a half dtype")
+        aug = RandomElasticTransform(kernel_size=(1, 1), sigma=(1.0, 1.0), alpha=(1.0, 1.0), p=1.0)
+        noise = torch.zeros(1, 2, 16, 16, device=device, dtype=dtype)
+        noise[:, 0] = -3 / 8  # D_x = -3 px: content moves 3 px to the right
+        params = {"noise": noise, "batch_prob": torch.ones(1, device=device, dtype=dtype)}
+        box = Boxes.from_tensor(torch.tensor([[[10.0, 2.0, 15.0, 6.0]]], device=device, dtype=dtype))
+        moved = aug.transform_boxes(box, params, aug.flags).to_tensor("xyxy")
+        self.assert_close(
+            moved, torch.tensor([[[13.0, 2.0, 16.0, 6.0]]], device=device, dtype=dtype), atol=1e-4, rtol=0
+        )
+
+    def test_same_on_batch_moves_every_sample_alike_4420(self, device, dtype):
+        aug = RandomElasticTransform(
+            kernel_size=(15, 15), sigma=(3.0, 3.0), alpha=(3.0, 3.0), same_on_batch=True, p=1.0
+        )
+        params = aug.forward_parameters((3, 1, 32, 32))
+        keypoints = torch.tensor([[[8.5, 9.5], [20.0, 22.5]]], device=device, dtype=dtype).expand(3, -1, -1).clone()
+        boxes = torch.tensor([[[6.0, 5.0, 20.0, 18.0]]], device=device, dtype=dtype).expand(3, -1, -1).clone()
+        moved_keypoints = aug.transform_keypoints(Keypoints(keypoints), params, aug.flags).data
+        moved_boxes = aug.transform_boxes(Boxes.from_tensor(boxes), params, aug.flags).data
+        self.assert_close(moved_keypoints[0], moved_keypoints[1])
+        self.assert_close(moved_keypoints[0], moved_keypoints[2])
+        self.assert_close(moved_boxes[0], moved_boxes[2])
+        assert (moved_keypoints - keypoints).abs().max() > 0.1
+        assert (moved_boxes - Boxes.from_tensor(boxes).data).abs().max() > 0.1
+
+    @pytest.mark.parametrize("batch_prob", [[False, True], [False, False], [True, True]])
+    def test_p0_and_mixed_gates_keep_skipped_coordinates_4420(self, batch_prob, device, dtype):
+        torch.manual_seed(0)
+        keys = ["input", "keypoints", "bbox_xyxy"]
+        aug = AugmentationSequential(RandomElasticTransform(sigma=(2, 2), alpha=(2, 2)), data_keys=keys)
+        image = torch.rand(2, 3, 24, 24, dtype=dtype, device=device)
+        keypoints = torch.tensor([[[5.5, 6.5]], [[14.0, 9.0]]], device=device, dtype=dtype)
+        boxes = torch.tensor([[[3.0, 4.0, 15.0, 12.0]], [[6.0, 5.0, 20.0, 18.0]]], device=device, dtype=dtype)
+        to_apply = torch.tensor(batch_prob, device=device)
+        with patch.object(aug[0], "__batch_prob_generator__", return_value=to_apply):
+            _, out_keypoints, out_boxes = aug(image, keypoints, boxes)
+        # The reference moves every row through the same noise; only the gate differs.
+        full = AugmentationSequential(RandomElasticTransform(sigma=(2, 2), alpha=(2, 2), p=1.0), data_keys=keys)
+        params = aug._params
+        _, all_keypoints, all_boxes = full(image, keypoints, boxes, params=params)
+        for row in range(2):
+            expected_keypoints = all_keypoints[row] if batch_prob[row] else keypoints[row]
+            expected_boxes = all_boxes[row] if batch_prob[row] else boxes[row]
+            self.assert_close(out_keypoints[row], expected_keypoints, rtol=0, atol=0)
+            self.assert_close(out_boxes[row], expected_boxes, rtol=0, atol=0)
+        if any(batch_prob):
+            assert (out_keypoints - keypoints).abs().max() > 0.01
+        else:
+            self.assert_close(out_keypoints, keypoints, rtol=0, atol=0)
+            self.assert_close(out_boxes, boxes, rtol=0, atol=0)
+
+    def test_box_moved_outside_the_image_is_removed_4420(self, device, dtype):
+        if dtype in (torch.float16, torch.bfloat16):
+            pytest.skip("pins a value tighter than the resolution of a half dtype")
+        aug = RandomElasticTransform(kernel_size=(1, 1), sigma=(1.0, 1.0), alpha=(1.0, 1.0), p=1.0)
+        noise = torch.zeros(1, 2, 16, 16, device=device, dtype=dtype)
+        noise[:, 0] = 6 / 8  # D_x = +6 px: content moves 6 px to the left
+        params = {"noise": noise, "batch_prob": torch.ones(1, device=device, dtype=dtype)}
+        boxes = Boxes.from_tensor(
+            torch.tensor([[[1.0, 4.0, 4.0, 8.0], [8.0, 4.0, 12.0, 8.0]]], device=device, dtype=dtype)
+        )
+        moved = aug.transform_boxes(boxes, params, aug.flags)
+        expected = torch.tensor([[[0.0, 0.0, 0.0, 0.0], [2.0, 4.0, 6.0, 8.0]]], device=device, dtype=dtype)
+        self.assert_close(moved.to_tensor("xyxy"), expected, rtol=0, atol=1e-4)
+        assert moved._valid.tolist() == [[False, True]]
+        # A later rotation cannot give the removed box an area.
+        seq = AugmentationSequential(aug, RandomRotation((45.0, 45.0), p=1.0), data_keys=["input", "bbox_xywh"])
+        image = torch.rand(1, 1, 16, 16, device=device, dtype=dtype)
+        seq_params = seq.forward_parameters(image.shape)
+        seq_params[0].data["noise"] = noise
+        xywh = torch.tensor([[[1.0, 4.0, 3.0, 4.0], [8.0, 4.0, 4.0, 4.0]]], device=device, dtype=dtype)
+        _, rotated = seq(image, xywh, params=seq_params)
+        self.assert_close(rotated[0, 0], torch.zeros(4, device=device, dtype=dtype), rtol=0, atol=0)
+        assert rotated[0, 1].abs().max() > 0
+        # Under the bare bbox_xyxy key the box stays on the border, half a pixel before the first centre, and valid.
+        bare = AugmentationSequential(aug, data_keys=["input", "bbox_xyxy"])
+        bare_params = bare.forward_parameters(image.shape)
+        bare_params[0].data["noise"] = noise
+        box = torch.tensor([[[1.0, 4.0, 4.0, 8.0]]], device=device, dtype=dtype)
+        _, kept = bare(image, box, params=bare_params)
+        expected = torch.tensor([[[-0.5, 4.0, -0.5, 8.0]]], device=device, dtype=dtype)
+        self.assert_close(kept, expected, rtol=0, atol=1e-4)
+
+    @pytest.mark.parametrize("half", [torch.float16, torch.bfloat16])
+    def test_half_precision_boxes_follow_the_float32_solve_4420(self, half, device):
+        # A half pixel offset is lost above 128 in bfloat16: only the result may round.
+        torch.manual_seed(1)
+        aug = RandomElasticTransform(p=1.0)
+        params = aug.forward_parameters((1, 1, 256, 256))
+        xyxy = torch.tensor([[[33.0, 60.0, 190.0, 200.0], [129.0, 130.0, 221.0, 211.0]]], device=device)
+        expected = aug.transform_boxes(Boxes.from_tensor(xyxy), params, aug.flags)
+        actual = aug.transform_boxes(Boxes.from_tensor(xyxy.to(half)), params, aug.flags)
+        self.assert_close(actual.data, expected.data.to(half), rtol=0, atol=0)
+
+    def test_float16_boxes_in_a_bfloat16_autocast_region_4420(self, device):
+        skip_unsupported_autocast(device, "bfloat16")
+        torch.manual_seed(3)
+        aug = RandomElasticTransform(kernel_size=(15, 15), sigma=(3.0, 3.0), alpha=(3.0, 3.0), p=1.0)
+        params = aug.forward_parameters((2, 1, 32, 32))
+        xyxy = torch.tensor([[[4.0, 5.0, 20.0, 18.0]], [[10.0, 8.0, 28.0, 26.0]]], device=device)
+        expected = aug.transform_boxes(Boxes.from_tensor(xyxy), params, aug.flags)
+        with torch.autocast(device.type, dtype=torch.bfloat16):
+            actual = aug.transform_boxes(Boxes.from_tensor(xyxy.half()), params, aug.flags)
+        assert actual.data.dtype == torch.float16
+        self.assert_close(actual.data.float(), expected.data.half().float(), rtol=0, atol=0.05)
+
+    def test_p0_keeps_the_coordinates_4420(self, device, dtype):
+        aug = AugmentationSequential(RandomElasticTransform(p=0.0), data_keys=["input", "keypoints", "bbox_xyxy"])
+        image = torch.rand(2, 3, 24, 24, dtype=dtype, device=device)
+        keypoints = torch.tensor([[[5.5, 6.5]], [[14.0, 9.0]]], device=device, dtype=dtype)
+        boxes = torch.tensor([[[3.0, 4.0, 15.0, 12.0]], [[6.0, 5.0, 20.0, 18.0]]], device=device, dtype=dtype)
+        _, out_keypoints, out_boxes = aug(image, keypoints, boxes)
+        self.assert_close(out_keypoints, keypoints, rtol=0, atol=0)
+        self.assert_close(out_boxes, boxes, rtol=0, atol=0)
 
 
 class TestRandomBoxBlur(BaseTester):

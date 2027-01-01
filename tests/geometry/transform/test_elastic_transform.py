@@ -17,8 +17,10 @@
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from kornia.geometry.transform import elastic_transform2d
+from kornia.geometry.transform.elastic_transform import _elastic_displacement, _elastic_transform_points2d
 
 from testing.base import (
     DYNAMO_UNAVAILABLE_REASON,
@@ -396,3 +398,167 @@ class TestElasticTransform(BaseTester):
         out_border = elastic_transform2d(image, noise, padding_mode="border", **kwargs)
         expected_border_row = torch.tensor([5.0, 5.0, 5.0, 5.0, 5.0], device=device, dtype=dtype)
         self.assert_close(out_border[0, 0, 2], expected_border_row, rtol=1e-2, atol=1e-2)
+
+
+def _skip_half(dtype):
+    if dtype in (torch.float16, torch.bfloat16):
+        pytest.skip("pins a value tighter than the resolution of a half dtype")
+
+
+def _pixel_field(noise, kernel_size, sigma, alpha, align_corners=False):
+    """Return the ``(B, 2, H, W)`` displacement of ``elastic_transform2d`` in pixels."""
+    disp = _elastic_displacement(noise, kernel_size, sigma, alpha, noise.device, noise.dtype)
+    _, _, height, width = noise.shape
+    scale = (width - 1, height - 1) if align_corners else (width, height)
+    return torch.stack([disp[..., 0] * scale[0] / 2, disp[..., 1] * scale[1] / 2], dim=1)
+
+
+class TestElasticTransformPoints(BaseTester):
+    @staticmethod
+    def _noise(batch, height, width, seed, device, dtype):
+        generator = torch.Generator().manual_seed(seed)
+        return (torch.rand(batch, 2, height, width, generator=generator) * 2 - 1).to(device=device, dtype=dtype)
+
+    @staticmethod
+    def _grid(count_x, count_y, step_x, step_y, device, dtype):
+        xs = torch.arange(count_x, device=device, dtype=dtype) * step_x + 0.3
+        ys = torch.arange(count_y, device=device, dtype=dtype) * step_y + 0.7
+        grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
+        return torch.stack([grid_x, grid_y], dim=-1).reshape(1, -1, 2)
+
+    @staticmethod
+    def _residuals(moved, original, field, align_corners=False):
+        # The sampling map P(q) = q + D(q) must send each moved point back to its input point.
+        _, _, height, width = field.shape
+        shift = 0.0 if align_corners else 0.5
+        scale_x, scale_y = ((width - 1) / 2, (height - 1) / 2) if align_corners else (width / 2, height / 2)
+        grid = torch.stack([(moved[..., 0] + shift) / scale_x - 1, (moved[..., 1] + shift) / scale_y - 1], dim=-1)[
+            :, :, None
+        ]
+        sampled = F.grid_sample(field, grid, padding_mode="border", align_corners=align_corners)[..., 0]
+        return (moved + sampled.transpose(1, 2) - original).norm(dim=-1)
+
+    @pytest.mark.parametrize("align_corners", [False, True])
+    def test_constant_field_translates_points_4420(self, align_corners, device, dtype):
+        # A constant x-noise of 0.25 samples the input 0.25 * W / 2 pixels to the right: content moves left.
+        height, width = 6, 8
+        noise = torch.zeros(1, 2, height, width, device=device, dtype=dtype)
+        noise[:, 0] = 0.25
+        points = torch.tensor([[[1.3, 2.7], [5.0, 4.0]]], device=device, dtype=dtype)
+        shift = 0.25 * ((width - 1) / 2 if align_corners else width / 2)
+        expected = points - torch.tensor([shift, 0.0], device=device, dtype=dtype)
+        actual = _elastic_transform_points2d(points, noise, (1, 1), (1.0, 1.0), (1.0, 1.0), align_corners)
+        self.assert_close(actual, expected)
+
+    @pytest.mark.parametrize("slope", [0.5, -0.25])
+    def test_linear_field_has_the_closed_form_preimage_4420(self, slope, device, dtype):
+        # D_x(q) = slope * q_x gives P(q) = (1 + slope) * q_x, so the point p comes from q_x = p_x / (1 + slope).
+        _skip_half(dtype)
+        size = 16
+        columns = torch.arange(size, device=device, dtype=dtype)
+        noise = torch.zeros(1, 2, size, size, device=device, dtype=dtype)
+        noise[:, 0] = (slope * columns / (size / 2))[None, None, :]
+        xs = torch.tensor([1.0, 2.5, 4.0, 7.25, 10.0], device=device, dtype=dtype)
+        points = torch.stack([xs, torch.full_like(xs, 6.5)], dim=-1)[None]
+        expected = torch.stack([xs / (1 + slope), torch.full_like(xs, 6.5)], dim=-1)[None]
+        actual = _elastic_transform_points2d(points, noise, (1, 1), (1.0, 1.0), (1.0, 1.0), False)
+        self.assert_close(actual, expected, rtol=0, atol=1e-4)
+
+    def test_fold_returns_a_preimage_that_keeps_orientation_4420(self, device, dtype):
+        # D = [0, 0, 0, 2, -2, 0, 0, 0] px makes the sampling map [0, 1, 2, 5, 2, 5, 6, 7], folded on [3, 4].
+        _skip_half(dtype)
+        noise = torch.zeros(1, 2, 4, 8, device=device, dtype=dtype)
+        noise[:, 0, :, 3] = 0.5
+        noise[:, 0, :, 4] = -0.5
+        points = torch.tensor([[[3.0, 1.0], [4.0, 1.0], [3.5, 1.0]]], device=device, dtype=dtype)
+        actual = _elastic_transform_points2d(points, noise, (1, 1), (1.0, 1.0), (1.0, 1.0), False)
+        # p = 3 has the preimages 7/3 (keeps orientation), 11/3 (folded over) and 13/3.
+        # p = 4 has 8/3, 10/3 (folded over) and 14/3.
+        self.assert_close(
+            actual[0, :2, 0], torch.tensor([7 / 3, 14 / 3], device=device, dtype=dtype), rtol=0, atol=1e-4
+        )
+        assert (actual[0, 0, 0] - 11 / 3).abs() > 1
+        assert (actual[0, 1, 0] - 10 / 3).abs() > 1
+        # The documented exception: p = 3.5 already solves q + D(q) = p at q = p, on the folded-over sheet.
+        self.assert_close(actual[0, 2, 0], torch.tensor(3.5, device=device, dtype=dtype), rtol=0, atol=1e-6)
+        self.assert_close(actual[..., 1], points[..., 1])
+
+    def test_steps_stay_within_the_largest_displacement_4420(self, device, dtype):
+        _skip_half(dtype)
+        size = 32
+        noise = self._noise(1, size, size, 0, device, dtype)
+        args = ((63, 63), (2.0, 2.0), (2.0, 2.0))
+        field = _pixel_field(noise, *args)
+        points = self._grid(31, 31, 1.0, 1.0, device, dtype)
+        moved = _elastic_transform_points2d(points, noise, *args, False)
+        assert moved.isfinite().all()
+        reach = field.abs().amax(dim=(0, 2, 3))
+        assert ((moved - points).abs().amax(dim=(0, 1)) <= reach + 1e-5).all()
+        assert (moved - points).abs().amax() > 0.5
+        assert self._residuals(moved, points, field).median() < 1e-3
+
+    def test_residual_on_a_field_without_folds_4420(self, device, dtype):
+        _skip_half(dtype)
+        for size, kwargs in ((256, {}), (64, {"sigma": (8.0, 8.0), "alpha": (2.0, 2.0)})):
+            noise = self._noise(1, size, size, 0, device, dtype)
+            args = ((63, 63), kwargs.get("sigma", (32.0, 32.0)), kwargs.get("alpha", (1.0, 1.0)))
+            field = _pixel_field(noise, *args)
+            points = self._grid(16, 16, size / 16, size / 16, device, dtype)
+            moved = _elastic_transform_points2d(points, noise, *args, False)
+            assert self._residuals(moved, points, field).max() < 1e-3
+            assert (moved - points).abs().max() > 1
+
+    def test_rows_use_their_own_noise_4420(self, device, dtype):
+        size = 24
+        noise = self._noise(2, size, size, 1, device, dtype)
+        args = ((9, 9), (3.0, 3.0), (3.0, 3.0))
+        points = self._grid(5, 5, 4.0, 4.0, device, dtype).expand(2, -1, -1).clone()
+        points[1] += 1.0
+        batched = _elastic_transform_points2d(points, noise, *args, False)
+        for row in range(2):
+            single = _elastic_transform_points2d(points[row : row + 1], noise[row : row + 1], *args, False)
+            self.assert_close(batched[row : row + 1], single)
+        assert (batched[0] - batched[1]).abs().max() > 0.5
+
+    @pytest.mark.parametrize("half", [torch.float16, torch.bfloat16])
+    def test_half_points_follow_the_float32_solve_4420(self, half, device):
+        size = 32
+        noise = self._noise(1, size, size, 2, device, half)
+        args = ((15, 15), (4.0, 4.0), (3.0, 3.0))
+        points = self._grid(6, 6, 5.0, 5.0, device, half)
+        actual = _elastic_transform_points2d(points, noise, *args, False)
+        expected = _elastic_transform_points2d(points.float(), noise.float(), *args, False)
+        assert actual.dtype == half
+        self.assert_close(actual.float(), expected.to(half).float(), rtol=0, atol=2 * torch.finfo(half).eps * size)
+
+    def test_empty_points_4420(self, device, dtype):
+        noise = torch.rand(2, 2, 6, 8, device=device, dtype=dtype)
+        for shape in ((2, 0, 2), (0, 3, 2)):
+            points = torch.zeros(shape, device=device, dtype=dtype)
+            batch_noise = noise[: shape[0]]
+            actual = _elastic_transform_points2d(points, batch_noise, (3, 3), (1.0, 1.0), (1.0, 1.0), False)
+            assert actual.shape == points.shape
+            assert actual.dtype == dtype
+
+    def test_point_gradients_are_finite_4420(self, device, dtype):
+        _skip_half(dtype)
+        noise = self._noise(1, 16, 16, 3, device, dtype)
+        points = self._grid(4, 4, 3.0, 3.0, device, dtype).requires_grad_(True)
+        moved = _elastic_transform_points2d(points, noise, (5, 5), (2.0, 2.0), (2.0, 2.0), False)
+        moved.sum().backward()
+        assert points.grad is not None
+        assert points.grad.isfinite().all()
+
+    @pytest.mark.parametrize("align_corners", [False, True])
+    def test_dynamo_4420(self, align_corners, device, dtype, torch_optimizer, optimizer_backend):
+        if optimizer_backend == "jit":
+            pytest.skip("the point solver does not script")
+        size = 24
+        noise = self._noise(2, size, size, 4, device, dtype)
+        points = self._grid(5, 5, 4.0, 4.0, device, dtype).expand(2, -1, -1).clone()
+
+        def solve(points, noise):
+            return _elastic_transform_points2d(points, noise, (9, 9), (3.0, 3.0), (3.0, 3.0), align_corners)
+
+        actual = torch_optimizer(solve, fullgraph=True)(points, noise)
+        self.assert_close(actual, solve(points, noise))

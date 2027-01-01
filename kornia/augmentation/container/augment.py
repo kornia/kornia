@@ -23,7 +23,6 @@ from torch import nn
 
 import kornia.augmentation as K
 from kornia.augmentation._2d.base import RigidAffineAugmentationBase2D, _InputMetadata
-from kornia.augmentation._2d.geometric.elastic_transform import RandomElasticTransform
 from kornia.augmentation._2d.geometric.fisheye import RandomFisheye
 from kornia.augmentation._2d.geometric.grid_distortion import RandomGridDistortion
 from kornia.augmentation._2d.geometric.thin_plate_spline import RandomThinPlateSpline
@@ -81,8 +80,8 @@ _KEYPOINTS_OPTIONS = _KEYPOINT_KEYS
 _IMG_OPTIONS = (DataKey.INPUT, DataKey.IMAGE)
 _MSK_OPTIONS = (DataKey.MASK,)
 _CLS_OPTIONS = (DataKey.CLASS, DataKey.LABEL)
-# Warps without a transformation matrix: they move the image but not keypoints or boxes (#4420).
-_NON_RIGID_WARPS = (RandomElasticTransform, RandomFisheye, RandomGridDistortion)
+# Warps without a transformation matrix that cannot move keypoints or boxes yet (#4420).
+_NON_RIGID_WARPS = (RandomFisheye, RandomGridDistortion)
 
 _FISHEYE_REPLAY_DTYPE_PREFIX = "_fisheye_replay_dtype_"
 
@@ -188,8 +187,10 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     :class:`~kornia.augmentation.RandomResizedCrop` in the default ``cropping_mode='slice'``
                     ignores it for nearest resampling.
                     :class:`~kornia.augmentation.RandomElasticTransform` has its own mask path and honours
-                    both entries. As in the constructors, ``resample`` may be a string, an int or a
-                    ``kornia.constants.Resample`` member.
+                    both entries. It moves keypoints and boxes with the gate and the displacement field of the
+                    image: the ``DataKey.INPUT`` entry applies to them, also in a replay without the image, and
+                    an entry under their own key does not. As in the constructors, ``resample`` may be a string,
+                    an int or a ``kornia.constants.Resample`` member.
 
     Convention:
         - each child keeps the contract of its own base and class; mix and 3D children do not inherit every
@@ -269,8 +270,9 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           Explicit inference parameter overrides are copied and compared on eager replay.
           The mask limitations above apply; a handler the subclass does not implement raises
           ``NotImplementedError``. A non-rigid warp child has no matrix:
-          :class:`~kornia.augmentation.RandomThinPlateSpline` moves the coordinate keys with its own spline and the
-          other warps refuse them; see the note below.
+          :class:`~kornia.augmentation.RandomElasticTransform` moves the coordinate keys with its own field,
+          :class:`~kornia.augmentation.RandomThinPlateSpline` with its own spline, and the other warps refuse them;
+          see the note below.
         - a direct :class:`~kornia.augmentation.RandomAffine3D` child accepts a ``(B, C, D, H, W)`` volume
           paired with one ``(B, 1, D, H, W)`` categorical mask on the same device. Forward and paired replay
           use one grid, the image's ``align_corners`` and nearest sampling for the mask. The mask keeps its
@@ -300,9 +302,9 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           and keypoints flipped while the pixels stay unchanged.
 
     .. note::
-        :class:`~kornia.augmentation.RandomThinPlateSpline` warps keypoints and boxes with the image.
+        :class:`~kornia.augmentation.RandomElasticTransform` and
+        :class:`~kornia.augmentation.RandomThinPlateSpline` warp keypoints and boxes with the image.
         A keypoint or box data key raises ``NotImplementedError`` if
-        :class:`~kornia.augmentation.RandomElasticTransform`,
         :class:`~kornia.augmentation.RandomGridDistortion` or :class:`~kornia.augmentation.RandomFisheye`
         is in the pipeline, including nested containers. This check reads the pipeline, not the sampled gates:
         it raises at ``p=0`` and when
