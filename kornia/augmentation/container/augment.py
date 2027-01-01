@@ -56,9 +56,11 @@ from .ops import (
     AugmentationSequentialOps,
     DataType,
     InputSequentialOps,
+    _copy_mosaic_params,
     _filter_child_options,
     _is_tps_module,
     _MaskList,
+    _MosaicParams,
     _publish_label_saves,
     _remember_repeated_draws,
     _tps_state_from_extra_args,
@@ -1139,6 +1141,9 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     child._params = updated
                     if getattr(child, "_matrix_params", None) is data:
                         child._record_matrix_params(updated)
+            elif isinstance(data, _MosaicParams):
+                # The wrapper writes to the draw of the running call, so a stored copy must not keep it.
+                updated = dict(data)
             else:
                 continue
             if updated is not data:
@@ -1388,7 +1393,9 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             tps_state = self._tps_frame_state(original_data_keys)
             outputs: Union[torch.Tensor, List[DataType]] = in_args
             label_saves: list[tuple[Dict[str, Any], Dict[str, Any]]] = []
-            for param in params:
+            has_image = DataKey.INPUT in original_data_keys and not is_exporting()
+            call_params = _copy_mosaic_params(self, params, params_generated) if has_image else params
+            for param in call_params:
                 module = self.get_submodule(param.name)
                 if (
                     type(module) in (ImageSequential, AugmentationSequential)

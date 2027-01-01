@@ -52,6 +52,7 @@ from .ops import (
     InputSequentialOps,
     KeypointSequentialOps,
     MaskSequentialOps,
+    _copy_mosaic_params,
     _tps_state_from_extra_args,
     _TPSFrameState,
     _validate_extra_args,
@@ -679,12 +680,14 @@ class ImageSequentialBase(SequentialBase):
         """
         self.clear_state()
 
+        fresh = params is None
         if params is None:
             inp = input
             _, out_shape = self.autofill_dim(inp, dim_range=(2, 4))
             params = self.forward_parameters(out_shape)
 
-        input = self.transform_inputs(input, params=params, extra_args=extra_args)
+        call_params = _copy_mosaic_params(self, params, True) if fresh and not is_exporting() else params
+        input = self.transform_inputs(input, params=call_params, extra_args=extra_args)
 
         if not is_exporting():
             self._params = params
