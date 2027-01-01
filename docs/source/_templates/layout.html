@@ -3,36 +3,38 @@
 {% block extrahead %}
 {% if pagename == '404' %}
 <script>
-  // Suppress GA4 page_view noise on 404 hits (bots/scanners/broken links) before gtag initializes,
-  // and recover common missing-version (/en/<page>.html) and retired docs URLs automatically.
-  window["ga-disable-G-YSCFZB2WDV"] = true;
+  // Recover missing-version (/en/<page>.html) and retired docs URLs automatically on 404 pages,
+  // preserving the active version segment (stable, latest, numeric PR previews, and release tags).
   (function () {
     var path = window.location.pathname || "";
     var suffix = window.location.search + window.location.hash;
-    // Recover /en/<page> URLs missing the /stable/ or /latest/ version segment.
-    var missingVer = path.match(/^\/en\/(?!stable\/|latest\/|v?\d+\.\d+(?:\/|$))(.+)$/);
-    if (missingVer && missingVer[1] !== "404.html") {
-      window.location.replace("/en/stable/" + missingVer[1] + suffix);
+    var moved = {
+      "installation.html": "get-started/installation.html",
+      "introduction.html": "get-started/introduction.html",
+      "faqs.html": "community/faqs.html",
+      "community/governance.html": "get-started/governance.html",
+      "geometry.plane.html": "geometry.line.html",
+      "geometry.warp.html": "geometry.transform.html",
+      "utils.html": "image.html",
+      "tutorials.html": "https://www.kornia.org/tutorials/"
+    };
+    function resolveMoved(prefix, rel) {
+      if (!Object.prototype.hasOwnProperty.call(moved, rel)) return null;
+      var target = moved[rel];
+      return target.indexOf("://") !== -1 ? target : prefix + target;
+    }
+    var versionToken = "(?:stable|latest|\\d+|v?\\d+\\.\\d+(?:\\.\\d+)?(?:[.-][0-9A-Za-z.-]+)?)";
+    var verMatch = path.match(new RegExp("^(\\/en\\/" + versionToken + "\\/)(.+)$"));
+    if (verMatch) {
+      var dest = resolveMoved(verMatch[1], verMatch[2]);
+      if (dest) window.location.replace(dest + suffix);
       return;
     }
-    // Recover well-known moved or retired docs pages within /en/<version>/.
-    var verMatch = path.match(/^(\/en\/[^/]+\/)(.+)$/);
-    if (verMatch) {
-      var prefix = verMatch[1];
-      var rel = verMatch[2];
-      var moved = {
-        "installation.html": prefix + "get-started/installation.html",
-        "introduction.html": prefix + "get-started/introduction.html",
-        "faqs.html": prefix + "community/faqs.html",
-        "community/governance.html": prefix + "get-started/governance.html",
-        "geometry.plane.html": prefix + "geometry.line.html",
-        "geometry.warp.html": prefix + "geometry.transform.html",
-        "utils.html": prefix + "image.html",
-        "tutorials.html": "https://www.kornia.org/tutorials/"
-      };
-      if (Object.prototype.hasOwnProperty.call(moved, rel)) {
-        window.location.replace(moved[rel] + suffix);
-      }
+    var missingVer = path.match(/^\/en\/(.+)$/);
+    if (missingVer && missingVer[1] !== "404.html" && !new RegExp("^" + versionToken + "$").test(missingVer[1])) {
+      var rel = missingVer[1];
+      var target = resolveMoved("/en/stable/", rel) || ("/en/stable/" + rel);
+      window.location.replace(target + suffix);
     }
   })();
 </script>

@@ -485,6 +485,11 @@ _PAGE_REDIRECTS = {"get-started/highlights": "get-started/introduction"}
 _NOINDEX_PAGES = {"404", "genindex", "py-modindex", "search"}
 _META_TAG_RE = re.compile(r"<meta\b[^>]*>", re.IGNORECASE)
 _META_ATTR_RE = re.compile(r'(\w+)="([^"]*)"')
+_GTAG_SCRIPTS_RE = re.compile(
+    r"\s*<script[^>]*googletagmanager\.com/gtag/js[^>]*></script>\s*"
+    r"(?:<script[^>]*>.*?gtag\s*\(.*?</script>)?",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 def _inject_social_metatags(app, pagename, templatename, context, doctree):
@@ -522,8 +527,10 @@ def _inject_social_metatags(app, pagename, templatename, context, doctree):
         url = html_baseurl
         context["pageurl"] = url
     elif pagename == "404":
-        # Avoid emitting <link rel="canonical" href=".../404.html"> on 404 error pages.
+        # Avoid emitting <link rel="canonical" href=".../404.html"> or GA4 tags on 404 error pages
+        # so 404 bot/error hits never fire a page_view before JS can intervene.
         context["pageurl"] = None
+        metatags = _GTAG_SCRIPTS_RE.sub("", metatags)
     refresh_url = None
     if redirect_target:
         # Keep obsolete docs URLs out of results while sending users and canonical signals to their replacement.

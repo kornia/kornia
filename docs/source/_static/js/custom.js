@@ -109,8 +109,8 @@ document.addEventListener("DOMContentLoaded", function () {
   // arbitrary paths where data-content_root="./" would turn navbar links into relative 404 traps.
   function docRoot() {
     var root = document.documentElement.getAttribute("data-content_root") || "";
-    var isNoindex = !!document.querySelector('meta[name="robots"][content*="noindex"]');
-    if (isNoindex && (root === "./" || root === "")) {
+    var is404 = typeof DOCUMENTATION_OPTIONS !== "undefined" && DOCUMENTATION_OPTIONS.pagename === "404";
+    if (is404 && (root === "./" || root === "")) {
       var idx = document.querySelector('link[rel="index"]');
       var idxHref = idx && idx.getAttribute("href");
       if (idxHref && idxHref.charAt(0) === "/") {
