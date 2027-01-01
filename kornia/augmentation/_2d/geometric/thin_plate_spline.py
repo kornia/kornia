@@ -299,7 +299,7 @@ class RandomThinPlateSpline(AugmentationBase2D):
     ) -> torch.Tensor:
         # OperationBase selects every positive weight. Its selection still applies when
         # the inner TPS has p=1 and would otherwise transform skipped rows as well.
-        gate = params["batch_prob"] > 0
+        gate = torch.atleast_1d(params["batch_prob"] > 0)
         hard_params = {**params, "batch_prob": gate.to(params["batch_prob"].dtype)}
         warped = self.transform_masks(input, hard_params, flags, **kwargs)
         return self._blend_by_prob(warped, input.reshape_as(warped), gate)
