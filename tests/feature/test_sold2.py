@@ -23,12 +23,13 @@ import torch
 import torch.nn.functional as F
 from torch.utils.flop_counter import FlopCounterMode
 
+from kornia.core._compat import torch_version_lt
 from kornia.core.check import ShapeError
 from kornia.feature._normalization import _Float32BatchNormSequential
 from kornia.feature.sold2 import SOLD2, SOLD2_detector
 from kornia.feature.sold2.sold2 import WunschLineMatcher, keypoints_to_grid
 from kornia.feature.sold2.sold2_detector import LineSegmentDetectionModule, line_map_to_segments, prob_to_junctions
-from kornia.feature.sold2.structures import DetectorCfg, LineDetectorCfg
+from kornia.feature.sold2.structures import DetectorCfg, HeatMapRefineCfg, LineDetectorCfg
 
 from testing.base import (
     DYNAMO_UNAVAILABLE_REASON,
@@ -37,6 +38,40 @@ from testing.base import (
     skip_unsupported_autocast,
     torchscript_is_available,
 )
+
+
+class TestGlobalHeatmapRefinement(BaseTester):
+    @pytest.mark.parametrize("value", [0.0, 0.0005, 0.001])
+    def test_no_values_above_threshold_7258(self, device, dtype, value):
+        heatmap = torch.full((64, 64), value, device=device, dtype=dtype)
+        refined = LineSegmentDetectionModule().refine_heatmap(heatmap, valid_thresh=0.001)
+        # No normalization or rounding is needed for inactive probabilities.
+        self.assert_close(refined, heatmap, rtol=0, atol=0)
+
+    def test_detect_preserves_inactive_heatmap_7258(self, device, dtype):
+        cfg = LineDetectorCfg(heatmap_refine_cfg=HeatMapRefineCfg(mode="global", valid_thresh=0.001))
+        junctions = torch.tensor([[10.0, 10.0], [10.0, 40.0]], device=device, dtype=dtype)
+        heatmap = torch.linspace(0.0, 0.001, 64 * 64, device=device, dtype=dtype).reshape(64, 64)
+        _, _, refined = LineSegmentDetectionModule(cfg).detect(junctions, heatmap)
+        self.assert_close(refined, heatmap, rtol=0, atol=0)
+
+    def test_active_heatmap_7258(self, device, dtype):
+        heatmap = torch.tensor([[0, 0.125, 0.25], [0.375, 0.5, 0.75]], device=device, dtype=dtype)
+        refined = LineSegmentDetectionModule().refine_heatmap(heatmap, ratio=0.5, valid_thresh=0.125)
+        # Four pixels exceed 1/8. Divide by the top two's mean (5/8) and cap at one.
+        expected = torch.tensor([[0, 0.2, 0.4], [0.6, 0.8, 1]], device=device, dtype=dtype)
+        self.assert_close(refined, expected)
+
+    @pytest.mark.skipif(torch_version_lt(2, 15, 0), reason="Exercise dynamic selection on the PR compiler version")
+    def test_dynamo_fullgraph_7258(self, device, dtype, torch_optimizer):
+        refine = torch_optimizer(LineSegmentDetectionModule().refine_heatmap, fullgraph=True)
+        active = torch.tensor([[0.25, 0.5], [0.125, 0.25]], device=device, dtype=dtype, requires_grad=True)
+        inactive = torch.full_like(active, 0.0005, requires_grad=True)
+        self.assert_close(refine(active), active * 2)
+        refined = refine(inactive)
+        self.assert_close(refined, inactive, rtol=0, atol=0)
+        (grad,) = torch.autograd.grad(refined.sum(), inactive)
+        self.assert_close(grad, torch.ones_like(inactive))
 
 
 class TestLocalHeatmapRefinement(BaseTester):

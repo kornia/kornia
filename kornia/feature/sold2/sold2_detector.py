@@ -339,11 +339,11 @@ class LineSegmentDetectionModule:
 
     def refine_heatmap(self, heatmap: torch.Tensor, ratio: float = 0.2, valid_thresh: float = 1e-2) -> torch.Tensor:
         """Global heatmap refinement method."""
-        # Grab the top 10% values
         heatmap_values = heatmap[heatmap > valid_thresh]
         sorted_values = torch.sort(heatmap_values, descending=True)[0]
         top10_len = math.ceil(sorted_values.shape[0] * ratio)
-        max20 = torch.mean(sorted_values[:top10_len])
+        # An empty selection has a NaN mean. Use a unit scale to leave inactive probabilities unchanged.
+        max20 = torch.mean(sorted_values[:top10_len]).nan_to_num(nan=1.0)
         return torch.clamp(heatmap / max20, min=0.0, max=1.0)
 
     def refine_heatmap_local(
