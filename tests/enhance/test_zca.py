@@ -454,3 +454,37 @@ class TestZCA(BaseTester):
         actual = kornia.enhance.zca_whiten(data, unbiased=unbiased)
 
         self.assert_close(actual, expected, low_tolerance=True)
+
+    @pytest.mark.parametrize("eps", [-1.0, -1e-6, float("nan"), float("inf"), float("-inf")])
+    def test_invalid_eps_value_raises(self, eps, device, dtype):
+        data = torch.tensor([[0.0, 1.0], [1.0, 0.0], [-1.0, 0.0], [0.0, -1.0]], device=device, dtype=dtype)
+        with pytest.raises(ValueError, match="eps must be finite and non-negative"):
+            kornia.enhance.ZCAWhitening(eps=eps)
+        with pytest.raises(ValueError, match="eps must be finite and non-negative"):
+            kornia.enhance.zca_mean(data, eps=eps)
+        with pytest.raises(ValueError, match="eps must be finite and non-negative"):
+            kornia.enhance.zca_whiten(data, eps=eps)
+
+    @pytest.mark.parametrize("eps", [1, True])
+    def test_invalid_eps_type_raises(self, eps, device, dtype):
+        data = torch.tensor([[0.0, 1.0], [1.0, 0.0], [-1.0, 0.0], [0.0, -1.0]], device=device, dtype=dtype)
+        with pytest.raises(TypeError, match="eps type is not a float"):
+            kornia.enhance.ZCAWhitening(eps=eps)
+        with pytest.raises(TypeError, match="eps type is not a float"):
+            kornia.enhance.zca_mean(data, eps=eps)
+        with pytest.raises(TypeError, match="eps type is not a float"):
+            kornia.enhance.zca_whiten(data, eps=eps)
+
+    def test_zero_eps_preserves_exact_whitening(self, device, dtype):
+        # Diagonal covariance with positive variances (2/3, 8/3) under unbiased=True stays nonsingular at eps=0.0.
+        data = torch.tensor([[-1.0, -2.0], [1.0, 2.0], [-1.0, 2.0], [1.0, -2.0]], device=device, dtype=dtype)
+        expected = torch.tensor(
+            [[-0.8660254, -0.8660254], [0.8660254, 0.8660254], [-0.8660254, 0.8660254], [0.8660254, -0.8660254]],
+            device=device,
+            dtype=dtype,
+        )
+        zca = kornia.enhance.ZCAWhitening(eps=0.0, compute_inv=True).fit(data)
+        whitened = zca(data)
+        self.assert_close(whitened, expected, low_tolerance=True)
+        self.assert_close(zca.inverse_transform(whitened), data, low_tolerance=True)
+        self.assert_close(kornia.enhance.zca_whiten(data, eps=0.0), expected, low_tolerance=True)
