@@ -672,3 +672,256 @@ class TestWarpImage(BaseTester):
 
         out_default = kornia.geometry.transform.warp_image_tps(img, src, kernel, affine)
         self.assert_close(out_default, img, atol=1e-2, rtol=1e-2)
+
+
+class TestThinPlateSplineHalfPrecision(BaseTester):
+    """Half-precision TPS fitting and point warping compute internally in float32 (#6615)."""
+
+    @pytest.mark.applies_to(
+        dtypes=("float16", "bfloat16"),
+        reason="Half-precision TPS system and point evaluation promote internally to float32 (#6615)",
+    )
+    def test_pixel_coordinates_stay_finite_and_accurate_6615(self, device, dtype):
+        # Landmark square at 100 px previously overflowed r^2 * log(r) > 65504 in float16 and raised
+        # LinAlgError; 512 px coordinates overflowed paired squared distances to NaN.
+        transform = kornia.geometry.transform
+        square = torch.tensor(
+            [[[0.0, 0.0], [100.0, 0.0], [0.0, 100.0], [100.0, 100.0], [50.0, 50.0]]],
+            device=device,
+            dtype=dtype,
+        )
+        dst_square = square + square.new_tensor([[[2.0, -1.0], [-1.5, 2.0], [1.0, 1.5], [-2.0, -1.0], [3.0, -2.5]]])
+        kernel_sq, affine_sq = transform.get_tps_transform(square, dst_square)
+        assert kernel_sq.dtype == dtype
+        assert affine_sq.dtype == dtype
+        assert torch.isfinite(kernel_sq).all()
+        assert torch.isfinite(affine_sq).all()
+
+        # Verify large 512 px pixel coordinates match float32-fit weights rounded once and warp points accurately.
+        src = torch.tensor(
+            [[[0.0, 0.0], [512.0, 0.0], [512.0, 512.0], [0.0, 512.0], [256.0, 256.0], [102.0, 410.0]]],
+            device=device,
+            dtype=dtype,
+        )
+        offset = src.new_tensor(
+            [[[24.0, -10.0], [-16.0, 20.0], [10.0, 6.0], [-20.0, -16.0], [32.0, -24.0], [-6.0, 16.0]]]
+        )
+        dst = src + offset
+        query = torch.tensor([[[154.0, 204.0], [358.0, 102.0], [128.0, 384.0]]], device=device, dtype=dtype)
+
+        kernel, affine = transform.get_tps_transform(src, dst)
+        kernel_ref, affine_ref = transform.get_tps_transform(src.float(), dst.float())
+        assert kernel.dtype == dtype
+        assert affine.dtype == dtype
+        self.assert_close(kernel, kernel_ref.to(dtype), rtol=0, atol=0)
+        self.assert_close(affine, affine_ref.to(dtype), rtol=0, atol=0)
+
+        # Standalone warp_points_tps also evaluates distances and kernel sums in float32.
+        warped = transform.warp_points_tps(query, src, kernel_ref.to(dtype), affine_ref.to(dtype))
+        warped_from_ref = transform.warp_points_tps(
+            query.float(), src.float(), kernel_ref.to(dtype).float(), affine_ref.to(dtype).float()
+        )
+        assert warped.dtype == dtype
+        assert torch.isfinite(warped).all()
+        self.assert_close(warped, warped_from_ref.to(dtype), rtol=0, atol=0)
+
+        # End-to-end 512 px float16 point warp stays finite and close to unquantized float32.
+        if dtype == torch.float16:
+            warped_f32 = transform.warp_points_tps(query.float(), src.float(), kernel_ref, affine_ref)
+            self.assert_close(warped.float(), warped_f32, atol=0.35, rtol=1e-2)
+
+        # Large pixel origin (2000, 1500) preserves finite landmark interpolation in half precision.
+        shifted_src = square + square.new_tensor([2000.0, 1500.0])
+        shifted_dst = shifted_src + square.new_tensor(
+            [[[2.0, -1.0], [-1.0, 2.0], [1.0, 1.0], [-2.0, -1.0], [3.0, -2.0]]]
+        )
+        ks, as_ = transform.get_tps_transform(shifted_src, shifted_dst)
+        ws = transform.warp_points_tps(shifted_src, shifted_src, ks, as_)
+        assert torch.isfinite(ws).all()
+        self.assert_close(ws, shifted_dst)
+
+    @pytest.mark.applies_to(
+        dtypes=("float16", "bfloat16"),
+        reason="Half-precision normalized TPS fit matches float32-fit rounded weights (#6615)",
+    )
+    def test_normalized_image_warp_accuracy_6615(self, device, dtype):
+        transform = kornia.geometry.transform
+        gen = torch.Generator(device="cpu").manual_seed(0)
+        base = torch.rand(1, 1, 32, 32, generator=gen).to(device)
+        img = torch.nn.functional.interpolate(base, size=(256, 256), mode="bicubic", align_corners=False).clamp(0, 1)
+
+        src = torch.tensor(
+            [[[-0.8, -0.8], [0.8, -0.8], [0.8, 0.8], [-0.8, 0.8], [0.0, 0.0], [-0.3, 0.4]]],
+            device=device,
+            dtype=dtype,
+        )
+        dst = src + src.new_tensor(
+            [[[0.06, -0.04], [-0.05, 0.05], [0.04, 0.02], [-0.06, -0.03], [0.08, -0.07], [0.02, 0.06]]]
+        )
+
+        kernel_half, affine_half = transform.get_tps_transform(dst, src)
+        kernel_ref, affine_ref = transform.get_tps_transform(dst.float(), src.float())
+        out_half = transform.warp_image_tps(img.to(dtype), dst, kernel_half, affine_half)
+        out_ref = transform.warp_image_tps(img.to(dtype), dst, kernel_ref.to(dtype), affine_ref.to(dtype))
+        assert out_half.dtype == dtype
+        self.assert_close(out_half, out_ref, rtol=0, atol=0)
+
+    @pytest.mark.applies_to(
+        dtypes=("float16", "bfloat16"),
+        reason="Verify half/float32 weight mixing and strict point-pair mismatch errors (#6615)",
+    )
+    def test_mixed_weights_and_mismatched_points_6615(self, device, dtype):
+        transform = kornia.geometry.transform
+        src = torch.tensor(
+            [[[0.0, 0.0], [512.0, 0.0], [512.0, 512.0], [0.0, 512.0], [256.0, 256.0]]],
+            device=device,
+            dtype=dtype,
+        )
+        dst = src + src.new_tensor([[[8.0, -4.0], [-4.0, 8.0], [4.0, 4.0], [-8.0, -4.0], [12.0, -8.0]]])
+        query = torch.tensor([[[128.0, 192.0], [320.0, 288.0]]], device=device, dtype=dtype)
+
+        kernel_f32, affine_f32 = transform.get_tps_transform(src.float(), dst.float())
+        # Half query/centers with float32 weights should not overflow distances and should return float32.
+        warped_mixed = transform.warp_points_tps(query, src, kernel_f32, affine_f32)
+        expected_f32 = transform.warp_points_tps(query.float(), src.float(), kernel_f32, affine_f32)
+        assert warped_mixed.dtype == torch.float32
+        self.assert_close(warped_mixed, expected_f32, rtol=0, atol=0)
+
+        # Float32 query/centers with half weights still promotes cleanly and returns float32.
+        warped_half_w = transform.warp_points_tps(
+            query.float(), src.float(), kernel_f32.to(dtype), affine_f32.to(dtype)
+        )
+        expected_half_w = transform.warp_points_tps(
+            query.float(), src.float(), kernel_f32.to(dtype).float(), affine_f32.to(dtype).float()
+        )
+        assert warped_half_w.dtype == torch.float32
+        assert torch.isfinite(warped_half_w).all()
+        self.assert_close(warped_half_w, expected_half_w, rtol=0, atol=0)
+
+        # Outside autocast, mismatched point dtypes must continue to raise RuntimeError.
+        other = torch.bfloat16 if dtype == torch.float16 else torch.float16
+        with pytest.raises(RuntimeError, match="Point sets must have one dtype"):
+            transform.warp_points_tps(query.to(other), src, kernel_f32, affine_f32)
+        with pytest.raises(RuntimeError, match="must have one dtype"):
+            transform.get_tps_transform(src.to(other), dst)
+
+    @pytest.mark.applies_to(
+        dtypes=("float16", "bfloat16"),
+        reason="Half TPS gradients and empty batch/point inputs stay finite with matching dtype (#6615)",
+    )
+    def test_half_gradients_and_empty_inputs_6615(self, device, dtype):
+        transform = kornia.geometry.transform
+        # Keep dL/dkernel within float16 range (65504) across the returned kernel_weights boundary,
+        # while still exercising multi-pixel TPS coordinates cleanly in both float16 and bfloat16.
+        src = torch.tensor(
+            [[[0.0, 0.0], [64.0, 0.0], [64.0, 64.0], [0.0, 64.0], [32.0, 32.0]]],
+            device=device,
+            dtype=dtype,
+            requires_grad=True,
+        )
+        delta = src.new_tensor([[[2.0, -1.0], [-1.0, 2.0], [1.0, 1.0], [-2.0, -1.0], [3.0, -2.0]]])
+        dst = (src.detach() + delta).requires_grad_(True)
+        query = torch.tensor([[[20.0, 44.0], [52.0, 16.0]]], device=device, dtype=dtype, requires_grad=True)
+
+        kernel, affine = transform.get_tps_transform(src, dst)
+        warped = transform.warp_points_tps(query, src, kernel, affine)
+        warped.sum().backward()
+        for grad in (src.grad, dst.grad, query.grad):
+            assert grad is not None
+            assert grad.dtype == dtype
+            assert torch.isfinite(grad).all()
+
+        # Empty batch and empty query point sets preserve shapes and dtype.
+        empty_pts = torch.zeros(0, 5, 2, device=device, dtype=dtype)
+        k_b0, a_b0 = transform.get_tps_transform(empty_pts, empty_pts)
+        w_b0 = transform.warp_points_tps(empty_pts, empty_pts, k_b0, a_b0)
+        assert k_b0.shape == (0, 5, 2)
+        assert k_b0.dtype == dtype
+        assert a_b0.shape == (0, 3, 2)
+        assert a_b0.dtype == dtype
+        assert w_b0.shape == (0, 5, 2)
+        assert w_b0.dtype == dtype
+
+        empty_query = torch.zeros(1, 0, 2, device=device, dtype=dtype)
+        w_n0 = transform.warp_points_tps(empty_query, src.detach(), kernel.detach(), affine.detach())
+        assert w_n0.shape == (1, 0, 2)
+        assert w_n0.dtype == dtype
+
+        empty_centers = torch.zeros(1, 0, 2, device=device, dtype=dtype)
+        w_k0 = transform.warp_points_tps(query.detach(), empty_centers, empty_centers, affine.detach())
+        assert w_k0.shape == query.shape
+        assert w_k0.dtype == dtype
+
+        # Broadcast batch (B > 1 queries with B == 1 spline) preserves shape and dtype.
+        w_bcast = transform.warp_points_tps(
+            query.detach().expand(2, -1, -1), src.detach(), kernel.detach(), affine.detach()
+        )
+        assert w_bcast.shape == (2, query.shape[1], 2)
+        assert w_bcast.dtype == dtype
+
+        # Normalized-scale landmark gradients remain finite across both get_tps_transform and warp_points_tps.
+        src_norm = (src.detach() / 64.0).requires_grad_(True)
+        dst_norm = src_norm.detach() + delta / 64.0
+        kn, an = transform.get_tps_transform(src_norm, dst_norm)
+        wn = transform.warp_points_tps(src_norm, src_norm, kn, an)
+        (norm_grad,) = torch.autograd.grad(wn.sum(), src_norm)
+        assert norm_grad.dtype == dtype
+        assert torch.isfinite(norm_grad).all()
+
+    @pytest.mark.applies_to(
+        dtypes=("float16", "bfloat16"),
+        reason="Half TPS inside autocast matches out-of-autocast half execution (#6615)",
+    )
+    @pytest.mark.parametrize("autocast_dtype", ["bfloat16", "float16"])
+    def test_half_inside_autocast_matches_eager_6615(self, device, dtype, autocast_dtype):
+        if device.type not in ("cpu", "cuda", "mps"):
+            pytest.skip("CPU, CUDA and MPS autocast")
+        if device.type == "cuda" and autocast_dtype == "bfloat16" and not torch.cuda.is_bf16_supported():
+            pytest.skip("this CUDA device does not support bfloat16")
+        transform = kornia.geometry.transform
+        src = torch.tensor(
+            [[[0.0, 0.0], [512.0, 0.0], [512.0, 512.0], [0.0, 512.0], [256.0, 256.0]]],
+            device=device,
+            dtype=dtype,
+        )
+        dst = src + 8.0
+        query = torch.tensor([[[128.0, 256.0], [320.0, 192.0]]], device=device, dtype=dtype)
+        k_eager, a_eager = transform.get_tps_transform(src, dst)
+        w_eager = transform.warp_points_tps(query, src, k_eager, a_eager)
+        with torch.autocast(device.type, dtype=getattr(torch, autocast_dtype)):
+            k_ac, a_ac = transform.get_tps_transform(src, dst)
+            w_ac = transform.warp_points_tps(query, src, k_ac, a_ac)
+        assert k_ac.dtype == dtype
+        assert a_ac.dtype == dtype
+        assert w_ac.dtype == dtype
+        self.assert_close(k_ac, k_eager, rtol=0, atol=0)
+        self.assert_close(a_ac, a_eager, rtol=0, atol=0)
+        self.assert_close(w_ac, w_eager, rtol=0, atol=0)
+
+    @pytest.mark.applies_to(
+        dtypes=("float16", "bfloat16"),
+        reason="Half TPS fit and point warp compile cleanly and match eager (#6615)",
+    )
+    def test_half_compile_6615(self, device, dtype, torch_optimizer):
+        transform = kornia.geometry.transform
+        src = torch.tensor(
+            [[[0.0, 0.0], [128.0, 0.0], [128.0, 128.0], [0.0, 128.0], [64.0, 64.0]]],
+            device=device,
+            dtype=dtype,
+        )
+        dst = src + src.new_tensor([[[4.0, -2.0], [-2.0, 4.0], [2.0, 2.0], [-4.0, -2.0], [6.0, -4.0]]])
+        query = torch.tensor([[[48.0, 80.0], [96.0, 32.0]]], device=device, dtype=dtype)
+
+        kernel, affine = transform.get_tps_transform(src, dst)
+        warped = transform.warp_points_tps(query, src, kernel, affine)
+
+        compiled_fit = torch_optimizer(transform.get_tps_transform)
+        compiled_warp = torch_optimizer(transform.warp_points_tps)
+        ck, ca = compiled_fit(src, dst)
+        cw = compiled_warp(query, src, ck, ca)
+        assert ck.dtype == dtype
+        assert ca.dtype == dtype
+        assert cw.dtype == dtype
+        self.assert_close(ck, kernel)
+        self.assert_close(ca, affine)
+        self.assert_close(cw, warped)

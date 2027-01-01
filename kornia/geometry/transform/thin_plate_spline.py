@@ -41,6 +41,7 @@ from __future__ import annotations
 import torch
 
 from kornia.core.utils import (
+    _at_least_float32,
     _reconcile_under_autocast,
     _samples_half_in_float32,
     _torch_grid_sample,
@@ -55,8 +56,6 @@ __all__ = ["get_tps_transform", "warp_image_tps", "warp_points_tps"]
 
 def _pair_square_euclidean(tensor1: torch.Tensor, tensor2: torch.Tensor) -> torch.Tensor:
     r"""Compute pairwise squared distances ``(B, N, M)`` between 2D points."""
-    if not torch.jit.is_scripting():
-        tensor1, tensor2 = _reconcile_under_autocast(tensor1, tensor2)
     if tensor1.dtype != tensor2.dtype:
         raise RuntimeError(f"Point sets must have one dtype. Got {tensor1.dtype} and {tensor2.dtype}")
 
@@ -96,6 +95,8 @@ def get_tps_transform(points_src: torch.Tensor, points_dst: torch.Tensor) -> tup
     four point pairs, use :func:`get_perspective_transform`.
 
     Convention:
+        - ``float16`` and ``bfloat16`` point pairs of the same dtype fit the linear system in ``float32``
+          (solving in ``float64`` on devices that support it) and round the returned weights back once
         - ``points_src``/``points_dst``: ``(B, N, 2)`` in ``(x, y)`` order, in whatever
           coordinate frame the caller supplies; no normalization is applied
         - returns kernel weights ``(B, N, 2)`` and affine weights ``(B, 3, 2)``; the
@@ -159,6 +160,12 @@ def get_tps_transform(points_src: torch.Tensor, points_dst: torch.Tensor) -> tup
     if points_src.dtype != points_dst.dtype:
         raise RuntimeError(f"points_src and points_dst must have one dtype. Got {points_src.dtype}, {points_dst.dtype}")
 
+    # Half-precision distances and r^2 log(r) terms overflow float16 (65504) on pixel coordinates and round
+    # severely in bfloat16; build the linear system in float32 and round weights once on return (#6615).
+    out_dtype = points_src.dtype
+    points_src = _at_least_float32(points_src)
+    points_dst = _at_least_float32(points_dst)
+
     device, dtype = points_src.device, points_src.dtype
     batch_size, num_points = points_src.shape[:2]
 
@@ -180,6 +187,8 @@ def get_tps_transform(points_src: torch.Tensor, points_dst: torch.Tensor) -> tup
     kernel_weights: torch.Tensor = weights[:, :-3]
     affine_weights: torch.Tensor = weights[:, -3:]
 
+    if weights.dtype != out_dtype:
+        return kernel_weights.to(out_dtype), affine_weights.to(out_dtype)
     return kernel_weights, affine_weights
 
 
@@ -205,6 +214,8 @@ def warp_points_tps(
           argument, but it does not identify the centres, as a translated set passes it too
         - for float32 points, a caller's autocast region does not change the result, outside TorchScript
           (in the region, a mix of float32, float16 and bfloat16 points meets in float32)
+        - ``float16`` and ``bfloat16`` operands evaluate distances, kernel values, and weighted sums in ``float32`` and
+          return the promoted dtype (the input dtype when all four inputs share one half dtype)
 
     Args:
         points_src: torch.Tensor of source points ``(B, N, 2)``.
@@ -252,17 +263,33 @@ def warp_points_tps(
     if not len(affine_weights.shape) == 3:
         raise ValueError(f"Invalid shape for affine_weights, expected BxNx2. Got {affine_weights.shape}")
 
+    # Reconcile and enforce point-pair dtype equality before promoting half inputs to float32 so mismatched
+    # dtypes outside an autocast region still raise instead of silently aligning in float32.
+    if not torch.jit.is_scripting():
+        points_src, kernel_centers = _reconcile_under_autocast(points_src, kernel_centers)
+    if points_src.dtype != kernel_centers.dtype:
+        raise RuntimeError(f"Point sets must have one dtype. Got {points_src.dtype} and {kernel_centers.dtype}")
+
+    out_dtype = points_src.dtype
+    points_work = _at_least_float32(points_src)
+    centers_work = _at_least_float32(kernel_centers)
+    kernel_work = _at_least_float32(kernel_weights)
+    affine_work = _at_least_float32(affine_weights)
+    round_back = (
+        points_work.dtype != out_dtype and kernel_weights.dtype == out_dtype and affine_weights.dtype == out_dtype
+    )
+
     # f_{x|y}(v) = a_0 + [a_x a_y].v + \sum_i w_i * U(||v-u_i||)
-    pair_distance: torch.Tensor = _pair_square_euclidean(points_src, kernel_centers)
+    pair_distance: torch.Tensor = _pair_square_euclidean(points_work, centers_work)
     k_matrix: torch.Tensor = _kernel_distance(pair_distance)
 
     # broadcast the kernel distance matrix against the x and y weights to compute the x and y
     # transforms simultaneously
-    k_mul_kernel = k_matrix[..., None].mul(kernel_weights[:, None]).sum(-2)
-    points_mul_affine = points_src[..., None].mul(affine_weights[:, None, 1:]).sum(-2)
-    warped: torch.Tensor = k_mul_kernel + points_mul_affine + affine_weights[:, None, 0]
+    k_mul_kernel = k_matrix[..., None].mul(kernel_work[:, None]).sum(-2)
+    points_mul_affine = points_work[..., None].mul(affine_work[:, None, 1:]).sum(-2)
+    warped: torch.Tensor = k_mul_kernel + points_mul_affine + affine_work[:, None, 0]
 
-    return warped
+    return warped.to(out_dtype) if round_back else warped
 
 
 def warp_image_tps(
