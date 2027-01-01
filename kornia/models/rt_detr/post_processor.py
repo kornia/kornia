@@ -25,6 +25,7 @@ import torch
 from torch import nn
 
 from kornia.contrib.object_detection import BoxFiltering
+from kornia.core.check import KORNIA_CHECK_SHAPE
 
 
 def mod(a: torch.Tensor, b: int) -> torch.Tensor:
@@ -105,7 +106,14 @@ class DETRPostProcessor(nn.Module):
             tensor with the detections at or below the threshold set to zero. Otherwise a list of :math:`N` tensors of
             shape ``(D, 6)``, where :math:`D` is the number of detections above the threshold in that image.
 
+        Raises:
+            ShapeError: if ``logits`` does not have shape ``(N, Q, num_classes)``.
+
         """
+        KORNIA_CHECK_SHAPE(
+            logits, ["N", "Q", str(self.num_classes)], "The last dimension of `logits` must be `num_classes`."
+        )
+
         # NOTE: consider having a separate function to convert the detections to a list of bounding boxes
 
         # https://github.com/PaddlePaddle/PaddleDetection/blob/5d1f888362241790000950e2b63115dc8d1c6019/ppdet/modeling/post_process.py#L446

@@ -20,7 +20,7 @@ from functools import partial
 import pytest
 import torch
 
-from kornia.core.exceptions import BaseError
+from kornia.core.exceptions import BaseError, ShapeError
 from kornia.models.rt_detr.architecture.hgnetv2 import PPHGNetV2
 from kornia.models.rt_detr.architecture.hybrid_encoder import HybridEncoder, RepVggBlock
 from kornia.models.rt_detr.architecture.resnet_d import ResNetD
@@ -119,6 +119,47 @@ class TestDETRPostProcessor(BaseTester):
 
         assert out.shape == (2, 100, 6)
         assert out.dtype == dtype
+
+    @pytest.mark.parametrize("confidence_filtering", [False, True])
+    @pytest.mark.parametrize("num_classes", [2, 80])
+    def test_postprocessor_rejects_a_class_count_mismatch(self, device, dtype, num_classes, confidence_filtering):
+        post_processor = DETRPostProcessor(
+            confidence_threshold=0.5, num_classes=num_classes, confidence_filtering=confidence_filtering
+        )
+        logits = torch.zeros(1, 4, 3, device=device, dtype=dtype)
+        boxes = torch.zeros(1, 4, 4, device=device, dtype=dtype)
+        sizes = torch.tensor([[64, 64]], device=device)
+
+        with pytest.raises(ShapeError, match="num_classes"):
+            post_processor(logits, boxes, sizes)
+
+    @pytest.mark.parametrize("confidence_filtering", [False, True])
+    def test_postprocessor_takes_label_and_box_from_the_same_query(self, device, dtype, confidence_filtering):
+        post_processor = DETRPostProcessor(
+            confidence_threshold=0.5, num_classes=3, num_top_queries=1, confidence_filtering=confidence_filtering
+        )
+        logits = torch.full((1, 4, 3), -10.0, device=device, dtype=dtype)
+        logits[0, 2, 1] = 5.0
+        # normalised (cx, cy, w, h); query 2 is the only confident one
+        boxes = torch.tensor(
+            [
+                [
+                    [0.125, 0.125, 0.125, 0.125],
+                    [0.375, 0.375, 0.125, 0.125],
+                    [0.625, 0.625, 0.25, 0.25],
+                    [0.875, 0.875, 0.125, 0.125],
+                ]
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        sizes = torch.tensor([[64, 64]], device=device)
+
+        detections = post_processor(logits, boxes, sizes)[0]
+
+        # x = (0.625 - 0.25 / 2) * 64, w = 0.25 * 64
+        assert detections[:, 0].tolist() == [1.0]
+        self.assert_close(detections[:, 2:], torch.tensor([[32.0, 32.0, 16.0, 16.0]], device=device, dtype=dtype))
 
 
 class TestRTDETR(BaseTester):
