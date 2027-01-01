@@ -2736,3 +2736,18 @@ class TestProjectionFromRt(BaseTester):
         expected = torch.tensor([[-1.0, 3.0, 6.0], [-4.0, -2.0, -3.0], [1.0, 2.0, 3.0]], device=device, dtype=dtype)
         proj = kornia.geometry.projection_from_Rt(rmat, tvec)
         self.assert_close((proj @ homogeneous.transpose(-2, -1)).transpose(-2, -1), expected)
+
+    def test_two_leading_dimensions_keep_each_translation(self, device, dtype):
+        rmat = torch.eye(3, device=device, dtype=dtype).expand(2, 2, 3, 3)
+        tvec = torch.arange(12.0, device=device, dtype=dtype).reshape(2, 2, 3, 1)
+        expected_last_column = torch.tensor(
+            [[[0.0, 1.0, 2.0], [3.0, 4.0, 5.0]], [[6.0, 7.0, 8.0], [9.0, 10.0, 11.0]]],
+            device=device,
+            dtype=dtype,
+        )
+
+        proj = kornia.geometry.projection_from_Rt(rmat, tvec)
+
+        assert proj.shape == (2, 2, 3, 4)
+        self.assert_close(proj[..., :3], rmat)
+        self.assert_close(proj[..., 3], expected_last_column)
