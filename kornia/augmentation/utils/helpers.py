@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+from copy import copy
 from functools import wraps
 from typing import Any, Callable, Dict, List, NoReturn, Optional, Sequence, Tuple, Union
 
@@ -660,7 +661,8 @@ def _detach_graph_tensors(value: Any, memo: Dict[int, Any]) -> Any:
     elif isinstance(value, dict):
         out = type(value)((key, _detach_graph_tensors(item, memo)) for key, item in value.items())
     elif isinstance(value, list):
-        out = [_detach_graph_tensors(item, memo) for item in value]
+        out = copy(value)  # a list subclass keeps its type and attributes
+        out[:] = [_detach_graph_tensors(item, memo) for item in value]
     elif isinstance(value, tuple):
         items = [_detach_graph_tensors(item, memo) for item in value]
         out = type(value)(*items) if hasattr(value, "_fields") else tuple(items)

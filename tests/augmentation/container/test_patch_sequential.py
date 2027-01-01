@@ -1146,7 +1146,38 @@ class TestPatchSequentialAnnotations7154(BaseTester):
         output = patch(image, params=saved)
         factor = saved[0].param.data["brightness_factor"].to(image)
         expected = (0.5 + factor - 1).clamp(0, 1).reshape(1, 1, 4, 4)
-        self.assert_close(output, expected.repeat_interleave(3, -1).repeat_interleave(3, -2), atol=1e-3, rtol=1e-3)
+        tol = max(1e-3, torch.finfo(dtype).eps)
+        self.assert_close(output, expected.repeat_interleave(3, -1).repeat_interleave(3, -2), atol=tol, rtol=tol)
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_two_images_of_one_call(self, nested, device, dtype):
+        patch = self._patch()
+        seq = K.AugmentationSequential(K.ImageSequential(patch) if nested else patch, data_keys=["input", "input"])
+        image, same = self._data(device, dtype)[0], self._data(device, dtype)[0]
+        assert [x.shape for x in seq.inverse(*seq(image, same))] == [image.shape, same.shape]
+
+        # The images are cropped by their own size. One draw cannot undo both crops, so the inverse says so.
+        other = self._data(device, dtype, 1, 8, 8)[0]
+        output = seq(image, other)
+        assert output[0].shape[-2:] == output[1].shape[-2:] == (8, 8)
+        with pytest.raises(ValueError, match=r"cropped differently.*\(10, 11\) and \(8, 8\)"):
+            seq.inverse(*output)
+        # Only that call is affected, also when the next one replays its parameters.
+        output = seq(image, same, params=seq._params)
+        assert [x.shape for x in seq.inverse(*output)] == [image.shape, same.shape]
+
+    @pytest.mark.parametrize("pickled", [False, True])
+    def test_copy_after_a_learnable_range_keeps_the_size(self, pickled, device, dtype):
+        brightness = torch.nn.Parameter(torch.tensor([0.8, 1.2], device=device, dtype=dtype))
+        patch = K.PatchSequential(
+            K.RandomBrightness(brightness, p=1.0), grid_size=(4, 4), padding="valid", patchwise_apply=False
+        )
+        seq = K.AugmentationSequential(patch, data_keys=["input", "keypoints"])
+        image, _, keypoints, _ = self._data(device, dtype)
+        output = seq(image, keypoints)
+        other = pickle.loads(pickle.dumps(seq)) if pickled else deepcopy(seq)  # noqa: S301
+        self.assert_close(other(keypoints, params=other._params, data_keys=["keypoints"]), output[1])
+        assert other.inverse(*output)[0].shape == image.shape
 
     def test_failed_call_leaves_the_parameters_unchanged(self, device, dtype):
         # The 8 x 8 image passes the first grid and fails on the second. The parameters still fit the intended image.

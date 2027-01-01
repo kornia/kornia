@@ -509,9 +509,9 @@ class PatchSequential(ImageSequential):
             tps_state.publish()
         return output
 
-    def _params_for_new_image(self, params: List[PatchParamItem]) -> List[PatchParamItem]:  # type: ignore[override]
+    def _separate_draw(self, params: List[PatchParamItem]) -> Optional[List[PatchParamItem]]:
         """Return a draw without a size, also for a plain list, which older versions of kornia saved."""
-        return _PatchDraw(params) if self.padding == "valid" else params
+        return _PatchDraw(params) if self.padding == "valid" else None
 
     def transform_inputs(
         self, input: torch.Tensor, params: Optional[List[PatchParamItem]], extra_args: Optional[Dict[str, Any]] = None
@@ -532,7 +532,10 @@ class PatchSequential(ImageSequential):
             params = self.forward_parameters(input.shape)
         image_size = (input.shape[-2], input.shape[-1])
         if self.padding == "valid" and not (isinstance(params, _PatchDraw) and params.image_size is None):
-            # A draw that has a size belongs to another application. This image takes its own and leaves that one as is.
+            # A draw that has a size belongs to an earlier image of this call, which the annotations follow. This image
+            # takes its own. The inverse only gets the first draw, so it must know that the crop does not fit them all.
+            if isinstance(params, _PatchDraw) and self._recorded_padding(params) != pad:
+                params.other_image_size = image_size
             params = _PatchDraw(params)
         input = self.extract_patches(input, self.grid_size, pad)
         tps_state = _tps_state_from_extra_args(extra_args)
@@ -600,6 +603,12 @@ class PatchSequential(ImageSequential):
             NotImplementedError: Geometric patch pipelines cannot be inverted.
         """
         if self.is_intensity_only():
+            if isinstance(params, _PatchDraw) and params.other_image_size is not None:
+                raise ValueError(
+                    'PatchSequential(padding="valid") cannot invert images of one call that were cropped differently: '
+                    f"it had images of size {params.image_size} and {params.other_image_size}. Pass them in separate "
+                    "calls."
+                )
             return self._undo_crop(input, params)
 
         raise NotImplementedError("PatchSequential inverse cannot be used with geometric transformations.")

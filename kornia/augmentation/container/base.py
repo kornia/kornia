@@ -339,16 +339,22 @@ class ImageSequentialBase(SequentialBase):
 
         The random parameters are shared, not copied. Without such a container, ``params`` itself is returned.
         """
-        output = params
+        separate = self._separate_draw(params)
+        return params if separate is None else separate
+
+    def _separate_draw(self, params: List[ParamItem]) -> Optional[List[ParamItem]]:
+        """Return the parameters of :meth:`_params_for_new_image`, or ``None`` when ``params`` can be used as it is."""
+        # ``None``, not ``params`` and an identity check: Dynamo on torch 2.5.1 compares two lists by their items.
+        output: Optional[List[ParamItem]] = None
         for i, param in enumerate(params):
             if not isinstance(param.data, list):
                 continue
             module = self.get_submodule(param.name)
             if not isinstance(module, ImageSequentialBase):
                 continue
-            data = module._params_for_new_image(param.data)
-            if data is not param.data:
-                if output is params:
+            data = module._separate_draw(param.data)
+            if data is not None:
+                if output is None:
                     output = list(params)
                 output[i] = ParamItem(param.name, data)
         return output
