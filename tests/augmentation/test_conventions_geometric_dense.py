@@ -1112,6 +1112,26 @@ class TestDenseGeometricConventions(BaseTester):
         self.assert_close(replay_boxes, bounds)
         assert leaf["batch_prob"].tolist() == ([0, 1] if save_kwargs else [1, 0])
 
+    @pytest.mark.parametrize("as_list", [False, True])
+    def test_wrapped_tps_masks_follow_policy_gate(self, device, dtype, as_list):
+        from kornia.augmentation.auto.operations import OperationBase, PolicySequential
+
+        image = torch.zeros(2, 1, 5, 7, device=device, dtype=dtype)
+        image[:, 0, 2, 2] = 1
+        mask = image.long() * 7
+        policy = PolicySequential(OperationBase(K.RandomThinPlateSpline(scale=0, p=1.0, align_corners=True)))
+        seq = K.AugmentationSequential(policy, data_keys=["input", "mask"])
+        params = seq.forward_parameters(image.shape)
+        draw = params[0].data[0].data
+        draw["batch_prob"] = image.new_tensor([0.0, 1.0])
+        # With aligned corners, 2 / (width - 1) shifts the selected row one column right.
+        draw["dst"] = draw["src"] + draw["src"].new_tensor([2 / 6, 0])
+        output, labels = seq(image, list(mask) if as_list else mask, params=params)
+        expected = mask.clone()
+        expected[1, 0, 2, 2:4] = mask.new_tensor([0, 7])
+        self.assert_close(output.flatten(1).argmax(1), mask.new_tensor([16, 17]))
+        self.assert_close(torch.cat(labels) if as_list else labels, expected, atol=0, rtol=0)
+
     @pytest.mark.parametrize("align_corners", [False, True])
     @pytest.mark.parametrize("padding", ["zeros", "border", "reflection"])
     def test_convention_tps_mask_nearest(self, device, dtype, align_corners, padding):

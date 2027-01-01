@@ -3700,6 +3700,22 @@ class TestConventionAugmentationSequential(BaseTester):
         assert bool(((out == 0) | (out == 1)).all())
         assert aug.flags["resample"] == Resample.BILINEAR
 
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="Replay starts in float64 and then switches to float32.")
+    def test_tps_policy_mask_replay_keeps_saved_precision(self, device):
+        policy = K.auto.operations.PolicySequential(
+            K.auto.operations.OperationBase(K.RandomThinPlateSpline(scale=0, p=1.0))
+        )
+        seq = K.AugmentationSequential(policy, data_keys=["input", "mask"])
+        image = torch.ones(1, 1, 5, 7, device=device, dtype=torch.float64)
+        # The identity warp preserves this label exactly, but float32 cannot represent it.
+        mask = torch.full_like(image, 2**24 + 1, dtype=torch.int64)
+        seq(image, mask)
+        saved = seq._params
+        seq(image.float(), torch.zeros_like(mask))
+        replay = seq(mask, data_keys=["mask"], params=saved)
+        self.assert_close(replay, mask, atol=0, rtol=0)
+        assert replay.dtype == mask.dtype
+
     def test_tps_mask_follows_selected_draw(self, device, dtype):
         image = torch.zeros(1, 1, 6, 8, device=device, dtype=dtype)
         mask = torch.zeros(1, 1, 6, 8, device=device, dtype=dtype)

@@ -85,10 +85,12 @@ _TPS_IMAGE_OPTIONS = "_tps_image_options"
 _TPS_CONTROL_KEYS = ("align_corners", "padding_mode", "src", "dst", "batch_prob")
 
 
+def _unwrap_operation(module: nn.Module) -> nn.Module:
+    return module.op if isinstance(module, K.auto.operations.OperationBase) else module
+
+
 def _is_tps_module(module: nn.Module) -> bool:
-    return isinstance(module, K.RandomThinPlateSpline) or (
-        isinstance(module, K.auto.operations.OperationBase) and isinstance(module.op, K.RandomThinPlateSpline)
-    )
+    return isinstance(_unwrap_operation(module), K.RandomThinPlateSpline)
 
 
 class _TPSFrameState:
@@ -1154,6 +1156,14 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
             )
 
         elif isinstance(module, (K.auto.operations.OperationBase,)):
+            if isinstance(module.op, K.RandomThinPlateSpline):
+                return _apply_label_draw(
+                    module.op,
+                    module.op._transform_wrapped_masks,
+                    input,
+                    cls.get_instance_module_param(param),
+                    _filter_child_options(module.op, extra_args, param),
+                )
             input = MaskSequentialOps.transform(
                 input, module=module.op, param=param, extra_args=extra_args, matrix_extra_args=matrix_extra_args
             )
@@ -1259,6 +1269,15 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
                 )
             return input
         if isinstance(module, K.auto.operations.OperationBase):
+            if isinstance(module.op, K.RandomThinPlateSpline):
+                return cls._apply_list(
+                    input,
+                    module.op,
+                    module.op._transform_wrapped_masks,
+                    cls.get_instance_module_param(param),
+                    None,
+                    _filter_child_options(module.op, extra_args, param),
+                )
             return cls.transform_list(input, module.op, param, extra_args, matrix_extra_args=matrix_extra_args)
         if isinstance(module, _AugmentationBase):
             params = cls.get_instance_module_param(param)

@@ -61,6 +61,7 @@ from .ops import (
     _remember_repeated_draws,
     _tps_state_from_extra_args,
     _TPSFrameState,
+    _unwrap_operation,
     _validate_extra_args,
     _with_tps_state,
 )
@@ -1064,7 +1065,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             child = sequential.get_submodule(param.name)
             data = param.data
             updated: Union[Dict[str, torch.Tensor], List[ParamItem]]
-            if isinstance(child, (RandomFisheye, RandomThinPlateSpline)) and isinstance(data, dict):
+            if isinstance(data, dict) and isinstance(_unwrap_operation(child), (RandomFisheye, RandomThinPlateSpline)):
                 # One dtype per mask slot, or the image dtype for an image-only call. Empty tensors
                 # carry dtype without allocating elements or requiring a device sync on replay.
                 if metadata is None:
@@ -1075,7 +1076,9 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 updated = {key: value for key, value in data.items() if not key.startswith(_WARP_REPLAY_DTYPE_PREFIX)}
                 updated.update(metadata)
             elif (
-                isinstance(child, ImageSequential) and not isinstance(child, PatchSequential) and isinstance(data, list)
+                isinstance(child, ImageSequentialBase)
+                and not isinstance(child, PatchSequential)
+                and isinstance(data, list)
             ):
                 updated = AugmentationSequential._record_warp_replay_dtypes(child, data, dtypes)
                 if updated is not data and isinstance(child, AugmentationSequential):
