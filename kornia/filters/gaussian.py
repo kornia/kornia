@@ -198,9 +198,11 @@ def _gaussian_blur2d(
     host_sigma: tuple[float, float] | torch.Tensor
     if isinstance(sigma, tuple) and all(isinstance(s, (int, float)) for s in sigma):
         host_sigma = sigma
-        # Eager kernels of Python numbers are built on the host and moved: on CUDA, a few weights cost about twenty
-        # launches per axis there against one copy that does not wait. Under compile they stay on the input's device.
-        sigma = _device_literal([sigma], device=input.device if is_compiling() else "cpu", dtype=input.dtype)
+        # Eager CUDA kernels of Python numbers are built on the host and moved: a few weights cost about twenty launches
+        # per axis on the device against one copy that does not wait. Elsewhere that copy may wait, a compiled graph
+        # keeps them as constants on the device, and a CUDA graph capture rejects a copy from pageable memory.
+        on_host = input.is_cuda and not is_compiling() and not torch.cuda.is_current_stream_capturing()
+        sigma = _device_literal([sigma], device="cpu" if on_host else input.device, dtype=input.dtype)
     elif isinstance(sigma, tuple):
         # Built on the host, whatever the default device, so that it is checked there like the Python numbers.
         host_sigma = torch.tensor([sigma], dtype=input.dtype, device="cpu")
