@@ -437,3 +437,95 @@ class TestImageStitcher(BaseTester):
         empty_first = torch.tensor([0.0, 1, 1, 0, 0, 0], device=device, dtype=dtype).view(1, 1, 1, 6).expand(1, 3, 4, 6)
         # an uncovered first column is kept and the empty suffix is still dropped
         assert stitcher.postprocess(image, empty_first).shape[-1] == 3
+
+
+def test_efficient_loftr_preprocess():
+    matcher = kornia.feature.EfficientLoFTR(pretrained=None)
+    stitcher = kornia.contrib.ImageStitcher(matcher)
+
+    image0 = torch.rand(1, 3, 64, 64)
+    image1 = torch.rand(1, 3, 64, 64)
+
+    data = stitcher.preprocess(image0, image1)
+
+    assert data["image0"].shape == (1, 1, 64, 64)
+    assert data["image1"].shape == (1, 1, 64, 64)
+
+    torch.testing.assert_close(data["image0"], kornia.color.rgb_to_grayscale(image0))
+    torch.testing.assert_close(data["image1"], kornia.color.rgb_to_grayscale(image1))
+
+
+def test_efficient_loftr_preprocess_rejects_incompatible_size():
+    matcher = kornia.feature.EfficientLoFTR(pretrained=None)
+    stitcher = kornia.contrib.ImageStitcher(matcher)
+
+    image0 = torch.rand(1, 3, 64, 63)
+    image1 = torch.rand(1, 3, 64, 64)
+
+    data = stitcher.preprocess(image0, image1)
+
+    with pytest.raises(kornia.core.exceptions.BaseError, match="divisible by 32"):
+        matcher(data)
+
+
+def _efficient_loftr_correspondences(image_left, image_right, shift):
+    ys, xs = torch.meshgrid(
+        torch.arange(2, image_right.shape[-2] - 2, 5.0),
+        torch.arange(2, image_right.shape[-1] - 2, 5.0),
+        indexing="ij",
+    )
+    keypoints1 = torch.stack([xs.flatten(), ys.flatten()], dim=-1)
+    keypoints0 = keypoints1 + keypoints1.new_tensor([shift, 0.0])
+
+    keep = (keypoints0[:, 0] >= 0) & (keypoints0[:, 0] <= image_left.shape[-1] - 1)
+    keypoints0 = keypoints0[keep]
+    keypoints1 = keypoints1[keep]
+
+    return {
+        "keypoints0": keypoints0,
+        "keypoints1": keypoints1,
+        "batch_indexes": torch.zeros(keypoints0.shape[0], dtype=torch.long),
+    }
+
+
+def test_efficient_loftr_stitch_pair():
+    matcher = kornia.feature.EfficientLoFTR(pretrained=None)
+    stitcher = kornia.contrib.ImageStitcher(matcher)
+
+    left = _render(0, 64)
+    right = _render(40, 56)
+
+    correspondences = _efficient_loftr_correspondences(left, right, 40.0)
+
+    with patch.object(stitcher, "on_matcher", return_value=correspondences):
+        panorama, mask = stitcher.stitch_pair(left, right)
+
+    assert panorama.shape == (1, 3, 48, 120)
+    assert mask.shape == (1, 3, 48, 120)
+    assert torch.isfinite(panorama).all()
+
+
+def test_efficient_loftr_stitches_multiple_images():
+    matcher = kornia.feature.EfficientLoFTR(pretrained=None)
+    stitcher = kornia.contrib.ImageStitcher(matcher)
+
+    image0 = _render(0, 64)
+    image1 = _render(40, 56)
+    image2 = _render(80, 56)
+
+    first_matches = _efficient_loftr_correspondences(image0, image1, 40.0)
+
+    # The third image is matched against the accumulated panorama.
+    accumulated = torch.cat([image0, torch.zeros_like(image1)], dim=-1)
+    second_matches = _efficient_loftr_correspondences(accumulated, image2, 80.0)
+
+    with patch.object(
+        stitcher,
+        "on_matcher",
+        side_effect=[first_matches, second_matches],
+    ) as mocked_matcher:
+        panorama = stitcher(image0, image1, image2)
+
+    assert mocked_matcher.call_count == 2
+    assert panorama.shape == (1, 3, 48, 136)
+    assert torch.isfinite(panorama).all()
