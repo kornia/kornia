@@ -530,7 +530,8 @@ def run_7point(points1: torch.Tensor, points2: torch.Tensor) -> torch.Tensor:
     KORNIA_CHECK_SHAPE(points1, ["B", "7", "2"])
     KORNIA_CHECK_SHAPE(points2, ["B", "7", "2"])
     dtype = torch.promote_types(points1.dtype, points2.dtype)
-    points1, points2 = _at_least_float32(points1), _at_least_float32(points2)
+    work_dtype = torch.promote_types(dtype, torch.float32)
+    points1, points2 = points1.to(work_dtype), points2.to(work_dtype)
 
     # Autocast would run the matrix products in half precision and return half-precision candidates.
     with _autocast_disabled(points1.device.type):
@@ -579,11 +580,12 @@ def run_8point(
                 actual_shape=list(weights.shape),
                 expected_shape=["B", "N"],
             )
-    # Weights take the points' dtype, as a caller's autocast used to cast them; mixed dtypes now fit outside it too.
-    if weights is not None:
-        weights = _at_least_float32(weights.to(points1.dtype))
+    # Weights take the promoted points' dtype, matching autocast without downcasting asymmetrically to points1.dtype.
     dtype = torch.promote_types(points1.dtype, points2.dtype)
-    points1, points2 = _at_least_float32(points1), _at_least_float32(points2)
+    work_dtype = torch.promote_types(dtype, torch.float32)
+    points1, points2 = points1.to(work_dtype), points2.to(work_dtype)
+    if weights is not None:
+        weights = _at_least_float32(weights.to(dtype))
 
     # Autocast would run the matrix products in half precision, where CUDA's eigh has no kernel.
     with _autocast_disabled(points1.device.type):

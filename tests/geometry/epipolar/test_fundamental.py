@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import platform
 from typing import Dict, Tuple
 
 import pytest
@@ -46,6 +47,7 @@ from testing.geometry.create import create_random_fundamental_matrix, generate_t
 from testing.two_view import (
     ONE_ROUNDING_EPS,
     affine_two_view_scene,
+    calibrated_two_view_scene,
     max_relative_error,
     pixel_two_view_batch,
     two_view_scene,
@@ -1660,3 +1662,76 @@ class TestClosestPointOnEpipolarLineMixedPrecision(BaseTester):
         points1, points2, Fm = self._inputs(device, dtype)
         scripted = torch.jit.script(epi.get_closest_point_on_epipolar_line)
         self.assert_close(scripted(points1, points2, Fm), epi.get_closest_point_on_epipolar_line(points1, points2, Fm))
+
+
+class TestFundamentalMixedDtype(BaseTester):
+    @staticmethod
+    def _min_fundamental_error(pred: torch.Tensor, target: torch.Tensor) -> float:
+        candidates = pred.detach().cpu().double().reshape(-1, 3, 3)
+        norms = candidates.flatten(1).norm(dim=-1)
+        valid = norms > 0
+        assert valid.any(), "Expected at least one nonzero fundamental matrix candidate"
+        unit = candidates[valid] / norms[valid, None, None]
+        ref = target.detach().cpu().double()
+        ref = ref / ref.norm()
+        diffs = torch.minimum((unit - ref).flatten(1).norm(dim=-1), (unit + ref).flatten(1).norm(dim=-1))
+        return diffs.min().item()
+
+    @pytest.mark.applies_to(dtypes=("float32",), reason="checks mixed-dtype view-swap symmetry across explicit pairs")
+    @pytest.mark.applies_to(
+        when=lambda p: not (p.get("device_name") == "mps" and torch.float64 in (p["dtype1"], p["dtype2"])),
+        reason="MPS does not support float64",
+    )
+    @pytest.mark.applies_to(
+        when=lambda p: (
+            not (
+                p.get("device_name") == "mps"
+                and torch.bfloat16 in (p["dtype1"], p["dtype2"])
+                and int(platform.mac_ver()[0].split(".")[0] or 0) < 14
+            )
+        ),
+        reason="MPS bfloat16 requires macOS 14 or newer",
+    )
+    @pytest.mark.parametrize("method", ["7POINT", "8POINT"])
+    @pytest.mark.parametrize(
+        ("dtype1", "dtype2", "tol"),
+        [
+            (torch.float32, torch.float64, 1e-4),
+            (torch.float16, torch.float32, 2e-2),
+            (torch.bfloat16, torch.float32, 5e-2),
+        ],
+    )
+    def test_convention_find_fundamental_mixed_dtype_view_swap(self, method, dtype1, dtype2, tol, device, dtype):
+        n_pts = 7 if method == "7POINT" else 8
+        scene = calibrated_two_view_scene(n=8, noise=0.0, seed=7, dtype=torch.float64)
+        p1 = scene["x1"][:n_pts].unsqueeze(0).to(device=device, dtype=dtype1)
+        p2 = scene["x2"][:n_pts].unsqueeze(0).to(device=device, dtype=dtype2)
+        expected_f12 = scene["E"]
+        expected_dtype = torch.promote_types(dtype1, dtype2)
+
+        f12 = epi.find_fundamental(p1, p2, method=method)
+        f21 = epi.find_fundamental(p2, p1, method=method)
+        assert f12.dtype == expected_dtype
+        assert f21.dtype == expected_dtype
+        assert f12.isfinite().all()
+        assert f21.isfinite().all()
+        assert self._min_fundamental_error(f12, expected_f12) < tol
+        assert self._min_fundamental_error(f21, expected_f12.T) < tol
+
+    @pytest.mark.applies_to(dtypes=("float32",), reason="checks run_8point weights use promoted dtype across views")
+    def test_run_8point_weights_not_downcast_to_float16(self, device, dtype):
+        scene = epi.generate_scene(num_views=2, num_points=12)
+        pts1_f32 = scene["points2d"][0:1].to(device=device, dtype=torch.float32)
+        pts2_f32 = scene["points2d"][1:2].to(device=device, dtype=torch.float32)
+        weights = torch.tensor([[1e5] + [1.0] * 11], device=device, dtype=torch.float32)
+
+        f12 = epi.find_fundamental(pts1_f32.half(), pts2_f32, weights=weights, method="8POINT")
+        f21 = epi.find_fundamental(pts2_f32, pts1_f32.half(), weights=weights, method="8POINT")
+        ref12 = epi.find_fundamental(pts1_f32.half().float(), pts2_f32, weights=weights, method="8POINT")
+        ref21 = epi.find_fundamental(pts2_f32, pts1_f32.half().float(), weights=weights, method="8POINT")
+        assert f12.dtype == torch.float32
+        assert f21.dtype == torch.float32
+        assert f12.isfinite().all()
+        assert f21.isfinite().all()
+        self.assert_close(f12, ref12, atol=0, rtol=0)
+        self.assert_close(f21, ref21, atol=0, rtol=0)
