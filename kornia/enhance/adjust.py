@@ -408,23 +408,74 @@ def adjust_hue(image: torch.Tensor, factor: Union[float, torch.Tensor]) -> torch
         torch.Size([2, 3, 3, 3])
 
     """
+    KORNIA_CHECK_IS_TENSOR(image, "Expected shape (*, H, W)")
+    if torch.jit.is_scripting():
+        KORNIA_CHECK(
+            isinstance(factor, (int, float, torch.Tensor)) and not isinstance(factor, bool),
+            "The factor should be an int, a float or a torch.Tensor.",
+        )
+    else:
+        KORNIA_CHECK(
+            isinstance(factor, (int, float, torch.Tensor)) and not isinstance(factor, bool),
+            f"The factor should be an int, a float or a torch.Tensor. Got {type(factor)}",
+        )
+    if len(image.shape) < 3 or image.shape[-3] != 3:
+        raise ValueError(f"Input size must have a shape of (*, 3, H, W). Got {image.shape}")
+
+    if not image.is_floating_point():
+        return hsv_to_rgb(adjust_hue_raw(rgb_to_hsv(image), factor))
+
     # A float16 or bfloat16 image is shifted in float32 and rounded once: the HSV round trip in half precision rounds
     # the hue angle and the sextant arithmetic, up to 7.5 eps off the float32 result even for a zero shift.
-    half_dtype: Optional[torch.dtype] = None
-    if isinstance(image, torch.Tensor) and image.dtype in (torch.float16, torch.bfloat16):
-        half_dtype = image.dtype
+    out_dtype = image.dtype
+    if out_dtype in (torch.float16, torch.bfloat16):
         image = image.float()
 
-    # convert the rgb image to hsv
-    x_hsv: torch.Tensor = rgb_to_hsv(image)
+    if isinstance(factor, (int, float)):
+        factor = torch.as_tensor(factor, device=image.device, dtype=image.dtype)
+    else:
+        factor = _to_device_nonblocking(factor, image.device, image.dtype)
 
-    # perform the conversion
-    x_adjusted: torch.Tensor = adjust_hue_raw(x_hsv, factor)
+    factor = _make_factor_broadcastable(factor, image)
+    if factor.shape[-3] != 1:
+        raise ValueError(f"Factor must hold one value per image, not per channel. Got shape {factor.shape}")
 
-    # convert back to rgb
-    out: torch.Tensor = hsv_to_rgb(x_adjusted)
+    # Shifting hue in HSV preserves value (max_rgb) and saturation (deltac / s_divisor), so it keeps
+    # chroma span = max_rgb * S fixed and rotates only the normalized channel triangle wave across the six
+    # hue sextants: clamp(|(h6 + k) mod 6 - 3| - 1, 0, 1) for k = (0, 4, 2) over [0, 6). Computing this
+    # directly avoids materialising a 3-channel HSV intermediate and the 15-branch hsv_to_rgb selection.
+    max_rgb = image.amax(-3, keepdim=True)
+    min_rgb = image.amin(-3, keepdim=True)
+    deltac = max_rgb - min_rgb
 
-    return out if half_dtype is None else out.to(half_dtype)
+    one = torch.ones((), device=image.device, dtype=image.dtype)
+    s_divisor = torch.where(max_rgb == 0, one, max_rgb + 1e-8)
+    span = max_rgb * (deltac / s_divisor)
+
+    deltac_safe = torch.where(deltac == 0, one, deltac)
+    r, g, b = torch.unbind(image, dim=-3)
+    ds = deltac_safe.squeeze(-3)
+    h1 = g - b
+    h2 = (b - r) + 2.0 * ds
+    h3 = (r - g) + 4.0 * ds
+    h6 = (torch.where((r >= g) & (r >= b), h1, torch.where(g >= b, h2, h3)) / ds).unsqueeze(-3)
+    h6 = torch.remainder(h6 + factor * (3.0 / pi), 6.0)
+
+    offsets = torch.tensor([0.0, 4.0, 2.0], device=image.device, dtype=image.dtype).view(3, 1, 1)
+    x = torch.remainder(h6 + offsets, 6.0)
+    base = max_rgb - span
+    if not torch.jit.is_scripting():  # noqa: SIM102 - TorchScript only skips a bare is_scripting() guard
+        if (
+            not _is_tracing_or_exporting()
+            and not _needs_derivatives(x)
+            and not _needs_derivatives(base)
+            and not torch._C._are_functorch_transforms_active()
+        ):
+            x.sub_(3.0).abs_().sub_(1.0).clamp_(0.0, 1.0).mul_(span).add_(base)
+            return x if out_dtype == x.dtype else x.to(out_dtype)
+    unit = (x - 3.0).abs().sub(1.0).clamp(0.0, 1.0)
+    out = base + span * unit
+    return out if out_dtype == out.dtype else out.to(out_dtype)
 
 
 def adjust_gamma(
