@@ -1322,6 +1322,7 @@ def perspective_transform_lafs(trans_01: torch.Tensor, lafs_1: torch.Tensor) -> 
           :func:`~kornia.feature.laf_to_three_points` are transformed and turned back into a LAF. For an affine
           ``trans_01`` this equals the Jacobian of ``trans_01`` at the centre times ``A``; for a perspective one the
           two differ, the more so the larger the LAF.
+        - All-zero detector padding stays zero even when the homography moves the origin.
 
     Args:
         trans_01: torch.Tensor for perspective transformations of shape ``(B, 3, 3)``.
@@ -1385,6 +1386,7 @@ def perspective_transform_lafs(trans_01: torch.Tensor, lafs_1: torch.Tensor) -> 
     if (not (trans_01.shape[-1] == 3)) or (not (trans_01.shape[-2] == 3)):
         raise ValueError("Transformation should be homography")
 
+    filled = laf_is_filled(lafs_1)
     bs, n, _, _ = lafs_1.size()
     # First, we convert LAF to points
     threepts_1 = laf_to_three_points(lafs_1)
@@ -1395,4 +1397,5 @@ def perspective_transform_lafs(trans_01: torch.Tensor, lafs_1: torch.Tensor) -> 
 
     # Back to LAF format
     threepts_0 = points_0.view(bs, n, 3, 2).permute(0, 1, 3, 2)
-    return laf_from_three_points(threepts_0)
+    lafs_0 = laf_from_three_points(threepts_0)
+    return torch.where(filled[..., None, None], lafs_0, 0.0)
