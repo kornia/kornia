@@ -77,7 +77,9 @@ def match_adalam(
           default). If no seed survives, for example with very few keypoints, the matches of a ratio test on squared
           distances, ``ratio <= 0.95``, are returned with that ratio instead.
         - The putative matches are the nearest neighbours in the distance matrix ``dm``, scored by the ratio of the
-          two smallest distances; with ``force_seed_mnn`` only mutual nearest neighbours can be seeds. ``dm`` holds
+          two smallest distances; a pair whose two smallest squared distances are equal, including exact duplicate
+          descriptors, scores ``1.0`` and is rejected by both seed and fallback thresholds. With ``force_seed_mnn``
+          only mutual nearest neighbours can be seeds. ``dm`` holds
           plain distances, like the ``dm`` of :func:`~kornia.feature.match_nn` and the other matchers: AdaLAM
           squares it internally (its thresholds are tuned for squared distances), so ``dm=torch.cdist(desc1, desc2)``
           gives the matches of ``dm=None``, where the squared L2 distances between the descriptors are used.
@@ -357,7 +359,11 @@ class AdalamFilter:
         dd12, nn12 = torch.topk(distmat, k=2, dim=1, largest=False)  # (n1, 2)
 
         putative_matches = nn12[:, 0]
-        scores = dd12[:, 0] / dd12[:, 1].clamp_min_(1e-3)
+        # Squared Lowe ratio. Equal smallest and second-smallest distances are ambiguous, whether they are zero
+        # (exact duplicate descriptors) or positive (equidistant neighbours): they score 1.0, as in match_snn,
+        # never 0.0. Clamping the denominator would also lower the ratio of near-duplicate pairs.
+        best, second = dd12[:, 0], dd12[:, 1]
+        scores = torch.where((second > 0) & (best < second), best / second, torch.ones_like(best))
 
         if self.config["force_seed_mnn"]:
             nn21 = distmat.t().contiguous().argmin(dim=1)  # (n2,)
