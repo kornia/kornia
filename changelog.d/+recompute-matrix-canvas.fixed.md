@@ -1,0 +1,1 @@
+`AugmentationSequential.get_transformation_matrix(recompute=True)` now returns the matrix that moved the pixels when a rotation follows an operation that changes the image size, such as a resize, crop, pad or mosaic. It rotated about the center of the original image before.
