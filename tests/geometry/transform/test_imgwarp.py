@@ -2724,3 +2724,60 @@ class TestAffineRotationSignWarning4408(BaseTester):
         # --optimizer=all includes "" and None, which leave the composer in eager mode.
         sign_warnings = [w for w in caught if issubclass(w.category, FutureWarning) and "4408" in str(w.message)]
         assert len(sign_warnings) == (0 if optimizer_backend else 1)
+
+
+class TestProjectionFromRt(BaseTester):
+    @pytest.mark.parametrize("leading_dims", [(), (2,), (2, 2)])
+    def test_convention_last_column_is_the_translation(self, leading_dims, device, dtype):
+        # Two different rotations and translations, so a batch that repeats one sample cannot pass.
+        rmat = torch.tensor(
+            [
+                [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+                [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]],
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        tvec = torch.tensor([[[1.0], [2.0], [3.0]], [[-1.0], [0.0], [2.0]]], device=device, dtype=dtype)
+        expected = torch.tensor(
+            [
+                [[0.0, -1.0, 0.0, 1.0], [1.0, 0.0, 0.0, 2.0], [0.0, 0.0, 1.0, 3.0]],
+                [[1.0, 0.0, 0.0, -1.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 2.0]],
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        if not leading_dims:
+            rmat, tvec, expected = rmat[0], tvec[0], expected[0]
+        elif len(leading_dims) == 2:
+            rmat = rmat.expand(*leading_dims, 3, 3)
+            tvec = tvec.expand(*leading_dims, 3, 1)
+            expected = expected.expand(*leading_dims, 3, 4)
+        proj = kornia.geometry.projection_from_Rt(rmat, tvec)
+        assert proj.shape == expected.shape
+        self.assert_close(proj, expected)
+
+    def test_convention_rotates_then_translates_a_point(self, device, dtype):
+        # [R | t] applied to a homogeneous point is R @ p + t: the translation comes after the rotation.
+        rmat = torch.tensor([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], device=device, dtype=dtype)
+        tvec = torch.tensor([[1.0], [2.0], [3.0]], device=device, dtype=dtype)
+        points = torch.tensor([[1.0, 2.0, 3.0], [-4.0, 5.0, -6.0], [0.0, 0.0, 0.0]], device=device, dtype=dtype)
+        homogeneous = torch.cat([points, torch.ones(3, 1, device=device, dtype=dtype)], -1)
+        expected = torch.tensor([[-1.0, 3.0, 6.0], [-4.0, -2.0, -3.0], [1.0, 2.0, 3.0]], device=device, dtype=dtype)
+        proj = kornia.geometry.projection_from_Rt(rmat, tvec)
+        self.assert_close((proj @ homogeneous.transpose(-2, -1)).transpose(-2, -1), expected)
+
+    def test_two_leading_dimensions_keep_each_translation(self, device, dtype):
+        rmat = torch.eye(3, device=device, dtype=dtype).expand(2, 2, 3, 3)
+        tvec = torch.arange(12.0, device=device, dtype=dtype).reshape(2, 2, 3, 1)
+        expected_last_column = torch.tensor(
+            [[[0.0, 1.0, 2.0], [3.0, 4.0, 5.0]], [[6.0, 7.0, 8.0], [9.0, 10.0, 11.0]]],
+            device=device,
+            dtype=dtype,
+        )
+
+        proj = kornia.geometry.projection_from_Rt(rmat, tvec)
+
+        assert proj.shape == (2, 2, 3, 4)
+        self.assert_close(proj[..., :3], rmat)
+        self.assert_close(proj[..., 3], expected_last_column)
