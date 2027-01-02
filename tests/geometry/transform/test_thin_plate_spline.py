@@ -334,6 +334,14 @@ class TestWarpPoints(BaseTester):
         warp = kornia.geometry.transform.warp_points_tps(src, src, kernel, affine)
         self.assert_close(warp, dst, atol=1e-4, rtol=1e-4)
 
+    def test_integer_affine_sum_does_not_wrap(self, device):
+        # Zero kernel weights leave the affine map: 0 + 100 * 1 + 100 * 1 = 200, which does not fit in int8.
+        points = torch.tensor([[[100, 100]]], device=device, dtype=torch.int8)
+        affine = torch.tensor([[[0, 0], [1, 1], [1, 1]]], device=device, dtype=torch.int8)
+        zeros = torch.zeros_like(points)
+        warped = kornia.geometry.transform.warp_points_tps(points, zeros, zeros, affine)
+        self.assert_close(warped, torch.tensor([[[200.0, 200.0]]], device=device))
+
     @pytest.mark.parametrize("batch_size", [1, 3])
     def test_exception(self, batch_size):
         src = torch.rand(batch_size, 5, 2)

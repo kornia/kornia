@@ -259,8 +259,13 @@ def warp_points_tps(
     # broadcast the kernel distance matrix against the x and y weights to compute the x and y
     # transforms simultaneously
     k_mul_kernel = k_matrix[..., None].mul(kernel_weights[:, None]).sum(-2)
-    points_mul_affine = points_src[..., None].mul(affine_weights[:, None, 1:]).sum(-2)
-    warped: torch.Tensor = k_mul_kernel + points_mul_affine + affine_weights[:, None, 0]
+    # Add the two affine terms directly: reducing an axis of length 2 with ``sum`` is much slower on CPU for image grids
+    x, y = points_src.unsqueeze(-1).unbind(-2)
+    a_0, a_x, a_y = affine_weights.unsqueeze(1).unbind(-2)
+    x_term = x * a_x
+    if not x_term.is_floating_point():  # ``+``, unlike ``sum``, does not widen integers, so int8 terms could wrap
+        x_term = x_term.float()
+    warped: torch.Tensor = k_mul_kernel + (x_term + y * a_y) + a_0
 
     return warped
 
