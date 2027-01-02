@@ -48,32 +48,101 @@ class TestPascalKernel2d(BaseTester):
         self.assert_close(actual, expected, atol=0, rtol=0)
 
     @pytest.mark.parametrize(
-        "kernel_size",
+        "make_kernel_size",
         [
-            0,
-            -3,
-            (0, 3),
-            (3, -1),
-            False,
-            True,
-            (True, 3),
-            torch.tensor(True),
-            (torch.tensor(True), 3),
-            torch.tensor([True, True]),
-            np.bool_(True),
-            (np.bool_(True), 3),
-            3.0,
-            (2.9, 2.9),
-            None,
+            pytest.param(lambda: 0, id="zero"),
+            pytest.param(lambda: -3, id="neg"),
+            pytest.param(lambda: np.array(0), id="numpy_0d_zero"),
+            pytest.param(lambda: torch.tensor(0), id="tensor_0d_zero"),
+            pytest.param(lambda: (0, 3), id="pair_zero_first"),
+            pytest.param(lambda: (3, -1), id="pair_neg_second"),
+            pytest.param(lambda: False, id="false"),
+            pytest.param(lambda: True, id="true"),
+            pytest.param(lambda: (True, 3), id="pair_true"),
+            pytest.param(lambda: torch.tensor(True), id="tensor_bool_0d"),
+            pytest.param(lambda: (torch.tensor(True), 3), id="pair_tensor_bool"),
+            pytest.param(lambda: torch.tensor([True, True]), id="tensor_bool_pair"),
+            pytest.param(lambda: np.bool_(True), id="numpy_bool"),
+            pytest.param(lambda: (np.bool_(True), 3), id="pair_numpy_bool"),
+            pytest.param(lambda: np.array(True), id="numpy_bool_0d"),
+            pytest.param(lambda: np.array([True, True]), id="numpy_bool_pair"),
+            pytest.param(lambda: 3.0, id="float"),
+            pytest.param(lambda: (2.9, 2.9), id="pair_float"),
+            pytest.param(lambda: (3, 2.9), id="pair_mixed_float"),
+            pytest.param(lambda: np.array(3.0), id="numpy_0d_float"),
+            pytest.param(lambda: torch.tensor(3.0), id="tensor_0d_float"),
+            pytest.param(lambda: None, id="none"),
+            pytest.param(lambda: "33", id="str"),
         ],
     )
-    def test_non_positive_kernel_size(self, kernel_size):
+    def test_non_positive_kernel_size(self, make_kernel_size):
         with pytest.raises(BaseError, match="Kernel size must be"):
-            get_pascal_kernel_2d(kernel_size)
+            get_pascal_kernel_2d(make_kernel_size())
 
-    @pytest.mark.parametrize("pair", [torch.tensor([3, 3]), np.array([3, 3])], ids=["tensor", "numpy"])
-    def test_two_element_array_kernel_size(self, pair, device, dtype):
-        actual = get_pascal_kernel_2d(pair, norm=False, device=device, dtype=dtype)
+    @pytest.mark.parametrize(
+        "make_kernel_size",
+        [
+            lambda: (3,),
+            lambda: (),
+            lambda: (3, 3, 3),
+            lambda: np.array([3]),
+            lambda: np.array([3, 3, 3]),
+            lambda: torch.tensor([3, 3, 3]),
+            lambda: (x for x in (3,)),
+            lambda: (x for x in (3, 3, 3)),
+        ],
+        ids=[
+            "tuple_1",
+            "tuple_0",
+            "tuple_3",
+            "numpy_1",
+            "numpy_3",
+            "tensor_3",
+            "gen_1",
+            "gen_3",
+        ],
+    )
+    def test_wrong_length_kernel_size(self, make_kernel_size):
+        with pytest.raises(BaseError, match=r"2D Kernel size should have a length of 2\."):
+            get_pascal_kernel_2d(make_kernel_size())
+
+    def test_wrong_length_iterator_is_not_materialized(self):
+        def _counting_gen():
+            yield 3
+            yield 3
+            yield 3
+            raise AssertionError("iterable was materialized beyond the third element")
+
+        with pytest.raises(BaseError, match=r"2D Kernel size should have a length of 2\."):
+            get_pascal_kernel_2d(_counting_gen())
+
+    @pytest.mark.parametrize(
+        "make_kernel_size",
+        [
+            lambda: 3,
+            lambda: np.int64(3),
+            lambda: np.array(3),
+            lambda: torch.tensor(3),
+            lambda: (3, 3),
+            lambda: (np.array(3), torch.tensor(3)),
+            lambda: torch.tensor([3, 3]),
+            lambda: np.array([3, 3]),
+            lambda: (x for x in (3, 3)),
+        ],
+        ids=[
+            "int",
+            "numpy_int",
+            "numpy_0d",
+            "tensor_0d",
+            "tuple_pair",
+            "mixed_scalar_pair",
+            "tensor_pair",
+            "numpy_pair",
+            "gen_pair",
+        ],
+    )
+    def test_scalar_and_pair_kernel_size(self, make_kernel_size, device, dtype):
+        actual = get_pascal_kernel_2d(make_kernel_size(), norm=False, device=device, dtype=dtype)
         expected = torch.tensor([[1, 2, 1], [2, 4, 2], [1, 2, 1]], device=device, dtype=dtype)
         self.assert_close(actual, expected, atol=0, rtol=0)
 
@@ -87,7 +156,25 @@ class TestPascalKernel1d(BaseTester):
         raw = row[:, None] * row
         self.assert_close(get_pascal_kernel_2d(5, device=device, dtype=dtype), raw / raw.sum())
 
-    @pytest.mark.parametrize("kernel_size", [0, -1, -3, False, True, torch.tensor(True), np.bool_(True), 3.0, None])
+    @pytest.mark.parametrize(
+        "kernel_size",
+        [
+            0,
+            -1,
+            -3,
+            np.array(0),
+            torch.tensor(0),
+            False,
+            True,
+            torch.tensor(True),
+            np.bool_(True),
+            np.array(True),
+            3.0,
+            np.array(3.0),
+            torch.tensor(3.0),
+            None,
+        ],
+    )
     def test_non_positive_or_bool_kernel_size(self, kernel_size):
         with pytest.raises(BaseError, match="Kernel size must be"):
             get_pascal_kernel_1d(kernel_size)
@@ -97,12 +184,13 @@ class TestPascalKernel1d(BaseTester):
             def __index__(self) -> int:
                 return 3
 
-        actual = get_pascal_kernel_1d(_Three(), device=device, dtype=dtype)
         expected = torch.tensor([1, 2, 1], device=device, dtype=dtype)
-        self.assert_close(actual, expected, atol=0, rtol=0)
-        actual_2d = get_pascal_kernel_2d((_Three(), _Three()), norm=False, device=device, dtype=dtype)
         expected_2d = expected[:, None] * expected[None, :]
-        self.assert_close(actual_2d, expected_2d, atol=0, rtol=0)
+        for size in (_Three(), np.int64(3), np.array(3), torch.tensor(3)):
+            actual = get_pascal_kernel_1d(size, device=device, dtype=dtype)
+            self.assert_close(actual, expected, atol=0, rtol=0)
+            actual_2d = get_pascal_kernel_2d((size, size), norm=False, device=device, dtype=dtype)
+            self.assert_close(actual_2d, expected_2d, atol=0, rtol=0)
 
     def test_default_float16(self, device):
         previous_dtype = torch.get_default_dtype()

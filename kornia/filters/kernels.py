@@ -1320,18 +1320,20 @@ def get_laplacian_kernel2d(
     return kernel
 
 
-def _is_bool_scalar(value: Any) -> bool:
+def _is_bool_like(value: Any) -> bool:
     if isinstance(value, bool):
         return True
     if isinstance(value, torch.Tensor):
         return value.dtype == torch.bool
-    # Catch numpy.bool_ without adding a hard numpy import.
-    return type(value).__module__ == "numpy" and type(value).__name__ == "bool_"
+    # Catch NumPy 1.x/2.x boolean scalars ("bool_" / "bool") and bool arrays without a hard numpy import.
+    if type(value).__module__ == "numpy":
+        return type(value).__name__ in ("bool", "bool_") or getattr(getattr(value, "dtype", None), "kind", None) == "b"
+    return False
 
 
 def _normalize_pascal_kernel_size(kernel_size: Any) -> int:
     KORNIA_CHECK(
-        not _is_bool_scalar(kernel_size),
+        not _is_bool_like(kernel_size),
         lambda: f"Kernel size must be a positive integer. Got {kernel_size!r}",
     )
     try:
@@ -1344,20 +1346,41 @@ def _normalize_pascal_kernel_size(kernel_size: Any) -> int:
 
 
 def _unpack_pascal_kernel_size_2d(kernel_size: Any) -> tuple[int, int]:
-    # Match _unpack_2d_ks: accept any two-element iterable (tuples, lists, 1D tensors, numpy arrays),
-    # while treating ints, 0-d tensors, strings, and other non-sized scalars as single values.
-    is_pair_candidate = (
-        not isinstance(kernel_size, (int, bool, str, bytes))
-        and not (isinstance(kernel_size, torch.Tensor) and kernel_size.ndim == 0)
-        and hasattr(kernel_size, "__len__")
-        and hasattr(kernel_size, "__iter__")
+    # One scalar-or-pair rule: reject booleans, accept any integer index (including 0-d arrays/tensors) as a scalar,
+    # otherwise lazily unpack exactly two elements without materializing the iterable.
+    KORNIA_CHECK(
+        not _is_bool_like(kernel_size),
+        lambda: f"Kernel size must be a positive integer. Got {kernel_size!r}",
     )
-    if is_pair_candidate:
-        items = list(kernel_size)
-        KORNIA_CHECK(len(items) == 2, "2D Kernel size should have a length of 2.")
-        return (_normalize_pascal_kernel_size(items[0]), _normalize_pascal_kernel_size(items[1]))
-    size = _normalize_pascal_kernel_size(kernel_size)
-    return (size, size)
+    try:
+        size = operator.index(kernel_size)
+    except TypeError:
+        pass
+    else:
+        _check_kernel_size(size, allow_even=True)
+        return (size, size)
+
+    try:
+        it = iter(kernel_size)
+    except TypeError:
+        KORNIA_CHECK(False, lambda: f"Kernel size must be a positive integer. Got {kernel_size!r}")
+        raise
+
+    try:
+        first = next(it)
+        second = next(it)
+    except StopIteration:
+        KORNIA_CHECK(False, "2D Kernel size should have a length of 2.")
+        raise
+
+    try:
+        next(it)
+    except StopIteration:
+        pass
+    else:
+        KORNIA_CHECK(False, "2D Kernel size should have a length of 2.")
+
+    return (_normalize_pascal_kernel_size(first), _normalize_pascal_kernel_size(second))
 
 
 def get_pascal_kernel_2d(

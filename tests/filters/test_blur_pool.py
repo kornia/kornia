@@ -346,10 +346,14 @@ class TestBlurPool(BaseTester):
         with pytest.raises(BaseError, match="Kernel size must be"):
             fn(data, kernel_size)
 
-    @pytest.mark.parametrize("pair", [torch.tensor([3, 3]), np.array([3, 3])], ids=["tensor", "numpy"])
-    def test_two_element_array_kernel_size_blur_pool2d(self, pair, device, dtype):
+    @pytest.mark.parametrize(
+        "kernel_size",
+        [np.array(3), torch.tensor(3), torch.tensor([3, 3]), np.array([3, 3])],
+        ids=["numpy_0d", "tensor_0d", "tensor_pair", "numpy_pair"],
+    )
+    def test_scalar_and_pair_kernel_size_blur_pool2d(self, kernel_size, device, dtype):
         data = torch.ones(1, 1, 6, 6, device=device, dtype=dtype)
-        actual = blur_pool2d(data, pair)
+        actual = blur_pool2d(data, kernel_size)
         expected = blur_pool2d(data, (3, 3))
         self.assert_close(actual, expected, atol=0, rtol=0)
 
