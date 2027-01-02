@@ -443,26 +443,35 @@ def _reject_degenerate_line(points: torch.Tensor, weights: Optional[torch.Tensor
     n = points.shape[-2]
     if n < 2:
         raise ValueCheckError(f"fit_line requires at least two points to determine a line; got a set of {n} point(s).")
-    if not bool((points != points[..., :1, :]).flatten(-2).any(-1).all()):
-        raise ValueCheckError("fit_line requires at least two distinct points; the given points are all identical.")
     # Weights of the wrong type or shape are left to the type and shape checks in fit_line.
-    if isinstance(weights, torch.Tensor) and weights.shape == points.shape[:2]:
-        if not bool((weights.sum(-1) > 0).all()):
-            raise ValueCheckError(
-                "fit_line requires a positive sum of weights; the given weights do not sum to a positive value."
-            )
+    if isinstance(weights, torch.Tensor) and weights.shape == points.shape[:2] and weights.device == points.device:
+        positive_sum = weights.sum(-1) > 0
         # A point with weight 0 does not count: some point with positive weight must differ from the point of
-        # largest weight, which is positive once the weight sum is.
+        # largest weight, which is positive once the weight sum is. Two distinct positive-weight points imply
+        # two distinct points overall, so the unweighted check only needs to run if validation fails.
         ref = points.gather(-2, weights.argmax(-1)[:, None, None].expand(-1, 1, points.shape[-1]))
-        if not bool(((points != ref).any(-1) & (weights > 0)).any(-1).all()):
-            raise ValueCheckError(
-                "fit_line requires at least two distinct points with positive weight; the points with positive "
-                "weight are all identical."
-            )
-        if bool((weights < 0).any()):
+        distinct_weighted = ((points != ref).any(-1) & (weights > 0)).any(-1)
+        has_negative = (weights < 0).any()
+        # Combine the validation checks into a single host sync on the valid path.
+        if not bool((positive_sum & distinct_weighted).all() & ~has_negative):
+            if not bool((points != points[..., :1, :]).flatten(-2).any(-1).all()):
+                raise ValueCheckError(
+                    "fit_line requires at least two distinct points; the given points are all identical."
+                )
+            if not bool(positive_sum.all()):
+                raise ValueCheckError(
+                    "fit_line requires a positive sum of weights; the given weights do not sum to a positive value."
+                )
+            if not bool(distinct_weighted.all()):
+                raise ValueCheckError(
+                    "fit_line requires at least two distinct points with positive weight; the points with positive "
+                    "weight are all identical."
+                )
             raise ValueCheckError(
                 "fit_line requires non-negative weights; a negative weight can make the weighted scatter indefinite."
             )
+    elif not bool((points != points[..., :1, :]).flatten(-2).any(-1).all()):
+        raise ValueCheckError("fit_line requires at least two distinct points; the given points are all identical.")
 
 
 def fit_line(points: torch.Tensor, weights: Optional[torch.Tensor] = None) -> ParametrizedLine:

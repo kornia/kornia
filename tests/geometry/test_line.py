@@ -1292,3 +1292,35 @@ class TestFitLineGradient(BaseTester):
         points = points[None].to(device)
         reference = fit_line(points).direction.detach()
         self.gradcheck(lambda p: _direction_with_fixed_sign_6213(p, reference), (points,), fast_mode=False)
+
+
+class TestFitLineValidationSyncs(BaseTester):
+    def test_weighted_validation_precedence(self, device, dtype):
+        identical = torch.tensor([[[1.0, 2.0], [1.0, 2.0], [1.0, 2.0]]], device=device, dtype=dtype)
+        neg_zero_sum = torch.tensor([[-1.0, 0.0, 1.0]], device=device, dtype=dtype)
+        with pytest.raises(ValueCheckError, match="two distinct points; the given points are all identical"):
+            fit_line(identical, neg_zero_sum)
+
+        distinct = torch.tensor([[[0.0, 0.0], [1.0, 1.0], [2.0, 2.0]]], device=device, dtype=dtype)
+        with pytest.raises(ValueCheckError, match="positive sum of weights"):
+            fit_line(distinct, neg_zero_sum)
+
+        single_pos_and_neg = torch.tensor([[-1.0, 0.0, 2.0]], device=device, dtype=dtype)
+        with pytest.raises(ValueCheckError, match="two distinct points with positive weight"):
+            fit_line(distinct, single_pos_and_neg)
+
+        two_pos_and_neg = torch.tensor([[-1.0, 2.0, 2.0]], device=device, dtype=dtype)
+        with pytest.raises(ValueCheckError, match="non-negative weights"):
+            fit_line(distinct, two_pos_and_neg)
+
+    def test_weighted_2d_single_host_sync(self, device, dtype):
+        points = torch.tensor([[[0.0, 0.0], [1.0, 1.0], [2.0, 3.0]]], device=device, dtype=dtype)
+        weights = torch.tensor([[1.0, 2.0, 1.0]], device=device, dtype=dtype)
+        # Warm up before profiling.
+        fit_line(points, weights)
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+            fit_line(points, weights)
+        scalar_syncs = sum(e.count for e in prof.key_averages() if e.key == "aten::_local_scalar_dense")
+        nonzero_syncs = sum(e.count for e in prof.key_averages() if e.key == "aten::nonzero")
+        assert scalar_syncs <= 1
+        assert nonzero_syncs == 0
