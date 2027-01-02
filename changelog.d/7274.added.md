@@ -1,0 +1,1 @@
+`ImageStitcher` accepts `EfficientLoFTR` as its matcher, which gets grayscale copies of the images like `LoFTR`. Every image side must be a multiple of the matcher's size rule, 32 with the default configuration.

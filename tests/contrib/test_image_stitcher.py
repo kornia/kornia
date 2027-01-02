@@ -22,7 +22,8 @@ import torch
 from torch import nn
 
 import kornia
-from kornia.feature import LocalFeatureMatcher
+from kornia.core.exceptions import BaseError
+from kornia.feature import EfficientLoFTR, LocalFeatureMatcher
 
 from testing.base import BaseTester, supports_reflect_padding, supports_replicate_padding
 
@@ -67,6 +68,22 @@ class _ShiftMatcher(LocalFeatureMatcher):
             "keypoints1": torch.cat(kp1).to(im0.device if self.float32_keypoints else im0),
             "batch_indexes": torch.cat(idx),
         }
+
+
+class _ShiftEfficientLoFTR(EfficientLoFTR):
+    """A randomly initialized EfficientLoFTR that runs its own forward, size check included, then returns exact matches.
+
+    Call `i` returns the matches of `_ShiftMatcher([shifts[i]])`, and the shapes it was given are kept in `seen`.
+    """
+
+    def __init__(self, shifts):
+        super().__init__(pretrained=None)
+        self.shifts, self.seen = list(shifts), []
+
+    def forward(self, data):
+        self.seen.append((tuple(data["image0"].shape), tuple(data["image1"].shape)))
+        super().forward(data)
+        return _ShiftMatcher([self.shifts[len(self.seen) - 1]])(data)
 
 
 class TestImageStitcher(BaseTester):
@@ -437,3 +454,46 @@ class TestImageStitcher(BaseTester):
         empty_first = torch.tensor([0.0, 1, 1, 0, 0, 0], device=device, dtype=dtype).view(1, 1, 1, 6).expand(1, 3, 4, 6)
         # an uncovered first column is kept and the empty suffix is still dropped
         assert stitcher.postprocess(image, empty_first).shape[-1] == 3
+
+    @pytest.mark.parametrize("matcher_cls", [kornia.feature.LoFTR, EfficientLoFTR])
+    def test_loftr_matchers_get_grayscale_copies(self, matcher_cls, device):
+        left, right = _render(0, 64, h=32).to(device), _render(32, 64, h=32).to(device)
+        data = kornia.contrib.ImageStitcher(matcher_cls(pretrained=None)).preprocess(left, right)
+        assert set(data) == {"image0", "image1"}
+        self.assert_close(data["image0"], kornia.color.rgb_to_grayscale(left))
+        self.assert_close(data["image1"], kornia.color.rgb_to_grayscale(right))
+
+    def test_other_matcher_is_still_not_implemented(self, device):
+        image = _render(0, 64, h=32).to(device)
+        with pytest.raises(NotImplementedError, match="has not been implemented"):
+            kornia.contrib.ImageStitcher(nn.Identity()).preprocess(image, image)
+
+    def test_efficient_loftr_stitches_a_pair(self, device):
+        left, right = _render(0, 64, h=32).to(device), _render(32, 64, h=32).to(device)
+        matcher = _ShiftEfficientLoFTR([32.0]).to(device)
+        with torch.no_grad():
+            out = kornia.contrib.ImageStitcher(matcher)(left, right)
+        assert matcher.seen == [((1, 1, 32, 64), (1, 1, 32, 64))]
+        assert out.shape == (1, 3, 32, 96)
+        self.assert_close(out[..., :32], left[..., :32])
+        self.assert_close(out[..., 32:], right, rtol=2e-2, atol=2e-2)  # resampled through the homography
+
+    def test_efficient_loftr_stitches_three_images(self, device):
+        # Each image after the first is matched against the panorama so far, uncropped: 64 and then 128 px wide, so
+        # every side EfficientLoFTR sees stays a multiple of 32.
+        scene = _render(0, 128, h=32).to(device)
+        imgs = [scene[..., 0:64], scene[..., 32:96], scene[..., 64:128]]
+        matcher = _ShiftEfficientLoFTR([32.0, 64.0]).to(device)
+        with torch.no_grad():
+            out = kornia.contrib.ImageStitcher(matcher)(*imgs)
+        assert matcher.seen == [((1, 1, 32, 64), (1, 1, 32, 64)), ((1, 1, 32, 128), (1, 1, 32, 64))]
+        assert out.shape == (1, 3, 32, 128)
+        self.assert_close(out, scene, rtol=2e-2, atol=2e-2)
+
+    @pytest.mark.parametrize("shape", [(64, 63), (63, 64), (48, 64)])
+    def test_efficient_loftr_rejects_a_side_that_is_not_a_multiple_of_32(self, shape, device):
+        left = torch.rand(1, 3, *shape, device=device)
+        right = torch.rand(1, 3, 64, 64, device=device)
+        stitcher = kornia.contrib.ImageStitcher(EfficientLoFTR(pretrained=None).to(device))
+        with torch.no_grad(), pytest.raises(BaseError, match="divisible by 32"):
+            stitcher(left, right)
