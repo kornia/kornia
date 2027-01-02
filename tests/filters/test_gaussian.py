@@ -686,6 +686,18 @@ class TestGaussianBlur2d(BaseTester):
         with torch.device("meta"), pytest.raises(BaseError, match="sigma must be positive"):
             gaussian_blur2d(sample, (3, 3), (-1.5, 1.5))
 
+    @pytest.mark.applies_to(devices=("cuda",), reason="CUDA graph capture needs a CUDA device")
+    @pytest.mark.parametrize("separable", [True, False])
+    def test_sigma_tuple_under_cuda_graph_capture(self, device, dtype, separable):
+        # A capture rejects a copy from pageable host memory, so the kernels are built on the device there.
+        sample = torch.rand(2, 3, 16, 16, device=device, dtype=dtype)
+        expected = gaussian_blur2d(sample, (5, 5), (1.5, 0.5), separable=separable)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = gaussian_blur2d(sample, (5, 5), (1.5, 0.5), separable=separable)
+        graph.replay()
+        self.assert_close(actual, expected)
+
     @pytest.mark.applies_to(devices=("cuda",), reason="CUDA host synchronizations need a CUDA device")
     def test_sigma_tuple_under_a_cuda_default_device_does_not_synchronize_6337(self, device, dtype):
         sample = torch.rand(2, 3, 16, 16, device=device, dtype=dtype)
