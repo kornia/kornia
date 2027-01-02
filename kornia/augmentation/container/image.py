@@ -649,7 +649,13 @@ def _get_recomputed_canvas(
     batch_shape = input.shape
     always = (K.PadTo, K.RandomMosaic)
     sized = (K.CenterCrop, K.RandomCrop, K.RandomResizedCrop, K.Resize, K.LongestMaxSize, K.SmallestMaxSize, *always)
+    applied = isinstance(module, always) or (module.p == 1.0 and module.p_batch == 1.0)
+    if is_exporting() and not applied:
+        # An exported graph cannot follow the draw, so it keeps the size from before the operation.
+        return input
     size = flags.get("output_size" if isinstance(module, K.RandomMosaic) else "size")
+    if isinstance(module, K.CenterCrop) and flags["cropping_mode"] == "resample":
+        size = module.size  # The resample path ignores a runtime ``size``.
     if (
         size is None
         or not isinstance(module, sized)
@@ -666,15 +672,10 @@ def _get_recomputed_canvas(
             size = [max(old, new) for old, new in zip(batch_shape[-2:], size)]
         shape = torch.Size([*batch_shape[:-2], *size])
         # Read the gate last, and only when the size changes: the read synchronizes with the device and stops
-        # ``fullgraph=True``. Under export, comparing the sizes would fix a dynamic dimension.
-        if not (
-            is_exporting()
-            or isinstance(module, always)
-            or (module.p == 1.0 and module.p_batch == 1.0)
-            or shape == batch_shape
-            or bool(module._gate(cast(Dict[str, torch.Tensor], param.data)).all())
-        ):
+        # ``fullgraph=True``.
+        if not (applied or shape == batch_shape or bool(module._gate(cast(Dict[str, torch.Tensor], param.data)).all())):
             return input
+    # Under export, comparing the sizes would fix a dynamic dimension.
     if not is_exporting() and shape == batch_shape:
         return input
     return input.new_zeros(()).expand(shape)
