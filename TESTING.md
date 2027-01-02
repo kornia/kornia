@@ -589,7 +589,7 @@ Keep `macos-15` for now. On the hosted `macos-26` GPU, PyTorch 2.16 compiles the
 
 The exact known-failure baseline lives in `testing/known_failure_xfails/mps_float32.txt`. `--xfail-known-failures` applies the entries as strict xfails with their exact exception types. A new failure, a different exception, a skipped recorded test or a fixed test makes CI red.
 
-To run the full suite locally on an Apple silicon Mac, match the CI PyTorch version first. The lock selects 2.15.0, where #7157 can unexpectedly pass. Disable CPU fallback and prevent `uv run` from restoring the locked version after installing 2.16.0.
+To run the full suite locally on an Apple silicon Mac, match the CI PyTorch version first. The lock selects 2.15.0, but the baseline is recorded on 2.16.0. Disable CPU fallback and prevent `uv run` from restoring the locked version after installing 2.16.0.
 
 ```bash
 unset PYTORCH_ENABLE_MPS_FALLBACK
