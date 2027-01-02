@@ -100,7 +100,9 @@ class FineMatching(nn.Module):
         idx_l, idx_r = data["idx_l"], data["idx_r"]
         m_ids = torch.arange(M, device=idx_l.device, dtype=torch.long).unsqueeze(-1)
         m_ids = m_ids[: len(data["mconf"])]
-        idx_r_iids, idx_r_jids = idx_r // W, idx_r % W
+        # ``idx_r`` indexes the W x W first-stage grid, which was cropped from the (W + 2) x (W + 2) second-stage
+        # window, so the matched pixel and its 3x3 neighbourhood live at uncropped indices r + 1, c + 1.
+        idx_r_iids, idx_r_jids = idx_r // W + 1, idx_r % W + 1
 
         m_ids, idx_l, idx_r_iids, idx_r_jids = (
             m_ids.reshape(-1),
