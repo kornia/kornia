@@ -292,7 +292,14 @@ class ImageRegistrator(nn.Module):
         optimizer: optimizer class used for the optimization.
         loss_fn: torch loss function, called with ``reduction='none'``.
         pyramid_levels: number of scale pyramid levels.
-        lr: learning rate for optimization.
+        lr: learning rate for optimization, applied to every optimized parameter. In the :class:`Similarity` models
+            (``'similarity'``, ``'rotation'``, ``'translation'``, ``'scale'``) each parameter is updated in its own
+            units: ``rot`` is an angle in degrees, while ``scale`` and ``shift`` are of order 1, so an Adam step
+            moves ``rot`` by about ``lr`` degrees and ``scale`` and ``shift`` by about ``lr`` in their own units.
+            With the defaults ``lr=1e-3`` and ``tolerance=1e-4`` a level of ``'rotation'`` or ``'similarity'`` can
+            stop before the angle has moved. Raising ``lr`` also changes the step of ``scale`` and ``shift`` in
+            ``'similarity'``; when the level still stops early, set ``tolerance=0`` (for example
+            ``ImageRegistrator('rotation', lr=1e-2, tolerance=0)``).
         num_iterations: maximum number of iterations at each pyramid level, from coarse to fine.
         tolerance: stop a pyramid level when successive losses at that level differ by less than this value.
             The first iteration at each level always runs. Default 1e-4.
