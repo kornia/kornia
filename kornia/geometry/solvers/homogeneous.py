@@ -195,29 +195,31 @@ def _null_space_lu(A: torch.Tensor, *, rank_deficient_basis: bool = False) -> to
 
     On CUDA without a gradient, a matrix whose factorization meets an exactly zero pivot before its last column (an
     exactly rank-deficient ``A``, such as one with a zero row above its last) gives NaN instead, unless
-    ``rank_deficient_basis`` asks for that basis on every backend; every other matrix gives the same basis.
+    ``rank_deficient_basis`` asks for that basis on every backend. Every other matrix gives null vectors either way: the
+    same basis to rounding if ``A`` has full rank, and possibly another basis from its larger null space if not.
     """
     batch, m, n = A.shape
     stopped = None
     if A.device.type == "cuda" and not rank_deficient_basis and not _needs_derivatives(A):
-        # Since torch 2.15, a batch of non-square matrices on CUDA is factorized one matrix at a time (looped
-        # cuSOLVER, a regression from dropping MAGMA: pytorch/pytorch#200581), and a square batch still in one
-        # batched cuBLAS kernel. On an RTX 4090, 8192 (9, 8) matrices take 920 ms on torch 2.15 and 8 ms on 2.14,
+        # On torch 2.15, a batch of non-square matrices on CUDA is factorized one matrix at a time (looped
+        # cuSOLVER, a regression from dropping MAGMA: pytorch/pytorch#200581, fixed in 2.16), and a square batch still
+        # in one batched cuBLAS kernel. On an RTX 4090, 8192 (9, 8) matrices take 920 ms on torch 2.15 and 8 ms on 2.14,
         # against 0.02 ms square, and 0.3 ms for this whole function. Zero columns appended on the right make A^T
-        # square and leave its first m columns and their pivots unchanged, since partial pivoting never reads a column
-        # before eliminating it; the two kernels agree to the bit there. CPU keeps the non-square call, which is faster.
+        # square and do not enter the elimination of its first m columns, since partial pivoting never reads a column
+        # before eliminating it. The two kernels may round differently (they do on torch 2.16), so they agree to
+        # rounding on a full-rank matrix, and may pivot differently on a rank-deficient one. CPU keeps the non-square
+        # call, which is faster.
         # The batched kernel stops at the first exactly zero pivot, where LAPACK skips that column and goes on: a
         # zero pivot before column m leaves the rest of L unfinished, so that matrix's basis is reported as NaN
         # (info, the first zero pivot, is always at most m + 1 here, as the padding is zero). A zero pivot at
-        # column m itself is the last step and agrees with the non-square factorization. A matrix with a
-        # duplicated row, such as a minimal sample with a repeated correspondence, has such a zero pivot unless the
-        # copy is its last row. The padded matrix is singular, so its derivatives are not finite: a gradient
-        # (torch.func.grad included, whose inputs require one) or a forward-mode tangent (dual tensors,
-        # torch.func.jvp and jacfwd) keeps the non-square call. _needs_derivatives also sees both through
+        # column m itself is the last step and leaves L finished. A matrix with a duplicated row, such as a minimal
+        # sample with a repeated correspondence, can have such a zero pivot unless the copy is its last row. The
+        # padded matrix is singular, so its derivatives are not finite: a gradient (torch.func.grad included, whose
+        # inputs require one) or a forward-mode tangent (dual tensors, torch.func.jvp and jacfwd) keeps the
+        # non-square call. _needs_derivatives also sees both through
         # torch.func.vmap, whose batching wrapper hides them. Forward mode fails in torch.lu_unpack on both paths
         # on torch 2.15; the check keeps it off this one if that is fixed. torch.func.vmap without a derivative
-        # takes this path and agrees to the bit. Retire this branch once pytorch/pytorch#200581 is fixed and no
-        # supported torch release has the regression.
+        # takes this path too. Retire this branch once torch 2.15 is no longer supported.
         # Copying into one zero tensor writes the result once; a cat also materializes the zero block first.
         padded = A.new_zeros(batch, n, n)
         padded[..., :m] = A.mT
