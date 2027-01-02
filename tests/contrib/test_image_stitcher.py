@@ -176,6 +176,32 @@ class TestImageStitcher(BaseTester):
         with pytest.raises(RuntimeError, match="sample 1"):
             stitcher.estimate_transform(keypoints0=kp, keypoints1=kp, batch_indexes=idx)
 
+    def test_ransac_no_consensus_names_the_sample(self, device, dtype):
+        # Two rows of matches. Sample 0 has three columns, sample 1 has only two in the overlap.
+        left = _render(0, 16, h=16, dtype=dtype).expand(2, -1, -1, -1).to(device)
+        right = torch.cat([_render(0, 16, h=16, dtype=dtype), _render(8, 16, h=16, dtype=dtype)]).to(device)
+        stitcher = kornia.contrib.ImageStitcher(_ShiftMatcher([0.0, 8.0], ystep=6.0))
+        with pytest.raises(RuntimeError, match="sample 1: RANSAC"):
+            stitcher(left, right)
+
+    def test_ransac_no_consensus_with_five_matches(self, device, dtype):
+        # The corners fix the identity homography. The fifth correspondence disagrees by much more than 2 px.
+        left = torch.tensor(
+            [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0], [30.0, 45.0]], device=device, dtype=dtype
+        )
+        right = left.clone()
+        right[-1] = right.new_tensor([80.0, 16.0])
+        stitcher = kornia.contrib.ImageStitcher(nn.Identity())
+        idx = torch.zeros(5, device=device, dtype=torch.long)
+        with pytest.raises(RuntimeError, match="sample 0: RANSAC"):
+            stitcher.estimate_transform(keypoints0=left, keypoints1=right, batch_indexes=idx)
+
+    def test_vanilla_still_stitches_four_matches(self, device, dtype):
+        left = _render(0, 16, h=16, dtype=dtype).to(device)
+        right = _render(8, 16, h=16, dtype=dtype).to(device)
+        stitcher = kornia.contrib.ImageStitcher(_ShiftMatcher([8.0], ystep=6.0), estimator="vanilla")
+        self.assert_close(stitcher(left, right), _render(0, 24, h=16, dtype=dtype).to(device))
+
     def test_unmatched_sample_is_named(self, device):
         # One unmatched sample failed the batch with grid_sampler's batch-size error.
         left = torch.cat([_render(0, 64)] * 2).to(device)
