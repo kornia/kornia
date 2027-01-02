@@ -68,7 +68,9 @@ def marginal_pdf(
     kernel_values = torch.exp(-0.5 * (residuals / sigma).pow(2))
 
     pdf = torch.mean(kernel_values, dim=1)
-    normalization = torch.sum(pdf, dim=1).unsqueeze(1) + epsilon
+    if epsilon > 0:
+        pdf = torch.nan_to_num(pdf, nan=0.0)
+    normalization = torch.sum(pdf, dim=1, keepdim=True) + epsilon
     pdf = pdf / normalization
 
     return pdf, kernel_values
