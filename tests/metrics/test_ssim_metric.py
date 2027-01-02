@@ -21,6 +21,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from kornia.core._compat import torch_version_ge
 from kornia.core.exceptions import BaseError
 from kornia.metrics.ssim import SSIM, ssim
 
@@ -184,14 +185,19 @@ class TestSsim(BaseTester):
 
     def test_exception_real_complex_pair(self, device):
         # A real/complex pair builds its Gaussian window in the complex promoted dtype, which raises in either order;
-        # a real img1 with a complex img2 used to return a complex map (#5574). torch raises NotImplementedError, a
-        # RuntimeError subclass, and a plain RuntimeError on 2.5.1.
+        # a real img1 with a complex img2 used to return a complex map (#5574). Up to 2.15 the window's arange raises
+        # NotImplementedError, a RuntimeError subclass, and a plain RuntimeError on 2.5.1. 2.16 implements a complex
+        # arange except on MPS, so elsewhere the window then reaches min(), which raises TypeError (#7139).
+        if torch_version_ge(2, 16) and device.type != "mps":
+            error, message = TypeError, r"min\(\): does not support complex input"
+        else:
+            error, message = RuntimeError, "not implemented for 'ComplexFloat'"
         real = torch.rand(1, 1, 8, 8, device=device)
         complex_ = real.to(torch.complex64)
         for img1, img2 in ((real, complex_), (complex_, real)):
-            with pytest.raises(RuntimeError, match="not implemented for 'ComplexFloat'"):
+            with pytest.raises(error, match=message):
                 ssim(img1, img2, window_size=3)
-            with pytest.raises(RuntimeError, match="not implemented for 'ComplexFloat'"):
+            with pytest.raises(error, match=message):
                 SSIM(window_size=3)(img1, img2)
 
     def test_ssim_module(self, device, dtype):
