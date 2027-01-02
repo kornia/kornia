@@ -85,6 +85,13 @@ _TPS_IMAGE_OPTIONS = "_tps_image_options"
 _TPS_CONTROL_KEYS = ("align_corners", "src", "dst", "batch_prob")
 
 
+def _supports_paired_volume_flip(module: nn.Module) -> bool:
+    # Older serialized flips have no construction-time marker.
+    return isinstance(module, K.RandomHorizontalFlip3D) and getattr(
+        module, "_supports_paired_mask", type(module) is K.RandomHorizontalFlip3D
+    )
+
+
 def _is_tps_module(module: nn.Module) -> bool:
     return isinstance(module, K.RandomThinPlateSpline) or (
         isinstance(module, K.auto.operations.OperationBase) and isinstance(module.op, K.RandomThinPlateSpline)
@@ -739,7 +746,7 @@ class AugmentationSequentialOps:
                 return [image, labels]
 
         if (
-            type(module) is K.RandomHorizontalFlip3D
+            _supports_paired_volume_flip(module)
             and _data_keys == [DataKey.INPUT, DataKey.MASK]
             and isinstance(arg[0], torch.Tensor)
             and isinstance(arg[1], torch.Tensor)

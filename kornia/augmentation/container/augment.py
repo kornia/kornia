@@ -28,7 +28,6 @@ from kornia.augmentation._2d.geometric.fisheye import RandomFisheye
 from kornia.augmentation._2d.geometric.grid_distortion import RandomGridDistortion
 from kornia.augmentation._2d.geometric.thin_plate_spline import RandomThinPlateSpline
 from kornia.augmentation._3d.base import AugmentationBase3D, RigidAffineAugmentationBase3D
-from kornia.augmentation._3d.geometric.horizontal_flip import RandomHorizontalFlip3D
 from kornia.augmentation.auto.operations.base import OperationBase
 from kornia.augmentation.base import _AugmentationBase, _BasicAugmentationBase
 from kornia.augmentation.utils.box_frames import _BOX_KEYS, _KEYPOINT_KEYS, _box_key, _warn_about_frames
@@ -64,6 +63,7 @@ from .ops import (
     _MaskList,
     _publish_label_saves,
     _remember_repeated_draws,
+    _supports_paired_volume_flip,
     _tps_state_from_extra_args,
     _TPSFrameState,
     _validate_extra_args,
@@ -116,7 +116,7 @@ def _contains_3d_augmentation(module: nn.Module) -> bool:
 
 def _preserves_raw_volume_mask(module: nn.Module) -> bool:
     """Return True when a child never modifies a 5D mask through floating-point preprocessing."""
-    if type(module) is RandomHorizontalFlip3D:
+    if _supports_paired_volume_flip(module):
         return True
     # Mirror MaskSequentialOps.transform: plain nn.Modules (including nn.Identity and subclasses) pass masks through.
     return not isinstance(module, (_BasicAugmentationBase, SequentialBase, OperationBase))

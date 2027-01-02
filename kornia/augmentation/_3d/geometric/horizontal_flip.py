@@ -91,6 +91,9 @@ class RandomHorizontalFlip3D(GeometricAugmentationBase3D):
 
     def __init__(self, same_on_batch: bool = False, p: float = 0.5, keepdim: bool = False) -> None:
         super().__init__(p=p, same_on_batch=same_on_batch, keepdim=keepdim)
+        # Non-strict export on torch 2.5 wraps children in proxy subclasses. Check the
+        # original type here so a user subclass with different geometry stays unsupported.
+        self._supports_paired_mask = type(self) is RandomHorizontalFlip3D
 
     def compute_transformation(self, input: Tensor, params: Dict[str, Tensor], flags: Dict[str, Any]) -> Tensor:
         w: int = input.shape[-1]

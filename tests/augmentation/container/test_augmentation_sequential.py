@@ -1236,6 +1236,16 @@ class TestAugmentationSequential:
 
 @pytest.mark.usefixtures("restore_torch_rng")
 class TestVolumeMaskHorizontalFlip(BaseTester):
+    def test_custom_flip_does_not_inherit_width_only_mask_dispatch(self, device, dtype):
+        class DepthFlip(K.RandomHorizontalFlip3D):
+            def apply_transform(self, input, params, flags, transform=None):
+                return input.flip(-3)
+
+        seq = K.AugmentationSequential(DepthFlip(p=1.0), data_keys=["input", "mask"])
+        volume = torch.arange(16, device=device, dtype=dtype).reshape(1, 1, 2, 2, 4)
+        with pytest.raises(NotImplementedError, match="3d mask"):
+            seq(volume, volume.long())
+
     @pytest.mark.parametrize("replace_gate", [False, True])
     def test_export_uses_volume_gate(self, device, replace_gate):
         flip = K.RandomHorizontalFlip3D(p=0.5)
