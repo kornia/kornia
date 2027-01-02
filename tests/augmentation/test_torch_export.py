@@ -255,6 +255,45 @@ def test_torch_export_container_pad_to_then_shape_dependent_6043(
     torch.testing.assert_close(out, expected, atol=1e-5, rtol=1e-5)
 
 
+class _RecomputedMatrix(torch.nn.Module):
+    def __init__(self, aug: K.AugmentationSequential, params: list) -> None:
+        super().__init__()
+        self.aug = aug
+        self.params = params
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        return self.aug.get_transformation_matrix(input, self.params, recompute=True)
+
+
+def test_torch_export_recomputed_matrix_dynamic_height() -> None:
+    """The size after the resize lies inside the dynamic range and must not fix the height of the input."""
+    if not torch_version_ge(2, 10):
+        pytest.skip("torch 2.5 cannot export the in-place matrix writes, and 2.9's guard function raises NameError")
+    aug = K.AugmentationSequential(K.Resize((40, 50)), K.RandomRotation((30.0, 30.0), p=1.0), data_keys=["input"])
+    x = torch.randn(2, 3, 32, 24)
+    aug(x)
+    dynamic_shapes = {"input": {2: torch.export.Dim("h", min=20, max=64)}}
+    exported = torch.export.export(
+        _RecomputedMatrix(aug, aug._params), (x,), dynamic_shapes=dynamic_shapes, strict=False
+    )
+    torch.testing.assert_close(exported.module()(x), aug.transform_matrix)
+
+
+def test_torch_export_recomputed_matrix_after_a_skipped_crop() -> None:
+    """A crop that was not drawn leaves the size unchanged, so the rotation keeps the center of the input."""
+    if not torch_version_ge(2, 10):
+        pytest.skip("torch 2.5 cannot export the in-place matrix writes, and 2.9's guard function raises NameError")
+    aug = K.AugmentationSequential(
+        K.CenterCrop((16, 20), p=0.0), K.RandomRotation((180.0, 180.0), p=1.0), data_keys=["input"]
+    )
+    x = torch.randn(2, 3, 32, 24)
+    aug(x)
+    exported = torch.export.export(_RecomputedMatrix(aug, aug._params), (x,), strict=False)
+    # A 180 degree turn of a 32 x 24 image maps x to 23 - x and y to 31 - y.
+    expected = torch.tensor([[-1.0, 0.0, 23.0], [0.0, -1.0, 31.0], [0.0, 0.0, 1.0]]).expand(2, -1, -1)
+    torch.testing.assert_close(exported.module()(x), expected, atol=1e-4, rtol=1e-4)
+
+
 def _mask_export_case(case: str) -> Tuple[torch.nn.Module, tuple, Callable[[object], torch.Tensor], torch.Tensor]:
     """Build a float64 image/mask pipeline for ``case``: the module, its arguments, a mask getter, the expected mask."""
     image = torch.zeros(1, 1, 1, 2, dtype=torch.float64)

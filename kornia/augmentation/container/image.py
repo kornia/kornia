@@ -513,6 +513,9 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
                     ):
                         size = module.size if isinstance(module, K.CenterCrop3D) else flags["size"]
                         input = input.new_empty(()).expand(*input.shape[:-3], *size)
+                    elif isinstance(module, K.GeometricAugmentationBase2D):
+                        # Later matrices, such as a rotation about the center, are relative to the resized canvas.
+                        input = _get_recomputed_canvas(param, input, module, flags)
                 elif module.transform_matrix is not None:
                     mat = module.transform_matrix.to(device=input.device)
                 else:
@@ -533,8 +536,7 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
                 ):
                     # Reuse the canvas from this draw, including nested overrides. Respect custom matrix methods.
                     _mat, canvas = module._matrix_and_canvas(input, param.data, recompute, child_args)
-                    if _mat is not None and _mat.shape[-1] == 4:
-                        input = canvas
+                    input = canvas
                 else:
                     maybe_param_data = cast(Optional[List[ParamItem]], param.data)
                     _mat = module.get_transformation_matrix(
@@ -544,6 +546,10 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
                 # with a 3D crop, and an absent transform leaves the chain unchanged.
                 if _mat is not None:
                     res_mat = _mat if res_mat is None else _chain_transform_matrices(_mat, res_mat)
+            elif recompute and isinstance(module, K.RandomMosaic):
+                # A mosaic has no matrix of its own, but it can change the canvas.
+                flags = override_parameters(module.flags, child_args, in_place=False)
+                input = _get_recomputed_canvas(param, input, module, flags)
         return res_mat, input
 
     def inverse_inputs(
@@ -631,6 +637,48 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
         else:
             _output_image = super().__call__(*inputs, **kwargs)
         return _output_image
+
+
+def _get_recomputed_canvas(
+    param: ParamItem, input: torch.Tensor, module: nn.Module, flags: Dict[str, Any]
+) -> torch.Tensor:
+    """Stand in for the image after one 2D operation, with the size that operation gives it in the forward pass.
+
+    ``flags`` are the effective ones, including runtime overrides. Only the shape of the result is meaningful.
+    """
+    batch_shape = input.shape
+    always = (K.PadTo, K.RandomMosaic)
+    sized = (K.CenterCrop, K.RandomCrop, K.RandomResizedCrop, K.Resize, K.LongestMaxSize, K.SmallestMaxSize, *always)
+    applied = isinstance(module, always) or (module.p == 1.0 and module.p_batch == 1.0)
+    if is_exporting() and not applied:
+        # An exported graph cannot follow the draw, so it keeps the size from before the operation.
+        return input
+    size = flags.get("output_size" if isinstance(module, K.RandomMosaic) else "size")
+    if isinstance(module, K.CenterCrop) and flags["cropping_mode"] == "resample":
+        size = module.size  # The resample path ignores a runtime ``size``.
+    if (
+        size is None
+        or not isinstance(module, sized)
+        # A subclass may sample its own size, unless the call overrides it.
+        or (type(module) not in sized and size == module.flags.get("size"))
+        # A resize to one side takes its output size from the recorded parameters, which an override does not change.
+        or (isinstance(size, int) and (size, flags["side"]) != (module.flags["size"], module.flags["side"]))
+    ):
+        shape = _get_new_batch_shape(param, batch_shape, module)
+    else:
+        if isinstance(size, int):
+            size = _side_to_image_size(size, batch_shape[-2], batch_shape[-1], flags["side"])
+        elif isinstance(module, K.PadTo) and not flags.get("crop_if_exceeds", True):
+            size = [max(old, new) for old, new in zip(batch_shape[-2:], size)]
+        shape = torch.Size([*batch_shape[:-2], *size])
+        # Read the gate last, and only when the size changes: the read synchronizes with the device and stops
+        # ``fullgraph=True``.
+        if not (applied or shape == batch_shape or bool(module._gate(cast(Dict[str, torch.Tensor], param.data)).all())):
+            return input
+    # Under export, comparing the sizes would fix a dynamic dimension.
+    if not is_exporting() and shape == batch_shape:
+        return input
+    return input.new_zeros(()).expand(shape)
 
 
 def _get_new_batch_shape(param: ParamItem, batch_shape: torch.Size, module: Optional[nn.Module] = None) -> torch.Size:

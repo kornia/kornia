@@ -1233,6 +1233,64 @@ class TestAugmentationSequential:
         assert outputs[2].dtype == dtype, "Output box dtype should match the input dtype"
         assert outputs[3].dtype == dtype, "Output keypoints dtype should match the input dtype"
 
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_recomputed_rotation_matrix_uses_the_cropped_canvas(self, nested, device, dtype):
+        crop = K.CenterCrop((16, 20))
+        if nested:
+            crop = K.AugmentationSequential(crop, data_keys=["input"])
+        aug = K.AugmentationSequential(crop, K.RandomRotation((180.0, 180.0), p=1.0), data_keys=["input"])
+        image = torch.rand(2, 3, 32, 24, device=device, dtype=dtype)
+        aug(image)
+        # The crop starts at (x, y) = (2, 8), so its 180 degree turn maps x to 19 - (x - 2) and y to 15 - (y - 8).
+        expected = torch.tensor([[-1.0, 0.0, 21.0], [0.0, -1.0, 23.0], [0.0, 0.0, 1.0]], device=device, dtype=dtype)
+        recomputed = aug.get_transformation_matrix(image, aug._params, recompute=True)
+        assert_close(recomputed, expected.expand(2, -1, -1), atol=1e-4, rtol=1e-4)
+
+    @pytest.mark.parametrize(
+        "resizer",
+        [
+            lambda: K.Resize((16, 50)),
+            lambda: K.RandomCrop((16, 20), p=1.0),
+            lambda: K.RandomCrop((16, 20), padding=3, p=1.0),
+            lambda: K.RandomResizedCrop((16, 20), p=1.0),
+            lambda: K.PadTo((45, 40)),
+            lambda: K.RandomMosaic((16, 20), p=1.0),
+        ],
+        ids=["resize", "crop", "padded_crop", "resized_crop", "pad", "mosaic"],
+    )
+    def test_recomputed_matrix_after_a_size_change(self, resizer, device, dtype):
+        torch.manual_seed(0)
+        image = torch.rand(4, 3, 32, 24, device=device, dtype=dtype)
+        aug = K.AugmentationSequential(resizer(), K.RandomRotation(30.0, p=1.0), data_keys=["input"])
+        aug(image)
+        # The cached matrix is the one that moved the pixels.
+        recomputed = aug.get_transformation_matrix(image, aug._params, recompute=True)
+        assert_close(recomputed, aug.transform_matrix)
+
+    @pytest.mark.parametrize(
+        "resizer, options, size",
+        [
+            (lambda: K.CenterCrop((16, 20)), {"size": (32, 24)}, (32, 24)),
+            (lambda: K.CenterCrop((16, 20)), {"size": (10, 12)}, (10, 12)),
+            # The resize keeps the size it recorded: 24 is already the short side.
+            (lambda: K.Resize(24), {"side": "long"}, (32, 24)),
+            # The resample mode of a center crop ignores a runtime size.
+            (lambda: K.CenterCrop((32, 24), cropping_mode="resample"), {"size": (10, 12)}, (32, 24)),
+        ],
+        ids=["image_size", "smaller", "side", "resample"],
+    )
+    def test_recomputed_matrix_follows_a_size_override(self, resizer, options, size, device, dtype):
+        image = torch.rand(2, 3, 32, 24, device=device, dtype=dtype)
+        aug = K.AugmentationSequential(
+            resizer(),
+            K.RandomRotation((30.0, 30.0), p=1.0),
+            data_keys=["input"],
+            extra_args={DataKey.INPUT: options},
+        )
+        assert aug(image).shape[-2:] == size
+        recomputed = aug.get_transformation_matrix(image, aug._params, recompute=True, extra_args=options)
+        assert_close(recomputed, aug.transform_matrix)
+
 
 @pytest.mark.usefixtures("restore_torch_rng")
 class TestVolumeMaskAffine(BaseTester):

@@ -52,6 +52,17 @@ class TestAugmentationCompile(BaseTester):
         assert output.shape == input.shape
         assert torch.isfinite(output).all()
 
+    def test_dynamo_recomputed_matrix_after_a_same_size_crop(self, device, dtype, torch_optimizer):
+        # Reading the drawn gate of a crop that keeps the image size would break the graph.
+        image = torch.rand(2, 3, 32, 24, device=device, dtype=dtype)
+        aug = K.AugmentationSequential(
+            K.RandomCrop((32, 24), padding=3, p=0.5), K.RandomRotation(30.0, p=1.0), data_keys=["input"]
+        )
+        aug(image)
+        params = aug._params
+        op = torch_optimizer(lambda x: aug.get_transformation_matrix(x, params, recompute=True), fullgraph=True)
+        self.assert_close(op(image), aug.transform_matrix)
+
     def test_dynamo_sequential_does_not_import_numpy(self, device, dtype, torch_optimizer, monkeypatch):
         # The container's NumPy-input check must not load NumPy through the lazy loader: Dynamo cannot trace
         # ``importlib.import_module``, so the first compiled call in a fresh process broke the graph.
