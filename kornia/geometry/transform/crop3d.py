@@ -43,11 +43,12 @@ Which function to use:
   pipeline, :class:`~kornia.augmentation.RandomCrop3D` or :class:`~kornia.augmentation.CenterCrop3D`.
 """
 
+import math
 from typing import Tuple
 
 import torch
 
-from kornia.core.utils import _autocast_disabled, _samples_half_in_float32, is_compiling
+from kornia.core.utils import _autocast_disabled, _samples_half_in_float32, _to_device_nonblocking, is_compiling
 from kornia.geometry.bbox import _validate_bbox3d, infer_bbox_shape3d
 
 from .imgwarp import get_perspective_transform3d, warp_affine3d
@@ -159,6 +160,12 @@ def crop_and_resize3d(
         raise AssertionError(f"Only tensor with shape (B, C, D, H, W) supported. Got {tensor.shape}.")
     # unpack input data
     dst_d, dst_h, dst_w = size[0], size[1], size[2]
+    if (
+        not torch.jit.is_scripting()
+        and not is_compiling()
+        and not (math.isfinite(float(dst_d)) and math.isfinite(float(dst_h)) and math.isfinite(float(dst_w)))
+    ):
+        raise AssertionError("Boxes must have finite coordinates, got non-finite values.")
 
     # [x, y, z] origin
     # from front to back
@@ -183,10 +190,13 @@ def crop_and_resize3d(
             ]
         ],
         dtype=torch.float32 if _samples_half_in_float32(tensor) else tensor.dtype,
-        device=tensor.device,
-    ).expand(points_src.shape[0], -1, -1)
+        device="cpu",
+    )
+    points_dst = _to_device_nonblocking(points_dst, tensor.device).expand(points_src.shape[0], -1, -1)
 
-    return _crop_by_boxes3d_to_size(tensor, points_src, points_dst, (dst_d, dst_h, dst_w), interpolation, align_corners)
+    return _crop_by_boxes3d_to_size(
+        tensor, points_src, points_dst, (dst_d, dst_h, dst_w), interpolation, align_corners, validate_dst=False
+    )
 
 
 def center_crop3d(
@@ -282,6 +292,8 @@ def center_crop3d(
     end_x = start_x + dst_w - 1
     end_y = start_y + dst_h - 1
     end_z = start_z + dst_d - 1
+    # at least float32, so a half volume's one-voxel crop keeps voxel offsets the half types cannot hold
+    box_dtype = torch.promote_types(tensor.dtype, torch.float32)
     # [x, y, z] origin
     # top-left-front, top-right-front, bottom-right-front, bottom-left-front
     # top-left-back, top-right-back, bottom-right-back, bottom-left-back
@@ -298,8 +310,10 @@ def center_crop3d(
                 [start_x, end_y, end_z],
             ]
         ],
-        device=tensor.device,
+        device="cpu",
+        dtype=box_dtype,
     )
+    points_src = _to_device_nonblocking(points_src, tensor.device)
 
     # [x, y, z] destination
     # top-left-front, top-right-front, bottom-right-front, bottom-left-front
@@ -317,18 +331,20 @@ def center_crop3d(
                 [0, dst_h - 1, dst_d - 1],
             ]
         ],
-        device=tensor.device,
-    ).expand(points_src.shape[0], -1, -1)
+        device="cpu",
+        dtype=box_dtype,
+    )
+    points_dst = _to_device_nonblocking(points_dst, tensor.device).expand(points_src.shape[0], -1, -1)
 
-    # at least float32, so a half volume's one-voxel crop keeps voxel offsets the half types cannot hold
-    box_dtype = torch.promote_types(tensor.dtype, torch.float32)
     return _crop_by_boxes3d_to_size(
         tensor,
-        points_src.to(box_dtype),
-        points_dst.to(box_dtype),
+        points_src,
+        points_dst,
         (dst_d, dst_h, dst_w),
         interpolation,
         align_corners,
+        validate_src=False,
+        validate_dst=False,
     )
 
 
@@ -429,15 +445,40 @@ def crop_by_boxes3d(
     """
     bbox = infer_bbox_shape3d(dst_box)
     if bbox[0].shape[0] == 0:
-        return _crop_by_boxes3d_to_size(tensor, src_box, dst_box, (0, 0, 0), interpolation, align_corners)
-    if not ((bbox[0] == bbox[0][0]).all() and (bbox[1] == bbox[1][0]).all() and (bbox[2] == bbox[2][0]).all()):
-        raise AssertionError(
-            "Cropping depth, height and width must be exact same in a batch. "
-            f"Got depth {bbox[0]}, height {bbox[1]} and width {bbox[2]}."
+        return _crop_by_boxes3d_to_size(
+            tensor, src_box, dst_box, (0, 0, 0), interpolation, align_corners, validate_dst=False
         )
+    # Read all three axes to Python in a single device transfer instead of six separate
+    # host synchronizations (`== .all()` + `.item()` for depth, height and width).
+    if not torch.jit.is_scripting():
+        d_vals, h_vals, w_vals = torch.stack((bbox[0], bbox[1], bbox[2]), dim=0).tolist()
+        d0, h0, w0 = d_vals[0], h_vals[0], w_vals[0]
+        # Guard NaN explicitly: CPython `list.count(x)` treats `x is x` as equal.
+        if (
+            math.isnan(d0)
+            or math.isnan(h0)
+            or math.isnan(w0)
+            or d_vals.count(d0) != len(d_vals)
+            or h_vals.count(h0) != len(h_vals)
+            or w_vals.count(w0) != len(w_vals)
+        ):
+            raise AssertionError(
+                "Cropping depth, height and width must be exact same in a batch. "
+                f"Got depth {bbox[0]}, height {bbox[1]} and width {bbox[2]}."
+            )
+        out_size = (int(d0), int(h0), int(w0))
+    else:
+        dhw = torch.stack((bbox[0], bbox[1], bbox[2]), dim=0).cpu()
+        if not ((dhw[0] == dhw[0][0]).all() and (dhw[1] == dhw[1][0]).all() and (dhw[2] == dhw[2][0]).all()):
+            raise AssertionError(
+                "Cropping depth, height and width must be exact same in a batch. "
+                f"Got depth {bbox[0]}, height {bbox[1]} and width {bbox[2]}."
+            )
+        out_size = (int(dhw[0][0].item()), int(dhw[1][0].item()), int(dhw[2][0].item()))
 
-    out_size = (int(bbox[0][0].item()), int(bbox[1][0].item()), int(bbox[2][0].item()))
-    return _crop_by_boxes3d_to_size(tensor, src_box, dst_box, out_size, interpolation, align_corners)
+    return _crop_by_boxes3d_to_size(
+        tensor, src_box, dst_box, out_size, interpolation, align_corners, validate_dst=False
+    )
 
 
 def _crop_by_boxes3d_to_size(
@@ -447,13 +488,17 @@ def _crop_by_boxes3d_to_size(
     out_size: Tuple[int, int, int],
     interpolation: str = "bilinear",
     align_corners: bool = False,
+    validate_src: bool = True,
+    validate_dst: bool = True,
 ) -> torch.Tensor:
     # ``crop_by_boxes3d`` with the output size already known as Python ints. ``crop_and_resize3d`` and
     # ``center_crop3d`` build ``dst_box`` from ``size``, so they take this path and never read the box
     # values back from the device -- which also keeps them capturable by ``torch.onnx.export``.
     # ``validate_bbox3d`` raises for every failure it detects except a non-finite coordinate, which is a
     # ``False`` predicate result; these call sites rely on the raise, so they convert that ``False``.
-    if not (_validate_bbox3d(src_box) and _validate_bbox3d(dst_box)):
+    # Callers that already validated ``dst_box`` (via ``infer_bbox_shape3d``) or built integer-corner boxes
+    # from finite Python sizes pass ``validate_*=False`` to avoid redundant host syncs.
+    if (validate_src and not _validate_bbox3d(src_box)) or (validate_dst and not _validate_bbox3d(dst_box)):
         raise AssertionError("Boxes must have finite coordinates, got non-finite values.")
 
     if len(tensor.shape) != 5:
@@ -500,12 +545,15 @@ def _widen_one_voxel_axes(src_box: torch.Tensor, dst_box: torch.Tensor) -> Tuple
     # far side of each axis, in bbox_generator3d corner order: x for corners 1, 2, 5, 6, y for 2, 3, 6, 7, z for 4-7
     far = torch.tensor(
         [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]],
-        device=src_box.device,
+        device="cpu",
         dtype=src_box.dtype,
     )
+    far = _to_device_nonblocking(far, src_box.device)
     # the x, y and z edges leave corner 0 towards corners 1, 3 and 4
-    src_flat = (src_box[:, [1, 3, 4]] == src_box[:, :1]).all(dim=-1)
-    dst_flat = (dst_box[:, [1, 3, 4]] == dst_box[:, :1]).all(dim=-1)
+    src_edges = torch.stack((src_box[:, 1], src_box[:, 3], src_box[:, 4]), dim=1)
+    dst_edges = torch.stack((dst_box[:, 1], dst_box[:, 3], dst_box[:, 4]), dim=1)
+    src_flat = (src_edges == src_box[:, :1]).all(dim=-1)
+    dst_flat = (dst_edges == dst_box[:, :1]).all(dim=-1)
     offset = far * (src_flat & dst_flat).to(src_box.dtype)[:, None, :]
     return src_box + offset, dst_box + offset
 
