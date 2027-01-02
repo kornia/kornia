@@ -21,7 +21,6 @@ from typing import Any, Dict, Iterator, List, Literal, Optional, Sequence, Tuple
 import torch
 from torch import nn
 
-import kornia.augmentation as K
 from kornia.augmentation._2d.base import RigidAffineAugmentationBase2D, _InputMetadata
 from kornia.augmentation._2d.geometric.elastic_transform import RandomElasticTransform
 from kornia.augmentation._2d.geometric.fisheye import RandomFisheye
@@ -58,13 +57,13 @@ from .ops import (
     InputSequentialOps,
     _copy_mosaic_params,
     _filter_child_options,
-    _is_tps_module,
     _MaskList,
     _MosaicParams,
     _publish_label_saves,
     _remember_repeated_draws,
     _tps_state_from_extra_args,
     _TPSFrameState,
+    _unwrap_operation,
     _validate_extra_args,
     _with_tps_state,
 )
@@ -84,7 +83,8 @@ _CLS_OPTIONS = (DataKey.CLASS, DataKey.LABEL)
 # Warps without a transformation matrix: they move the image but not keypoints or boxes (#4420).
 _NON_RIGID_WARPS = (RandomElasticTransform, RandomFisheye, RandomGridDistortion)
 
-_FISHEYE_REPLAY_DTYPE_PREFIX = "_fisheye_replay_dtype_"
+# Keep the original key so saved fisheye draws remain replayable.
+_WARP_REPLAY_DTYPE_PREFIX = "_fisheye_replay_dtype_"
 
 # Matrix-building hooks that decide whether an AugmentationSequential subclass inherits default replay behavior.
 _DEFAULT_REPLAY_MATRIX_METHODS = (
@@ -177,9 +177,9 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     merging into it, so an override that omits a key drops that key's default. An empty dict
                     is falsy and restores the default. ``DataKey.IMAGE`` honours both entries.
                     :class:`~kornia.augmentation.RandomThinPlateSpline` uses the image's ``align_corners``,
-                    ``src``, ``dst`` and ``batch_prob`` overrides for its boxes and keypoints; pass those controls on
-                    ``DataKey.INPUT`` so the image and annotations share one warp. TPS controls on a box or keypoint
-                    key are ignored. Rigid 2D annotations inherit the image's parameter overrides by default;
+                    ``src``, ``dst``, ``batch_prob`` and ``padding_mode`` overrides for masks and coordinates.
+                    Set them on ``DataKey.INPUT``. TPS ignores controls on mask, box and keypoint keys.
+                    Rigid 2D annotations inherit the image's parameter overrides by default;
                     explicit mask parameter overrides take precedence, including during replay and inverse.
                     For ``DataKey.MASK`` on a 2D geometric augmentation that uses the base mask path,
                     ``resample`` is honoured in both
@@ -308,9 +308,8 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         it raises at ``p=0`` and when
         ``random_apply`` does not draw the warp. A ``mask`` key follows the image through
         :class:`~kornia.augmentation.RandomElasticTransform`, :class:`~kornia.augmentation.RandomGridDistortion`
-        and :class:`~kornia.augmentation.RandomFisheye`. The last always samples masks with nearest neighbours.
-        A selected :class:`~kornia.augmentation.RandomThinPlateSpline` step raises on masks, including at ``p=0``;
-        a ``random_apply`` draw that does not select it keeps its mask path
+        and :class:`~kornia.augmentation.RandomFisheye`. Fisheye and
+        :class:`~kornia.augmentation.RandomThinPlateSpline` sample masks with nearest neighbours
         (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
 
     .. note::
@@ -768,7 +767,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         if is_exporting():
             return
         if DataKey.INPUT in original_data_keys:
-            self._params = self._record_fisheye_replay_dtypes(self, params, replay_dtypes)
+            self._params = self._record_warp_replay_dtypes(self, params, replay_dtypes)
             self._record_matrix_params(self._params, extra_args=self.extra_args.get(DataKey.INPUT))
         else:
             self._params = params
@@ -860,7 +859,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         if publish_tps:
             tps_state.publish()
         if not is_exporting():
-            self._params = self._record_fisheye_replay_dtypes(self, params, [input_dtype])
+            self._params = self._record_warp_replay_dtypes(self, params, [input_dtype])
             self._record_matrix_params(self._params, extra_args=extra_args)
         return input
 
@@ -974,56 +973,6 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                         "See https://github.com/kornia/kornia/issues/4420."
                     )
 
-    @staticmethod
-    def _params_select_tps(module: nn.Module, params: List[Any]) -> bool:
-        for param in params:
-            item = param.param if isinstance(param, PatchParamItem) else param
-            child = module.get_submodule(item.name)
-            if _is_tps_module(child):
-                return True
-            if isinstance(item.data, list) and AugmentationSequential._params_select_tps(child, item.data):
-                return True
-        return False
-
-    @staticmethod
-    def _deterministic_mask_path_has_tps(module: nn.Module) -> bool:
-        if _is_tps_module(module):
-            return True
-        # Do not enter an ordinary PyTorch module: mask dispatch leaves it image-only.
-        # For unknown or randomly selected containers, inspect the selected params instead.
-        if type(module) in (
-            AugmentationSequential,
-            ImageSequential,
-            VideoSequential,
-            PatchSequential,
-            K.auto.operations.PolicySequential,
-        ) and not getattr(module, "random_apply", False):
-            return any(AugmentationSequential._deterministic_mask_path_has_tps(child) for child in module.children())
-        return False
-
-    def _reject_masks_through_tps(self, data_keys: List[DataKey], params: Optional[List[ParamItem]] = None) -> None:
-        # Reject before any child runs so an INPUT override using save_kwargs cannot mutate the
-        # caller's replay parameters before the unsupported mask handler raises.
-        if DataKey.MASK not in data_keys:
-            return
-        if params is not None:
-            if self._params_select_tps(self, params):
-                raise NotImplementedError(
-                    f"{RandomThinPlateSpline.__name__} does not support mask inputs. "
-                    "See https://github.com/kornia/kornia/issues/4420."
-                )
-            return
-        # Without a draw, only a pipeline without random selection has a known set of selected children.
-        if self._deterministic_mask_path_has_tps(self):
-            raise NotImplementedError(
-                f"{RandomThinPlateSpline.__name__} does not support mask inputs. "
-                "See https://github.com/kornia/kornia/issues/4420."
-            )
-
-    def _recheck_masks_after_params(self, data_keys: List[DataKey], params: List[ParamItem], generated: bool) -> None:
-        if generated:
-            self._reject_masks_through_tps(data_keys, params)
-
     def _tps_frame_state(self, data_keys: List[DataKey]) -> Optional[_TPSFrameState]:
         if DataKey.INPUT not in data_keys:
             return None
@@ -1108,7 +1057,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                 )
 
     @staticmethod
-    def _record_fisheye_replay_dtypes(
+    def _record_warp_replay_dtypes(
         sequential: nn.Module, params: List[ParamItem], dtypes: List[torch.dtype]
     ) -> List[ParamItem]:
         """Copy the draw and publish the same mask-slot precision in each nested replay cache."""
@@ -1118,22 +1067,22 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             child = sequential.get_submodule(param.name)
             data = param.data
             updated: Union[Dict[str, torch.Tensor], List[ParamItem]]
-            if isinstance(child, RandomFisheye) and isinstance(data, dict):
+            if isinstance(data, dict) and isinstance(_unwrap_operation(child), (RandomFisheye, RandomThinPlateSpline)):
                 # One dtype per mask slot, or the image dtype for an image-only call. Empty tensors
                 # carry dtype without allocating elements or requiring a device sync on replay.
                 if metadata is None:
                     metadata = {
-                        f"{_FISHEYE_REPLAY_DTYPE_PREFIX}{i}": torch.empty(0, dtype=dtype, device="cpu")
+                        f"{_WARP_REPLAY_DTYPE_PREFIX}{i}": torch.empty(0, dtype=dtype, device="cpu")
                         for i, dtype in enumerate(dtypes)
                     }
-                updated = {
-                    key: value for key, value in data.items() if not key.startswith(_FISHEYE_REPLAY_DTYPE_PREFIX)
-                }
+                updated = {key: value for key, value in data.items() if not key.startswith(_WARP_REPLAY_DTYPE_PREFIX)}
                 updated.update(metadata)
             elif (
-                isinstance(child, ImageSequential) and not isinstance(child, PatchSequential) and isinstance(data, list)
+                isinstance(child, ImageSequentialBase)
+                and not isinstance(child, PatchSequential)
+                and isinstance(data, list)
             ):
-                updated = AugmentationSequential._record_fisheye_replay_dtypes(child, data, dtypes)
+                updated = AugmentationSequential._record_warp_replay_dtypes(child, data, dtypes)
                 if updated is not data and isinstance(child, AugmentationSequential):
                     # Image dispatch publishes an image-only fallback. Once the parent has processed its
                     # masks, the completed draw is authoritative for both the parent and the inner cache.
@@ -1153,17 +1102,15 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         return recorded
 
     @staticmethod
-    def _fisheye_replay_dtypes(params: List[ParamItem]) -> List[torch.dtype]:
-        """Read the saved positional mask precisions from the fisheye draw."""
+    def _warp_replay_dtypes(params: List[ParamItem]) -> List[torch.dtype]:
+        """Read the saved positional mask precisions from the warp draw."""
         for param in params:
             if not isinstance(param, ParamItem):
-                continue  # Patch-param records do not carry fisheye replay metadata.
+                continue  # Patch-param records do not carry warp replay metadata.
             if isinstance(param.data, dict):
-                dtypes = [
-                    value.dtype for key, value in param.data.items() if key.startswith(_FISHEYE_REPLAY_DTYPE_PREFIX)
-                ]
+                dtypes = [value.dtype for key, value in param.data.items() if key.startswith(_WARP_REPLAY_DTYPE_PREFIX)]
             elif isinstance(param.data, list):
-                dtypes = AugmentationSequential._fisheye_replay_dtypes(param.data)
+                dtypes = AugmentationSequential._warp_replay_dtypes(param.data)
             else:
                 continue
             if dtypes:
@@ -1175,7 +1122,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         """Match replay masks to saved slots, or reuse a common dtype for every mask."""
         if mask_count == 0:
             return []
-        dtypes = AugmentationSequential._fisheye_replay_dtypes(params)
+        dtypes = AugmentationSequential._warp_replay_dtypes(params)
         if not dtypes:
             return []
         if all(dtype == dtypes[0] for dtype in dtypes):
@@ -1195,7 +1142,7 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         # dictionary insertion order uses it too, rather than the previous call's image dtype (or ``float32`` on
         # a fresh container). It is kept in a local rather than read back from ``self.input_dtype``, so the same
         # conversion happens under ``torch.export``, where that attribute is deliberately left untouched. Masks
-        # after an image use the most recent image in the call. For mask-only fisheye replay, prefer the dtype
+        # after an image use the most recent image in the call. For mask-only fisheye or TPS replay, prefer the dtype
         # attached to the saved draw over the last image seen by this container.
         working_dtype = self.input_dtype
         mask_dtypes: List[torch.dtype] = []
@@ -1345,7 +1292,6 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
         try:
             self._validate_args_datakeys(*args, data_keys=original_data_keys, params=params)
             self._reject_coordinates_through_non_rigid_warps(original_data_keys)
-            self._reject_masks_through_tps(original_data_keys, params)
 
             in_args, replay_dtypes = self._arguments_preproc(*args, data_keys=original_data_keys, params=params)
 
@@ -1381,7 +1327,6 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
                     params = self.forward_parameters(out_shape)
                 else:
                     raise ValueError("`params` must be provided whilst INPUT is not in data_keys.")
-            self._recheck_masks_after_params(original_data_keys, params, params_generated)
             # The annotations of this call follow its image, whatever size the parameters were recorded with.
             params = self._params_for_new_image(params) if DataKey.INPUT in original_data_keys else params
 

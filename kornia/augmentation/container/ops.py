@@ -82,13 +82,15 @@ T = TypeVar("T")
 
 _ALWAYS_SUPPORTED_OPTIONS = frozenset({"resample", "align_corners", "antialias"})
 _TPS_IMAGE_OPTIONS = "_tps_image_options"
-_TPS_CONTROL_KEYS = ("align_corners", "src", "dst", "batch_prob")
+_TPS_CONTROL_KEYS = ("align_corners", "padding_mode", "src", "dst", "batch_prob")
+
+
+def _unwrap_operation(module: nn.Module) -> nn.Module:
+    return module.op if isinstance(module, K.auto.operations.OperationBase) else module
 
 
 def _is_tps_module(module: nn.Module) -> bool:
-    return isinstance(module, K.RandomThinPlateSpline) or (
-        isinstance(module, K.auto.operations.OperationBase) and isinstance(module.op, K.RandomThinPlateSpline)
-    )
+    return isinstance(_unwrap_operation(module), K.RandomThinPlateSpline)
 
 
 class _TPSFrameState:
@@ -376,13 +378,10 @@ def _label_call_options(module: nn.Module, extra_args: Dict[str, Any]) -> Dict[s
     """Options to pass to a label operation. Persistence is owned by the dispatcher."""
     options = {key: value for key, value in extra_args.items() if key not in (_TPS_IMAGE_OPTIONS, "save_kwargs")}
     carrier = extra_args.get(_TPS_IMAGE_OPTIONS)
-    if (
-        isinstance(module, K.RandomThinPlateSpline)
-        and isinstance(carrier, _TPSImageOptions)
-        and carrier.is_label
-        and "align_corners" in carrier.options
-    ):
-        options["align_corners"] = carrier.options["align_corners"]
+    if isinstance(module, K.RandomThinPlateSpline) and isinstance(carrier, _TPSImageOptions) and carrier.is_label:
+        for key in ("align_corners", "padding_mode"):
+            if key in carrier.options:
+                options[key] = carrier.options[key]
     return options
 
 
@@ -971,7 +970,7 @@ class InputSequentialOps(SequentialOpsInterface[torch.Tensor]):
             if isinstance(param, _ImageDraw) and isinstance(module, K.AugmentationSequential):
                 # Strip temporary matrix snapshots but retain this invocation's replay precision.
                 original = cls.get_sequential_module_param(param.original)
-                module._params = module._record_fisheye_replay_dtypes(module, original, [input_dtype])
+                module._params = module._record_warp_replay_dtypes(module, original, [input_dtype])
                 module._record_matrix_params(module._params, extra_args=extra_args)
         elif isinstance(module, (K.auto.operations.OperationBase,)):
             params = cls.get_instance_module_param(param)
@@ -1192,6 +1191,14 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
             )
 
         elif isinstance(module, (K.auto.operations.OperationBase,)):
+            if isinstance(module.op, K.RandomThinPlateSpline):
+                return _apply_label_draw(
+                    module.op,
+                    module.op._transform_wrapped_masks,
+                    input,
+                    cls.get_instance_module_param(param),
+                    _filter_child_options(module.op, extra_args, param),
+                )
             input = MaskSequentialOps.transform(
                 input, module=module.op, param=param, extra_args=extra_args, matrix_extra_args=matrix_extra_args
             )
@@ -1297,6 +1304,15 @@ class MaskSequentialOps(SequentialOpsInterface[torch.Tensor]):
                 )
             return input
         if isinstance(module, K.auto.operations.OperationBase):
+            if isinstance(module.op, K.RandomThinPlateSpline):
+                return cls._apply_list(
+                    input,
+                    module.op,
+                    module.op._transform_wrapped_masks,
+                    cls.get_instance_module_param(param),
+                    None,
+                    _filter_child_options(module.op, extra_args, param),
+                )
             return cls.transform_list(input, module.op, param, extra_args, matrix_extra_args=matrix_extra_args)
         if isinstance(module, _AugmentationBase):
             params = cls.get_instance_module_param(param)

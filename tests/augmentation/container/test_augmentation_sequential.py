@@ -587,11 +587,11 @@ class TestAugmentationSequential:
         mask = torch.ones(1, 1, 16, 20, device=device, dtype=dtype)
 
         aug = K.AugmentationSequential(
-            K.RandomThinPlateSpline(p=1.0),
+            K.PatchSequential(K.RandomHorizontalFlip(p=1.0), grid_size=(2, 2), patchwise_apply=False),
             data_keys=["input"],
         )
 
-        with pytest.raises(NotImplementedError):
+        with pytest.raises(NotImplementedError, match="PatchSequential"):
             aug(image, mask, data_keys=["input", "mask"])
 
         assert aug.transform_op.data_keys == aug.data_keys
@@ -1726,17 +1726,13 @@ class TestConventionAugmentationSequential(BaseTester):
 
     @pytest.mark.parametrize("same_on_batch", [False, True])
     @pytest.mark.parametrize("random_apply", [False, 2])
-    @pytest.mark.parametrize("refusing", ["warp", "patches"])
-    def test_mask_list_refusal_stops_before_later_children(self, refusing, random_apply, same_on_batch, device, dtype):
+    def test_mask_list_refusal_stops_before_later_children(self, random_apply, same_on_batch, device, dtype):
         # The caller can catch the refusal and go on, so a later child must not have counted the refused batch.
         image = torch.rand(2, 1, 6, 8, device=device, dtype=dtype)
         masks = [torch.zeros(1, n, 6, 8, device=device, dtype=torch.uint8) for n in (1, 3)]
-        if refusing == "warp":
-            child, message = K.RandomThinPlateSpline(p=1.0), "RandomThinPlateSpline does not support mask inputs"
-        else:
-            flip = K.RandomHorizontalFlip(p=1.0)
-            child = K.PatchSequential(flip, grid_size=(2, 2), patchwise_apply=False)
-            message = "PatchSequential"
+        flip = K.RandomHorizontalFlip(p=1.0)
+        child = K.PatchSequential(flip, grid_size=(2, 2), patchwise_apply=False)
+        message = "PatchSequential"
         norm = torch.nn.BatchNorm2d(1).to(device, dtype)
         seq = K.AugmentationSequential(
             child, norm, data_keys=["input", "mask"], random_apply=random_apply, same_on_batch=same_on_batch
@@ -3704,36 +3700,36 @@ class TestConventionAugmentationSequential(BaseTester):
         assert bool(((out == 0) | (out == 1)).all())
         assert aug.flags["resample"] == Resample.BILINEAR
 
-    @pytest.mark.parametrize("p", [0.0, 1.0])
-    def test_unsupported_non_rigid_mask_reports_augmentation_4420(self, p, device, dtype):
-        image = torch.rand(2, 3, 6, 8, device=device, dtype=dtype)
-        mask = torch.zeros(2, 1, 6, 8, device=device, dtype=dtype)
-        with pytest.raises(NotImplementedError, match=r"RandomThinPlateSpline.*mask.*4420"):
-            K.AugmentationSequential(K.RandomThinPlateSpline(p=p), data_keys=["input", "mask"])(image, mask)
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="Replay starts in float64 and then switches to float32.")
+    def test_tps_policy_mask_replay_keeps_saved_precision(self, device):
+        policy = K.auto.operations.PolicySequential(
+            K.auto.operations.OperationBase(K.RandomThinPlateSpline(scale=0, p=1.0))
+        )
+        seq = K.AugmentationSequential(policy, data_keys=["input", "mask"])
+        image = torch.ones(1, 1, 5, 7, device=device, dtype=torch.float64)
+        # The identity warp preserves this label exactly, but float32 cannot represent it.
+        mask = torch.full_like(image, 2**24 + 1, dtype=torch.int64)
+        seq(image, mask)
+        saved = seq._params
+        seq(image.float(), torch.zeros_like(mask))
+        replay = seq(mask, data_keys=["mask"], params=saved)
+        self.assert_close(replay, mask, atol=0, rtol=0)
+        assert replay.dtype == mask.dtype
 
-    def test_tps_mask_precheck_follows_selected_draw(self, device, dtype):
+    def test_tps_mask_follows_selected_draw(self, device, dtype):
         image = torch.zeros(1, 1, 6, 8, device=device, dtype=dtype)
         mask = torch.zeros(1, 1, 6, 8, device=device, dtype=dtype)
         mask[..., 0] = 1
-        tps = K.RandomThinPlateSpline(p=1)
+        tps = K.RandomThinPlateSpline(scale=0, p=1)
         flip = K.RandomHorizontalFlip(p=1)
         nested = K.ImageSequential(tps, flip, random_apply=1, random_apply_weights=[1.0, 0.0])
         seq = K.AugmentationSequential(nested, data_keys=["input", "mask"])
-        with pytest.raises(NotImplementedError, match=r"RandomThinPlateSpline.*mask.*4420"):
-            seq(image, mask)
-        # A supplied draw that selects only the flip must not be rejected by the configured TPS child.
+        _, unchanged = seq(image, mask)
+        self.assert_close(unchanged, mask, atol=0, rtol=0)
         flip_params = ParamItem("RandomHorizontalFlip_1", flip.forward_parameters(image.shape))
         params = [ParamItem("ImageSequential_0", [flip_params])]
         _, output_mask = seq(image, mask, params=params)
         self.assert_close(output_mask, mask.flip(-1), atol=0, rtol=0)
-
-    @pytest.mark.parametrize("method", ["apply_transform_mask", "apply_non_transform_mask"])
-    def test_unsupported_non_rigid_mask_hooks_report_augmentation_4420(self, method, device, dtype):
-        # The container calls the transform hook first even at p=0, so exercise the skipped-input hook directly.
-        aug = K.RandomThinPlateSpline()
-        mask = torch.zeros(2, 1, 6, 8, device=device, dtype=dtype)
-        with pytest.raises(NotImplementedError, match=r"RandomThinPlateSpline.*mask.*4420"):
-            getattr(aug, method)(mask, {}, aug.flags)
 
     @pytest.mark.parametrize("mask_dtype", [torch.int64, torch.uint8, torch.bool, torch.float32])
     def test_convention_fisheye_mask_nearest(self, device, dtype, mask_dtype):
