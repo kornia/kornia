@@ -3175,7 +3175,8 @@ class TestGeometricInverseSyncs(BaseTester):
                 assert scalar_syncs == 1
                 assert nonzero_syncs == 0
             else:
-                assert scalar_syncs == 0
+                # PyTorch's MPS `nonzero` emits an internal `_local_scalar_dense` to read the output length.
+                assert scalar_syncs == (1 if device.type == "mps" else 0)
                 assert nonzero_syncs == 1
 
         # Caller inputs are not mutated in place.
