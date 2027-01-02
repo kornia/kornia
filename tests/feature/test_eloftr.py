@@ -245,3 +245,27 @@ class TestELoFTR(BaseTester):
         self.assert_close(out["keypoints1"], expected["keypoints1"].to(device))
         # MPS differs from the CPU reference by up to 1.7e-5 in the confidences, above the float32 default atol of 1e-5.
         self.assert_close(out["confidence"], expected["confidence"].to(device), rtol=0.0, atol=1e-4)
+
+    @pytest.mark.parametrize("hw1", [(64, 64), (64, 96)])
+    def test_empty_batch(self, device, dtype, hw1):
+        """An empty batch returns empty matches for equal and different image sizes."""
+        model = EfficientLoFTR(pretrained=None).to(device, dtype).eval()
+
+        out = model(
+            {
+                "image0": torch.rand(0, 1, 64, 64, device=device, dtype=dtype),
+                "image1": torch.rand(0, 1, *hw1, device=device, dtype=dtype),
+            }
+        )
+
+        coord_dtype = torch.promote_types(dtype, torch.float32)
+
+        assert out["keypoints0"].shape == (0, 2)
+        assert out["keypoints1"].shape == (0, 2)
+        assert out["confidence"].shape == (0,)
+        assert out["batch_indexes"].shape == (0,)
+
+        assert out["keypoints0"].dtype == coord_dtype
+        assert out["keypoints1"].dtype == coord_dtype
+        assert out["confidence"].dtype == dtype
+        assert out["batch_indexes"].dtype == torch.long

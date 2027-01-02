@@ -161,6 +161,17 @@ class EfficientLoFTR(nn.Module):
             ),
         )
 
+        if data["image0"].size(0) == 0:
+            dtype = torch.promote_types(data["image0"].dtype, torch.float32)
+            device = data["image0"].device
+
+            return {
+                "keypoints0": torch.empty((0, 2), device=device, dtype=dtype),
+                "keypoints1": torch.empty((0, 2), device=device, dtype=dtype),
+                "confidence": torch.empty((0,), device=device, dtype=data["image0"].dtype),
+                "batch_indexes": torch.empty((0,), device=device, dtype=torch.long),
+            }
+
         # 1. Local Feature CNN
         _data: dict[str, Any] = {
             "bs": data["image0"].size(0),
