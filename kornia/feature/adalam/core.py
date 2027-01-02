@@ -148,6 +148,7 @@ def extract_neighborhood_sets(
     SCALE_RATE_THR: float,
     SEARCH_EXP: float,
     MIN_INLIERS: float,
+    valid_matches: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Assign keypoints to seed points.
 
@@ -172,6 +173,7 @@ def extract_neighborhood_sets(
     SEARCH_EXP: Expansion rate for both radii R1 and R2 to consider inclusion of neighboring keypoints
     MIN_INLIERS: Minimum number of inliers to keep a seed point. This is used as an early filter here
                  to remove already seeds with not enough samples to ever pass this threshold.
+        valid_matches: Optional mask of correspondences eligible for local verification.
 
     Returns:
         Local neighborhoods assignments:
@@ -193,6 +195,8 @@ def extract_neighborhood_sets(
 
     # initial candidates are matches which are close to the same seed in both images
     local_neighs_mask = (dst1 < (SEARCH_EXP * R1) ** 2) & (dst2 < (SEARCH_EXP * R2) ** 2)
+    if valid_matches is not None:
+        local_neighs_mask = local_neighs_mask & valid_matches
 
     # If requested, also their orientation delta should be compatible with that of the corresponding seed
     if ORIENTATION_THR is not None and ORIENTATION_THR < 180 and (o1 is not None) and (o2 is not None):
@@ -406,6 +410,7 @@ def adalam_core(
         SCALE_RATE_THR,
         SEARCH_EXP,
         MIN_INLIERS,
+        valid_matches=torch.isfinite(scores1),
     )
 
     if rdims.shape[0] == 0:
