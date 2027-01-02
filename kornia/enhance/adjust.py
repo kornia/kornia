@@ -827,6 +827,9 @@ def adjust_sigmoid(image: torch.Tensor, cutoff: float = 0.5, gain: float = 10, i
         image: image with shape ``(*, H, W)``.
         cutoff: input value at which the curve equals 0.5.
         gain: steepness of the curve.
+            A tensor is broadcast against ``image``, aligned from the last dimension, so a ``(B,)``
+            tensor applies along the width, not the batch. For one gain per image of a
+            ``(B, C, H, W)`` batch, pass ``gain[:, None, None, None]``.
         inv: return one minus the curve.
 
     Returns:
@@ -842,6 +845,11 @@ def adjust_sigmoid(image: torch.Tensor, cutoff: float = 0.5, gain: float = 10, i
         >>> adjust_sigmoid(x, gain=0)
         tensor([[[[0.5000, 0.5000],
                   [0.5000, 0.5000]]]])
+        >>> # One gain per image.
+        >>> x = torch.ones(2, 3, 2, 2)
+        >>> gain = torch.tensor([0.0, 2.0])
+        >>> adjust_sigmoid(x, gain=gain[:, None, None, None])[:, 0, 0, 0]
+        tensor([0.5000, 0.7311])
 
     """
     _check_floating_image(image, "adjust_sigmoid")
@@ -883,6 +891,9 @@ def adjust_log(image: torch.Tensor, gain: float = 1, inv: bool = False, clip_out
     Args:
         image: image with shape ``(*, H, W)``.
         gain: multiplier of the curve.
+            A tensor is broadcast against ``image``, aligned from the last dimension, so a ``(B,)``
+            tensor applies along the width, not the batch. For one gain per image of a
+            ``(B, C, H, W)`` batch, pass ``gain[:, None, None, None]``.
         inv: use the exponential curve.
         clip_output: clamp the result to :math:`[0, 1]`.
 
@@ -899,6 +910,11 @@ def adjust_log(image: torch.Tensor, gain: float = 1, inv: bool = False, clip_out
         >>> adjust_log(x, inv=True)
         tensor([[[[0., 0.],
                   [0., 0.]]]])
+        >>> # One gain per image.
+        >>> x = torch.ones(2, 3, 2, 2)
+        >>> gain = torch.tensor([0.25, 0.5])
+        >>> adjust_log(x, gain=gain[:, None, None, None])[:, 0, 0, 0]
+        tensor([0.2500, 0.5000])
 
     """
     _check_floating_image(image, "adjust_log")
