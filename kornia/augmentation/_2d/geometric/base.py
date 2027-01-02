@@ -265,6 +265,8 @@ class GeometricAugmentationBase2D(RigidAffineAugmentationBase2D):
             return in_tensor.reshape(*in_tensor.shape[:-2], *size) if size is not None else in_tensor
         if self.p == 1.0 and self.p_batch == 1.0:
             return self.inverse_transform(in_tensor, flags=flags, transform=transform, size=size)
+        if transform is None and not to_apply.any():
+            return in_tensor
         if size is not None and tuple(in_tensor.shape[-2:]) != size:
             # Shape-changing inverses (e.g. crop/resize) cannot blend rows of different spatial sizes.
             if not to_apply.any():
