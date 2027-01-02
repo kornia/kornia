@@ -246,20 +246,22 @@ class WunschLineMatcher(nn.Module):
         desc2 = F.normalize(F.grid_sample(desc2, grid2, align_corners=False)[0, :, :, 0], dim=0)
 
         # Precompute the distance between line points for every pair of lines
-        # Assign a score of -1 for invalid points
+        # Assign a score of -1 for invalid points. The padding mask is kept alongside the scores: a genuine
+        # cosine similarity of -1 is a real score, and only the mask can tell it apart from padding.
         scores = desc1.t() @ desc2
         scores[~valid_points1.flatten()] = -1
         scores[:, ~valid_points2.flatten()] = -1
         scores = scores.reshape(len(line_seg1), self.num_samples, len(line_seg2), self.num_samples)
         scores = scores.permute(0, 2, 1, 3)
         # scores.shape = (n_lines1, n_lines2, num_samples, num_samples)
+        valid = valid_points1[:, None, :, None] & valid_points2[None, :, None, :]
 
         # Pre-filter the line candidates and find the best match for each line
-        matches = self.filter_and_match_lines(scores)
+        matches = self.filter_and_match_lines(scores, valid)
 
         # [Optionally] filter matches with mutual nearest neighbor filtering
         if self.cross_check:
-            matches2 = self.filter_and_match_lines(scores.permute(1, 0, 3, 2))
+            matches2 = self.filter_and_match_lines(scores.permute(1, 0, 3, 2), valid.permute(1, 0, 3, 2))
             mutual = matches2[matches] == torch.arange(len(line_seg1), device=device)
             matches[~mutual] = -1
 
@@ -295,7 +297,7 @@ class WunschLineMatcher(nn.Module):
 
         return pts, valid
 
-    def filter_and_match_lines(self, scores: torch.Tensor) -> torch.Tensor:
+    def filter_and_match_lines(self, scores: torch.Tensor, valid: Optional[torch.Tensor] = None) -> torch.Tensor:
         """Use scores to keep the top k best lines.
 
         Compute the Needleman- Wunsch algorithm on each candidate pairs, and keep the highest score.
@@ -303,6 +305,10 @@ class WunschLineMatcher(nn.Module):
         Args:
             scores: a (N, M, n, n) torch.Tensor containing the pairwise scores
                     of the elements to match.
+            valid: an optional (N, M, n, n) boolean torch.Tensor marking the point pairs that carry a real
+                    score. Padding is written into `scores` as -1, which is also a cosine similarity two
+                    opposite descriptors can reach, so callers that can tell the two apart should pass the
+                    mask. When it is not given, a score of -1 is taken to be padding.
 
         Returns:
             matches: a (N) torch.Tensor containing the indices of the best match
@@ -313,17 +319,20 @@ class WunschLineMatcher(nn.Module):
         if scores.shape[1] == 0:
             return -torch.ones(scores.shape[0], dtype=torch.long, device=scores.device)
 
-        # Pre-filter the pairs and keep the top k best candidate lines. A candidate whose points are all
-        # invalid (the -1 sentinel) or all opposite to the query descriptors (cosine similarity exactly -1)
-        # has no valid score left, so its mean would be 0 / 0 = NaN. argsort ranks NaN above every real
-        # score, which made such a candidate win the top-k over a valid match: rank it last with -inf.
+        if valid is None:
+            valid = scores != -1
+
+        # Pre-filter the pairs and keep the top k best candidate lines. A candidate with no valid point pair
+        # left (all of its points padded, or all of the query's) has no score to average, so its mean would be
+        # 0 / 0 = NaN. argsort ranks NaN above every real score, which made such a candidate win the top-k
+        # over a valid match: rank it last with -inf.
         line_scores1 = scores.max(3)[0]
-        valid_scores1 = line_scores1 != -1
+        valid_scores1 = valid.any(3)
         valid_count1 = valid_scores1.sum(2)
         line_scores1 = (line_scores1 * valid_scores1).sum(2) / valid_count1.clamp(min=1)
         line_scores1 = line_scores1.masked_fill(valid_count1 == 0, -torch.inf)
         line_scores2 = scores.max(2)[0]
-        valid_scores2 = line_scores2 != -1
+        valid_scores2 = valid.any(2)
         valid_count2 = valid_scores2.sum(2)
         line_scores2 = (line_scores2 * valid_scores2).sum(2) / valid_count2.clamp(min=1)
         line_scores2 = line_scores2.masked_fill(valid_count2 == 0, -torch.inf)
@@ -334,7 +343,8 @@ class WunschLineMatcher(nn.Module):
         # Ranking an invalid candidate last does not take it out of the retained set when there are spare
         # top-k slots, and its alignment score is 0 like every candidate whose similarities sit at or below
         # the gap. argmax over those ties returned it. Exclude it from the final selection as well, in both
-        # the forward and the reversed half.
+        # the forward and the reversed half. Only a candidate with no valid point pair is excluded: a line
+        # whose similarities are genuinely -1 keeps its real score.
         invalid_candidates = (valid_count1 == 0) | (valid_count2 == 0)
         topk_invalid = torch.gather(invalid_candidates, 1, topk_lines)
         invalid_mask = torch.cat([topk_invalid, topk_invalid], dim=1)
@@ -355,7 +365,7 @@ class WunschLineMatcher(nn.Module):
         # No valid candidate left for this query line: report it unmatched.
         no_valid = ~torch.isfinite(torch.gather(nw_scores, 1, best.unsqueeze(1)).squeeze(1))
         matches = torch.remainder(best, top2k // 2)
-        matched = topk_lines[torch.arange(n_lines1, device=topk_lines.device), matches]
+        matched = topk_lines[torch.arange(n_lines1), matches]
         return matched.masked_fill(no_valid, -1)
 
     def needleman_wunsch(self, scores: torch.Tensor) -> torch.Tensor:
