@@ -47,6 +47,7 @@ from testing.geometry.create import create_random_fundamental_matrix, generate_t
 from testing.two_view import (
     ONE_ROUNDING_EPS,
     affine_two_view_scene,
+    calibrated_two_view_scene,
     max_relative_error,
     pixel_two_view_batch,
     two_view_scene,
@@ -1664,6 +1665,18 @@ class TestClosestPointOnEpipolarLineMixedPrecision(BaseTester):
 
 
 class TestFundamentalMixedDtype(BaseTester):
+    @staticmethod
+    def _min_fundamental_error(pred: torch.Tensor, target: torch.Tensor) -> float:
+        candidates = pred.detach().cpu().double().reshape(-1, 3, 3)
+        norms = candidates.flatten(1).norm(dim=-1)
+        valid = norms > 0
+        assert valid.any(), "Expected at least one nonzero fundamental matrix candidate"
+        unit = candidates[valid] / norms[valid, None, None]
+        ref = target.detach().cpu().double()
+        ref = ref / ref.norm()
+        diffs = torch.minimum((unit - ref).flatten(1).norm(dim=-1), (unit + ref).flatten(1).norm(dim=-1))
+        return diffs.min().item()
+
     @pytest.mark.applies_to(dtypes=("float32",), reason="checks mixed-dtype view-swap symmetry across explicit pairs")
     @pytest.mark.applies_to(
         when=lambda p: not (p.get("device_name") == "mps" and torch.float64 in (p["dtype1"], p["dtype2"])),
@@ -1681,32 +1694,19 @@ class TestFundamentalMixedDtype(BaseTester):
     )
     @pytest.mark.parametrize("method", ["7POINT", "8POINT"])
     @pytest.mark.parametrize(
-        ("dtype1", "dtype2"),
+        ("dtype1", "dtype2", "tol"),
         [
-            (torch.float32, torch.float64),
-            (torch.float16, torch.float32),
-            (torch.bfloat16, torch.float32),
+            (torch.float32, torch.float64, 1e-4),
+            (torch.float16, torch.float32, 2e-2),
+            (torch.bfloat16, torch.float32, 5e-2),
         ],
     )
-    def test_convention_find_fundamental_mixed_dtype_view_swap(self, method, dtype1, dtype2, device, dtype):
+    def test_convention_find_fundamental_mixed_dtype_view_swap(self, method, dtype1, dtype2, tol, device, dtype):
         n_pts = 7 if method == "7POINT" else 8
-        pts1_base = torch.tensor(
-            [
-                [0.1, 0.2],
-                [0.9, 0.1],
-                [0.2, 0.8],
-                [0.8, 0.9],
-                [0.4, 0.3],
-                [0.6, 0.7],
-                [0.3, 0.6],
-                [0.7, 0.2],
-            ],
-            device=device,
-            dtype=torch.float32,
-        )[:n_pts].unsqueeze(0)
-        pts2_base = pts1_base + torch.tensor([[[0.05, -0.03]]], device=device, dtype=torch.float32)
-        p1 = pts1_base.to(dtype1)
-        p2 = pts2_base.to(dtype2)
+        scene = calibrated_two_view_scene(n=8, noise=0.0, seed=7, dtype=torch.float64)
+        p1 = scene["x1"][:n_pts].unsqueeze(0).to(device=device, dtype=dtype1)
+        p2 = scene["x2"][:n_pts].unsqueeze(0).to(device=device, dtype=dtype2)
+        expected_f12 = scene["E"]
         expected_dtype = torch.promote_types(dtype1, dtype2)
 
         f12 = epi.find_fundamental(p1, p2, method=method)
@@ -1715,6 +1715,8 @@ class TestFundamentalMixedDtype(BaseTester):
         assert f21.dtype == expected_dtype
         assert f12.isfinite().all()
         assert f21.isfinite().all()
+        assert self._min_fundamental_error(f12, expected_f12) < tol
+        assert self._min_fundamental_error(f21, expected_f12.T) < tol
 
     @pytest.mark.applies_to(dtypes=("float32",), reason="checks run_8point weights use promoted dtype across views")
     def test_run_8point_weights_not_downcast_to_float16(self, device, dtype):
