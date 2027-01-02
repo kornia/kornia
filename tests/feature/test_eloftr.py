@@ -25,12 +25,41 @@ from kornia.feature import EfficientLoFTR
 from kornia.feature.efficient_loftr.backbone.repvgg import RepVGGBlock
 from kornia.feature.efficient_loftr.efficient_loftr import default_cfg, reparameter
 from kornia.feature.efficient_loftr.eloftr_module.fine_preprocess import FinePreprocess
+from kornia.feature.efficient_loftr.utils.fine_matching import FineMatching
 
 from testing.base import BaseTester
 from testing.reference_data import load_reference_data
 
 
 class TestELoFTR(BaseTester):
+    @pytest.mark.parametrize(("row", "col"), [(0, 0), (0, 3), (4, 0), (3, 5), (7, 7)])
+    def test_fine_refinement_uses_padded_window(self, device, dtype, row, col):
+        width = 8
+        padded = width + 2
+        feat0 = torch.zeros(1, width**2, 64, device=device, dtype=dtype)
+        feat1 = torch.zeros(1, padded**2, 64, device=device, dtype=dtype)
+        feat0[0, 0, 0] = feat1[0, (row + 1) * padded + col + 1, 0] = 10
+        feat0[0, 0, -1] = 1
+        # Put the strong refinement score one pixel right and up from the selected center.
+        feat1[0, row * padded + col + 2, -1] = 1000
+        # At a top or left boundary, a still stronger, unrelated score must never wrap into the window.
+        if row == 0:
+            feat1[0, (padded - 1) * padded + col, -1] = 2000
+        if col == 0:
+            feat1[0, row * padded + padded - 1, -1] = 2000
+        data = {
+            "bs": 1,
+            "hw0_i": (64, 64),
+            "hw0_f": (64, 64),
+            "mconf": feat0.new_ones(1),
+            "b_ids": torch.zeros(1, device=device, dtype=torch.long),
+            "mkpts0_c": feat0.new_full((1, 2), 32),
+            "mkpts1_c": feat0.new_full((1, 2), 32),
+        }
+        FineMatching(default_cfg).eval()(feat0, feat1, data)
+        expected = data["mkpts1_f"].new_tensor([[29.5 + col, 27.5 + row]])
+        self.assert_close(data["mkpts1_f"], expected)
+
     def test_matched_windows_at_image_edges(self, device, dtype, monkeypatch):
         # A 2 x 3 coarse grid. The right window includes an extra pixel on each side, zero outside the image.
         layer = FinePreprocess(default_cfg)
@@ -238,10 +267,39 @@ class TestELoFTR(BaseTester):
         expected = load_reference_data("eloftr_outdoor")
         images = {name: data[name][..., :448, :576].to(device, dtype) for name in ("image0", "image1")}
         eloftr = EfficientLoFTR().to(device, dtype).eval()
-        with torch.no_grad():
-            out = eloftr(images)
+        reference_keypoints1 = []
+
+        def reference_refinement(matcher, args, _output):
+            # Compute the image-1 refinement independently by sliding a 3x3 window over the padded features.
+            # The positions of these windows form a W x W grid, so idx_r addresses them without a coordinate shift.
+            left, right, matches = args
+            left_ids = matches["idx_l"].flatten()
+            right_ids = matches["idx_r"].flatten()
+            width = matcher.W
+            channels = matcher.local_regress_slicedim
+            batch_ids = torch.arange(right_ids.numel(), device=right.device)
+            windows = right[..., -channels:].reshape(-1, width + 2, width + 2, channels)
+            windows = windows.unfold(1, 3, 1).unfold(2, 3, 1)
+            patches = windows[batch_ids, right_ids // width, right_ids % width]
+            query = left[batch_ids, left_ids, -channels:]
+            logits = (query[..., None, None] * patches).sum(dim=1)
+            logits = logits / (channels**0.5 * matcher.local_regress_temperature)
+            probs = logits.flatten(1).softmax(dim=1).reshape(-1, 3, 3)
+            dx = (probs[:, :, 2] - probs[:, :, 0]).sum(dim=1)
+            dy = (probs[:, 2, :] - probs[:, 0, :]).sum(dim=1)
+            reference_keypoints1.append(matches["mkpts1_c"] + torch.stack((dx, dy), dim=1) * matcher.scale)
+
+        handle = eloftr.fine_matching.register_forward_hook(reference_refinement)
+        try:
+            with torch.no_grad():
+                out = eloftr(images)
+        finally:
+            handle.remove()
 
         self.assert_close(out["keypoints0"], expected["keypoints0"].to(device))
-        self.assert_close(out["keypoints1"], expected["keypoints1"].to(device))
+        # The stored image-1 points use the upstream indexing bug. Compare the corrected coordinates to the
+        # sliding-window calculation above on the same images and pretrained weights.
+        (corrected_keypoints1,) = reference_keypoints1
+        self.assert_close(out["keypoints1"], corrected_keypoints1, rtol=0.0, atol=1e-4)
         # MPS differs from the CPU reference by up to 1.7e-5 in the confidences, above the float32 default atol of 1e-5.
         self.assert_close(out["confidence"], expected["confidence"].to(device), rtol=0.0, atol=1e-4)
