@@ -1087,22 +1087,30 @@ def conv_quad_interp3d(
     # With max_subpixel_shift=0.6, almost all keypoints converge in ≤1 integer move,
     # so dilation_radius=1 (27 positions per max) is sufficient in practice.
     r = dilation_radius
-    offs = torch.arange(-r, r + 1, device=device, dtype=torch.long)  # (2r+1,)
-    od, oh, ow = torch.meshgrid(offs, offs, offs, indexing="ij")  # each: (2r+1)³
-    od = od.reshape(-1)  # (K,)  K = (2r+1)³
-    oh = oh.reshape(-1)
-    ow = ow.reshape(-1)
-    K = od.shape[0]
+    if r == 1:
+        dd = _to_device_nonblocking(_PATCH_DD, device)
+        dh = _to_device_nonblocking(_PATCH_DH, device)
+        dw = _to_device_nonblocking(_PATCH_DW, device)
+        patch_offsets = dd * HW + dh * W + dw
+        dil_offsets = patch_offsets
+    else:
+        offs = torch.arange(-r, r + 1, device=device, dtype=torch.long)
+        od, oh, ow = torch.meshgrid(offs, offs, offs, indexing="ij")
+        dd, dh, dw = od.reshape(-1), oh.reshape(-1), ow.reshape(-1)
+        patch_offsets = _to_device_nonblocking(_PATCH_DD * HW + _PATCH_DH * W + _PATCH_DW, device)
+        dil_offsets = dd * HW + dh * W + dw
 
-    # Broadcast expand: (N,1) + (1,K) → (N*K,)
-    d_dil = (d_idx.unsqueeze(1) + od.unsqueeze(0)).reshape(-1)
-    h_dil = (h_idx.unsqueeze(1) + oh.unsqueeze(0)).reshape(-1)
-    w_dil = (w_idx.unsqueeze(1) + ow.unsqueeze(0)).reshape(-1)
-    bc_dil = bc_idx.unsqueeze(1).expand(-1, K).reshape(-1)
+    d_dil = d_idx.unsqueeze(1) + dd.unsqueeze(0)
+    h_dil = h_idx.unsqueeze(1) + dh.unsqueeze(0)
+    w_dil = w_idx.unsqueeze(1) + dw.unsqueeze(0)
 
     # Keep only interior positions (Hessian needs ±1 neighbours in all dims).
-    keep = (d_dil >= 1) & (d_dil <= D - 2) & (h_dil >= 1) & (h_dil <= H - 2) & (w_dil >= 1) & (w_dil <= W - 2)
-    center_flat = (bc_dil * DHW + d_dil * HW + h_dil * W + w_dil)[keep]
+    keep = (
+        (d_dil >= 1) & (d_dil <= D - 2) & (h_dil >= 1) & (h_dil <= H - 2) & (w_dil >= 1) & (w_dil <= W - 2)
+    ).reshape(-1)
+    bc_offset = bc_idx * DHW
+    flat_init = bc_offset + d_idx * HW + h_idx * W + w_idx
+    center_flat = (flat_init.unsqueeze(1) + dil_offsets.unsqueeze(0)).reshape(-1)[keep]
     # Note: center_flat may contain duplicate positions (multiple NMS maxima sharing
     # a dilated neighbour).  We intentionally skip torch.unique here because:
     # (a) torch.unique output size depends on VALUES not shapes → causes torch.compile
@@ -1115,7 +1123,6 @@ def conv_quad_interp3d(
 
     # ── Step 3: gather 3x3x3 neighbourhood for all kept dilated positions ────
     inp_flat = input.reshape(-1)
-    patch_offsets = _to_device_nonblocking(_PATCH_DD * HW + _PATCH_DH * W + _PATCH_DW, device)  # (27,)
     patch = inp_flat[center_flat.unsqueeze(1) + patch_offsets.unsqueeze(0)]  # (NU, 27)
 
     # Named patch elements.  Flat index: k = (dd+1)*9 + (dh+1)*3 + (dw+1), center k=13.
@@ -1159,97 +1166,69 @@ def conv_quad_interp3d(
 
     # ── Step 5: build a compact int32 lookup table ───────────────────────────
     # Maps flat(bc, d, h, w) → index into the NK-sized solution arrays
-    # (sx_u, sy_u, ss_u, gds_u, sol_u).  -1 means "not precomputed here" —
-    # the keypoint has moved out of the dilated neighbourhood and is invalid.
-    # Duplicate positions use last-write-wins, which is correct since the same
-    # position always yields the same quadratic solution.
-    #
-    # Memory: 1 x BC*D*H*W x int32  (4 bytes/elem)
-    #     vs  5 x BC*D*H*W x float32 + 1 x bool  (21 bytes/elem previously)
-    #     → ~5x reduction.  For a 640x800x6 octave: 12 MB vs 62 MB.
+    # (shifts_u, gds_u, sol_u).  Index NK is a sentinel row with sol=False and
+    # zero shifts, shared by border voxels and positions outside the dilated
+    # neighbourhood; unsolved voxels already carry zero shifts, so any invalid
+    # keypoint stops moving with no per-iteration bounds or sentinel checks.
     NK = center_flat.shape[0]
-    lut = torch.full((BC * DHW,), -1, dtype=torch.int32, device=device)
+    shifts_u = torch.cat([torch.stack((ss_u, sx_u, sy_u), dim=1), torch.zeros(1, 3, device=device, dtype=dtype)], dim=0)
+    sol_u = torch.cat([sol_u, torch.zeros(1, device=device, dtype=torch.bool)], dim=0)
+    gds_u = torch.cat([gds_u, torch.zeros(1, device=device, dtype=dtype)], dim=0)
+
+    lut = torch.full((BC * DHW,), NK, dtype=torch.int32, device=device)
     lut[center_flat] = torch.arange(NK, dtype=torch.int32, device=device)
 
     # ── Step 6: iterative lookup — no .any().item() sync ─────────────────────
-    d_cur = d_idx.clone()
-    h_cur = h_idx.clone()
-    w_cur = w_idx.clone()
+    flat_cur = flat_init
     valid = torch.ones(N, dtype=torch.bool, device=device)
-    shift_x = torch.zeros(N, device=device, dtype=dtype)
-    shift_y = torch.zeros(N, device=device, dtype=dtype)
-    shift_s = torch.zeros(N, device=device, dtype=dtype)
-    grad_dot_shift = torch.zeros(N, device=device, dtype=dtype)
-    moved = torch.zeros(N, dtype=torch.bool, device=device)
-
-    for _ in range(n_iters):
-        di = d_cur.clamp(1, D - 2)
-        hi = h_cur.clamp(1, H - 2)
-        wi = w_cur.clamp(1, W - 2)
-
-        flat_q = bc_idx * DHW + di * HW + hi * W + wi  # (N,)
-        lut_idx = lut[flat_q].long()  # (N,) int64; -1 = not in precomputed range
-        in_lut = lut_idx >= 0
-        idx_safe = lut_idx.clamp(min=0)  # safe index (clamp -1 → 0 before gather)
-
-        sx = sx_u[idx_safe]
-        sy = sy_u[idx_safe]
-        ss = ss_u[idx_safe]
-        gds = gds_u[idx_safe]
-        sol = sol_u[idx_safe] & in_lut
-
-        valid = valid & sol
-        vf = valid.to(dtype)
-        sx = sx * vf
-        sy = sy * vf
-        ss = ss * vf
-
-        shift_x = torch.where(valid, sx, shift_x)
-        shift_y = torch.where(valid, sy, shift_y)
-        shift_s = torch.where(valid, ss, shift_s)
-        grad_dot_shift = torch.where(valid, gds, grad_dot_shift)
-
-        move_px = valid & (sx > max_subpixel_shift)
-        move_nx = valid & (sx < -max_subpixel_shift)
-        moved = move_px | move_nx
-        new_w = w_cur + move_px.long() - move_nx.long()
-        valid = valid & (new_w >= 1) & (new_w <= W - 2)
-        w_cur = new_w.clamp(0, W - 1)
-
-        move_py = valid & (sy > max_subpixel_shift)
-        move_ny = valid & (sy < -max_subpixel_shift)
-        moved = moved | move_py | move_ny
-        new_h = h_cur + move_py.long() - move_ny.long()
-        valid = valid & (new_h >= 1) & (new_h <= H - 2)
-        h_cur = new_h.clamp(0, H - 1)
-
-        if allow_scale_steps:
-            move_ps = valid & (ss > max_subpixel_shift)
-            move_ns = valid & (ss < -max_subpixel_shift)
-            moved = moved | move_ps | move_ns
-            new_d = d_cur + move_ps.long() - move_ns.long()
-            valid = valid & (new_d >= 1) & (new_d <= D - 2)
-            d_cur = new_d.clamp(0, D - 1)
+    if n_iters > 0:
+        flat_step = torch.zeros(N, dtype=torch.long, device=device)
+        idx = torch.full((N,), NK, dtype=torch.long, device=device)
+        s_step = torch.zeros(N, 3, device=device, dtype=dtype)
+        for _ in range(n_iters):
+            idx = lut[flat_cur].long()
+            s_step = shifts_u[idx]
+            valid = valid & sol_u[idx]
+            s_move = s_step if allow_scale_steps else s_step[:, 1:]
+            step = (s_move > max_subpixel_shift).long() - (s_move < -max_subpixel_shift).long()
+            if allow_scale_steps:
+                flat_step = step[:, 0] * HW + step[:, 1] + step[:, 2] * W
+            else:
+                flat_step = step[:, 0] + step[:, 1] * W
+            flat_cur = flat_cur + flat_step
+        # Since H >= 3 and W >= 3 and each step entry is in {-1, 0, 1}, flat_step == 0 iff step == 0.
+        moved = flat_step.ne(0)
+        gds = gds_u[idx]
+    else:
+        s_step = torch.zeros(N, 3, device=device, dtype=dtype)
+        moved = torch.zeros(N, dtype=torch.bool, device=device)
+        gds = torch.zeros(N, device=device, dtype=dtype)
 
     # A point the last iteration moved has not converged: its shift was solved at the previous centre, so
     # reject it rather than report it one voxel beyond that fit.
-    valid = valid & ~moved & (shift_x.abs() <= 1.5) & (shift_y.abs() <= 1.5) & (shift_s.abs() <= 1.5)
+    valid = valid & ~moved & (s_step.abs() <= 1.5).all(dim=1)
+
+    rem = flat_cur - bc_offset
+    d_cur = rem // HW
+    rem2 = rem - d_cur * HW
+    h_cur = rem2 // W
+    w_cur = rem2 - h_cur * W
 
     # ── Write refined coordinates and corrected response ──────────────────────
     b_idx = bc_idx // C
     c_idx = bc_idx % C
 
-    coords_max[b_idx, c_idx, 0, d_idx, h_idx, w_idx] = torch.where(valid, d_cur.to(dtype) + shift_s, d_idx.to(dtype))
-    coords_max[b_idx, c_idx, 1, d_idx, h_idx, w_idx] = torch.where(valid, w_cur.to(dtype) + shift_x, w_idx.to(dtype))
-    coords_max[b_idx, c_idx, 2, d_idx, h_idx, w_idx] = torch.where(valid, h_cur.to(dtype) + shift_y, h_idx.to(dtype))
+    refined_coords = torch.where(
+        valid.unsqueeze(1),
+        torch.stack((d_cur, w_cur, h_cur), dim=1).to(dtype) + s_step,
+        torch.stack((d_idx, w_idx, h_idx), dim=1).to(dtype),
+    )
+    coords_max.movedim(2, -1)[b_idx, c_idx, d_idx, h_idx, w_idx] = refined_coords
 
-    val_correction = 0.5 * torch.where(valid, grad_dot_shift, torch.zeros_like(grad_dot_shift))
+    val_correction = 0.5 * torch.where(valid, gds, torch.zeros_like(gds))
     # Read the value where the point is reported: the recentered voxel, or the NMS voxel of a rejected point
-    d_cur = torch.where(valid, d_cur, d_idx)
-    h_cur = torch.where(valid, h_cur, h_idx)
-    w_cur = torch.where(valid, w_cur, w_idx)
-    val_center = inp_flat.view(BC, D, H, W)[bc_idx, d_cur, h_cur, w_cur]
-    y_max[b_idx, c_idx, d_idx, h_idx, w_idx] = val_center + val_correction
+    final_flat = torch.where(valid, flat_cur, flat_init)
+    y_max[b_idx, c_idx, d_idx, h_idx, w_idx] = inp_flat[final_flat] + val_correction
 
     return coords_max, y_max
 

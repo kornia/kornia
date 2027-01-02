@@ -1801,3 +1801,28 @@ class TestConventionsQuadInterp3d(BaseTester):
             volume[0, 0, 1, 2, 6] = 0.5 * amplitude
             coords, _ = fn(volume)
             self.assert_close(coords[0, 0, 1, 1, 2, 5], torch.tensor(5 + 1 / 6, device=device, dtype=dtype))
+
+    def test_conv_quad_interp3d_zero_iters_and_radius(self, device, dtype):
+        mask = torch.zeros(1, 1, 4, 6, 9, device=device, dtype=torch.bool)
+        mask[0, 0, 1, 2, 5] = True
+        # Peak shifted right by > max_subpixel_shift so dilation_radius=0 rejects moving off center, while staying
+        # inside when dilation_radius=1.
+        volume = self._separable(device, dtype, [-6.0, -6.0, -6.0, -6.0, -2.3, 0.0, 0.3, -0.4, -6.0])
+        coords0, vals0 = kornia.geometry.subpix.conv_quad_interp3d(volume, n_iters=0, precomputed_nms_mask=mask)
+        self.assert_close(coords0[0, 0, :, 1, 2, 5], torch.tensor([1.0, 5.0, 2.0], device=device, dtype=dtype))
+        self.assert_close(vals0[0, 0, 1, 2, 5], volume[0, 0, 1, 2, 5])
+
+        coords_r0, _ = kornia.geometry.subpix.conv_quad_interp3d(
+            volume, n_iters=2, precomputed_nms_mask=mask, dilation_radius=0
+        )
+        self.assert_close(coords_r0[0, 0, 1, 1, 2, 5], torch.tensor(5.0, device=device, dtype=dtype))
+
+        # Moving directly onto a border voxel rejects the candidate and preserves its original value.
+        mask_edge = torch.zeros_like(mask)
+        mask_edge[0, 0, 1, 2, 1] = True
+        edge_vol = self._separable(device, dtype, [0.3, 0.0, -2.3, -6.0, -6.0, -6.0, -6.0, -6.0, -6.0])
+        coords_edge, vals_edge = kornia.geometry.subpix.conv_quad_interp3d(
+            edge_vol, n_iters=2, precomputed_nms_mask=mask_edge, dilation_radius=1
+        )
+        self.assert_close(coords_edge[0, 0, :, 1, 2, 1], torch.tensor([1.0, 1.0, 2.0], device=device, dtype=dtype))
+        self.assert_close(vals_edge[0, 0, 1, 2, 1], edge_vol[0, 0, 1, 2, 1])
