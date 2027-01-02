@@ -108,7 +108,9 @@ class FineMatching(nn.Module):
             idx_r_iids.reshape(-1),
             idx_r_jids.reshape(-1),
         )
-        delta = create_meshgrid(3, 3, True, conf_matrix_ff.device).to(torch.long)  # [1, 3, 3, 2]
+        # A cropped coordinate is the top-left corner of its 3x3 window in the padded second-stage grid:
+        # the center is one cell farther along each axis. Use offsets 0..2 to address the whole window.
+        delta = create_meshgrid(3, 3, False, conf_matrix_ff.device).to(torch.long)  # [1, 3, 3, 2]
 
         m_ids = m_ids[..., None, None].expand(-1, 3, 3)
         idx_l = idx_l[..., None, None].expand(-1, 3, 3)  # [m, k, 3, 3]
