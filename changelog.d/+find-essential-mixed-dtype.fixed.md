@@ -1,0 +1,1 @@
+`find_essential` now preserves the promoted dtype of both views (`torch.promote_types(points1.dtype, points2.dtype)`) instead of casting candidates back to `points1.dtype`, restoring view-swap dtype symmetry and precision on mixed-precision correspondences.
