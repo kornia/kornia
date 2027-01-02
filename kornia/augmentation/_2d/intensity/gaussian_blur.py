@@ -135,13 +135,10 @@ class RandomGaussianBlur(_PicklableCompileMixin, IntensityAugmentationBase2D):
     ) -> Tensor:
         # An even entry is wrong at every image size, so raise gaussian_blur2d's own kernel error
         # before the size guard below can blame the image for it.
-        _check_kernel_size(_unpack_2d_ks(self.flags["kernel_size"]), 0)
-        _check_filter_min_size(
-            "RandomGaussianBlur",
-            input,
-            self.flags["kernel_size"],
-            border_type=self.flags["border_type"].name.lower(),
-        )
+        _check_kernel_size(_unpack_2d_ks(flags["kernel_size"]), 0)
+        # a per-call `border_type` override reaches `flags` unnormalized, so normalize here too
+        border_type = BorderType.get(flags["border_type"]).name.lower()
+        _check_filter_min_size("RandomGaussianBlur", input, flags["kernel_size"], border_type=border_type)
         sigma = params["sigma"].unsqueeze(-1).expand(-1, 2)
         if self.same_on_batch:
             # Every sample shares one sigma, so pass a single (1, 2) sigma: gaussian_blur2d then
@@ -150,10 +147,10 @@ class RandomGaussianBlur(_PicklableCompileMixin, IntensityAugmentationBase2D):
             sigma = sigma[:1]
         return self._gaussian_blur2d_fn(
             input,
-            kernel_size=self.flags["kernel_size"],
+            kernel_size=flags["kernel_size"],
             sigma=sigma,
-            border_type=self.flags["border_type"].name.lower(),
-            separable=self.flags["separable"],
+            border_type=border_type,
+            separable=flags["separable"],
         )
 
     def compile(

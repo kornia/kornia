@@ -82,7 +82,7 @@ from kornia.augmentation import (
     SmallestMaxSize,
 )
 from kornia.augmentation._2d.base import AugmentationBase2D
-from kornia.constants import Resample, pi
+from kornia.constants import BorderType, DataKey, Resample, pi
 from kornia.core.exceptions import BaseError, ShapeError
 from kornia.core.utils import _torch_inverse_cast
 from kornia.geometry import create_meshgrid, transform_points
@@ -4165,6 +4165,43 @@ class TestRandomGaussianBlur(BaseTester):
         # A non-constant image: blurring a constant one returns it for any kernel and sigma.
         img = torch.rand(1, 3, 5, 5, device=device, dtype=dtype)
         self.assert_close(op(img, *func_params), op_module(img))
+
+    @pytest.mark.parametrize(
+        "override",
+        [
+            {"kernel_size": (5, 7)},
+            {"border_type": "circular"},
+            {"border_type": BorderType.CIRCULAR},
+            {"kernel_size": 7, "border_type": 3},
+        ],
+    )
+    def test_per_call_flag_override_is_honoured(self, override, device, dtype):
+        torch.manual_seed(0)
+        img = torch.rand(2, 3, 9, 11, device=device, dtype=dtype)
+        sigma = torch.tensor([[2.0, 2.0]], device=device, dtype=dtype)
+        border_type = "circular" if "border_type" in override else "reflect"
+        expected = kornia.filters.gaussian_blur2d(img, override.get("kernel_size", 3), sigma, border_type)
+
+        aug = RandomGaussianBlur(3, (2.0, 2.0), p=1.0)
+        self.assert_close(aug(img, **override), expected)
+        # The override is local to its call.
+        assert not torch.allclose(aug(img), expected)
+
+        seq = AugmentationSequential(aug, data_keys=["input"], extra_args={DataKey.INPUT: override})
+        self.assert_close(seq(img), expected)
+
+    def test_per_call_separable_override_and_size_check(self, device, dtype):
+        torch.manual_seed(0)
+        img = torch.rand(2, 3, 9, 11, device=device, dtype=dtype)
+        sigma = torch.tensor([[2.0, 2.0]], device=device, dtype=dtype)
+        aug = RandomGaussianBlur((5, 7), (2.0, 2.0), p=1.0)
+        expected = kornia.filters.gaussian_blur2d(img, (5, 7), sigma.expand(2, 2), "reflect", separable=False)
+        with patch.object(aug, "_gaussian_blur2d_fn", wraps=aug._gaussian_blur2d_fn) as blur_fn:
+            self.assert_close(aug(img, separable=False), expected, rtol=0.0, atol=0.0)
+        # both paths give nearly the same values, so also check which one was asked for
+        assert blur_fn.call_args.kwargs["separable"] is False
+        with pytest.raises(ValueError, match=r"kernel_size=\(21, 21\)"):
+            aug(img, kernel_size=21)
 
     @pytest.mark.slow
     def test_dynamo(self, device, dtype, torch_optimizer):

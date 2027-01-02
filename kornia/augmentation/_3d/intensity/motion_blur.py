@@ -166,7 +166,7 @@ class RandomMotionBlur3D(IntensityAugmentationBase3D):
             kernel_size = int(params["ksize_factor"].unique().item())
         angle = params["angle_factor"]
         direction = params["direction_factor"]
-        border_type = self.flags["border_type"].name.lower()
+        border_type = BorderType.get(flags["border_type"]).name.lower()
         _check_filter_min_size("RandomMotionBlur3D", input, kernel_size, border_type=border_type, spatial_dims=3)
         return motion_blur3d(
             input,
@@ -174,5 +174,5 @@ class RandomMotionBlur3D(IntensityAugmentationBase3D):
             angle,
             direction,
             border_type,
-            self.flags["resample"].name.lower(),
+            Resample.get(flags["resample"]).name.lower(),
         )
