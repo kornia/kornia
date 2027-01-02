@@ -121,7 +121,8 @@ def unproject_meshgrid(
         camera_matrix: tensor containing the camera intrinsics with shape ``(B, 3, 3)``.
         normalize_points: whether to normalize the pointcloud. This must be set to ``True`` when the depth is
           represented as the Euclidean ray length from the camera position.
-        device: device to place the result on.
+        device: device for the pixel grid. With ``None``, the grid uses PyTorch's default device.
+          Pass ``device=camera_matrix.device`` when the intrinsics are on a different device.
         dtype: dtype of the pixel grid; the output dtype follows promotion with ``camera_matrix``.
 
     Return:
