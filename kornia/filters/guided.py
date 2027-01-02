@@ -76,7 +76,9 @@ def _preprocess_fast_guided_blur(
         cols = _subsample_indices(guidance.shape[-1], subsample, guidance.device)
         guidance_sub = guidance.index_select(-2, rows).index_select(-1, cols)
         input_sub = guidance_sub if input is guidance else input.index_select(-2, rows).index_select(-1, cols)
-        ky, kx = ((k - 1) // subsample + 1 for k in (ky, kx))
+        # ``| 1`` keeps the window odd, ``2 * r + 1`` as in the paper. An even one is off centre by half a pixel, and
+        # the filter averages twice, so the result would move by ``subsample`` pixels.
+        ky, kx = (((k - 1) // subsample + 1) | 1 for k in (ky, kx))
     else:
         guidance_sub = guidance
         input_sub = input
@@ -301,7 +303,8 @@ def guided_blur(
         border_type: padding mode, ``'constant'``, ``'reflect'``, ``'replicate'`` or ``'circular'``.
         subsample: subsampling factor of the fast guided filter, a positive integer; ``1`` means none. Guidance and
           input are subsampled by nearest neighbour and the coefficient maps resized back to the input's size, so ``H``
-          and ``W`` need not be multiples of it.
+          and ``W`` need not be multiples of it. Above ``1``, the window is ``(kernel_size - 1) // subsample + 1``
+          subsampled pixels, plus one where that is even, so that it stays centred.
         separable: ``True`` applies the window means as two 1D passes, which saves work for large windows.
 
     Returns:
