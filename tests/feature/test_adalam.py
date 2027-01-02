@@ -20,7 +20,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from kornia.feature import GeometryAwareDescriptorMatcher, laf_from_center_scale_ori, match_adalam
+from kornia.feature import GeometryAwareDescriptorMatcher, SIFTDescriptor, laf_from_center_scale_ori, match_adalam
 from kornia.feature.adalam import AdalamFilter, get_adalam_default_config
 from kornia.feature.adalam.core import _merge_duplicate_matches, extract_local_patterns, select_seeds
 from kornia.feature.adalam.ransac import (
@@ -94,6 +94,68 @@ class TestAdalamConfig(BaseTester):
         self.assert_close(matches, expected_matches.to(matches))
         self.assert_close(quality, expected_quality.to(quality))
         assert config == original
+
+
+class TestAdalamRatioScores(BaseTester):
+    @pytest.mark.applies_to(dtypes=("float32", "float64"), reason="match_adalam runs in float32")
+    def test_duplicate_and_equidistant_descriptors_score_one(self, device, dtype):
+        # Four keypoints cannot hold a seed neighbourhood (min_inliers is 6), so match_and_filter returns the
+        # ratio-test fallback with the squared-distance ratios. Orthogonal base vectors keep the distances exact.
+        dim = 8
+        d1 = torch.zeros(4, dim, device=device, dtype=dtype)
+        d2 = torch.zeros(8, dim, device=device, dtype=dtype)
+        # Two exact duplicate targets: equal smallest and second distances of 0 score 1.0, not 0.0.
+        d1[0, 0] = 1.0
+        d2[0, 0] = d2[1, 0] = 1.0
+        # Two targets at distance 0.02 from d1[1], squared distance 0.0004: equidistant, ratio 1.0, not 0.4.
+        d1[1, 1] = 1.0
+        d2[2, 1] = d2[3, 1] = 1.0
+        d2[2, 2] = 0.02
+        d2[3, 2] = -0.02
+        # Unique near neighbours at 0.005 and 0.02: ratio (0.005 / 0.02) ** 2 = 0.0625, not the clamped 0.025.
+        d1[2, 3] = 1.0
+        d2[4, 3], d2[4, 4] = 1.0, 0.005
+        d2[5, 3], d2[5, 4] = 1.0, 0.02
+        # Unique exact match with a second neighbour at 0.01: kept with ratio 0.0.
+        d1[3, 5] = 1.0
+        d2[6, 5] = 1.0
+        d2[7, 5], d2[7, 6] = 1.0, 0.01
+
+        k1 = torch.tensor([[10.0, 10.0], [30.0, 10.0], [50.0, 10.0], [70.0, 10.0]], device=device, dtype=dtype)
+        k2 = torch.arange(8.0, device=device, dtype=dtype)[:, None].repeat(1, 2) * 20.0 + 10.0
+        config = {
+            "device": device,
+            "orientation_difference_threshold": None,
+            "scale_rate_threshold": None,
+        }
+        matches, scores = AdalamFilter(config).match_and_filter(
+            k1, k2, d1, d2, (200, 200), (200, 200), return_dist=True
+        )
+
+        assert matches.tolist() == [[2, 4], [3, 6]]
+        assert scores.dtype == torch.float32
+        self.assert_close(scores, torch.tensor([[0.0625745], [0.0]], device=device))
+
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), dtypes=("float32",), reason="SIFTDescriptor runs in float32")
+    def test_match_adalam_rejects_duplicate_sift_descriptors_7291(self, device, dtype):
+        # The flat patches of sd1 and sd2 are identical, so their zero ratio of 0 / 0 must be ambiguous (1.0)
+        # and rejected, leaving only the unique corner match instead of letting the duplicate outrank it.
+        sift = SIFTDescriptor(32).to(device=device)
+        flat = torch.full((3, 1, 32, 32), 0.5, device=device, dtype=dtype)
+        corner = torch.zeros(1, 1, 32, 32, device=device, dtype=dtype)
+        corner[0, 0, :16, :16] = 1.0
+        desc1 = sift(torch.cat([flat[:1], corner], dim=0))
+        desc2 = sift(torch.cat([flat[:2], corner], dim=0))
+        lafs1 = laf_from_center_scale_ori(torch.tensor([[[10.0, 10.0], [50.0, 50.0]]], device=device, dtype=dtype))
+        lafs2 = laf_from_center_scale_ori(
+            torch.tensor([[[10.0, 10.0], [90.0, 90.0], [50.0, 50.0]]], device=device, dtype=dtype)
+        )
+
+        quality, matches = match_adalam(desc1, desc2, lafs1, lafs2, hw1=(100, 100), hw2=(100, 100))
+
+        assert matches.tolist() == [[1, 2]]
+        assert quality.shape == (1, 1)
+        assert torch.isfinite(quality).all()
 
 
 class TestAdalamExact(BaseTester):
