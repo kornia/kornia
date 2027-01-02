@@ -3120,3 +3120,83 @@ class TestLoadedRangeReachesTheDraws(BaseTester):
         assert target._param_generator._whole_range
         target.load_state_dict({"_param_generator.times": torch.tensor([0.5, 1.5])})
         assert not target._param_generator._whole_range
+
+
+class TestGeometricInverseSyncs(BaseTester):
+    @staticmethod
+    def _count_syncs(fn):
+        fn()
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+            fn()
+        scalar_syncs = sum(e.count for e in prof.key_averages() if e.key == "aten::_local_scalar_dense")
+        nonzero_syncs = sum(e.count for e in prof.key_averages() if e.key == "aten::nonzero")
+        return scalar_syncs, nonzero_syncs
+
+    @pytest.mark.parametrize(
+        ("p", "mask_values"),
+        [
+            (1.0, [True, True, True, True]),
+            (0.5, [False, False, False, False]),
+            (0.5, [True, False, False, False]),
+            (0.5, [True, False, True, False]),
+            (0.5, [True, True, True, True]),
+        ],
+    )
+    def test_inverse_paths_host_syncs_and_row_parity(self, device, dtype, p, mask_values):
+        from kornia.geometry.boxes import Boxes
+        from kornia.geometry.keypoints import Keypoints
+
+        aug = K.RandomHorizontalFlip(p=p)
+        img = torch.rand(4, 3, 8, 8, device=device, dtype=dtype)
+        mask = torch.tensor(mask_values, device=device, dtype=torch.bool)
+        params = aug.forward_parameters(img.shape)
+        params["batch_prob"] = mask
+        out = aug(img, params=params)
+        transform = aug.compute_inverse_transformation(aug.get_transformation_matrix(img, params, aug.flags))
+        boxes = Boxes.from_tensor(
+            torch.tensor([[[1.0, 1.0, 5.0, 6.0]]], device=device, dtype=dtype).expand(4, 1, 4).clone(), mode="xyxy"
+        )
+        kpts = Keypoints(torch.rand(4, 5, 2, device=device, dtype=dtype) * 7.0)
+
+        out_orig = out.clone()
+        boxes_orig = boxes.data.clone()
+        kpts_orig = kpts.data.clone()
+
+        for kind, fn in (
+            ("inputs", lambda: aug.inverse_inputs(out, params, aug.flags, transform)),
+            ("boxes", lambda: aug.inverse_boxes(boxes, params, aug.flags, transform)),
+            ("keypoints", lambda: aug.inverse_keypoints(kpts, params, aug.flags, transform)),
+        ):
+            scalar_syncs, nonzero_syncs = self._count_syncs(fn)
+            if p == 1.0:
+                assert scalar_syncs == 0
+                assert nonzero_syncs == 0
+            elif kind == "boxes":
+                assert scalar_syncs == 1
+                assert nonzero_syncs == 0
+            else:
+                # PyTorch's MPS `nonzero` emits an internal `_local_scalar_dense` to read the output length.
+                assert scalar_syncs == (1 if device.type == "mps" else 0)
+                assert nonzero_syncs == 1
+
+        # Caller inputs are not mutated in place.
+        self.assert_close(out, out_orig, rtol=0.0, atol=0.0)
+        self.assert_close(boxes.data, boxes_orig, rtol=0.0, atol=0.0)
+        self.assert_close(kpts.data, kpts_orig, rtol=0.0, atol=0.0)
+
+        inv_img = aug.inverse_inputs(out, params, aug.flags, transform)
+        inv_boxes = aug.inverse_boxes(boxes, params, aug.flags, transform)
+        inv_kpts = aug.inverse_keypoints(kpts, params, aug.flags, transform)
+
+        expected_boxes = boxes.clone().transform_boxes_(transform).data
+        expected_kpts = kpts.clone().transform_keypoints_(transform).data
+
+        # Selected rows apply the inverse transformation; skipped rows stay unchanged.
+        if mask.any():
+            self.assert_close(inv_img[mask], img[mask])
+            self.assert_close(inv_boxes.data[mask], expected_boxes[mask])
+            self.assert_close(inv_kpts.data[mask], expected_kpts[mask])
+        if (~mask).any():
+            self.assert_close(inv_img[~mask], out_orig[~mask], rtol=0.0, atol=0.0)
+            self.assert_close(inv_boxes.data[~mask], boxes_orig[~mask], rtol=0.0, atol=0.0)
+            self.assert_close(inv_kpts.data[~mask], kpts_orig[~mask], rtol=0.0, atol=0.0)

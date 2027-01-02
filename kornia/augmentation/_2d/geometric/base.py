@@ -248,8 +248,6 @@ class GeometricAugmentationBase2D(RigidAffineAugmentationBase2D):
         restore the recorded spatial size while preserving the inverse input's channel count.
         """
         in_tensor = self.transform_tensor(input)
-        output = in_tensor.clone()
-        to_apply = self._gate(params)
 
         params, flags = self._process_kwargs_to_params_and_flags(
             self._params if params is None else params, flags, **kwargs
@@ -262,23 +260,27 @@ class GeometricAugmentationBase2D(RigidAffineAugmentationBase2D):
             size = (_size[-2], _size[-1])
 
         # An empty batch has no applied rows, but still needs its recorded spatial shape restored.
-        if in_tensor.shape[0] == 0 and size is not None:
-            output = in_tensor.reshape(*in_tensor.shape[:-2], *size)
-        # if no augmentation needed
-        elif not to_apply.any():
-            output = in_tensor
-        # if all data needs to be augmented
-        elif to_apply.all():
-            output = self.inverse_transform(in_tensor, flags=flags, transform=transform, size=size)
-        else:
-            if size is not None and tuple(in_tensor.shape[-2:]) != size:
-                raise _mixed_gate_shape_error(in_tensor.shape[1:], (*in_tensor.shape[1:-2], *size), inverse=True)
-            output[to_apply] = self.inverse_transform(
-                in_tensor[to_apply],
-                transform=transform[to_apply] if transform is not None else transform,
-                size=size,
-                flags=flags,
-            )
+        if in_tensor.shape[0] == 0:
+            return in_tensor.reshape(*in_tensor.shape[:-2], *size) if size is not None else in_tensor
+        if self.p == 1.0 and self.p_batch == 1.0:
+            return self.inverse_transform(in_tensor, flags=flags, transform=transform, size=size)
+
+        to_apply = self._gate(params)
+        idx = to_apply.nonzero(as_tuple=False).reshape(-1)
+        n_apply = idx.shape[0]
+        if n_apply == 0:
+            return in_tensor
+        if n_apply == to_apply.shape[0]:
+            return self.inverse_transform(in_tensor, flags=flags, transform=transform, size=size)
+        if size is not None and tuple(in_tensor.shape[-2:]) != size:
+            raise _mixed_gate_shape_error(in_tensor.shape[1:], (*in_tensor.shape[1:-2], *size), inverse=True)
+        output = in_tensor.clone()
+        output[idx] = self.inverse_transform(
+            in_tensor[idx],
+            transform=transform[idx] if transform is not None else transform,
+            size=size,
+            flags=flags,
+        )
         return output
 
     def inverse_masks(
@@ -320,9 +322,6 @@ class GeometricAugmentationBase2D(RigidAffineAugmentationBase2D):
         transform: Optional[torch.Tensor] = None,
         **kwargs: Any,
     ) -> Boxes:
-        output = input.clone()
-        to_apply = self._gate(params)
-
         if transform is None:
             raise RuntimeError("`transform` has to be a torch.Tensor. Got None.")
 
@@ -330,23 +329,20 @@ class GeometricAugmentationBase2D(RigidAffineAugmentationBase2D):
             self._params if params is None else params, flags, **kwargs
         )
 
-        # if no augmentation needed
-        if not to_apply.any():
-            output = input
-        # if all data needs to be augmented
-        elif to_apply.all():
-            output = input.transform_boxes_(transform)
-        else:
-            # Indexing with `to_apply` would select whole videos on the batch axis of a
-            # :class:`VideoBoxes`, while the gate has one entry per frame. Blend on the flat
-            # storage instead, as :meth:`transform_boxes` does, so a partial gate applies the
-            # inverse to exactly the frames that were augmented.
-            applied = input.clone().transform_boxes_(transform)
-            output = input.clone()
-            output._data = self._blend_by_prob(applied.data, input.data, to_apply)
-            output._valid = self._blend_by_prob(applied._valid, input._valid, to_apply)
-
-        return output
+        if self.p == 1.0 and self.p_batch == 1.0:
+            return input.clone().transform_boxes_(transform)
+        to_apply = self._gate(params)
+        n_apply = int(to_apply.sum().item())
+        if n_apply == 0:
+            return input
+        applied = input.clone().transform_boxes_(transform)
+        if n_apply == to_apply.shape[0]:
+            return applied
+        # Blend on the flat storage instead of indexing with `to_apply` (which would also select
+        # whole videos on a VideoBoxes batch axis).
+        applied._data = self._blend_by_prob(applied.data, input.data, to_apply)
+        applied._valid = self._blend_by_prob(applied._valid, input._valid, to_apply)
+        return applied
 
     def inverse_keypoints(
         self,
@@ -366,9 +362,6 @@ class GeometricAugmentationBase2D(RigidAffineAugmentationBase2D):
             kwargs: additional arguments
 
         """
-        output = input.clone()
-        to_apply = self._gate(params)
-
         if transform is None:
             raise RuntimeError("`transform` has to be a torch.Tensor. Got None.")
 
@@ -376,15 +369,17 @@ class GeometricAugmentationBase2D(RigidAffineAugmentationBase2D):
             self._params if params is None else params, flags, **kwargs
         )
 
-        # if no augmentation needed
-        if not to_apply.any():
-            output = input
-        # if all data needs to be augmented
-        elif to_apply.all():
-            output = input.transform_keypoints_(transform)
-        else:
-            output[to_apply] = input[to_apply].transform_keypoints_(transform[to_apply])
-
+        if self.p == 1.0 and self.p_batch == 1.0:
+            return input.clone().transform_keypoints_(transform)
+        to_apply = self._gate(params)
+        idx = to_apply.nonzero(as_tuple=False).reshape(-1)
+        n_apply = idx.shape[0]
+        if n_apply == 0:
+            return input
+        if n_apply == to_apply.shape[0]:
+            return input.clone().transform_keypoints_(transform)
+        output = input.clone()
+        output[idx] = input[idx].transform_keypoints_(transform[idx])
         return output
 
     def inverse_classes(
