@@ -309,13 +309,24 @@ class WunschLineMatcher(nn.Module):
         """
         KORNIA_CHECK_SHAPE(scores, ["M", "N", "n", "n"])
 
-        # Pre-filter the pairs and keep the top k best candidate lines
+        # No candidate line to match against: every query line stays unmatched
+        if scores.shape[1] == 0:
+            return -torch.ones(scores.shape[0], dtype=torch.long, device=scores.device)
+
+        # Pre-filter the pairs and keep the top k best candidate lines. A candidate whose points are all
+        # invalid (the -1 sentinel) or all opposite to the query descriptors (cosine similarity exactly -1)
+        # has no valid score left, so its mean would be 0 / 0 = NaN. argsort ranks NaN above every real
+        # score, which made such a candidate win the top-k over a valid match: rank it last with -inf.
         line_scores1 = scores.max(3)[0]
         valid_scores1 = line_scores1 != -1
-        line_scores1 = (line_scores1 * valid_scores1).sum(2) / valid_scores1.sum(2)
+        valid_count1 = valid_scores1.sum(2)
+        line_scores1 = (line_scores1 * valid_scores1).sum(2) / valid_count1.clamp(min=1)
+        line_scores1 = line_scores1.masked_fill(valid_count1 == 0, -torch.inf)
         line_scores2 = scores.max(2)[0]
         valid_scores2 = line_scores2 != -1
-        line_scores2 = (line_scores2 * valid_scores2).sum(2) / valid_scores2.sum(2)
+        valid_count2 = valid_scores2.sum(2)
+        line_scores2 = (line_scores2 * valid_scores2).sum(2) / valid_count2.clamp(min=1)
+        line_scores2 = line_scores2.masked_fill(valid_count2 == 0, -torch.inf)
         line_scores = (line_scores1 + line_scores2) / 2
         topk_lines = torch.argsort(line_scores, dim=1)[:, -self.top_k_candidates :]
         # topk_lines.shape = (n_lines1, top_k_candidates)
@@ -332,7 +343,7 @@ class WunschLineMatcher(nn.Module):
         nw_scores = self.needleman_wunsch(top_scores)
         nw_scores = nw_scores.reshape(n_lines1, top2k)
         matches = torch.remainder(torch.argmax(nw_scores, dim=1), top2k // 2)
-        return topk_lines[torch.arange(n_lines1), matches]
+        return topk_lines[torch.arange(n_lines1, device=topk_lines.device), matches]
 
     def needleman_wunsch(self, scores: torch.Tensor) -> torch.Tensor:
         """Batched implementation of the Needleman-Wunsch algorithm.

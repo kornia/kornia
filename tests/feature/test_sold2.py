@@ -29,7 +29,7 @@ from kornia.feature._normalization import _Float32BatchNormSequential
 from kornia.feature.sold2 import SOLD2, SOLD2_detector
 from kornia.feature.sold2.sold2 import WunschLineMatcher, keypoints_to_grid
 from kornia.feature.sold2.sold2_detector import LineSegmentDetectionModule, line_map_to_segments, prob_to_junctions
-from kornia.feature.sold2.structures import DetectorCfg, HeatMapRefineCfg, LineDetectorCfg
+from kornia.feature.sold2.structures import DetectorCfg, HeatMapRefineCfg, LineDetectorCfg, LineMatcherCfg
 
 from testing.base import (
     DYNAMO_UNAVAILABLE_REASON,
@@ -519,6 +519,34 @@ class TestWunschLineMatcher(BaseTester):
         scores = torch.tensor([[[1.0, 0.0, 0.0], [0.0, 2.0, 0.0]]], device=device, dtype=dtype)
         out = WunschLineMatcher().needleman_wunsch(scores)
         self.assert_close(out, torch.tensor([2.8], device=device, dtype=dtype), low_tolerance=True)
+
+    def test_invalid_candidate_does_not_outrank_valid_match(self, device, dtype):
+        # Candidate 0 is a perfect match, candidate 1 is all -1 (the invalid sentinel, and also the cosine
+        # similarity of two opposite descriptors). Candidate 1 used to score 0 / 0 = NaN, which argsort
+        # ranks above every real score, so it won the single top-k slot.
+        matcher = WunschLineMatcher(LineMatcherCfg(top_k_candidates=1, cross_check=False))
+        scores = torch.tensor([[[[1.0, 1.0], [1.0, 1.0]], [[-1.0, -1.0], [-1.0, -1.0]]]], device=device, dtype=dtype)
+        assert matcher.filter_and_match_lines(scores).tolist() == [0]
+
+    def test_no_candidate_lines(self, device, dtype):
+        # (M, 0, n, n): nothing to match against, so every query line is reported as unmatched. The empty
+        # candidate axis used to reach argmax(dim=1) and raise.
+        matcher = WunschLineMatcher(LineMatcherCfg(top_k_candidates=1, cross_check=False))
+        out = matcher.filter_and_match_lines(torch.rand(3, 0, 4, 4, device=device, dtype=dtype))
+        assert out.tolist() == [-1, -1, -1]
+
+    def test_anti_matching_line_does_not_win(self, device, dtype):
+        # The reproducer from #7285 at matcher level: an exact +1.0 match at index 0 and a -1.0 anti-match
+        # at index 1. The anti-match won on main, so the caller got tensor([1]) instead of tensor([0]).
+        matcher = WunschLineMatcher(LineMatcherCfg(top_k_candidates=1, cross_check=False))
+        desc1 = torch.zeros(1, 8, 16, 16, device=device, dtype=dtype)
+        desc1[:, 0] = 1.0
+        desc2 = torch.zeros(1, 8, 16, 16, device=device, dtype=dtype)
+        desc2[:, 0, :8, :] = 1.0
+        desc2[:, 0, 8:, :] = -1.0
+        seg1 = torch.tensor([[[10.0, 10.0], [10.0, 20.0]]], device=device, dtype=dtype)
+        seg2 = torch.tensor([[[10.0, 10.0], [10.0, 20.0]], [[52.0, 10.0], [52.0, 20.0]]], device=device, dtype=dtype)
+        assert matcher(seg1, seg2, desc1, desc2).tolist() == [0]
 
 
 class TestKeypointsToGrid(BaseTester):
