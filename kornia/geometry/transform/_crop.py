@@ -102,8 +102,9 @@ def _compiled_slice_resize(
     that boundary. Integer box conversion matches ``crop_by_indices`` and stops box gradients.
     """
     batch, channels, height, width = input.shape
-    # Nearest normally uses float32 index arithmetic; handle ATen's CPU-double exception below.
-    coordinate_dtype = torch.float64 if input.dtype == torch.float64 and mode != "nearest" else torch.float32
+    # Both nearest modes use float32 indices except for the generic CPU-double kernel below.
+    nearest = mode in ("nearest", "nearest-exact")
+    coordinate_dtype = torch.float64 if input.dtype == torch.float64 and not nearest else torch.float32
     src = src.to(device=input.device, dtype=torch.long)
     # Clip out-of-bounds coordinates to the image, as crop_by_indices does: a negative start must not wrap (#6312).
     x0, x1 = src[:, 0, 0:1], src[:, 1, 0:1] + 1
@@ -114,7 +115,7 @@ def _compiled_slice_resize(
     y1 = y1.clamp(0, height).to(coordinate_dtype)
     x = _resize_coordinates(x0, x1, width, size[1], mode, align_corners)
     y = _resize_coordinates(y0, y1, height, size[0], mode, align_corners)
-    if mode == "nearest" and input.device.type == "cpu" and input.dtype == torch.float64 and sum(size) > 128:
+    if nearest and input.device.type == "cpu" and input.dtype == torch.float64 and sum(size) > 128:
         # ATen's generic CPU nearest kernel uses double scales for double images,
         # then floorf; its channels-last kernel uses float scales. Match the layout
         # of the actual slices (including crop_by_indices' identical-box batch path).
@@ -142,7 +143,7 @@ def _compiled_slice_resize(
     # Nearest upsampling also needs this: many outputs can gather the same pixel,
     # and half atomic additions can saturate even with a single gather operation.
     work = input.float() if input.dtype in (torch.float16, torch.bfloat16) else input
-    if mode != "nearest":
+    if not nearest:
         work = work.to(coordinate_dtype)
     flat = work.reshape(batch, channels, height * width)
 
@@ -154,7 +155,7 @@ def _compiled_slice_resize(
         indices = (y_index.unsqueeze(-1) * width + x_index.unsqueeze(-2)).reshape(batch, 1, -1)
         return flat.gather(2, indices.expand(-1, channels, -1)).reshape(batch, channels, *size)
 
-    if mode in ("nearest", "nearest-exact"):
+    if nearest:
         return gather(x, y).to(input.dtype)
 
     def preserve_slice(result: torch.Tensor, slice_values: torch.Tensor) -> torch.Tensor:
