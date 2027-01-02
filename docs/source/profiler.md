@@ -126,7 +126,11 @@ asymmetric in the reference and changed inputs. High CKA or Gram similarity
 does not imply preserved predictions or give a causal explanation.
 
 Captured tensors are detached snapshots, safe from subsequent in-place
-operations. Initialization validates layer names before registering hooks.
+operations. A module that runs more than once in a forward pass, such as the
+`relu` that torchvision's ResNet `BasicBlock` applies twice, is captured once
+per call under `<name>#0`, `<name>#1`, ... in call order, so result keys read
+for example `cosine_layer1.0.relu#1`. A module that runs once keeps its name.
+Initialization validates layer names before registering hooks.
 The context removes hooks and restores each module's previous training flag,
 even after an exception. It does not roll back model parameters, buffers, or
 custom side effects from forward methods. Group storage intentionally retains
