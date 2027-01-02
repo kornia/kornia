@@ -25,6 +25,7 @@ from kornia.feature import EfficientLoFTR
 from kornia.feature.efficient_loftr.backbone.repvgg import RepVGGBlock
 from kornia.feature.efficient_loftr.efficient_loftr import default_cfg, reparameter
 from kornia.feature.efficient_loftr.eloftr_module.fine_preprocess import FinePreprocess
+from kornia.feature.efficient_loftr.utils.fine_matching import FineMatching
 
 from testing.base import BaseTester
 from testing.reference_data import load_reference_data
@@ -57,6 +58,66 @@ class TestELoFTR(BaseTester):
         # The two overlapping windows in batch item 1 both contribute at the shared edge.
         (grad,) = torch.autograd.grad(right.sum(), fine)
         self.assert_close(grad[3, 0, 7:, 15:17], torch.full((9, 2), 2.0, device=device, dtype=dtype))
+
+    @staticmethod
+    def _fine_matching_case(device, dtype, row, col):
+        # 8 x 8 first-stage grid. Image 1's fine window keeps a 1-pixel margin around it, so the matched cell
+        # (row, col) sits at uncropped index (row + 1, col + 1) in the (W + 2) x (W + 2) second-stage window.
+        W, C = 8, 64
+        matcher = FineMatching(
+            {"match_fine": {"local_regress_temperature": 10.0, "local_regress_slicedim": 8}, "half": False, "mp": False}
+        ).eval()
+        feat_0 = torch.zeros(1, W * W, C, device=device, dtype=dtype)
+        feat_1 = torch.zeros(1, (W + 2) ** 2, C, device=device, dtype=dtype)
+        feat_0[0, 0, 0] = 10.0  # first-stage peak at image-0 cell 0
+        feat_0[0, 0, -1] = 1.0  # a nonzero second-stage feature at the same cell
+        feat_1[0, (row + 1) * (W + 2) + col + 1, 0] = 10.0  # first-stage peak at image-1 cell (row, col)
+        data = {
+            "bs": 1,
+            "hw0_i": (64, 64),
+            "hw0_f": (64, 64),
+            "mconf": torch.ones(1, device=device, dtype=dtype),
+            "b_ids": torch.zeros(1, dtype=torch.long, device=device),
+            "mkpts0_c": torch.full((1, 2), 32.0, device=device, dtype=dtype),
+            "mkpts1_c": torch.full((1, 2), 32.0, device=device, dtype=dtype),
+        }
+        return matcher, feat_0, feat_1, data
+
+    @pytest.mark.parametrize(("row", "col"), [(0, 0), (0, 2), (2, 0), (3, 5), (7, 7)])
+    @pytest.mark.parametrize(("dy", "dx"), [(dy, dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1)])
+    def test_fine_matching_refines_around_the_matched_pixel(self, device, dtype, row, col, dy, dx):
+        # The matched pixel is the centre of its second-stage 3x3 window, so a fine-level peak at its neighbour
+        # (dx, dy) must place the refined keypoint on that neighbour. The coarse match is at image coordinates
+        # (32, 32), and the first-stage cell (row, col) is offset from the W x W window centre by
+        # (col - W // 2 + 0.5, row - W // 2 + 0.5) with scale 1 (kornia#7292).
+        W = 8
+        matcher, feat_0, feat_1, data = self._fine_matching_case(device, dtype, row, col)
+        feat_1[0, (row + 1 + dy) * (W + 2) + col + 1 + dx, -1] = 1000.0
+        matcher(feat_0, feat_1, data)
+        # The first-stage grid is float32, so half-precision inputs return at least float32 coordinates.
+        expected = torch.tensor(
+            [[32.0 + col - W // 2 + 0.5 + dx, 32.0 + row - W // 2 + 0.5 + dy]],
+            device=device,
+            dtype=torch.promote_types(dtype, torch.float32),
+        )
+        self.assert_close(data["mkpts1_f"], expected)
+
+    @pytest.mark.parametrize(("row", "col", "spike_row", "spike_col"), [(0, 0, 9, 9), (0, 2, 9, 3), (2, 0, 3, 9)])
+    def test_fine_matching_window_does_not_wrap_around(self, device, dtype, row, col, spike_row, spike_col):
+        # A matched cell on the top row or left column has index 0 on that axis. Subtracting 1 from the cropped
+        # index used to read index -1, wrapping to the opposite border W + 1 of the (W + 2) x (W + 2) window,
+        # outside the matched pixel's 3x3 neighbourhood. Those pixels must not affect the subpixel refinement.
+        W = 8
+        matcher, feat_0, feat_1, data = self._fine_matching_case(device, dtype, row, col)
+        feat_1[0, spike_row * (W + 2) + spike_col, -1] = 1000.0
+        matcher(feat_0, feat_1, data)
+        # Every score in the 3x3 window is zero, so the uniform heatmap leaves the keypoint at the matched pixel.
+        expected = torch.tensor(
+            [[32.0 + col - W // 2 + 0.5, 32.0 + row - W // 2 + 0.5]],
+            device=device,
+            dtype=torch.promote_types(dtype, torch.float32),
+        )
+        self.assert_close(data["mkpts1_f"], expected)
 
     @pytest.mark.parametrize("prefixed", [False, True])
     @pytest.mark.parametrize("assign", [False, True])
@@ -242,6 +303,10 @@ class TestELoFTR(BaseTester):
             out = eloftr(images)
 
         self.assert_close(out["keypoints0"], expected["keypoints0"].to(device))
-        self.assert_close(out["keypoints1"], expected["keypoints1"].to(device))
         # MPS differs from the CPU reference by up to 1.7e-5 in the confidences, above the float32 default atol of 1e-5.
         self.assert_close(out["confidence"], expected["confidence"].to(device), rtol=0.0, atol=1e-4)
+        # The reference's image-1 keypoints follow upstream's 3x3 refinement window at the cropped first-stage
+        # index: one pixel above-left of the matched pixel, wrapping at the border (kornia#7292). Kornia now
+        # refines around the matched pixel, so keypoints1 intentionally differ until the reference file is
+        # regenerated; the focused FineMatching tests above pin the corrected behavior.
+        pytest.xfail("keypoints1 diverge from the upstream reference after the #7292 indexing fix")

@@ -30,6 +30,10 @@ Upstream needs an old kornia, so run this in an environment of its own::
     PYTHONPATH=EfficientLoFTR python tests/feature/generate_eloftr_reference.py eloftr_outdoor_reference.safetensors
 
 With torch 2.14 on macOS arm64, kornia's ``EfficientLoFTR`` returns these values bitwise on the CPU.
+
+Note: the stored reference predates the kornia#7292 fix in ``FineMatching``. Its image-1 keypoints use upstream's
+3x3 refinement window at the cropped first-stage index, one pixel above-left of the matched pixel with a border
+wrap-around, so kornia's ``keypoints1`` now intentionally differ from this file until it is regenerated.
 """
 
 import sys
