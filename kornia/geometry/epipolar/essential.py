@@ -484,6 +484,8 @@ def essential_from_fundamental(F_mat: torch.Tensor, K1: torch.Tensor, K2: torch.
     Convention:
         - ``K1`` is the camera of the first image, so ``E`` follows the :math:`x_2^\top E x_1 = 0` order of
           :func:`find_essential`.
+        - A float16 or bfloat16 input is multiplied in at least float32 and rounded once on return.
+        - A caller's autocast region does not change the result, outside TorchScript.
 
     Args:
         F_mat: The fundamental matrix with shape of ``(*, 3, 3)``.
@@ -502,10 +504,18 @@ def essential_from_fundamental(F_mat: torch.Tensor, K1: torch.Tensor, K2: torch.
     KORNIA_CHECK_SHAPE(F_mat, ["*", "3", "3"])
     KORNIA_CHECK_SHAPE(K1, ["*", "3", "3"])
     KORNIA_CHECK_SHAPE(K2, ["*", "3", "3"])
-    # Outside an autocast region, half-precision matrices are multiplied in float32 and the product is rounded once.
-    # Only a half-precision result is cast back, so a float32 input keeps the dtype that autocast gives it.
-    E_mat = _at_least_float32(K2).transpose(-2, -1) @ _at_least_float32(F_mat) @ _at_least_float32(K1)
+    # Half-precision matrices are multiplied in float32 and rounded once; a caller's autocast region would otherwise
+    # downcast K2^T @ F @ K1 to half precision where pixel-scale intrinsics cancel against tiny F entries.
+    if torch.jit.is_scripting():
+        E_mat = _essential_from_fundamental(F_mat, K1, K2)
+    else:
+        with _autocast_disabled(F_mat.device.type):
+            E_mat = _essential_from_fundamental(F_mat, K1, K2)
     return E_mat.to(F_mat.dtype) if F_mat.dtype in (torch.float16, torch.bfloat16) else E_mat
+
+
+def _essential_from_fundamental(F_mat: torch.Tensor, K1: torch.Tensor, K2: torch.Tensor) -> torch.Tensor:
+    return _at_least_float32(K2).transpose(-2, -1) @ _at_least_float32(F_mat) @ _at_least_float32(K1)
 
 
 def project_to_essential(E_mat: torch.Tensor) -> torch.Tensor:

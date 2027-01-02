@@ -809,6 +809,8 @@ def compute_correspond_epilines(points: torch.Tensor, F_mat: torch.Tensor) -> to
     Convention:
         - As OpenCV's ``computeCorrespondEpilines`` with ``whichImage=1``; see
           :ref:`two-view geometry <two-view-conventions>`. A line with :math:`a = b = 0` is returned unscaled.
+        - A float16 or bfloat16 input is projected and normalised in at least float32 and rounded once on return.
+        - A caller's autocast region does not change the result, outside TorchScript.
 
     Args:
         points: tensor containing the set of points to project in the shape of ``(*, N, 2)`` or ``(*, N, 3)``.
@@ -836,10 +838,19 @@ def compute_correspond_epilines(points: torch.Tensor, F_mat: torch.Tensor) -> to
             expected_shape=["*", "N", "2 or 3"],
         )
     KORNIA_CHECK_SHAPE(F_mat, ["*", "3", "3"])
-    # Outside an autocast region, half-precision lines are computed in float32 and rounded once, after the scaling.
-    # Only a half-precision result is cast back: integer inputs return float32 lines, and a float32 input keeps the
-    # dtype that autocast gives it.
+    # Half-precision lines are computed in float32 and rounded once, after the scaling; a caller's autocast region
+    # would otherwise downcast F @ x to half precision where tiny F[:2, :2] entries cancel against the c term.
+    # Only a half-precision result is cast back so integer inputs still return float32 lines.
     dtype = torch.promote_types(points_h.dtype, F_mat.dtype)
+    if torch.jit.is_scripting():
+        line = _compute_correspond_epilines(points_h, F_mat)
+    else:
+        with _autocast_disabled(F_mat.device.type):
+            line = _compute_correspond_epilines(points_h, F_mat)
+    return line.to(dtype) if dtype in (torch.float16, torch.bfloat16) else line
+
+
+def _compute_correspond_epilines(points_h: torch.Tensor, F_mat: torch.Tensor) -> torch.Tensor:
     # project points and retrieve lines components
     points_h = torch.transpose(_at_least_float32(points_h), dim0=-2, dim1=-1)
     lines = _at_least_float32(F_mat) @ points_h  # *x3xN
@@ -852,8 +863,7 @@ def compute_correspond_epilines(points: torch.Tensor, F_mat: torch.Tensor) -> to
     # The same values as concatenating ``a * nu``, ``b * nu`` and ``c * nu``, without the concatenation that
     # TorchScript's CUDA fuser compiles into a group returning an int32 tensor for N = 0 after non-empty calls.
     line = lines * nu  # *x3xN
-    line = torch.transpose(line, dim0=-2, dim1=-1)  # *xNx3
-    return line.to(dtype) if dtype in (torch.float16, torch.bfloat16) else line
+    return torch.transpose(line, dim0=-2, dim1=-1)  # *xNx3
 
 
 def get_perpendicular(lines: torch.Tensor, points: torch.Tensor) -> torch.Tensor:
@@ -975,6 +985,8 @@ def fundamental_from_essential(E_mat: torch.Tensor, K1: torch.Tensor, K2: torch.
     Convention:
         - ``K1`` is the camera of the first image, so ``F`` follows the :math:`x_2^\top F x_1 = 0` order of
           :func:`find_fundamental`; it keeps the scale of ``E_mat``, with no ``F[2, 2] = 1`` normalisation.
+        - A float16 or bfloat16 input is converted in at least float32 and rounded once on return.
+        - A caller's autocast region does not change the result, outside TorchScript.
 
     Args:
         E_mat: The essential matrix with shape of ``(*, 3, 3)``.
@@ -999,17 +1011,25 @@ def fundamental_from_essential(E_mat: torch.Tensor, K1: torch.Tensor, K2: torch.
             f"got {list(E_mat.shape)}, {list(K1.shape)} and {list(K2.shape)}."
         )
 
-    # Outside an autocast region, half-precision matrices are converted in float32 and the result is rounded once.
-    # Only a half-precision result is cast back, so a float32 input keeps the dtype that autocast gives it.
+    # Half-precision matrices are converted in float32 and rounded once; a caller's autocast region would otherwise
+    # downcast K2^-T @ E @ K1^-1 to half precision where 1/f^2-scaled entries fall into float16 subnormals.
     dtype = E_mat.dtype
+    if torch.jit.is_scripting():
+        F_mat = _fundamental_from_essential(E_mat, K1, K2)
+    else:
+        with _autocast_disabled(E_mat.device.type):
+            F_mat = _fundamental_from_essential(E_mat, K1, K2)
+    return F_mat.to(dtype) if dtype in (torch.float16, torch.bfloat16) else F_mat
+
+
+def _fundamental_from_essential(E_mat: torch.Tensor, K1: torch.Tensor, K2: torch.Tensor) -> torch.Tensor:
     K1_inv, valid1 = safe_inverse_with_mask(_at_least_float32(K1))
     K2_inv, valid2 = safe_inverse_with_mask(_at_least_float32(K2))
     F_mat = K2_inv.transpose(-2, -1) @ _at_least_float32(E_mat) @ K1_inv
     # A singular camera matrix has no fundamental matrix: keep it NaN rather than using the identity
     # that ``safe_inverse_with_mask`` substitutes for the inverse.
     valid = (valid1 & valid2)[..., None, None]
-    F_mat = torch.where(valid, F_mat, torch.full_like(F_mat, float("nan")))
-    return F_mat.to(dtype) if dtype in (torch.float16, torch.bfloat16) else F_mat
+    return torch.where(valid, F_mat, torch.full_like(F_mat, float("nan")))
 
 
 # adapted from:
