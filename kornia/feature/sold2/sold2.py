@@ -331,6 +331,14 @@ class WunschLineMatcher(nn.Module):
         topk_lines = torch.argsort(line_scores, dim=1)[:, -self.top_k_candidates :]
         # topk_lines.shape = (n_lines1, top_k_candidates)
 
+        # Ranking an invalid candidate last does not take it out of the retained set when there are spare
+        # top-k slots, and its alignment score is 0 like every candidate whose similarities sit at or below
+        # the gap. argmax over those ties returned it. Exclude it from the final selection as well, in both
+        # the forward and the reversed half.
+        invalid_candidates = (valid_count1 == 0) | (valid_count2 == 0)
+        topk_invalid = torch.gather(invalid_candidates, 1, topk_lines)
+        invalid_mask = torch.cat([topk_invalid, topk_invalid], dim=1)
+
         top_scores = torch.take_along_dim(scores, topk_lines[:, :, None, None], dim=1)
 
         # Consider the reversed line segments as well
@@ -342,8 +350,13 @@ class WunschLineMatcher(nn.Module):
         top_scores = top_scores.reshape((n_lines1 * top2k, n, m))
         nw_scores = self.needleman_wunsch(top_scores)
         nw_scores = nw_scores.reshape(n_lines1, top2k)
-        matches = torch.remainder(torch.argmax(nw_scores, dim=1), top2k // 2)
-        return topk_lines[torch.arange(n_lines1, device=topk_lines.device), matches]
+        nw_scores = nw_scores.masked_fill(invalid_mask, -torch.inf)
+        best = torch.argmax(nw_scores, dim=1)
+        # No valid candidate left for this query line: report it unmatched.
+        no_valid = ~torch.isfinite(torch.gather(nw_scores, 1, best.unsqueeze(1)).squeeze(1))
+        matches = torch.remainder(best, top2k // 2)
+        matched = topk_lines[torch.arange(n_lines1, device=topk_lines.device), matches]
+        return matched.masked_fill(no_valid, -1)
 
     def needleman_wunsch(self, scores: torch.Tensor) -> torch.Tensor:
         """Batched implementation of the Needleman-Wunsch algorithm.

@@ -526,13 +526,48 @@ class TestWunschLineMatcher(BaseTester):
         # ranks above every real score, so it won the single top-k slot.
         matcher = WunschLineMatcher(LineMatcherCfg(top_k_candidates=1, cross_check=False))
         scores = torch.tensor([[[[1.0, 1.0], [1.0, 1.0]], [[-1.0, -1.0], [-1.0, -1.0]]]], device=device, dtype=dtype)
-        assert matcher.filter_and_match_lines(scores).tolist() == [0]
+        out = matcher.filter_and_match_lines(scores)
+        assert out.dtype == torch.long
+        assert out.device == scores.device
+        assert out.tolist() == [0]
+
+    def test_invalid_candidate_is_excluded_from_the_retained_set(self, device, dtype):
+        # With spare top-k slots the invalid candidate stays in the retained set even though it ranks last,
+        # and every candidate whose similarities sit at or below the 0.1 gap scores 0 in the alignment. The
+        # tie used to go to the invalid candidate because it is first in the retained order.
+        matcher = WunschLineMatcher(LineMatcherCfg(top_k_candidates=10, cross_check=False))
+        scores = torch.tensor(
+            [
+                [
+                    [[-1.0, -1.0], [-1.0, -1.0]],
+                    [[-0.5, -0.5], [-0.5, -0.5]],
+                    [[0.0, 0.0], [0.0, 0.0]],
+                ]
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        out = matcher.filter_and_match_lines(scores)
+        assert out.dtype == torch.long
+        assert out.device == scores.device
+        assert out.tolist() == [1]
+
+    def test_all_invalid_candidates_return_unmatched(self, device, dtype):
+        # Every candidate is the -1 sentinel, so there is nothing valid to match: the query line is reported
+        # unmatched instead of being paired with an invalid candidate.
+        matcher = WunschLineMatcher(LineMatcherCfg(top_k_candidates=10, cross_check=False))
+        scores = torch.full((2, 3, 2, 2), -1.0, device=device, dtype=dtype)
+        out = matcher.filter_and_match_lines(scores)
+        assert out.dtype == torch.long
+        assert out.device == scores.device
+        assert out.tolist() == [-1, -1]
 
     def test_no_candidate_lines(self, device, dtype):
         # (M, 0, n, n): nothing to match against, so every query line is reported as unmatched. The empty
         # candidate axis used to reach argmax(dim=1) and raise.
         matcher = WunschLineMatcher(LineMatcherCfg(top_k_candidates=1, cross_check=False))
         out = matcher.filter_and_match_lines(torch.rand(3, 0, 4, 4, device=device, dtype=dtype))
+        assert out.dtype == torch.long
         assert out.tolist() == [-1, -1, -1]
 
     def test_anti_matching_line_does_not_win(self, device, dtype):
@@ -546,7 +581,10 @@ class TestWunschLineMatcher(BaseTester):
         desc2[:, 0, 8:, :] = -1.0
         seg1 = torch.tensor([[[10.0, 10.0], [10.0, 20.0]]], device=device, dtype=dtype)
         seg2 = torch.tensor([[[10.0, 10.0], [10.0, 20.0]], [[52.0, 10.0], [52.0, 20.0]]], device=device, dtype=dtype)
-        assert matcher(seg1, seg2, desc1, desc2).tolist() == [0]
+        out = matcher(seg1, seg2, desc1, desc2)
+        assert out.dtype == torch.long
+        assert out.device == seg1.device
+        assert out.tolist() == [0]
 
 
 class TestKeypointsToGrid(BaseTester):
