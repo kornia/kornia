@@ -46,11 +46,14 @@ def project_points(point_3d: torch.Tensor, camera_matrix: torch.Tensor) -> torch
         - the input must be at least rank 2: an unbatched ``(3,)`` point raises :class:`ValueError`.
         - the skew entry ``K[0, 1]`` is ignored, as in
           :func:`~kornia.geometry.conversions.denormalize_points_with_intrinsics`.
+        - where ``abs(z) <= 1e-8`` the divide is skipped and ``K`` is applied to the undivided ``(x, y)``,
+          giving ``fx x + cx``; elsewhere the divide is exact, and a ``nan`` ``z`` gives ``nan``.
+          :meth:`~kornia.geometry.camera.pinhole.PinholeCamera.project`,
+          :func:`~kornia.geometry.camera.project_points_z1`, :class:`~kornia.geometry.depth.DepthWarper`
+          and the perspective models of :mod:`kornia.sensors.camera` follow the same rule.
 
     .. warning::
-        At ``abs(z) <= 1e-8`` the divide is skipped and ``K`` is applied to the undivided point, giving the
-        finite placeholder ``fx x + cx``; the other projection entry points do not follow this rule yet:
-        `#4267 <https://github.com/kornia/kornia/issues/4267>`_. Neither that placeholder nor a point behind the
+        The skipped-divide result is a finite placeholder, not a valid pixel. Neither it nor a point behind the
         camera is flagged as invalid: `#4555 <https://github.com/kornia/kornia/issues/4555>`_.
 
     Args:
@@ -67,7 +70,7 @@ def project_points(point_3d: torch.Tensor, camera_matrix: torch.Tensor) -> torch
         - :meth:`~kornia.geometry.camera.pinhole.PinholeCamera.project`: world points, through ``(B, 4, 4)``
           intrinsics and extrinsics.
         - :func:`~kornia.geometry.camera.project_points_z1`: the divide alone, to the normalized ``z = 1`` plane
-          without intrinsics, with a plain divide at ``z = 0``.
+          without intrinsics, skipping it at ``abs(z) <= 1e-8`` too.
         - :func:`~kornia.geometry.camera.project_points_orthographic`: drops ``z`` instead of dividing by it.
         - :func:`~kornia.geometry.calibration.distort_points`: adds Brown-Conrady lens distortion to the pixels.
 

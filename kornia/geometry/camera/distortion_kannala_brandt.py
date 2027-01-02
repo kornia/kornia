@@ -22,6 +22,7 @@
 import torch
 
 from kornia.core.check import KORNIA_CHECK_SHAPE
+from kornia.core.utils import _at_least_float32
 from kornia.geometry.camera.distortion_affine import distort_points_affine
 
 
@@ -50,12 +51,7 @@ def _distort_points_kannala_brandt_impl(
     radius = (radius_sq + ~nonlinear_mask).sqrt()
     radius_inverse = 1.0 / radius
     theta = radius.atan2(torch.ones_like(radius)) * nonlinear_mask
-    theta2 = theta**2
-    theta4 = theta2**2
-    theta6 = theta2 * theta4
-    theta8 = theta4**2
-
-    r_distorted = theta * (1.0 + k0 * theta2 + k1 * theta4 + k2 * theta6 + k3 * theta8)
+    r_distorted = _kannala_brandt_radius(theta, k0, k1, k2, k3)
 
     scaling = r_distorted * radius_inverse
 
@@ -63,6 +59,69 @@ def _distort_points_kannala_brandt_impl(
     v = fy * scaling * y + cy
 
     return torch.stack([u, v], dim=-1)
+
+
+def _kannala_brandt_radius(
+    theta: torch.Tensor, k0: torch.Tensor, k1: torch.Tensor, k2: torch.Tensor, k3: torch.Tensor
+) -> torch.Tensor:
+    theta2 = theta**2
+    theta4 = theta2**2
+    theta6 = theta2 * theta4
+    theta8 = theta4**2
+    return theta * (1.0 + k0 * theta2 + k1 * theta4 + k2 * theta6 + k3 * theta8)
+
+
+def _project_points_kannala_brandt(xy: torch.Tensor, z: torch.Tensor, params: torch.Tensor) -> torch.Tensor:
+    r"""Project camera-frame points to pixels with the Kannala-Brandt model, taking the angle from the ray.
+
+    The incidence angle is :math:`\theta = \operatorname{atan2}(\lVert (x, y) \rVert, z)`, so a point on the
+    camera plane (``z = 0``) is exactly :math:`\theta = \pi / 2` and a ray beyond 90 degrees keeps its angle and
+    its side of the image. Going through the ``z = 1`` plane first would skip the divide near ``z = 0`` and
+    mirror rays with ``z < 0``. Near the optical axis in front of the camera, where the polynomial's limit is
+    the pinhole projection, the affine projection of ``(x, y) / z`` is used, as in
+    :func:`distort_points_kannala_brandt`. A ``nan`` coordinate gives ``nan``.
+
+    The result has the promoted dtype of the points and ``params``, as in :func:`distort_points_kannala_brandt`.
+    ``float16`` and ``bfloat16`` are computed in ``float32`` and rounded once: the squared coordinates and ``fx * x``
+    overflow ``float16`` for a ray given in millimetres, whose pixel is the one of the same ray in metres.
+
+    Args:
+        xy: the camera-frame ``(x, y)`` with shape (..., 2).
+        z: the camera-frame ``z`` with shape (...).
+        params: ``[fx, fy, cx, cy, k0, k1, k2, k3]`` with shape (..., 8).
+
+    Returns:
+        pixel coordinates with shape (..., 2).
+
+    """
+    KORNIA_CHECK_SHAPE(xy, ["*", "2"])
+    KORNIA_CHECK_SHAPE(params, ["*", "8"])
+
+    output_dtype = torch.promote_types(xy.dtype, params.dtype)
+    xy, z, params = _at_least_float32(xy), _at_least_float32(z), _at_least_float32(params)
+
+    x = xy[..., 0]
+    y = xy[..., 1]
+
+    fx, fy = params[..., 0], params[..., 1]
+    cx, cy = params[..., 2], params[..., 3]
+
+    radius_sq = x**2 + y**2
+    # the same on-axis threshold as `distort_points_kannala_brandt` on the z = 1 plane (radius^2 / z^2 <= 1e-8)
+    on_axis = (radius_sq <= 1e-8 * z**2) & (z > 0)
+
+    # safe arguments keep both arms of the `torch.where` finite, so neither leaks inf or nan into the gradient
+    ones = torch.ones_like(radius_sq)
+    safe_z = torch.where(on_axis, z, ones)
+    safe_radius = torch.where(on_axis | (radius_sq == 0), ones, radius_sq).sqrt()
+
+    theta = safe_radius.atan2(z)
+    r_distorted = _kannala_brandt_radius(theta, params[..., 4], params[..., 5], params[..., 6], params[..., 7])
+    # the unit direction first: near the axis behind the camera r_distorted / radius alone grows without bound
+    u = torch.where(on_axis, fx * x / safe_z + cx, fx * r_distorted * (x / safe_radius) + cx)
+    v = torch.where(on_axis, fy * y / safe_z + cy, fy * r_distorted * (y / safe_radius) + cy)
+    uv = torch.stack([u, v], dim=-1)
+    return uv.to(output_dtype) if output_dtype in (torch.float16, torch.bfloat16) else uv
 
 
 def distort_points_kannala_brandt(
