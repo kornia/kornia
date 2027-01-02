@@ -82,7 +82,8 @@ _IMG_OPTIONS = (DataKey.INPUT, DataKey.IMAGE)
 _MSK_OPTIONS = (DataKey.MASK,)
 _CLS_OPTIONS = (DataKey.CLASS, DataKey.LABEL)
 # Warps without a transformation matrix: they move the image but not keypoints or boxes (#4420).
-_NON_RIGID_WARPS = (RandomElasticTransform, RandomFisheye, RandomGridDistortion)
+# RandomFisheye moves keypoints and boxes when its gamma range is positive; the refusal below checks that.
+_NON_RIGID_WARPS = (RandomElasticTransform, RandomGridDistortion)
 
 _FISHEYE_REPLAY_DTYPE_PREFIX = "_fisheye_replay_dtype_"
 
@@ -300,10 +301,12 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
           and keypoints flipped while the pixels stay unchanged.
 
     .. note::
-        :class:`~kornia.augmentation.RandomThinPlateSpline` warps keypoints and boxes with the image.
+        :class:`~kornia.augmentation.RandomThinPlateSpline` and, for a positive gamma range,
+        :class:`~kornia.augmentation.RandomFisheye` warp keypoints and boxes with the image.
         A keypoint or box data key raises ``NotImplementedError`` if
         :class:`~kornia.augmentation.RandomElasticTransform`,
-        :class:`~kornia.augmentation.RandomGridDistortion` or :class:`~kornia.augmentation.RandomFisheye`
+        :class:`~kornia.augmentation.RandomGridDistortion` or a
+        :class:`~kornia.augmentation.RandomFisheye` whose configured gamma range includes a value ``<= 0``
         is in the pipeline, including nested containers. This check reads the pipeline, not the sampled gates:
         it raises at ``p=0`` and when
         ``random_apply`` does not draw the warp. A ``mask`` key follows the image through
@@ -968,7 +971,9 @@ class AugmentationSequential(TransformMatrixMinIn, ImageSequential):
             if key not in _KEYPOINTS_OPTIONS and key not in _BOXES_OPTIONS:
                 continue
             for module in self.modules():
-                if isinstance(module, _NON_RIGID_WARPS):
+                if isinstance(module, _NON_RIGID_WARPS) or (
+                    isinstance(module, RandomFisheye) and not module._coordinates_supported
+                ):
                     raise NotImplementedError(
                         f"{type(module).__name__} does not support {key.name.lower()} inputs. "
                         "See https://github.com/kornia/kornia/issues/4420."

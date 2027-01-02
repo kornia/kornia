@@ -1472,7 +1472,7 @@ class BoxSequentialOps(SequentialOpsInterface[Boxes]):
             # apply_transform_boxes, matching a direct call.
             _input = module.transform_boxes(_input, cls.get_instance_module_param(param), module.flags)
 
-        elif isinstance(module, (K.IntensityAugmentationBase2D, K.RandomThinPlateSpline)):
+        elif isinstance(module, (K.IntensityAugmentationBase2D, K.RandomThinPlateSpline, K.RandomFisheye)):
             params = cls.get_instance_module_param(param)
             if isinstance(module, K.RandomThinPlateSpline):
                 params = _tps_params_with_frame(params, tps_frame)
@@ -1620,7 +1620,7 @@ class KeypointSequentialOps(SequentialOpsInterface[Keypoints]):
             _input = Keypoints(out, raise_if_not_floating_point=False)
             _input._edge_frame = input._edge_frame
 
-        elif isinstance(module, (K.IntensityAugmentationBase2D, K.RandomThinPlateSpline)):
+        elif isinstance(module, (K.IntensityAugmentationBase2D, K.RandomThinPlateSpline, K.RandomFisheye)):
             params = cls.get_instance_module_param(param)
             if isinstance(module, K.RandomThinPlateSpline):
                 params = _tps_params_with_frame(params, tps_frame)
