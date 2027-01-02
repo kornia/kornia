@@ -189,9 +189,12 @@ class RandomCutMixV2(MixAugmentationBaseV2):
 
         out_inputs = input.clone()
         for pair, crop in zip(params["mix_pairs"], params["crop_src"]):
-            input_permute = input.index_select(dim=0, index=_to_device_nonblocking(pair, input.device))
-            # compute mask to match input shape
-            mask = bbox_to_mask(crop, size=(height, width)).bool().unsqueeze(dim=1).repeat(1, input.size(1), 1, 1)
-            out_inputs[mask] = input_permute[mask]
+            # List each cut pixel once, not once per channel, and read only those pixels from the paired image,
+            # so small cuts stay cheap. The listing runs where the crop is (the CPU by default), which keeps an
+            # accelerator from waiting for it.
+            cut_pixels = bbox_to_mask(crop, size=(height, width)).nonzero()
+            row, y, x = _to_device_nonblocking(cut_pixels, input.device).unbind(1)
+            source = _to_device_nonblocking(pair, input.device)[row]
+            out_inputs[row, :, y, x] = input[source, :, y, x]
 
         return out_inputs
