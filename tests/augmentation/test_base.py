@@ -3120,3 +3120,51 @@ class TestLoadedRangeReachesTheDraws(BaseTester):
         assert target._param_generator._whole_range
         target.load_state_dict({"_param_generator.times": torch.tensor([0.5, 1.5])})
         assert not target._param_generator._whole_range
+
+
+class TestGeometricInverseSyncs(BaseTester):
+    @pytest.mark.parametrize("p", [1.0, 0.5])
+    def test_inverse_paths_have_no_host_syncs(self, device, dtype, p):
+        from kornia.geometry.boxes import Boxes
+        from kornia.geometry.keypoints import Keypoints
+
+        aug = K.RandomHorizontalFlip(p=p)
+        img = torch.rand(4, 3, 8, 8, device=device, dtype=dtype)
+        out = aug(img)
+        params = dict(aug._params)
+        if p == 0.5:
+            params["batch_prob"] = torch.tensor([True, False, True, False], device=device)
+        transform = aug.compute_inverse_transformation(aug.get_transformation_matrix(img, params, aug.flags))
+        boxes = Boxes.from_tensor(
+            torch.tensor([[[1.0, 1.0, 5.0, 6.0]]], device=device, dtype=dtype).expand(4, 1, 4).clone(), mode="xyxy"
+        )
+        kpts = Keypoints(torch.rand(4, 5, 2, device=device, dtype=dtype) * 7.0)
+
+        boxes_orig = boxes.data.clone()
+        kpts_orig = kpts.data.clone()
+
+        for fn in (
+            lambda: aug.inverse_inputs(out, params, aug.flags, transform),
+            lambda: aug.inverse_boxes(boxes, params, aug.flags, transform),
+            lambda: aug.inverse_keypoints(kpts, params, aug.flags, transform),
+        ):
+            fn()
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+                fn()
+            scalar_syncs = sum(e.count for e in prof.key_averages() if e.key == "aten::_local_scalar_dense")
+            nonzero_syncs = sum(e.count for e in prof.key_averages() if e.key == "aten::nonzero")
+            assert scalar_syncs == 0
+            assert nonzero_syncs == 0
+
+        # Caller inputs are not mutated in place.
+        self.assert_close(boxes.data, boxes_orig, rtol=0.0, atol=0.0)
+        self.assert_close(kpts.data, kpts_orig, rtol=0.0, atol=0.0)
+
+        if p == 0.5:
+            inv_img = aug.inverse_inputs(out, params, aug.flags, transform)
+            inv_boxes = aug.inverse_boxes(boxes, params, aug.flags, transform)
+            inv_kpts = aug.inverse_keypoints(kpts, params, aug.flags, transform)
+            # Unapplied rows (indices 1 and 3) are preserved unchanged.
+            self.assert_close(inv_img[1::2], out[1::2], rtol=0.0, atol=0.0)
+            self.assert_close(inv_boxes.data[1::2], boxes_orig[1::2], rtol=0.0, atol=0.0)
+            self.assert_close(inv_kpts.data[1::2], kpts_orig[1::2], rtol=0.0, atol=0.0)

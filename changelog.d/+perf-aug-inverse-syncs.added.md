@@ -1,0 +1,1 @@
+Eliminated host synchronizations and redundant clones on the same-shape `GeometricAugmentationBase2D.inverse_inputs`, `inverse_boxes`, and `inverse_keypoints` paths by using `_blend_by_prob` and a static `p == 1.0` fast path.
