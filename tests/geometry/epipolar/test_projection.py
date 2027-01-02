@@ -57,6 +57,13 @@ class TestIntrinsicsLike:
         with pytest.raises(ValueCheckError, match=re.escape(f"focal must not be zero or negative, got {focal}")):
             epi.intrinsics_like(focal, torch.rand(1, 3, 4, 5, device=device, dtype=dtype))
 
+    @pytest.mark.parametrize("focal", [float("nan"), float("inf"), float("-inf")])
+    @pytest.mark.parametrize("as_tensor", [False, True])
+    def test_nonfinite_focal_raises(self, focal, as_tensor, device, dtype):
+        value = torch.tensor(focal, device=device, dtype=dtype) if as_tensor else focal
+        with pytest.raises(ValueCheckError, match=re.escape(f"focal must be finite, got {value}")):
+            epi.intrinsics_like(value, torch.rand(1, 3, 4, 5, device=device, dtype=dtype))
+
 
 class TestScaleIntrinsics(BaseTester):
     def test_smoke_float(self, device, dtype):

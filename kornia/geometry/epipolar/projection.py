@@ -17,6 +17,7 @@
 
 """Camera intrinsics and projection matrices: compose, decompose and build them for two-view geometry."""
 
+import math
 from typing import Tuple, Union
 
 import torch
@@ -46,7 +47,7 @@ def intrinsics_like(focal: float, input: torch.Tensor) -> torch.Tensor:
     :func:`random_intrinsics`; to resize existing ones with their image, :func:`scale_intrinsics`.
 
     Convention:
-        - ``focal`` must be positive and the input 4-D.
+        - ``focal`` must be finite and positive and the input 4-D.
         - The input must be floating point, like kornia's images: an integer input raises by design rather than
           returning an integer ``K``.
         - Known defects: ``(W / 2, H / 2)`` is the half-pixel centre, not the integer-pixel centre
@@ -74,6 +75,8 @@ def intrinsics_like(focal: float, input: torch.Tensor) -> torch.Tensor:
             actual_shape=list(input.shape),
             expected_shape=["B", "C", "H", "W"],
         )
+    if not abs(focal) < math.inf:
+        raise ValueCheckError(f"focal must be finite, got {focal}", actual_value=focal)
     if focal <= 0:
         raise ValueCheckError(f"focal must not be zero or negative, got {focal}", actual_value=focal)
 
