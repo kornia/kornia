@@ -1,0 +1,1 @@
+Combined the four weighted input validation checks in `kornia.geometry.line.fit_line` into a single host synchronization on the valid path, reducing device-to-host waits on CUDA without changing validation behavior.
