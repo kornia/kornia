@@ -910,6 +910,16 @@ class TestNormalizeStatisticsBroadcastAndValidation(BaseTester):
 
 
 class TestNormalizeMinMax(BaseTester):
+    @pytest.mark.parametrize("half_dtype", [torch.float16])
+    def test_float16_ten_bit_to_byte_range(self, device, half_dtype):
+        """A 10-bit ramp maps to the same fractions of the 8-bit range without overflow."""
+        image = torch.tensor([[[[0, 341], [682, 1023]]]], device=device, dtype=half_dtype)
+        expected = torch.tensor([[[[0, 85], [170, 255]]]], device=device, dtype=half_dtype)
+
+        actual = kornia.enhance.normalize_min_max(image, min_val=0.0, max_val=255.0)
+
+        self.assert_close(actual, expected, rtol=0, atol=0)
+
     @pytest.mark.parametrize("input_dtype", [torch.int8, torch.int16, torch.int32, torch.int64])
     @pytest.mark.parametrize("shape", [(2, 3), (2, 2, 3), (2, 2, 2, 3), (2, 2, 2, 2, 3)])
     def test_signed_integer_range(self, device, input_dtype, shape):
@@ -1034,9 +1044,11 @@ class TestNormalizeMinMax(BaseTester):
     @pytest.mark.parametrize("shape", [(4, 5), (3, 4, 5), (2, 3, 4, 5), (2, 2, 3, 4, 5)])
     def test_noncontiguous(self, shape, device, dtype):
         data = torch.rand(shape, device=device, dtype=dtype).transpose(-1, -2)
-        low = data.amin(dim=(-2, -1), keepdim=True)
-        high = data.amax(dim=(-2, -1), keepdim=True)
-        expected = 3.0 * (data - low) / (high - low + 1e-6) - 1.0
+        # Round the reference only once, as intermediate float16 rounding can exceed the tolerance.
+        reference = data.float() if dtype == torch.float16 else data
+        low = reference.amin(dim=(-2, -1), keepdim=True)
+        high = reference.amax(dim=(-2, -1), keepdim=True)
+        expected = (3.0 * (reference - low) / (high - low + 1e-6) - 1.0).to(dtype)
 
         assert not data.is_contiguous()
         actual = kornia.enhance.normalize_min_max(data, min_val=-1.0, max_val=2.0)

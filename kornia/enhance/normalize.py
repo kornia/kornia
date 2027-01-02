@@ -392,7 +392,8 @@ def normalize_min_max(
         - Input is ``(*, C, H, W)``. Empty leading dimensions are preserved; channel and spatial dimensions must be
           nonzero.
         - Integer and boolean inputs are promoted to torch's default floating dtype first, as in :func:`normalize`;
-          floating inputs keep their dtype.
+          floating inputs keep their dtype. For ``float16`` inputs the rescaling is computed in ``float32``
+          to avoid overflow before division.
 
     Args:
         input: image with shape ``(*, C, H, W)``.
@@ -436,8 +437,11 @@ def normalize_min_max(
         input = input * 1.0
     shape = input.shape
     x_reshaped = input.flatten(start_dim=-2)
+    # Mapping a 10-bit image to [0, 255] can overflow float16 in the numerator (255 * 1023).
+    if x_reshaped.dtype == torch.float16:
+        x_reshaped = x_reshaped.float()
     x_min = x_reshaped.min(-1, keepdim=True)[0]
     x_max = x_reshaped.max(-1, keepdim=True)[0]
 
     x_out = (max_val - min_val) * (x_reshaped - x_min) / (x_max - x_min + eps) + min_val
-    return x_out.reshape(shape)
+    return x_out.to(input.dtype).reshape(shape)
