@@ -89,6 +89,13 @@ def _unwrap_operation(module: nn.Module) -> nn.Module:
     return module.op if isinstance(module, K.auto.operations.OperationBase) else module
 
 
+def _supports_paired_volume_flip(module: nn.Module) -> bool:
+    # Older serialized flips have no construction-time marker.
+    return isinstance(module, K.RandomHorizontalFlip3D) and getattr(
+        module, "_supports_paired_mask", type(module) is K.RandomHorizontalFlip3D
+    )
+
+
 def _is_tps_module(module: nn.Module) -> bool:
     return isinstance(_unwrap_operation(module), K.RandomThinPlateSpline)
 
@@ -769,6 +776,20 @@ class AugmentationSequentialOps:
                     _filter_child_options(module, extra_args.get(DataKey.MASK), param),
                 )
                 return [image, labels]
+
+        if (
+            _supports_paired_volume_flip(module)
+            and _data_keys == [DataKey.INPUT, DataKey.MASK]
+            and isinstance(arg[0], torch.Tensor)
+            and isinstance(arg[1], torch.Tensor)
+        ):
+            image, labels = module._transform_pair(
+                arg[0],
+                arg[1],
+                InputSequentialOps.get_instance_module_param(param),
+                _filter_child_options(module, extra_args.get(DataKey.INPUT), param),
+            )
+            return [image, labels]
 
         if isinstance(module, K.RandomTransplantation):
             # This child reads the mask while drawing params, before the list-mask handler can reject it.

@@ -21,6 +21,8 @@ import torch
 from torch import Tensor
 
 from kornia.augmentation._3d.geometric.base import GeometricAugmentationBase3D
+from kornia.constants import DataKey
+from kornia.core.check import _UNSIGNED_AS_SIGNED
 from kornia.core.ops import _device_literal
 
 
@@ -49,6 +51,10 @@ class RandomHorizontalFlip3D(GeometricAugmentationBase3D):
         - flips the width ``W`` axis (tensor axis ``-1``, coordinate ``x``). Its matrix maps ``x`` to
           ``W - 1 - x`` in inclusive voxel coordinates, rounded where the dtype cannot
           represent it (see the base).
+        - in :class:`~kornia.augmentation.container.AugmentationSequential` with ``data_keys=["input", "mask"]``,
+          a categorical mask of shape ``(B, 1, D, H, W)`` reuses the volume's per-sample flip decisions and
+          reverses its width axis exactly, preserving labels and dtype. Replaying the pair with ``params=`` uses
+          the same decisions.
 
     See Also:
         - :class:`RandomHorizontalFlip`: reverses image columns in 2D.
@@ -85,6 +91,9 @@ class RandomHorizontalFlip3D(GeometricAugmentationBase3D):
 
     def __init__(self, same_on_batch: bool = False, p: float = 0.5, keepdim: bool = False) -> None:
         super().__init__(p=p, same_on_batch=same_on_batch, keepdim=keepdim)
+        # Non-strict export on torch 2.5 wraps children in proxy subclasses. Check the
+        # original type here so a user subclass with different geometry stays unsupported.
+        self._supports_paired_mask = type(self) is RandomHorizontalFlip3D
 
     def compute_transformation(self, input: Tensor, params: Dict[str, Tensor], flags: Dict[str, Any]) -> Tensor:
         w: int = input.shape[-1]
@@ -105,3 +114,37 @@ class RandomHorizontalFlip3D(GeometricAugmentationBase3D):
         self, input: Tensor, params: Dict[str, Tensor], flags: Dict[str, Any], transform: Optional[Tensor] = None
     ) -> Tensor:
         return torch.flip(input, [-1])
+
+    def _transform_pair(
+        self, volume: Tensor, mask: Tensor, params: Dict[str, Tensor], input_args: Dict[str, Any]
+    ) -> tuple[Tensor, Tensor]:
+        if volume.ndim != 5 or mask.shape != (volume.shape[0], 1, *volume.shape[-3:]) or mask.device != volume.device:
+            raise ValueError("A volume mask must have shape (B, 1, D, H, W) matching the volume on the same device.")
+        # Export skips the module cache. Capture the selection on this call after hooks and
+        # input overrides have run, keeping the child module's usual tensor return value.
+        gates: list[Tensor] = []
+        image = self(volume, params=params, data_keys=[DataKey.INPUT], _paired_gates=gates, **input_args)
+        if not gates:
+            raise RuntimeError("The horizontal flip did not provide a selection for its paired mask.")
+        return image, self._apply_paired_mask(mask, gates[0])
+
+    def _process_kwargs_to_params_and_flags(
+        self, params: Optional[Dict[str, Tensor]] = None, flags: Optional[Dict[str, Any]] = None, **kwargs: Any
+    ) -> tuple[Dict[str, Tensor], Dict[str, Any]]:
+        gates = kwargs.pop("_paired_gates", None)
+        params, flags = super()._process_kwargs_to_params_and_flags(params, flags, **kwargs)
+        if gates is not None:
+            gates.append(self._gate(params))
+        return params, flags
+
+    def _apply_paired_mask(self, mask: Tensor, gate: Tensor) -> Tensor:
+        """Flip a paired categorical mask horizontally using the volume's effective per-sample gate."""
+        # PyTorch 2.5.1 CPU kernels for ``flip`` and ``where`` reject uint16/uint32/uint64;
+        # view as same-width signed integers for the exact bit-preserving reorder/select.
+        signed_dtype = _UNSIGNED_AS_SIGNED.get(mask.dtype)
+        work = mask.contiguous().view(signed_dtype) if signed_dtype is not None else mask
+        flipped = torch.flip(work, [-1])
+        if self.p == 1.0 and self.p_batch == 1.0:
+            return flipped.view(mask.dtype) if signed_dtype is not None else flipped
+        out = self._blend_by_prob(flipped, work, gate)
+        return out.view(mask.dtype) if signed_dtype is not None else out
