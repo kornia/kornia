@@ -15,6 +15,8 @@
 # limitations under the License.
 #
 
+import platform
+
 import pytest
 import torch
 
@@ -289,6 +291,74 @@ class TestFindEssential(BaseTester):
         points2 = torch.randn(512, 5, 2, generator=generator, dtype=torch.float64).to(device, dtype)
         first, second = epi.find_essential(points1, points2), epi.find_essential(points1, points2)
         assert torch.equal(first.nan_to_num(7.0), second.nan_to_num(7.0))
+
+    @pytest.mark.applies_to(dtypes=("float32",), reason="checks mixed-dtype view-swap symmetry across explicit pairs")
+    @pytest.mark.applies_to(
+        when=lambda p: (
+            not (
+                p.get("device_name") == "mps"
+                and (
+                    torch.float64 in (p["dtype1"], p["dtype2"])
+                    or (
+                        torch.bfloat16 in (p["dtype1"], p["dtype2"])
+                        and int(platform.mac_ver()[0].split(".")[0] or 0) < 14
+                    )
+                )
+            )
+        ),
+        reason="MPS does not support float64 and requires macOS 14+ for bfloat16",
+    )
+    @pytest.mark.parametrize("num_points", [5, 7, 12])
+    @pytest.mark.parametrize(
+        ("dtype1", "dtype2"),
+        [
+            (torch.float32, torch.float64),
+            (torch.float16, torch.float32),
+            (torch.bfloat16, torch.float32),
+            (torch.float16, torch.bfloat16),
+        ],
+    )
+    def test_mixed_dtype_view_swap_symmetry(self, num_points, dtype1, dtype2, device, dtype):
+        expected_dtype = torch.promote_types(dtype1, dtype2)
+        scene = calibrated_two_view_scene(num_points, 0.0, 8)
+        p1 = scene["x1"][None].to(device=device, dtype=dtype1)
+        p2 = scene["x2"][None].to(device=device, dtype=dtype2)
+
+        E12 = epi.find_essential(p1, p2)
+        E21 = epi.find_essential(p2, p1)
+        ref12 = epi.find_essential(p1.to(expected_dtype), p2.to(expected_dtype))
+        ref21 = epi.find_essential(p2.to(expected_dtype), p1.to(expected_dtype))
+
+        assert E12.dtype == expected_dtype
+        assert E21.dtype == expected_dtype
+        assert torch.equal(torch.isnan(E12), torch.isnan(ref12))
+        assert torch.equal(torch.isnan(E21), torch.isnan(ref21))
+        self.assert_close(E12.nan_to_num(7.0), ref12.nan_to_num(7.0), atol=0.0, rtol=0.0)
+        self.assert_close(E21.nan_to_num(7.0), ref21.nan_to_num(7.0), atol=0.0, rtol=0.0)
+
+        # Swapping views produces the transposed candidate set (up to sign and slot order).
+        fin12 = E12[0, torch.isfinite(E12[0]).flatten(1).all(1)]
+        fin21 = E21[0, torch.isfinite(E21[0]).flatten(1).all(1)]
+        assert fin12.shape[0] >= 1
+        assert fin12.shape[0] == fin21.shape[0]
+        tol = 1e-6 if expected_dtype == torch.float64 else 1e-4
+        for cand in fin12:
+            dist = torch.minimum(
+                (fin21.mT - cand).flatten(1).norm(dim=1),
+                (fin21.mT + cand).flatten(1).norm(dim=1),
+            )
+            assert dist.min().item() < tol
+
+        # Gradients flow back to both views in their original dtypes.
+        p1_grad = p1.detach().clone().requires_grad_()
+        p2_grad = p2.detach().clone().requires_grad_()
+        epi.find_essential(p1_grad, p2_grad).nan_to_num().sum().backward()
+        assert p1_grad.grad is not None
+        assert p2_grad.grad is not None
+        assert p1_grad.grad.dtype == dtype1
+        assert p2_grad.grad.dtype == dtype2
+        assert torch.isfinite(p1_grad.grad).all()
+        assert torch.isfinite(p2_grad.grad).all()
 
     def test_epipolar_constraint(self, device, dtype):
         calibrated_x1 = torch.tensor(

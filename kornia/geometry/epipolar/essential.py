@@ -1179,7 +1179,8 @@ def find_essential(
         - All ten slots are always returned, so a sample with no real solution returns ten ``NaN`` slots.
         - The solve runs in float64 whatever the input dtype, and the degree-ten polynomial's roots come from LAPACK
           on the host for every device. MPS has no float64, so MPS inputs are solved on the host and the candidates
-          copied back, which on an Apple M1 was also faster than a float32 solve on the device. A sample whose five
+          copied back, which on an Apple M1 was also faster than a float32 solve on the device. The returned
+          candidates have the promoted dtype of ``points1`` and ``points2``. A sample whose five
           design rows are rank deficient, such as one with a repeated correspondence, has no unique solution: ten
           ``NaN`` slots and a zero gradient.
 
@@ -1204,7 +1205,7 @@ def find_essential(
         - :func:`essential_from_fundamental`: an essential matrix from a fundamental matrix and both intrinsics.
 
     """
-    return run_5point(points1, points2, weights).to(points1.dtype)
+    return run_5point(points1, points2, weights)
 
 
 def _refine_essential_lm(
