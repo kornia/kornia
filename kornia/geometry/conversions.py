@@ -578,81 +578,24 @@ def axis_angle_to_rotation_matrix(axis_angle: torch.Tensor) -> torch.Tensor:
     if half:
         axis_angle = axis_angle.float()
 
-    def _compute_rotation_matrix(axis_angle: torch.Tensor, theta2: torch.Tensor) -> torch.Tensor:
-        theta = torch.sqrt(theta2)
-        wxyz = axis_angle / theta.unsqueeze(-1)  # (*, 3)
-        wx, wy, wz = wxyz.unbind(dim=-1)  # (*,)
-
-        cos_theta = torch.cos(theta)
-        sin_theta = torch.sin(theta)
-        one_minus_cos = 1.0 - cos_theta
-
-        wxwy = wx * wy
-        wxwz = wx * wz
-        wywz = wy * wz
-
-        r00 = cos_theta + wx * wx * one_minus_cos
-        r01 = wxwy * one_minus_cos - wz * sin_theta
-        r02 = wy * sin_theta + wxwz * one_minus_cos
-
-        r10 = wz * sin_theta + wxwy * one_minus_cos
-        r11 = cos_theta + wy * wy * one_minus_cos
-        r12 = -wx * sin_theta + wywz * one_minus_cos
-
-        r20 = -wy * sin_theta + wxwz * one_minus_cos
-        r21 = wx * sin_theta + wywz * one_minus_cos
-        r22 = cos_theta + wz * wz * one_minus_cos
-
-        return torch.stack(
-            [
-                torch.stack([r00, r01, r02], dim=-1),
-                torch.stack([r10, r11, r12], dim=-1),
-                torch.stack([r20, r21, r22], dim=-1),
-            ],
-            dim=-2,
-        )
-
-    def _compute_rotation_matrix_taylor(axis_angle: torch.Tensor, theta2: torch.Tensor) -> torch.Tensor:
-        rx, ry, rz = axis_angle.unbind(-1)
-        k_one = torch.ones_like(rx)
-
-        # Rodrigues' formula R = I + a [v]x + b [v]x^2, with the series of its
-        # coefficients a = sin(theta) / theta and b = (1 - cos(theta)) / theta^2
-        # kept to the theta^2 term. Stopping at a = 1 and b = 1/2 left an error of
-        # theta^3 / 6 per entry, 1.3e-10 at theta = 1e-3 in float64. The
-        # first dropped terms are theta^4 / 120 and theta^4 / 720, which puts the
-        # error at theta^5 / 120, below float64 rounding across the branch.
-        a = k_one - theta2 / 6.0
-        b = 0.5 * k_one - theta2 / 24.0
-
-        rx2, ry2, rz2 = rx * rx, ry * ry, rz * rz
-        rxry, rxrz, ryrz = rx * ry, rx * rz, ry * rz
-
-        return torch.stack(
-            [
-                k_one - b * (ry2 + rz2),
-                -a * rz + b * rxry,
-                a * ry + b * rxrz,
-                a * rz + b * rxry,
-                k_one - b * (rx2 + rz2),
-                -a * rx + b * ryrz,
-                -a * ry + b * rxrz,
-                a * rx + b * ryrz,
-                k_one - b * (rx2 + ry2),
-            ],
-            dim=-1,
-        ).reshape(list(axis_angle.shape[:-1]) + [3, 3])
-
-    theta2 = (axis_angle * axis_angle).sum(dim=-1)
+    # R = cos(theta) I + a [v]x + b v v^T, with a = sin(theta) / theta and b = (1 - cos(theta)) / theta^2. Near the
+    # identity both use their series to the theta^2 term, whose error, theta^5 / 120, is below float64 rounding.
+    theta2 = (axis_angle * axis_angle).sum(dim=-1, keepdim=True)
     mask = theta2 > 1e-6
 
-    # Rows on the Taylor branch feed the discarded Rodrigues branch a stand-in theta2 of 1, so its backward never
+    # Rows on the series branch feed the discarded closed form a stand-in theta2 of 1, so its backward never
     # differentiates sqrt at 0. A clamp floor is no guard here: 1e-12 underflows to 0 in float16.
     safe_theta2 = torch.where(mask, theta2, torch.ones_like(theta2))
-    rot_normal = _compute_rotation_matrix(axis_angle, safe_theta2)  # (*,3,3)
-    rot_taylor = _compute_rotation_matrix_taylor(axis_angle, theta2)  # (*,3,3)
+    theta = safe_theta2.sqrt()
+    cos_theta = theta.cos()
+    a = torch.where(mask, theta.sin() / theta, 1.0 - theta2 / 6.0)
+    b = torch.where(mask, (1.0 - cos_theta) / safe_theta2, 0.5 - theta2 / 24.0)
 
-    rotation = torch.where(mask[..., None, None], rot_normal, rot_taylor)
+    x, y, z = (a * axis_angle).unbind(-1)
+    d = torch.where(mask, cos_theta, 1.0 - b * theta2).squeeze(-1)
+    diag_plus_skew = torch.stack([d, -z, y, z, d, -x, -y, x, d], dim=-1)
+    diag_plus_skew = diag_plus_skew.reshape(list(axis_angle.shape[:-1]) + [3, 3])
+    rotation = diag_plus_skew + (b * axis_angle)[..., :, None] * axis_angle[..., None, :]
     return rotation.to(orig_dtype) if half else rotation
 
 
