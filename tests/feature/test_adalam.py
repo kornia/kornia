@@ -96,6 +96,42 @@ class TestAdalamConfig(BaseTester):
         assert config == original
 
 
+class TestAdalamAmbiguousDescriptors(BaseTester):
+    def test_ratio_fallback_with_precomputed_distances(self, device, dtype):
+        # With four points there cannot be a local fit. Two rows tie, while the other two have unique matches.
+        k1 = torch.tensor([[10, 10], [20, 10], [10, 20], [20, 20]], device=device, dtype=dtype)
+        k2 = k1.repeat(2, 1)
+        distances = k1.new_ones(4, 8)
+        rows = torch.arange(4, device=device)
+        distances[rows, rows] = k1.new_tensor([0, 0.015625, 0.00390625, 0])
+        distances[rows, rows + 4] = k1.new_tensor([0, 0.015625, 0.015625, 0.015625])
+        config = {"device": device, "orientation_difference_threshold": None, "scale_rate_threshold": None}
+        descriptors = torch.eye(4, device=device, dtype=dtype)
+        pairs, ratios = AdalamFilter(config).match_and_filter(
+            k1, k2, descriptors, descriptors.repeat(2, 1), return_dist=True, dm=distances
+        )
+        self.assert_close(pairs, torch.tensor([[2, 2], [3, 3]], device=device))
+        self.assert_close(ratios, torch.tensor([[0.0625], [0.0]], device=device))
+
+    @pytest.mark.parametrize("tied_distance", [0.0, 0.015625])
+    def test_local_verification_excludes_ambiguous_matches(self, device, dtype, tied_distance):
+        points = torch.tensor(
+            [[100 + 16 * col, 100 + 16 * row] for row in range(3) for col in range(4)], device=device, dtype=dtype
+        )
+        # The isolated unique match would pass the fallback, but cannot join a geometric neighbourhood.
+        k1 = torch.cat((points, points.new_tensor([[450, 450]])))
+        moved = points + points.new_tensor([8, 16])
+        k2 = torch.cat((moved, points.new_tensor([[440, 80]]), moved[-1:]))
+        distances = points.new_ones(13, 14)
+        distances.fill_diagonal_(0)
+        # Both ambiguous matches are geometrically consistent, irrespective of which index topk chooses.
+        distances[11, 11] = distances[11, 13] = tied_distance
+        config = {"device": device, "orientation_difference_threshold": None, "scale_rate_threshold": None}
+        pairs = AdalamFilter(config).match_and_filter(k1, k2, k1, k2, (480, 640), (480, 640), dm=distances)
+        indices = torch.arange(11, device=device)
+        self.assert_close(pairs, torch.stack((indices, indices), dim=-1))
+
+
 class TestAdalamExact(BaseTester):
     @pytest.mark.applies_to(dtypes=("float32", "float64"), reason="filter_matches requires full-precision coordinates")
     @pytest.mark.parametrize("seed", [0, 1, 2])
