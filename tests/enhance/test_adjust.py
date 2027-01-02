@@ -1143,6 +1143,63 @@ class TestAdjustSigmoid(BaseTester):
         assert torch.isfinite(gradient).all()
         assert torch.isfinite(second).all()
 
+    @pytest.mark.parametrize("test_dtype", [torch.float32, torch.bfloat16])
+    @pytest.mark.parametrize("gain", [180.0, -180.0, 200.0, -200.0])
+    @pytest.mark.parametrize("inv", [False, True])
+    @pytest.mark.parametrize("scripted", [False, pytest.param(True, marks=requires_torchscript)])
+    def test_float32_bfloat16_high_gain_derivatives(self, device, test_dtype, gain, inv, scripted):
+        # At large gain, 1 / (1 + exp(...)) overflows exp in float32/bfloat16 and yields NaN gradients (inf / inf).
+        # Include samples near the cutoff and moderate tails so nonzero first and second derivatives are exercised,
+        # alongside endpoints (0.0, 1.0) and out-of-range pixels (-20.0, 21.0) that guard against overflow.
+        step = 1.0 / abs(gain)
+        raw = [
+            -20.0,
+            0.0,
+            0.5 - 20.0 * step,
+            0.5 - 10.0 * step,
+            0.5 - step,
+            0.5,
+            0.5 + step,
+            0.5 + 10.0 * step,
+            0.5 + 20.0 * step,
+            1.0,
+            21.0,
+        ]
+        image = torch.tensor(raw, device=device, dtype=test_dtype).view(1, 1, 1, -1).requires_grad_()
+        # Use the actual rounded input values in the independent Python-double reference.
+        values = image.detach().squeeze().tolist()
+        op = kornia.enhance.AdjustSigmoid(cutoff=0.5, gain=gain, inv=inv)
+        if scripted:
+            op = torch.jit.script(op)
+        for _ in range(2 if scripted else 1):
+            actual = op(image)
+            (gradient,) = torch.autograd.grad(actual, image, torch.ones_like(actual), create_graph=True)
+            (second,) = torch.autograd.grad(gradient, image, torch.ones_like(gradient))
+
+        sign = -1.0 if inv else 1.0
+        logits = [gain * (x - 0.5) for x in values]
+        tails = [exp(-abs(z)) for z in logits]
+        expected_gradient = image.new_tensor([sign * gain * t / (1 + t) ** 2 for t in tails]).view_as(image)
+        expected_second = image.new_tensor(
+            [sign * (-1.0 if z > 0 else 1.0) * gain**2 * t * (1 - t) / (1 + t) ** 3 for z, t in zip(logits, tails)]
+        ).view_as(image)
+        assert actual.dtype == test_dtype
+        assert actual.device == image.device
+        assert actual.shape == image.shape
+        assert torch.isfinite(actual).all()
+        rtol = 0.08 if test_dtype == torch.bfloat16 else 1e-5
+        for result, expected in [(gradient, expected_gradient), (second, expected_second)]:
+            assert torch.isfinite(result).all()
+            # Near-cutoff and moderate-tail samples: require nonzero representable derivatives with no atol masking.
+            active_result = result[..., 2:-2]
+            active_expected = expected[..., 2:-2]
+            assert (active_result[active_expected != 0] != 0).all()
+            self.assert_close(active_result, active_expected, rtol=rtol, atol=0)
+            # Saturated endpoints (0.0, 1.0): sigmoid(-90) flushes to 0 on CPU or stays subnormal on other backends.
+            self.assert_close(result[..., [1, -2]], expected[..., [1, -2]], rtol=rtol, atol=1e-34)
+            # Far out-of-range pixels (-20.0, 21.0): exact zeros, not NaN from exp overflow.
+            self.assert_close(result[..., [0, -1]], torch.zeros_like(result[..., [0, -1]]), rtol=0, atol=0)
+
     @pytest.mark.parametrize("inv", [False, True])
     def test_broadcast_tensor_parameters_keep_gradients_and_dtype(self, device, dtype, inv):
         image = torch.tensor([0.25, 0.5, 0.75], device=device, dtype=dtype).view(1, 1, 1, 3).requires_grad_()
