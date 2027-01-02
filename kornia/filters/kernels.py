@@ -18,7 +18,8 @@
 from __future__ import annotations
 
 import math
-from typing import Optional, Union
+import operator
+from typing import Any, Optional, Union
 
 import torch
 
@@ -1319,6 +1320,69 @@ def get_laplacian_kernel2d(
     return kernel
 
 
+def _is_bool_like(value: Any) -> bool:
+    if isinstance(value, bool):
+        return True
+    if isinstance(value, torch.Tensor):
+        return value.dtype == torch.bool
+    # Catch NumPy 1.x/2.x boolean scalars ("bool_" / "bool") and bool arrays without a hard numpy import.
+    if type(value).__module__ == "numpy":
+        return type(value).__name__ in ("bool", "bool_") or getattr(getattr(value, "dtype", None), "kind", None) == "b"
+    return False
+
+
+def _normalize_pascal_kernel_size(kernel_size: Any) -> int:
+    KORNIA_CHECK(
+        not _is_bool_like(kernel_size),
+        lambda: f"Kernel size must be a positive integer. Got {kernel_size!r}",
+    )
+    try:
+        size = operator.index(kernel_size)
+    except TypeError:
+        KORNIA_CHECK(False, lambda: f"Kernel size must be a positive integer. Got {kernel_size!r}")
+        raise
+    _check_kernel_size(size, allow_even=True)
+    return size
+
+
+def _unpack_pascal_kernel_size_2d(kernel_size: Any) -> tuple[int, int]:
+    # One scalar-or-pair rule: reject booleans, accept any integer index (including 0-d arrays/tensors) as a scalar,
+    # otherwise lazily unpack exactly two elements without materializing the iterable.
+    KORNIA_CHECK(
+        not _is_bool_like(kernel_size),
+        lambda: f"Kernel size must be a positive integer. Got {kernel_size!r}",
+    )
+    try:
+        size = operator.index(kernel_size)
+    except TypeError:
+        pass
+    else:
+        _check_kernel_size(size, allow_even=True)
+        return (size, size)
+
+    try:
+        it = iter(kernel_size)
+    except TypeError:
+        KORNIA_CHECK(False, lambda: f"Kernel size must be a positive integer. Got {kernel_size!r}")
+        raise
+
+    try:
+        first = next(it)
+        second = next(it)
+    except StopIteration:
+        KORNIA_CHECK(False, "2D Kernel size should have a length of 2.")
+        raise
+
+    try:
+        next(it)
+    except StopIteration:
+        pass
+    else:
+        KORNIA_CHECK(False, "2D Kernel size should have a length of 2.")
+
+    return (_normalize_pascal_kernel_size(first), _normalize_pascal_kernel_size(second))
+
+
 def get_pascal_kernel_2d(
     kernel_size: tuple[int, int] | int,
     norm: bool = True,
@@ -1340,6 +1404,9 @@ def get_pascal_kernel_2d(
     Returns:
         the kernel, with shape ``(k_y, k_x)``.
 
+    Raises:
+        BaseError: if ``kernel_size`` contains a non-positive value, ``bool``, or non-integer.
+
     See Also:
         - :func:`get_pascal_kernel_1d`: one row of the triangle.
         - :func:`blur_pool2d`: the anti-aliased downsampling that applies it.
@@ -1359,7 +1426,10 @@ def get_pascal_kernel_2d(
                 [1., 3., 3., 1.]])
 
     """
-    ky, kx = _unpack_2d_ks(kernel_size)
+    if not torch.jit.is_scripting():
+        ky, kx = _unpack_pascal_kernel_size_2d(kernel_size)
+    else:
+        ky, kx = _unpack_2d_ks(kernel_size)
     ax = get_pascal_kernel_1d(kx, norm=norm, device=device, dtype=dtype)
     ay = get_pascal_kernel_1d(ky, norm=norm, device=device, dtype=dtype)
 
@@ -1386,6 +1456,9 @@ def get_pascal_kernel_1d(
     See Also:
         - :func:`get_pascal_kernel_2d`: the 2D kernel.
 
+    Raises:
+        BaseError: if ``kernel_size`` is not a positive integer (including ``bool``).
+
     Examples:
         >>> get_pascal_kernel_1d(1)
         tensor([1.])
@@ -1401,6 +1474,10 @@ def get_pascal_kernel_1d(
         tensor([ 1.,  5., 10., 10.,  5.,  1.])
 
     """
+    if not torch.jit.is_scripting():
+        kernel_size = _normalize_pascal_kernel_size(kernel_size)
+    else:
+        KORNIA_CHECK(kernel_size > 0, "Kernel size must be positive.")
     pre: list[float] = []
     cur: list[float] = []
     for i in range(kernel_size):
