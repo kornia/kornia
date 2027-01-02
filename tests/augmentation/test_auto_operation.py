@@ -610,6 +610,28 @@ def test_auto_contrast_blends_towards_each_images_own_mean_6253(device, dtype):
     assert_close(aug(image), image)
 
 
+# from PIL import Image, ImageOps
+# for pixels in ([(255, 100, 128), (255, 101, 128)], [(0, 0, 0), (255, 255, 255)]):
+#     image = Image.new("RGB", (2, 1))
+#     image.putdata(pixels)
+#     print(list(ImageOps.autocontrast(image).getdata()))
+# Generated with Pillow 13.0.0.
+def test_auto_contrast_matches_pil_on_constant_channels(device, dtype):
+    """Keep the first image's constant red and blue, whatever the second one spans, and stretch its one-level green."""
+    pixels = [[(255, 100, 128), (255, 101, 128)], [(0, 0, 0), (255, 255, 255)]]
+    expected = [[(255, 0, 128), (255, 255, 128)], [(0, 0, 0), (255, 255, 255)]]
+    image = torch.tensor(pixels, device=device, dtype=dtype).permute(0, 2, 1).unsqueeze(2) / 255
+    output = ops.AutoContrast(initial_probability=1.0)(image) * 255
+    expected = torch.tensor(expected, device=device, dtype=dtype).permute(0, 2, 1).unsqueeze(2)
+    assert_close(output.round(), expected, rtol=0, atol=0)
+
+
+def test_auto_contrast_ignores_rounding_and_clamps_constant_channels(device, dtype):
+    """Keep white whose values differ by about 5e-7, as after torch's antialiased resize, and clamp values above 1."""
+    image = torch.tensor([[1.0, 1.0 - 5e-7], [1.5, 1.5]], device=device, dtype=dtype).view(1, 2, 1, 2)
+    assert_close(ops.AutoContrast(initial_probability=1.0)(image), image.clamp(0, 1), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("operation", [ops.Brightness, ops.Contrast, ops.Saturate])
 def test_auto_enhancer_keeps_magnitude_gradient_6253(operation, device, dtype):
     """Keep finite nonzero magnitude gradients for each enhancement operation."""

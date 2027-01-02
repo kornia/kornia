@@ -31,6 +31,7 @@ from typing import Any, Dict, Optional, Tuple
 import torch
 
 import kornia.augmentation as K
+from kornia.augmentation._2d.intensity.auto_contrast import RandomAutoContrast
 from kornia.augmentation._2d.intensity.brightness import RandomBrightness
 from kornia.augmentation._2d.intensity.contrast import RandomContrast
 from kornia.augmentation._2d.intensity.saturation import RandomSaturation
@@ -112,11 +113,27 @@ class _PILSaturation(RandomSaturation):
         return adjust_saturation_with_gray_subtraction(_clamp_unit_range(input), factor)
 
 
+class _PILAutoContrast(RandomAutoContrast):
+    def apply_transform(
+        self,
+        input: torch.Tensor,
+        params: Dict[str, torch.Tensor],
+        flags: Dict[str, Any],
+        transform: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Stretch each channel, but keep a constant one as PIL does."""
+        output = super().apply_transform(input, params, flags, transform)
+        # Half an 8-bit level ignores float rounding (e.g. of a resize) and still stretches one level, as PIL does.
+        value_range = input.amax((-2, -1), keepdim=True) - input.amin((-2, -1), keepdim=True)
+        return torch.where(value_range < 0.5 / 255, _clamp_unit_range(input), output)
+
+
 class AutoContrast(OperationBase):
     """Stretch each image channel's occupied range to the full value range.
 
     ``output = AutoContrast(probability)(input)`` stretches each selected channel's occupied range in a floating
-    ``(B, C, H, W)`` batch toward ``[0, 1]``.
+    ``(B, C, H, W)`` batch toward ``[0, 1]``. As in PIL, a constant channel (a range below half an 8-bit level) is
+    not stretched, only clamped into ``[0, 1]``.
 
     Args:
         initial_probability: probability of applying the operation to each image.
@@ -133,7 +150,7 @@ class AutoContrast(OperationBase):
         self, initial_probability: float = 0.5, temperature: float = 0.1, symmetric_megnitude: bool = False
     ) -> None:
         super().__init__(
-            K.RandomAutoContrast(same_on_batch=False, p=initial_probability),
+            _PILAutoContrast(same_on_batch=False, p=initial_probability),
             initial_magnitude=None,
             temperature=temperature,
             symmetric_megnitude=symmetric_megnitude,
