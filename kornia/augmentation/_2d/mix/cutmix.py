@@ -136,16 +136,17 @@ class RandomCutMixV2(MixAugmentationBaseV2):
     def apply_transform_class(
         self, input: torch.Tensor, params: Dict[str, torch.Tensor], flags: Dict[str, Any]
     ) -> torch.Tensor:
-        height, width = params["image_shape"]
-
         out_labels = []
         image_dtype = DType.to_torch(int(params["dtype"].item()))
         calc_dtype = image_dtype if image_dtype in (torch.float32, torch.float64) else torch.float32
+        # With float16 parameters, even a 256 x 256 image overflows if we multiply before casting.
+        height, width = params["image_shape"].to(calc_dtype)
+        image_area = width * height
         for pair, crop in zip(params["mix_pairs"], params["crop_src"]):
             labels_permute = input.index_select(dim=0, index=_to_device_nonblocking(pair, input.device))
             w, h = infer_bbox_shape(crop)
 
-            lam_val = w.to(calc_dtype) * h.to(calc_dtype) / (width * height)
+            lam_val = w.to(calc_dtype) * h.to(calc_dtype) / image_area
             lam = 1 - lam_val if self.use_correct_lambda else lam_val
 
             out_labels.append(
