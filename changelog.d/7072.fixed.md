@@ -1,0 +1,1 @@
+`depth_from_disparity` now promotes intermediate arithmetic to at least `float32` when any input tensor is `float16`, preventing forward and gradient overflow for large `baseline * focal` products while preserving the promoted output dtype.
